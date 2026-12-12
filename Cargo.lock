@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "gedeon-core"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -740,14 +740,14 @@ dependencies = [
 
 [[package]]
 name = "gedeon-migrate-mayan"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "gedeon-server"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "axum",

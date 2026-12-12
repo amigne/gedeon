@@ -132,21 +132,23 @@
 						{#if u.locked}<span class="badge">verrouillé</span>{/if}
 						{#if u.totp_enabled}<span class="badge">2FA</span>{/if}
 					</td>
-					<td class="row">
-						<button class="small secondary" onclick={() => resetPassword(u)}>Mot de passe</button>
-						{#if u.locked}
-							<button class="small secondary" onclick={() => act(api.post(`/users/${u.id}/unlock`), 'Compte déverrouillé.')}
-								>Déverrouiller</button
-							>
-						{/if}
-						{#if u.totp_enabled}
-							<button class="small secondary" onclick={() => resetTotp(u)}>Retirer la 2FA</button>
-						{/if}
-						{#if u.id !== session.user?.id}
-							<button class="small danger" onclick={() => toggleDisabled(u)}>
-								{u.disabled ? 'Réactiver' : 'Désactiver'}
-							</button>
-						{/if}
+					<td>
+						<div class="row">
+							<button class="small secondary" onclick={() => resetPassword(u)}>Mot de passe</button>
+							{#if u.locked}
+								<button class="small secondary" onclick={() => act(api.post(`/users/${u.id}/unlock`), 'Compte déverrouillé.')}
+									>Déverrouiller</button
+								>
+							{/if}
+							{#if u.totp_enabled}
+								<button class="small secondary" onclick={() => resetTotp(u)}>Retirer la 2FA</button>
+							{/if}
+							{#if u.id !== session.user?.id}
+								<button class="small danger" onclick={() => toggleDisabled(u)}>
+									{u.disabled ? 'Réactiver' : 'Désactiver'}
+								</button>
+							{/if}
+						</div>
 					</td>
 				</tr>
 			{/each}

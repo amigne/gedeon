@@ -92,4 +92,4 @@ gedeon/
 ### M10 — Release V1
 - Revue de sécurité complète, tests de bout en bout.
 - Documentation d'installation et d'exploitation (VM Debian, docker compose).
-- Fusion de `dev` dans `master`, étiquette `v1.0.0`, images publiées.
+- Fusion de `dev` dans `master`, étiquette `v0.0.1` (première version publiée), images publiées.
