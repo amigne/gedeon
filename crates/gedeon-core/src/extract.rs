@@ -124,6 +124,11 @@ impl Tools {
             "image/jpeg" | "image/png" | "image/tiff" | "image/webp" => {
                 self.extract_image(work, source).await
             }
+            "image/heif" => {
+                // Photos HEIC (smartphones) : conversion en JPEG, puis OCR comme une image.
+                let jpg = self.heic_to_jpeg(work, source).await?;
+                self.extract_image(work, &jpg).await
+            }
             "text/plain" => Ok(Extraction {
                 text: read_text(source).await?,
                 ..Default::default()
@@ -183,6 +188,28 @@ impl Tools {
             page_count: pages,
             note: None,
         })
+    }
+
+    /// Convertit une image HEIC/HEIF (image principale) en JPEG dans le dossier de travail.
+    async fn heic_to_jpeg(&self, work: &Path, source: &Path) -> Result<PathBuf> {
+        let out = work.join("heic.jpg");
+        self.run(
+            work,
+            "heif-dec",
+            &[
+                "--quality".as_ref(),
+                "92".as_ref(),
+                source.as_os_str(),
+                out.as_os_str(),
+            ],
+        )
+        .await?;
+        if !tokio::fs::try_exists(&out).await? {
+            return Err(Error::Processing(
+                "conversion HEIC : aucune image produite".into(),
+            ));
+        }
+        Ok(out)
     }
 
     async fn extract_image(&self, work: &Path, source: &Path) -> Result<Extraction> {
