@@ -1,6 +1,7 @@
 //! Cœur de Gedeon : configuration, accès à la base, règles métier.
 
 pub mod accounts;
+pub mod archive;
 pub mod audit;
 pub mod catalog;
 pub mod config;

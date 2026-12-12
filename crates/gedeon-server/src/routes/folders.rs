@@ -2,6 +2,7 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use gedeon_core::audit;
@@ -19,6 +20,7 @@ pub fn router() -> Router<AppState> {
         .route("/", get(list).post(create))
         .route("/{id}", get(read).put(update).delete(remove))
         .route("/{id}/documents", post(add_documents))
+        .route("/{id}/archive", get(archive))
         .route("/{id}/documents/{document_id}", delete(remove_document))
 }
 
@@ -108,4 +110,20 @@ async fn remove_document(
     auth.require_writer()?;
     folders::remove_document(&s.pool, &s.storage, id, document_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /folders/{id}/archive?version=original|ocr` : ZIP des documents du dossier.
+async fn archive(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<Uuid>,
+    Query(q): Query<super::documents::ArchiveQuery>,
+) -> ApiResult<Response> {
+    let version = q.version()?;
+    let folder = folders::get(&s.pool, id).await?;
+    if folder.documents.is_empty() {
+        return Err(gedeon_core::Error::Validation("le dossier est vide".into()).into());
+    }
+    let ids: Vec<Uuid> = folder.documents.iter().map(|d| d.id).collect();
+    super::documents::serve_archive(&s, &auth, &ids, version, &folder.folder.title, Some(id)).await
 }

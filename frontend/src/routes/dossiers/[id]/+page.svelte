@@ -9,6 +9,7 @@
 		formatDay,
 		session,
 		statusLabels,
+		Thumb,
 		type FolderDetail
 	} from '#lib';
 
@@ -19,6 +20,7 @@
 	let notice = $state('');
 	let editing = $state(false);
 	let form = $state({ title: '', folder_date: '', notes: '' });
+	let zipUrl = $derived(`/api/v1/folders/${id}/archive`);
 
 	async function load() {
 		try {
@@ -113,7 +115,17 @@
 	{/if}
 
 	<div class="card table-wrap">
-		<h2>{folder.document_count} document{folder.document_count > 1 ? 's' : ''}</h2>
+		<div class="toolbar">
+			<h2>{folder.document_count} document{folder.document_count > 1 ? 's' : ''}</h2>
+			{#if folder.documents.length}
+				<div class="row">
+					<a class="button secondary small" href={zipUrl} download>Télécharger le dossier (ZIP)</a>
+					<a class="button secondary small" href="{zipUrl}?version=ocr" download title="PDF avec texte sélectionnable lorsqu’il existe"
+						>ZIP des PDF OCR</a
+					>
+				</div>
+			{/if}
+		</div>
 		{#if folder.documents.length === 0}
 			<p class="muted">
 				Ajoutez des documents depuis leur page (section « Dossiers »).
@@ -123,6 +135,7 @@
 				<tbody>
 					{#each folder.documents as d (d.id)}
 						<tr>
+							<td class="thumb-col"><Thumb id={d.id} fileId={d.thumbnail_file_id} /></td>
 							<td>
 								<a href="/documents/{d.id}">{d.title}</a>
 								{#if d.status !== 'filed'}<span class="badge">{statusLabels[d.status]}</span>{/if}
@@ -142,6 +155,10 @@
 {/if}
 
 <style>
+	.thumb-col {
+		width: 3.5rem;
+		padding-right: 0;
+	}
 	.notes {
 		white-space: pre-wrap;
 	}

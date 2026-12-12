@@ -83,12 +83,15 @@ select {
 
 input:focus,
 select:focus,
-button:focus-visible {
+button:focus-visible,
+a.button:focus-visible {
 	outline: 2px solid var(--accent);
 	outline-offset: 1px;
 }
 
-button {
+button,
+a.button {
+	display: inline-block;
 	padding: 0.5rem 1rem;
 	border: 1px solid var(--accent);
 	border-radius: 6px;
@@ -97,9 +100,12 @@ button {
 	font: inherit;
 	font-weight: 500;
 	cursor: pointer;
+	text-decoration: none;
+	line-height: normal;
 }
 
-button.secondary {
+button.secondary,
+a.button.secondary {
 	background: transparent;
 	color: var(--accent);
 }
@@ -110,7 +116,8 @@ button.danger {
 	color: var(--danger);
 }
 
-button.small {
+button.small,
+a.button.small {
 	padding: 0.2rem 0.6rem;
 	font-size: 0.85rem;
 }

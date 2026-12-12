@@ -33,6 +33,7 @@ workspace = true
 http-body-util = "0.1.5"
 tempfile = "3.27.0"
 totp-rs = "5.7.2"
+zip = { version = "7.3.0", default-features = false, features = ["deflate"] }
 tower = { version = "0.5.3", features = ["util"] }
 
 [[bin]]

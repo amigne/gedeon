@@ -9,7 +9,7 @@ use axum::{Json, Router};
 use gedeon_core::documents::{
     self, Detail, Incoming, IngestOptions, Ingested, ListFilter, Page, Update,
 };
-use gedeon_core::{audit, organize};
+use gedeon_core::{archive, audit, organize};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -34,6 +34,7 @@ pub fn router(max_request_bytes: usize) -> Router<AppState> {
         .route("/{id}/split", post(split))
         .route("/{id}/merge", post(merge))
         .route("/bulk", post(bulk))
+        .route("/archive", get(archive_selection))
         .route("/{id}/links", post(link))
         .route("/{id}/links/{other}", delete(unlink))
         .layer(DefaultBodyLimit::max(max_request_bytes))
@@ -290,7 +291,7 @@ struct ContentQuery {
 }
 
 /// `Content-Disposition` avec un nom de fichier encodé (RFC 6266 / 5987).
-fn disposition(kind: &str, name: &str) -> HeaderValue {
+pub(crate) fn disposition(kind: &str, name: &str) -> HeaderValue {
     let ascii: String = name
         .chars()
         .map(|c| {
@@ -587,4 +588,114 @@ mod tests {
             "{s}"
         );
     }
+}
+
+// --- Téléchargement groupé ----------------------------------------------------
+
+/// Nombre maximal de documents dans une sélection passée par l'URL.
+const MAX_SELECTION: usize = 200;
+
+#[derive(Deserialize)]
+pub(crate) struct ArchiveQuery {
+    #[serde(default)]
+    ids: String,
+    version: Option<String>,
+}
+
+impl ArchiveQuery {
+    pub(crate) fn version(&self) -> ApiResult<archive::Version> {
+        match self.version.as_deref() {
+            None | Some("original") => Ok(archive::Version::Original),
+            Some("ocr") => Ok(archive::Version::Ocr),
+            Some(_) => {
+                Err(gedeon_core::Error::Validation("version : original ou ocr".into()).into())
+            }
+        }
+    }
+}
+
+/// `GET /documents/archive?ids=a,b,c&version=original|ocr` : ZIP d'une sélection.
+async fn archive_selection(
+    State(s): State<AppState>,
+    auth: Auth,
+    Query(q): Query<ArchiveQuery>,
+) -> ApiResult<Response> {
+    let version = q.version()?;
+    let ids = q
+        .ids
+        .split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(|x| {
+            Uuid::parse_str(x).map_err(|_| {
+                gedeon_core::Error::Validation("identifiant de document invalide".into())
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if ids.len() > MAX_SELECTION {
+        return Err(gedeon_core::Error::Validation(format!(
+            "{MAX_SELECTION} documents au plus par téléchargement"
+        ))
+        .into());
+    }
+    let name = if ids.len() == 1 {
+        documents::get(&s.pool, ids[0]).await?.summary.title
+    } else {
+        format!("Gedeon {}", chrono::Utc::now().format("%Y-%m-%d"))
+    };
+    serve_archive(&s, &auth, &ids, version, &name, None).await
+}
+
+/// Construit l'archive, l'audite et la sert ; le fichier temporaire est supprimé
+/// dès son ouverture (le flux reste lisible jusqu'à la fin).
+pub(crate) async fn serve_archive(
+    s: &AppState,
+    auth: &Auth,
+    ids: &[Uuid],
+    version: archive::Version,
+    name: &str,
+    folder: Option<Uuid>,
+) -> ApiResult<Response> {
+    let built = {
+        let _slot = s
+            .render_slots
+            .acquire()
+            .await
+            .map_err(|_| gedeon_core::Error::NotFound)?;
+        archive::build(&s.pool, &s.storage, ids, version).await?
+    };
+    let opened = tokio::fs::File::open(&built.path).await;
+    let size = match &opened {
+        Ok(f) => f.metadata().await.map(|m| m.len()),
+        Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+    };
+    s.storage.remove_work_dir(&built.work_dir).await;
+    let handle = opened.map_err(gedeon_core::Error::from)?;
+    let size = size.map_err(gedeon_core::Error::from)?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "documents.archive",
+        folder.map(|f| f.to_string()).as_deref(),
+        json!({
+            "documents": built.documents,
+            "files": built.entries,
+            "version": if version == archive::Version::Ocr { "ocr" } else { "original" },
+        }),
+    )
+    .await?;
+    let file_name = format!("{}.zip", archive::safe_component(name, "Gedeon"));
+    let mut res = Body::from_stream(tokio_util::io::ReaderStream::new(handle)).into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        disposition("attachment", &file_name),
+    );
+    file_security_headers(h, false);
+    Ok(res)
 }

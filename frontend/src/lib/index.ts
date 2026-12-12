@@ -8,3 +8,4 @@ export { default as SplitTool } from './SplitTool.svelte';
 export { default as Dropzone } from './Dropzone.svelte';
 export { saved, listQuery, highlight, type SavedSearch } from './saved.svelte';
 export { default as SourcesSettings } from './SourcesSettings.svelte';
+export { default as Thumb } from './Thumb.svelte';

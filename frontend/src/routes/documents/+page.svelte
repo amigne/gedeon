@@ -18,6 +18,7 @@
 		queue,
 		session,
 		statusLabels,
+		Thumb,
 		type BulkResult,
 		type DocumentDetail,
 		type DocumentPage,
@@ -164,7 +165,10 @@
 
 	// --- Sélection et modification en lot (F-25) ---
 	const selected = new SvelteSet<string>();
-	let selectable = $derived(canWrite && !filters.trash);
+	// Sélection : modification en lot (rédacteurs) et téléchargement ZIP (tous).
+	let selectable = $derived(!filters.trash);
+	const MAX_ZIP = 200;
+	let zipUrl = $derived(`/api/v1/documents/archive?ids=${[...selected].join(',')}`);
 	let allSelected = $derived(result.items.length > 0 && result.items.every((d) => selected.has(d.id)));
 	function toggleAll() {
 		if (allSelected) for (const d of result.items) selected.delete(d.id);
@@ -468,10 +472,19 @@
 		<div class="row">
 			<strong>{selected.size} sélectionné{selected.size > 1 ? 's' : ''}</strong>
 			<button class="secondary small" onclick={() => selected.clear()}>Désélectionner</button>
-			{#if selected.size > 1}
+			{#if selected.size <= MAX_ZIP}
+				<a class="button secondary small" href={zipUrl} download>Télécharger (ZIP)</a>
+				<a class="button secondary small" href="{zipUrl}&version=ocr" download title="PDF avec texte sélectionnable lorsqu’il existe"
+					>ZIP des PDF OCR</a
+				>
+			{:else}
+				<span class="muted">Téléchargement : {MAX_ZIP} documents au plus.</span>
+			{/if}
+			{#if canWrite && selected.size > 1}
 				<button class="secondary small" disabled={bulkBusy} onclick={mergeSelected}>Fusionner…</button>
 			{/if}
 		</div>
+		{#if canWrite}
 		<div class="row">
 			<select aria-label="Catégorie" bind:value={bulk.category}>
 				<option value={NO_CHANGE}>Catégorie : inchangée</option>
@@ -503,6 +516,7 @@
 			{/if}
 			<button disabled={bulkBusy || bulkEmpty} onclick={applyBulk}>Appliquer</button>
 		</div>
+		{/if}
 	</div>
 {/if}
 
@@ -544,18 +558,7 @@
 							>
 						{/if}
 						<td class="thumb-col">
-							<a href="/documents/{d.id}" tabindex="-1" aria-hidden="true">
-								{#if d.thumbnail_file_id}
-									<img
-										class="thumb"
-										src="/api/v1/documents/{d.id}/files/{d.thumbnail_file_id}/thumbnail"
-										alt=""
-										loading="lazy"
-									/>
-								{:else}
-									<span class="thumb placeholder"></span>
-								{/if}
-							</a>
+							<Thumb id={d.id} fileId={d.thumbnail_file_id} />
 						</td>
 						<td>
 							<a href="/documents/{d.id}">{d.title}</a>
@@ -632,19 +635,6 @@
 	.thumb-col {
 		width: 3.5rem;
 		padding-right: 0;
-	}
-	.thumb {
-		display: block;
-		width: 3rem;
-		height: 4rem;
-		object-fit: cover;
-		object-position: top;
-		border: 1px solid var(--border);
-		border-radius: 4px;
-		background: #fff;
-	}
-	.thumb.placeholder {
-		background: var(--bg);
 	}
 	.saved {
 		gap: 0.4rem;

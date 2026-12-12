@@ -9,6 +9,7 @@
 		saved,
 		session,
 		statusLabels,
+		Thumb,
 		type DocumentPage,
 		type FailedJob,
 		type JobStats,
@@ -150,6 +151,7 @@
 				<tbody>
 					{#each p.items as d (d.id)}
 						<tr>
+							<td class="thumb-col"><Thumb id={d.id} fileId={d.thumbnail_file_id} small /></td>
 							<td><a href="/documents/{d.id}">{d.title}</a></td>
 							<td class="muted">{statusLabels[d.status]}</td>
 							<td class="muted">{formatDate(d.created_at)}</td>
@@ -166,6 +168,10 @@
 {/await}
 
 <style>
+	.thumb-col {
+		width: 2.5rem;
+		padding-right: 0;
+	}
 	.search {
 		display: flex;
 		gap: 0.5rem;

@@ -1682,3 +1682,179 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
     c.send("DELETE", &format!("/tags/{tag}"), None, true).await;
     assert_eq!(c.get("/sources").await.body[1]["tag_ids"], json!([]));
 }
+
+// --- Consultation (M7) ------------------------------------------------------------
+
+async fn zip_names(res: axum::response::Response) -> Vec<(String, Vec<u8>)> {
+    use http_body_util::BodyExt;
+    use std::io::Read;
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).unwrap();
+    (0..zip.len())
+        .map(|i| {
+            let mut f = zip.by_index(i).unwrap();
+            let mut data = Vec::new();
+            f.read_to_end(&mut data).unwrap();
+            (f.name().to_owned(), data)
+        })
+        .collect()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn telechargement_groupe_zip(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    user(&pool, "bob", Role::Reader).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    let r = c
+        .upload(
+            "/documents",
+            &[("lettre.pdf", PDF), ("annexe.png", PNG)],
+            &[],
+        )
+        .await;
+    let d1 = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let d2 = r.body["documents"][1]["id"].as_str().unwrap().to_owned();
+    // Titre hostile : ni chemin ni séparateur dans l'archive.
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{d1}"),
+            Some(json!({ "title": "../Courrier/assurance", "document_date": "2025-03-14" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = c
+        .upload(
+            &format!("/documents/{d1}/files"),
+            &[("verso.pdf", b"%PDF-1.4 verso")],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Sélection : ordre conservé, fichiers numérotés, noms sûrs.
+    let res = c
+        .raw_get(&format!("/documents/archive?ids={d1},{d2}"))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "application/zip");
+    let disp = res.headers()[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        disp.starts_with("attachment;") && disp.contains(".zip"),
+        "{disp}"
+    );
+    let entries = zip_names(res).await;
+    let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "2025-03-14 .._Courrier_assurance (1).pdf",
+            "2025-03-14 .._Courrier_assurance (2).pdf",
+            "annexe.png",
+        ]
+    );
+    assert_eq!(entries[0].1, PDF);
+    assert_eq!(entries[2].1, PNG);
+
+    // Version OCR absente : l'original est repris.
+    let res = c
+        .raw_get(&format!("/documents/archive?ids={d2}&version=ocr"))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("annexe.zip")
+    );
+    assert_eq!(zip_names(res).await[0].0, "annexe.png");
+
+    // Erreurs : version inconnue, identifiant invalide ou inconnu, sélection vide ou trop grande.
+    let unknown = uuid::Uuid::now_v7();
+    for (path, status) in [
+        (
+            format!("/documents/archive?ids={d1}&version=autre"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/documents/archive?ids=pas-un-uuid".to_owned(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            format!("/documents/archive?ids={d1},{unknown}"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/documents/archive?ids=".to_owned(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            format!(
+                "/documents/archive?ids={}",
+                (0..201)
+                    .map(|_| uuid::Uuid::now_v7().to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(c.raw_get(&path).await.status(), status, "{path}");
+    }
+
+    // Dossier : vide refusé, puis archive de ses documents.
+    let f = c
+        .post("/folders", json!({ "title": "Sinistre / 2025" }))
+        .await;
+    let fid = f.body["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        c.raw_get(&format!("/folders/{fid}/archive")).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    c.post(
+        &format!("/folders/{fid}/documents"),
+        json!({ "document_ids": [d2] }),
+    )
+    .await;
+
+    // Lecteur : peut télécharger.
+    let mut reader = Client::with_storage(&pool, dir.path());
+    reader.login("bob", PASSWORD, None).await;
+    let res = reader.raw_get(&format!("/folders/{fid}/archive")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("Sinistre _ 2025.zip")
+    );
+    assert_eq!(zip_names(res).await.len(), 1);
+
+    // Sans session : refusé.
+    let mut anon = Client::with_storage(&pool, dir.path());
+    assert_eq!(
+        anon.raw_get(&format!("/documents/archive?ids={d1}"))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Audit, et aucun fichier temporaire laissé.
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'documents.archive'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 3);
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("tmp"))
+        .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}

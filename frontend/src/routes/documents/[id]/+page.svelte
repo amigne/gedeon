@@ -189,15 +189,18 @@
 
 	let file = $derived(doc?.files.find((f) => f.id === selectedFile) ?? null);
 	let fileUrl = $derived(file ? `/api/v1/documents/${id}/files/${file.id}/content` : '');
-	// Aperçu : la version OCR (texte sélectionnable, TIFF multipage) si elle existe.
+	// Aperçu : la version OCR (texte sélectionnable, TIFF multipage, HEIC) si elle
+	// existe ; à défaut, la miniature pour les formats que le navigateur n'affiche pas.
 	let preview = $derived.by(() => {
 		if (!file) return null;
 		const m = file.mime_type;
-		if (m === 'image/jpeg' || m === 'image/png' || m === 'image/webp') return { kind: 'img', url: fileUrl };
+		if (['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(m)) return { kind: 'img', url: fileUrl };
 		if (file.ocr_name) return { kind: 'frame', url: `${fileUrl}?version=ocr` };
 		if (m === 'application/pdf' || m === 'text/plain') return { kind: 'frame', url: fileUrl };
+		if (file.has_thumbnail) return { kind: 'thumb', url: `/api/v1/documents/${id}/files/${file.id}/thumbnail` };
 		return null;
 	});
+	let zipUrl = $derived(`/api/v1/documents/archive?ids=${id}`);
 	let qr = $derived(doc?.extracted?.qr_bill ?? null);
 	let readonly = $derived(!canWrite || !!doc?.deleted_at);
 
@@ -592,16 +595,27 @@
 				{#if preview?.kind === 'frame'}
 					<iframe src={preview.url} title={file.original_name}></iframe>
 				{:else if preview?.kind === 'img'}
-					<img src={preview.url} alt={file.original_name} />
+					<a href={preview.url} target="_blank" rel="noopener" title="Ouvrir en taille réelle"
+						><img src={preview.url} alt={file.original_name} /></a
+					>
+				{:else if preview?.kind === 'thumb'}
+					<img class="reduced" src={preview.url} alt={file.original_name} />
+					<p class="muted small">Aperçu réduit : ce format ne s’affiche pas dans le navigateur. Téléchargez l’original pour le voir en entier.</p>
 				{:else if doc.processing === 'pending'}
 					<p class="muted">Aperçu en préparation…</p>
 				{:else}
 					<p class="muted">Aperçu indisponible pour ce type de fichier.</p>
 				{/if}
 				<div class="row file-actions">
+					{#if preview && preview.kind !== 'thumb'}
+						<a href={preview.url} target="_blank" rel="noopener">Ouvrir dans un onglet</a>
+					{/if}
 					<a href="{fileUrl}?download=true">Télécharger l’original</a>
 					{#if file.ocr_name}
 						<a href="{fileUrl}?version=ocr&download=true">Télécharger la version OCR (PDF)</a>
+					{/if}
+					{#if doc.files.length > 1}
+						<a href={zipUrl} download>Tous les fichiers (ZIP)</a>
 					{/if}
 					<span class="muted"
 						>{file.original_name} · {formatSize(file.size)}{file.page_count
@@ -1042,6 +1056,10 @@
 		border-radius: 6px;
 		background: #fff;
 		object-fit: contain;
+	}
+	.preview img.reduced {
+		height: auto;
+		max-height: 75vh;
 	}
 	.file-actions {
 		margin-top: 0.5rem;
