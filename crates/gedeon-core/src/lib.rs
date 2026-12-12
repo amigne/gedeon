@@ -16,6 +16,7 @@ pub mod organize;
 pub mod password;
 pub mod processing;
 pub mod qrbill;
+pub mod saved;
 pub mod sessions;
 pub mod storage;
 pub mod suggest;

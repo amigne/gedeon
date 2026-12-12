@@ -5,12 +5,16 @@
 	import {
 		api,
 		ask,
+		askText,
 		catalog,
 		Dropzone,
 		errorMessage,
 		formatDate,
 		formatDay,
+		highlight,
+		listQuery,
 		query,
+		saved,
 		queue,
 		session,
 		statusLabels,
@@ -31,10 +35,31 @@
 		category_id: params.get('category_id') ?? '',
 		correspondent_id: params.get('correspondent_id') ?? '',
 		tag_id: params.get('tag_id') ?? '',
+		tags: params.get('tags') ?? '',
+		folder_id: params.get('folder_id') ?? '',
+		date_from: params.get('date_from') ?? '',
+		date_to: params.get('date_to') ?? '',
+		added_from: params.get('added_from') ?? '',
+		added_to: params.get('added_to') ?? '',
+		field_id: params.get('field_id') ?? '',
+		field_op: params.get('field_op') ?? '',
+		field_value: params.get('field_value') ?? '',
 		q: params.get('q') ?? '',
-		sort: params.get('sort') ?? 'added',
+		sort: params.get('sort') ?? '',
 		offset: Number(params.get('offset') ?? 0)
 	});
+	let selectedTags = $derived(filters.tags ? filters.tags.split(',').filter(Boolean) : []);
+	let advancedCount = $derived(
+		[filters.folder_id, filters.date_from, filters.date_to, filters.added_from, filters.added_to, filters.field_id].filter(
+			Boolean
+		).length + (selectedTags.length > 1 ? 1 : 0)
+	);
+	let advancedOpen = $state(false);
+	$effect(() => {
+		if (advancedCount) advancedOpen = true;
+	});
+	let currentQuery = $derived(listQuery(params));
+	let hasFilters = $derived(currentQuery.replace(/(^|&)sort=[^&]*/g, '') !== '');
 
 	let result = $state<DocumentPage>({ total: 0, items: [] });
 	let done = $derived(params.get('done'));
@@ -42,8 +67,54 @@
 	let error = $state('');
 
 	function setFilter(changes: Record<string, string | boolean | number>) {
-		const next = { ...filters, offset: 0, ...changes };
-		goto(`/documents${query({ ...next, offset: next.offset || null })}`, { reset: false });
+		const next: Record<string, string | boolean | number | null> = { ...filters, offset: 0, ...changes };
+		for (const k of Object.keys(next)) if (next[k] === '' || next[k] === false || next[k] === 0) next[k] = null;
+		goto(`/documents${query(next)}`, { reset: false });
+	}
+
+	function toggleTag(id: string) {
+		const list = selectedTags.includes(id) ? selectedTags.filter((t) => t !== id) : [...selectedTags, id];
+		setFilter({ tags: list.join(','), tag_id: '' });
+	}
+
+	// --- Champ personnalisé ---
+	let fieldDraft = $state({ id: '', op: 'eq', value: '' });
+	$effect(() => {
+		fieldDraft = { id: filters.field_id, op: filters.field_op || 'eq', value: filters.field_value };
+	});
+	let draftField = $derived(catalog.field(fieldDraft.id));
+	function applyField(e: SubmitEvent) {
+		e.preventDefault();
+		setFilter({ field_id: fieldDraft.id, field_op: fieldDraft.id ? fieldDraft.op : '', field_value: fieldDraft.id ? fieldDraft.value : '' });
+	}
+
+	// --- Recherches enregistrées ---
+	let folders = $state<Folder[]>([]);
+	$effect(() => {
+		api.get<Folder[]>('/folders').then((f) => (folders = f)).catch(() => {});
+	});
+	async function saveSearch() {
+		const name = await askText({
+			title: 'Enregistrer la recherche',
+			message: 'Elle sera épinglée dans le menu et sur l’accueil ; ses résultats se mettent à jour d’eux-mêmes.',
+			input: { label: 'Nom', maxlength: 100, placeholder: 'ex. Déclaration 2025' },
+			confirmLabel: 'Enregistrer'
+		});
+		if (!name) return;
+		try {
+			await saved.create(name, currentQuery, true);
+		} catch (e) {
+			error = errorMessage(e);
+		}
+	}
+	async function removeSearch(s: (typeof saved.items)[number]) {
+		const ok = await ask({
+			title: 'Supprimer la recherche ?',
+			message: `La recherche « ${s.name} » sera supprimée. Les documents ne sont pas touchés.`,
+			confirmLabel: 'Supprimer',
+			danger: true
+		});
+		if (ok) await saved.remove(s).catch((e) => (error = errorMessage(e)));
 	}
 
 	async function load() {
@@ -109,10 +180,6 @@
 	let bulk = $state({ category: NO_CHANGE, correspondent: NO_CHANGE, addTag: '', removeTag: '', status: '', folder: '' });
 	let bulkReport = $state<BulkResult | null>(null);
 	let bulkBusy = $state(false);
-	let folders = $state<Folder[]>([]);
-	$effect(() => {
-		if (selectable && selected.size && !folders.length) api.get<Folder[]>('/folders').then((f) => (folders = f));
-	});
 	let bulkEmpty = $derived(Object.values(bulk).every((v) => v === ''));
 
 	async function applyBulk() {
@@ -178,7 +245,12 @@
 <div class="toolbar">
 	<h1>Documents</h1>
 	<form class="row search" onsubmit={submitSearch}>
-		<input type="search" placeholder="Rechercher dans les titres…" bind:value={search} />
+		<input
+			type="search"
+			placeholder="Rechercher (contenu, titre, correspondant…)"
+			title={'Mots, "expression exacte", -mot à exclure, mot1 OR mot2'}
+			bind:value={search}
+		/>
 		<button class="secondary">Rechercher</button>
 	</form>
 </div>
@@ -193,6 +265,32 @@
 			? ` (hors documents passés : ${result.total} restant${result.total > 1 ? 's' : ''})`
 			: ''}.
 	</p>
+{/if}
+
+{#if saved.items.length || hasFilters}
+	<div class="row saved">
+		{#each saved.items as s (s.id)}
+			<span class="chip" class:active={s.query === currentQuery}>
+				<a href="/documents?{s.query}">{s.name}</a>
+				<button
+					type="button"
+					class="icon"
+					title={s.pinned ? 'Retirer du menu' : 'Épingler dans le menu'}
+					aria-label={s.pinned ? `Retirer « ${s.name} » du menu` : `Épingler « ${s.name} » dans le menu`}
+					onclick={() => saved.update(s, { pinned: !s.pinned })}>{s.pinned ? '★' : '☆'}</button
+				>
+				<button type="button" class="icon" aria-label="Supprimer « {s.name} »" onclick={() => removeSearch(s)}
+					>×</button
+				>
+			</span>
+		{/each}
+		{#if hasFilters && !saved.items.some((s) => s.query === currentQuery)}
+			<button class="secondary small" onclick={saveSearch}>Enregistrer cette recherche</button>
+		{/if}
+		{#if hasFilters}
+			<a class="small" href="/documents">Effacer les filtres</a>
+		{/if}
+	</div>
 {/if}
 
 <div class="tabs">
@@ -228,23 +326,129 @@
 	</select>
 	<select
 		aria-label="Étiquette"
-		value={filters.tag_id}
-		onchange={(e) => setFilter({ tag_id: e.currentTarget.value })}
+		value=""
+		onchange={(e) => {
+			if (e.currentTarget.value) toggleTag(e.currentTarget.value);
+			e.currentTarget.value = '';
+		}}
 	>
-		<option value="">Toutes les étiquettes</option>
-		{#each catalog.tags as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
+		<option value="">{selectedTags.length ? 'Ajouter une étiquette…' : 'Toutes les étiquettes'}</option>
+		{#each catalog.tags.filter((t) => !selectedTags.includes(t.id)) as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
 	</select>
+	{#each selectedTags as tid (tid)}
+		{@const t = catalog.tag(tid)}
+		<span class="tag" style:--tag={t?.color}
+			>{t?.name ?? '…'}
+			<button type="button" aria-label="Retirer {t?.name}" onclick={() => toggleTag(tid)}>×</button></span
+		>
+	{/each}
 	<select
 		aria-label="Tri"
 		value={filters.sort}
 		onchange={(e) => setFilter({ sort: e.currentTarget.value })}
 	>
-		<option value="added">Ajout récent</option>
+		<option value="">{filters.q ? 'Pertinence' : 'Ajout récent'}</option>
+		{#if filters.q}<option value="added">Ajout récent</option>{/if}
 		<option value="date">Date du document</option>
 		<option value="title">Titre</option>
 		<option value="added_asc">Ajout ancien</option>
 	</select>
+	<button class="secondary small" aria-expanded={advancedOpen} onclick={() => (advancedOpen = !advancedOpen)}
+		>Plus de filtres{advancedCount ? ` (${advancedCount})` : ''}</button
+	>
 </div>
+
+{#if advancedOpen}
+	<div class="card advanced">
+		<div class="grid-adv">
+			<label
+				>Dossier
+				<select value={filters.folder_id} onchange={(e) => setFilter({ folder_id: e.currentTarget.value })}>
+					<option value="">Tous</option>
+					{#each folders as f (f.id)}<option value={f.id}>{f.title}</option>{/each}
+				</select>
+			</label>
+			<fieldset>
+				<legend>Date du document</legend>
+				<div class="row nowrap">
+					<input
+						type="date"
+						aria-label="Du"
+						value={filters.date_from}
+						onchange={(e) => setFilter({ date_from: e.currentTarget.value })}
+					/>
+					<span>au</span>
+					<input
+						type="date"
+						aria-label="Au"
+						value={filters.date_to}
+						onchange={(e) => setFilter({ date_to: e.currentTarget.value })}
+					/>
+				</div>
+			</fieldset>
+			<fieldset>
+				<legend>Date d’ajout</legend>
+				<div class="row nowrap">
+					<input
+						type="date"
+						aria-label="Du"
+						value={filters.added_from}
+						onchange={(e) => setFilter({ added_from: e.currentTarget.value })}
+					/>
+					<span>au</span>
+					<input
+						type="date"
+						aria-label="Au"
+						value={filters.added_to}
+						onchange={(e) => setFilter({ added_to: e.currentTarget.value })}
+					/>
+				</div>
+			</fieldset>
+		</div>
+		<form class="row field-filter" onsubmit={applyField}>
+			<select aria-label="Champ" bind:value={fieldDraft.id}>
+				<option value="">Champ personnalisé…</option>
+				{#each catalog.fields as f (f.id)}<option value={f.id}>{f.name}</option>{/each}
+			</select>
+			{#if fieldDraft.id}
+				<select aria-label="Comparaison" bind:value={fieldDraft.op}>
+					<option value="eq">=</option>
+					{#if draftField?.kind !== 'select' && draftField?.kind !== 'boolean'}
+						<option value="gt">&gt;</option>
+						<option value="gte">≥</option>
+						<option value="lt">&lt;</option>
+						<option value="lte">≤</option>
+					{/if}
+					{#if draftField?.kind === 'text'}<option value="contains">contient</option>{/if}
+				</select>
+				{#if draftField?.kind === 'select'}
+					<select aria-label="Valeur" bind:value={fieldDraft.value}>
+						{#each draftField.options.choices ?? [] as c (c)}<option value={c}>{c}</option>{/each}
+					</select>
+				{:else if draftField?.kind === 'boolean'}
+					<select aria-label="Valeur" bind:value={fieldDraft.value}>
+						<option value="true">Oui</option>
+						<option value="false">Non</option>
+					</select>
+				{:else if draftField?.kind === 'date'}
+					<input type="date" aria-label="Valeur" bind:value={fieldDraft.value} />
+				{:else}
+					<input
+						aria-label="Valeur"
+						inputmode={draftField?.kind === 'number' || draftField?.kind === 'monetary' ? 'decimal' : 'text'}
+						bind:value={fieldDraft.value}
+					/>
+				{/if}
+			{/if}
+			<button class="secondary small">Appliquer</button>
+			{#if filters.field_id}
+				<button type="button" class="secondary small" onclick={() => setFilter({ field_id: '', field_op: '', field_value: '' })}
+					>Retirer</button
+				>
+			{/if}
+		</form>
+	</div>
+{/if}
 
 {#if bulkReport}
 	<div class="card report">
@@ -358,6 +562,11 @@
 							{#if d.processing_pending}<span class="badge">Traitement…</span>{/if}
 							{#if d.status !== 'filed'}<span class="badge">{statusLabels[d.status]}</span>{/if}
 							{#if d.file_count > 1}<span class="muted"> · {d.file_count} fichiers</span>{/if}
+							{#if d.snippet?.trim()}
+								<p class="snippet">
+									{#each highlight(d.snippet) as part, i (i)}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}
+								</p>
+							{/if}
 						</td>
 						<td>{catalog.category(d.category_id)?.name ?? ''}</td>
 						<td>{catalog.correspondent(d.correspondent_id)?.name ?? ''}</td>
@@ -436,6 +645,77 @@
 	}
 	.thumb.placeholder {
 		background: var(--bg);
+	}
+	.saved {
+		gap: 0.4rem;
+		margin-bottom: 0.75rem;
+	}
+	.chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.2rem;
+		border: 1px solid var(--border);
+		border-radius: 999px;
+		padding: 0.1rem 0.3rem 0.1rem 0.7rem;
+		background: var(--surface);
+	}
+	.chip.active {
+		border-color: var(--accent);
+		background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+	}
+	.chip a {
+		text-decoration: none;
+	}
+	.icon {
+		background: none;
+		border: none;
+		color: var(--muted);
+		padding: 0 0.25rem;
+		cursor: pointer;
+		font-size: 1rem;
+	}
+	.icon:hover {
+		color: var(--text);
+	}
+	.advanced {
+		margin-bottom: 1rem;
+	}
+	.grid-adv {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+		gap: 0.75rem 1.5rem;
+	}
+	.advanced fieldset {
+		border: none;
+		margin: 0;
+		padding: 0;
+	}
+	.advanced legend {
+		font-weight: 600;
+		padding: 0;
+	}
+	.advanced input,
+	.advanced select {
+		margin: 0;
+	}
+	.field-filter {
+		margin-top: 0.75rem;
+	}
+	.field-filter select,
+	.field-filter input {
+		width: auto;
+	}
+	.snippet {
+		margin: 0.25rem 0 0;
+		font-size: 0.85rem;
+		color: var(--muted);
+		max-width: 60ch;
+	}
+	.snippet mark {
+		background: color-mix(in srgb, #f5c400 45%, transparent);
+		color: var(--text);
+		border-radius: 2px;
+		padding: 0 0.1em;
 	}
 	.check-col {
 		width: 1.5rem;

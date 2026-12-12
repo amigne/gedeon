@@ -97,6 +97,9 @@ export interface DocumentSummary {
 	tag_ids: string[];
 	thumbnail_file_id: string | null;
 	processing_pending: boolean;
+	/** Recherche : pertinence et extrait (termes trouvés entre U+2063 et U+2064). */
+	rank?: number;
+	snippet?: string;
 }
 
 export interface DocumentFile {

@@ -1291,3 +1291,247 @@ async fn fusion_detachement_lot_et_revue(pool: PgPool) {
         StatusCode::FORBIDDEN
     );
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn recherche_plein_texte_filtres_et_recherches_enregistrees(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    user(&pool, "bob", Role::Reader).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    let r = c
+        .upload(
+            "/documents",
+            &[
+                (
+                    "assurance.txt",
+                    "Avis de prime d'assurance ménage pour l'année 2025.".as_bytes(),
+                ),
+                (
+                    "impots.txt",
+                    "Déclaration des impôts : les factures médicales sont déductibles.".as_bytes(),
+                ),
+                (
+                    "garage.txt",
+                    "Le garage a remplacé les pneus. Assurance non concernée.".as_bytes(),
+                ),
+            ],
+            &[],
+        )
+        .await;
+    let ids: Vec<String> = (0..3)
+        .map(|i| r.body["documents"][i]["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(run_worker_once(&pool, dir.path()).await, 3);
+    let titles = |r: &Reply| -> Vec<String> {
+        r.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["title"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let search = |q: &str| format!("/documents?q={}", urlencoding(q));
+
+    // Accents, casse et racinisation.
+    let r = c.get(&search("IMPOTS facture")).await;
+    assert_eq!(titles(&r), ["impots"], "{}", r.body);
+    let snippet = r.body["items"][0]["snippet"].as_str().unwrap();
+    assert!(
+        snippet.contains('\u{2063}') && snippet.contains('\u{2064}'),
+        "{snippet}"
+    );
+    // Expression exacte et exclusion.
+    assert_eq!(
+        titles(&c.get(&search("\"prime d'assurance\"")).await),
+        ["assurance"]
+    );
+    assert_eq!(
+        titles(&c.get(&search("assurance -garage")).await),
+        ["assurance"]
+    );
+    // Pertinence : le titre compte plus que le contenu.
+    let r = c.get(&search("assurance")).await;
+    assert_eq!(r.body["total"], 2);
+    assert_eq!(titles(&r)[0], "assurance");
+    // Faute de frappe ou d'OCR (trigrammes).
+    assert_eq!(titles(&c.get(&search("declarasion")).await), ["impots"]);
+    assert_eq!(c.get(&search("zzzzqqq")).await.body["total"], 0);
+
+    // Le correspondant, les étiquettes et les champs sont indexés.
+    let corr = c
+        .post("/correspondents", json!({ "name": "Mobilière Zurich" }))
+        .await
+        .body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tag = c.post("/tags", json!({ "name": "Ménage" })).await.body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tag2 = c.post("/tags", json!({ "name": "Annuel" })).await.body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cats = c.get("/categories").await;
+    let facture = cats
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Facture")
+        .unwrap()
+        .clone();
+    let fields = c.get("/fields").await;
+    let amount = fields
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["kind"] == "monetary")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{}", ids[0]),
+            Some(json!({ "correspondent_id": corr, "tag_ids": [tag, tag2], "document_date": "2025-01-15",
+                         "category_id": facture["id"], "fields": { amount.clone(): "412.50" } })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    c.send(
+        "PATCH",
+        &format!("/documents/{}", ids[2]),
+        Some(json!({ "document_date": "2024-06-01", "tag_ids": [tag], "category_id": facture["id"], "fields": { amount.clone(): "89" } })),
+        true,
+    )
+    .await;
+    assert_eq!(titles(&c.get(&search("mobiliere")).await), ["assurance"]);
+    let r = c
+        .send(
+            "PUT",
+            &format!("/correspondents/{corr}"),
+            Some(json!({ "name": "Helvetia" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(titles(&c.get(&search("helvetia")).await), ["assurance"]);
+
+    // Filtres combinables.
+    let list = |q: String| format!("/documents?{q}&sort=title");
+    assert_eq!(
+        titles(&c.get(&list(format!("tags={tag},{tag2}"))).await),
+        ["assurance"]
+    );
+    assert_eq!(
+        titles(&c.get(&list(format!("tags={tag}"))).await),
+        ["assurance", "garage"]
+    );
+    assert_eq!(
+        titles(
+            &c.get(&list("date_from=2025-01-01&date_to=2025-12-31".into()))
+                .await
+        ),
+        ["assurance"]
+    );
+    assert_eq!(
+        titles(
+            &c.get(&list(format!(
+                "field_id={amount}&field_op=gt&field_value=100"
+            )))
+            .await
+        ),
+        ["assurance"]
+    );
+    assert_eq!(
+        titles(
+            &c.get(&list(format!(
+                "field_id={amount}&field_op=lte&field_value=412,50"
+            )))
+            .await
+        ),
+        ["assurance", "garage"]
+    );
+    let today = chrono::Utc::now().date_naive();
+    assert_eq!(
+        c.get(&list(format!("added_from={today}&added_to={today}")))
+            .await
+            .body["total"],
+        3
+    );
+    assert_eq!(
+        c.get(&list("added_to=2000-01-01".into())).await.body["total"],
+        0
+    );
+
+    // Recherches enregistrées : propres à chaque utilisateur.
+    let s = c
+        .post("/saved-searches", json!({ "name": "Ménage 2025", "query": format!("tags={tag}&date_from=2025-01-01"), "pinned": true }))
+        .await;
+    assert_eq!(s.status, StatusCode::CREATED, "{}", s.body);
+    let sid = s.body["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        c.post(
+            "/saved-searches",
+            json!({ "name": "ménage 2025", "query": "" })
+        )
+        .await
+        .status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        c.post("/saved-searches", json!({ "name": "x", "query": "q=a b" }))
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        c.get("/saved-searches")
+            .await
+            .body
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut b = Client::with_storage(&pool, dir.path());
+    b.login("bob", PASSWORD, None).await;
+    assert_eq!(
+        b.get("/saved-searches")
+            .await
+            .body
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        b.send("DELETE", &format!("/saved-searches/{sid}"), None, true)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        c.send("DELETE", &format!("/saved-searches/{sid}"), None, true)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+}
+
+/// Encodage minimal d'une valeur de requête pour les tests.
+fn urlencoding(v: &str) -> String {
+    v.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}

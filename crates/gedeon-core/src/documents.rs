@@ -69,7 +69,19 @@ pub struct Summary {
     pub thumbnail_file_id: Option<Uuid>,
     /// Traitement (OCR…) en attente ou en cours.
     pub processing_pending: bool,
+    /// Recherche : pertinence et extrait du contenu, les termes trouvés entre
+    /// `HIGHLIGHT_START` et `HIGHLIGHT_END`.
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank: Option<f32>,
+    #[sqlx(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
 }
+
+/// Marqueurs des termes trouvés dans les extraits (jamais du HTML).
+pub const HIGHLIGHT_START: char = '\u{2063}';
+pub const HIGHLIGHT_END: char = '\u{2064}';
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FieldValue {
@@ -114,16 +126,19 @@ pub struct Detail {
     pub review_notes: Value,
 }
 
-const SUMMARY_SELECT: &str =
-    "SELECT d.id, d.title, d.category_id, d.correspondent_id, d.document_date,
+macro_rules! summary_columns {
+    () => {
+        "SELECT d.id, d.title, d.category_id, d.correspondent_id, d.document_date,
        d.status, d.created_at, d.updated_at, d.deleted_at,
        (SELECT count(*) FROM document_files f WHERE f.document_id = d.id) AS file_count,
        ARRAY(SELECT dt.tag_id FROM document_tags dt WHERE dt.document_id = d.id) AS tag_ids,
        (SELECT f.id FROM document_files f WHERE f.document_id = d.id AND f.has_thumbnail
         ORDER BY f.position LIMIT 1) AS thumbnail_file_id,
        EXISTS (SELECT 1 FROM jobs j WHERE j.document_id = d.id
-               AND j.status IN ('queued', 'running')) AS processing_pending
-FROM documents d";
+               AND j.status IN ('queued', 'running')) AS processing_pending"
+    };
+}
+const SUMMARY_SELECT: &str = concat!(summary_columns!(), "\nFROM documents d");
 
 pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
     let summary = sqlx::query_as::<_, Summary>(&format!("{SUMMARY_SELECT} WHERE d.id = $1"))
@@ -204,6 +219,7 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
 pub enum Sort {
     #[default]
     Added,
+    Relevance,
     /// Plus anciens d'abord (file de classement).
     AddedAsc,
     Date,
@@ -217,13 +233,25 @@ pub struct ListFilter {
     pub correspondent_id: Option<Uuid>,
     pub tag_id: Option<Uuid>,
     pub folder_id: Option<Uuid>,
-    /// Recherche simple dans le titre (la recherche plein texte arrive au jalon M5).
+    /// Plusieurs étiquettes (toutes requises), séparées par des virgules.
+    pub tags: Option<String>,
+    /// Recherche plein texte : mots, "expression exacte", -exclusion, OR.
     pub q: Option<String>,
+    /// Période sur la date du document (incluse).
+    pub date_from: Option<NaiveDate>,
+    pub date_to: Option<NaiveDate>,
+    /// Période sur la date d'ajout (incluse).
+    pub added_from: Option<NaiveDate>,
+    pub added_to: Option<NaiveDate>,
+    /// Filtre sur un champ personnalisé : `field_id`, `field_op`, `field_value`.
+    pub field_id: Option<Uuid>,
+    pub field_op: Option<FieldOp>,
+    pub field_value: Option<String>,
     /// Corbeille au lieu des documents actifs.
     #[serde(default)]
     pub trash: bool,
-    #[serde(default)]
-    pub sort: Sort,
+    /// Par défaut : pertinence s'il y a une recherche, sinon ajout récent.
+    pub sort: Option<Sort>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -234,7 +262,48 @@ pub struct Page {
     pub items: Vec<Summary>,
 }
 
-fn push_filters(qb: &mut QueryBuilder<'_, Postgres>, f: &ListFilter) {
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldOp {
+    Eq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    Contains,
+}
+
+/// Recherche préparée à partir de `q`.
+struct Search {
+    q: String,
+    /// Tolérance aux fautes (trigrammes) : pas pour les expressions exactes,
+    /// les exclusions ni les recherches trop courtes.
+    fuzzy: bool,
+}
+
+impl Search {
+    fn from(q: Option<&str>) -> Option<Self> {
+        let q: String = q?.trim().chars().take(500).collect();
+        if q.is_empty() {
+            return None;
+        }
+        let fuzzy = !q.contains('"')
+            && !q.split_whitespace().any(|w| w.starts_with('-'))
+            && q.chars().count() >= 4;
+        Some(Self { q, fuzzy })
+    }
+}
+
+/// `WITH s AS (…)` : requête plein texte et texte sans accents, une seule fois.
+fn push_search_cte(qb: &mut QueryBuilder<'_, Postgres>, s: &Search) {
+    qb.push("WITH s AS (SELECT websearch_to_tsquery('gedeon_fr', ")
+        .push_bind(s.q.clone())
+        .push(") AS tsq, gedeon_unaccent(lower(")
+        .push_bind(s.q.clone())
+        .push(")) AS uq) ");
+}
+
+fn push_filters(qb: &mut QueryBuilder<'_, Postgres>, f: &ListFilter, search: Option<&Search>) {
     qb.push(if f.trash {
         " WHERE d.deleted_at IS NOT NULL"
     } else {
@@ -261,28 +330,143 @@ fn push_filters(qb: &mut QueryBuilder<'_, Postgres>, f: &ListFilter) {
             .push_bind(fo)
             .push(")");
     }
-    if let Some(q) = f.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
-        let pattern = format!(
-            "%{}%",
-            q.replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
-        qb.push(" AND unaccent(d.title) ILIKE unaccent(")
-            .push_bind(pattern)
-            .push(")");
+    let tags: Vec<Uuid> = f
+        .tags
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|t| Uuid::parse_str(t.trim()).ok())
+        .take(20)
+        .collect();
+    for t in tags {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM document_tags x WHERE x.document_id = d.id AND x.tag_id = ",
+        )
+        .push_bind(t)
+        .push(")");
+    }
+    if let Some(v) = f.date_from {
+        qb.push(" AND d.document_date >= ").push_bind(v);
+    }
+    if let Some(v) = f.date_to {
+        qb.push(" AND d.document_date <= ").push_bind(v);
+    }
+    if let Some(v) = f.added_from {
+        qb.push(" AND d.created_at >= ").push_bind(v).push("::date");
+    }
+    if let Some(v) = f.added_to {
+        qb.push(" AND d.created_at < (")
+            .push_bind(v)
+            .push("::date + 1)");
+    }
+    if let (Some(field), Some(op)) = (f.field_id, f.field_op) {
+        let value = f.field_value.as_deref().unwrap_or("").trim().to_owned();
+        qb.push(" AND EXISTS (SELECT 1 FROM document_field_values x WHERE x.document_id = d.id AND x.field_id = ")
+            .push_bind(field);
+        let numeric = value.replace(',', ".").replace(['\'', ' '], "");
+        let is_num = !numeric.is_empty() && numeric.parse::<f64>().is_ok();
+        match op {
+            FieldOp::Contains => {
+                qb.push(" AND gedeon_unaccent(lower(x.value #>> '{}')) LIKE '%' || gedeon_unaccent(lower(")
+                    .push_bind(value.replace('\\', "").replace(['%', '_'], ""))
+                    .push(")) || '%'");
+            }
+            _ if is_num => {
+                // Nombres et montants (stockés en texte ou en nombre JSON).
+                let sql = match op {
+                    FieldOp::Eq => " = ",
+                    FieldOp::Gt => " > ",
+                    FieldOp::Gte => " >= ",
+                    FieldOp::Lt => " < ",
+                    _ => " <= ",
+                };
+                qb.push(" AND (x.value #>> '{}') ~ '^-?[0-9]+(\\.[0-9]+)?$' AND (x.value #>> '{}')::numeric")
+                    .push(sql)
+                    .push_bind(numeric)
+                    .push("::numeric");
+            }
+            _ => {
+                // Dates (AAAA-MM-JJ), textes, choix et oui/non : comparaison textuelle.
+                let sql = match op {
+                    FieldOp::Eq => " = ",
+                    FieldOp::Gt => " > ",
+                    FieldOp::Gte => " >= ",
+                    FieldOp::Lt => " < ",
+                    _ => " <= ",
+                };
+                qb.push(" AND lower(x.value #>> '{}')")
+                    .push(sql)
+                    .push("lower(")
+                    .push_bind(value)
+                    .push(")");
+            }
+        }
+        qb.push(")");
+    }
+    if let Some(s) = search {
+        qb.push(" AND (d.search_vector @@ s.tsq");
+        if s.fuzzy {
+            qb.push(" OR s.uq <% d.search_text");
+        }
+        qb.push(")");
     }
 }
 
 pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<Page> {
-    let mut count = QueryBuilder::<Postgres>::new("SELECT count(*) FROM documents d");
-    push_filters(&mut count, f);
-    let total: i64 = count.build_query_scalar().fetch_one(pool).await?;
+    let search = Search::from(f.q.as_deref());
+    let search = search.as_ref();
+    let mut tx = pool.begin().await?;
+    if search.is_some_and(|s| s.fuzzy) {
+        // Seuil de similarité des mots (0.6 par défaut) un peu plus tolérant.
+        sqlx::query("SET LOCAL pg_trgm.word_similarity_threshold = 0.5")
+            .execute(&mut *tx)
+            .await?;
+    }
 
-    let mut qb = QueryBuilder::<Postgres>::new(SUMMARY_SELECT);
-    push_filters(&mut qb, f);
-    qb.push(match f.sort {
-        Sort::Added => " ORDER BY d.created_at DESC, d.id DESC",
+    let mut count = QueryBuilder::<Postgres>::new("");
+    if let Some(s) = search {
+        push_search_cte(&mut count, s);
+        count.push("SELECT count(*) FROM documents d, s");
+    } else {
+        count.push("SELECT count(*) FROM documents d");
+    }
+    push_filters(&mut count, f, search);
+    let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
+
+    let mut qb = QueryBuilder::<Postgres>::new("");
+    if let Some(s) = search {
+        push_search_cte(&mut qb, s);
+        qb.push(summary_columns!());
+        // Correspondances exactes d'abord, puis approchées (fautes de frappe, OCR).
+        qb.push(
+            ", (CASE WHEN d.search_vector @@ s.tsq THEN 1 + ts_rank_cd(d.search_vector, s.tsq, 32)",
+        );
+        if s.fuzzy {
+            qb.push(" ELSE word_similarity(s.uq, d.search_text)");
+        } else {
+            qb.push(" ELSE 0");
+        }
+        qb.push(
+            " END)::real AS rank, \
+             ts_headline('gedeon_fr', left(d.content, 50000), s.tsq, \
+             'StartSel=\u{2063}, StopSel=\u{2064}, MaxFragments=2, MaxWords=18, MinWords=6, \
+              FragmentDelimiter=\" … \"') AS snippet \
+             FROM documents d, s",
+        );
+    } else {
+        qb.push(SUMMARY_SELECT);
+    }
+    push_filters(&mut qb, f, search);
+    let sort = f.sort.unwrap_or(if search.is_some() {
+        Sort::Relevance
+    } else {
+        Sort::Added
+    });
+    qb.push(match sort {
+        Sort::Relevance if search.is_some() => {
+            " ORDER BY rank DESC, d.document_date DESC NULLS LAST, d.id"
+        }
+        Sort::Added | Sort::Relevance => " ORDER BY d.created_at DESC, d.id DESC",
         Sort::AddedAsc => " ORDER BY d.created_at, d.id",
         Sort::Date => " ORDER BY d.document_date DESC NULLS LAST, d.created_at DESC",
         Sort::Title => " ORDER BY lower(d.title), d.id",
@@ -291,7 +475,8 @@ pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<Page> {
         .push_bind(f.limit.unwrap_or(50).clamp(1, 500))
         .push(" OFFSET ")
         .push_bind(f.offset.unwrap_or(0).max(0));
-    let items = qb.build_query_as::<Summary>().fetch_all(pool).await?;
+    let items = qb.build_query_as::<Summary>().fetch_all(&mut *tx).await?;
+    tx.commit().await?;
     Ok(Page { total, items })
 }
 
@@ -969,6 +1154,10 @@ pub async fn sync_metadata(pool: &PgPool, storage: &Storage, id: Uuid) -> Result
         .fetch_optional(pool)
         .await?
         .ok_or(Error::NotFound)?;
+    sqlx::query("SELECT gedeon_search_refresh($1)")
+        .bind(id)
+        .execute(pool)
+        .await?;
     let meta = export_metadata(pool, id).await?;
     storage.write_metadata(&rel, &meta).await
 }

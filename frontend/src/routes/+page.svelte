@@ -6,6 +6,7 @@
 		errorMessage,
 		formatDate,
 		query,
+		saved,
 		session,
 		statusLabels,
 		type DocumentPage,
@@ -24,6 +25,17 @@
 		recent = api.get<DocumentPage>('/documents?limit=8');
 		loadJobs();
 	}
+
+	// Recherches épinglées (« dossiers virtuels ») avec leur nombre de documents.
+	let counts = $state<Record<string, number>>({});
+	$effect(() => {
+		for (const s of saved.pinned) {
+			api
+				.get<DocumentPage>(`/documents?${s.query}&limit=1`)
+				.then((p) => (counts[s.id] = p.total))
+				.catch(() => {});
+		}
+	});
 
 	let search = $state('');
 	function submitSearch(e: SubmitEvent) {
@@ -78,6 +90,17 @@
 
 {#if canWrite}
 	<Dropzone large onuploaded={refresh} />
+{/if}
+
+{#if saved.pinned.length}
+	<div class="saved-grid">
+		{#each saved.pinned as s (s.id)}
+			<a class="card stat" href="/documents?{s.query}">
+				<strong>{counts[s.id] ?? '…'}</strong>
+				<span>{s.name}</span>
+			</a>
+		{/each}
+	</div>
 {/if}
 
 <div class="grid2">
@@ -156,6 +179,11 @@
 	}
 	.search button {
 		padding-inline: 1.4rem;
+	}
+	.saved-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+		gap: 0 1rem;
 	}
 	.stat {
 		display: flex;

@@ -80,7 +80,7 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<FolderDetail> {
         pool,
         &documents::ListFilter {
             folder_id: Some(id),
-            sort: documents::Sort::Date,
+            sort: Some(documents::Sort::Date),
             limit: Some(500),
             ..Default::default()
         },

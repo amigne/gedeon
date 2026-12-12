@@ -2,7 +2,7 @@
 	import '../app.css';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { Dialog, session } from '#lib';
+	import { Dialog, listQuery, saved, session } from '#lib';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
@@ -17,6 +17,13 @@
 			if (!user && !publicPaths.includes(page.url.pathname)) goto('/connexion');
 		});
 	});
+
+	// Recherches enregistrées de l'utilisateur connecté (épinglées dans le menu).
+	$effect(() => {
+		if (session.user) saved.load(true).catch(() => {});
+		else saved.reset();
+	});
+	let currentList = $derived(page.url.pathname === '/documents' ? listQuery(page.url.searchParams) : null);
 
 	// Accès direct à une page protégée après déconnexion.
 	$effect(() => {
@@ -36,6 +43,11 @@
 			<a class="brand" href="/">Gedeon</a>
 			<a href="/documents" class:active={page.url.pathname.startsWith('/documents')}>Documents</a>
 			<a href="/dossiers" class:active={page.url.pathname.startsWith('/dossiers')}>Dossiers</a>
+			{#each saved.pinned as s (s.id)}
+				<a href="/documents?{s.query}" class="pinned" class:active={currentList === s.query} title="Recherche enregistrée"
+					>{s.name}</a
+				>
+			{/each}
 			{#if session.user.role !== 'reader'}
 				<a href="/parametres" class:active={page.url.pathname.startsWith('/parametres')}
 					>Paramètres</a
@@ -88,6 +100,10 @@
 		text-decoration: none;
 	}
 
+	nav a.pinned::before {
+		content: '⌕ ';
+		opacity: 0.7;
+	}
 	nav a.active,
 	.user a.active,
 	nav a:hover,
