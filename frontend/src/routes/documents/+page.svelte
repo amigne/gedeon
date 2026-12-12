@@ -1,16 +1,22 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
+	import { SvelteSet } from 'svelte/reactivity';
 	import {
 		api,
+		ask,
 		catalog,
 		errorMessage,
 		formatDate,
 		formatDay,
 		query,
+		queue,
 		session,
 		statusLabels,
+		type BulkResult,
+		type DocumentDetail,
 		type DocumentPage,
+		type Folder,
 		type UploadResult
 	} from '#lib';
 
@@ -31,6 +37,7 @@
 	});
 
 	let result = $state<DocumentPage>({ total: 0, items: [] });
+	let done = $derived(params.get('done'));
 	let loading = $state(true);
 	let error = $state('');
 
@@ -75,6 +82,84 @@
 	function submitSearch(e: SubmitEvent) {
 		e.preventDefault();
 		setFilter({ q: search.trim() });
+	}
+
+	// --- Classement enchaîné ---
+	async function startQueue(mode: 'inbox' | 'review') {
+		queue.resetQueue(mode);
+		const r = await queue.next(mode);
+		if (r.id) goto(queue.queueUrl(mode, r.id));
+	}
+
+	// --- Sélection et modification en lot (F-25) ---
+	const selected = new SvelteSet<string>();
+	let selectable = $derived(canWrite && !filters.trash);
+	let allSelected = $derived(result.items.length > 0 && result.items.every((d) => selected.has(d.id)));
+	function toggleAll() {
+		if (allSelected) for (const d of result.items) selected.delete(d.id);
+		else for (const d of result.items) selected.add(d.id);
+	}
+	$effect(() => {
+		void filters;
+		selected.clear();
+	});
+
+	const NO_CHANGE = '';
+	const NONE = '__none__';
+	let bulk = $state({ category: NO_CHANGE, correspondent: NO_CHANGE, addTag: '', removeTag: '', status: '', folder: '' });
+	let bulkReport = $state<BulkResult | null>(null);
+	let bulkBusy = $state(false);
+	let folders = $state<Folder[]>([]);
+	$effect(() => {
+		if (selectable && selected.size && !folders.length) api.get<Folder[]>('/folders').then((f) => (folders = f));
+	});
+	let bulkEmpty = $derived(Object.values(bulk).every((v) => v === ''));
+
+	async function applyBulk() {
+		const body: Record<string, unknown> = { ids: [...selected] };
+		if (bulk.category) body.category_id = bulk.category === NONE ? null : bulk.category;
+		if (bulk.correspondent) body.correspondent_id = bulk.correspondent === NONE ? null : bulk.correspondent;
+		if (bulk.addTag) body.add_tag_ids = [bulk.addTag];
+		if (bulk.removeTag) body.remove_tag_ids = [bulk.removeTag];
+		if (bulk.status) body.status = bulk.status;
+		if (bulk.folder) body.folder_id = bulk.folder;
+		bulkBusy = true;
+		error = '';
+		try {
+			bulkReport = await api.post<BulkResult>('/documents/bulk', body);
+			bulk = { category: NO_CHANGE, correspondent: NO_CHANGE, addTag: '', removeTag: '', status: '', folder: '' };
+			selected.clear();
+			for (const e of bulkReport.errors) selected.add(e.id);
+			await load();
+		} catch (e) {
+			error = errorMessage(e);
+		} finally {
+			bulkBusy = false;
+		}
+	}
+
+	async function mergeSelected() {
+		const docs = result.items.filter((d) => selected.has(d.id));
+		if (docs.length < 2) return;
+		const [target, ...sources] = docs;
+		const ok = await ask({
+			title: `Fusionner ${docs.length} documents ?`,
+			message: `Tous les fichiers seront réunis dans « ${target.title} » (le premier de la liste), avec les étiquettes, dossiers et notes des autres. Les ${sources.length} autre${sources.length > 1 ? 's' : ''} document${sources.length > 1 ? 's' : ''} seront supprimés.`,
+			confirmLabel: 'Fusionner',
+			danger: true
+		});
+		if (!ok) return;
+		bulkBusy = true;
+		try {
+			const d = await api.post<DocumentDetail>(`/documents/${target.id}/merge`, {
+				source_ids: sources.map((x) => x.id)
+			});
+			goto(`/documents/${d.id}`);
+		} catch (e) {
+			error = errorMessage(e);
+		} finally {
+			bulkBusy = false;
+		}
 	}
 
 	// --- Dépôt ---
@@ -192,6 +277,14 @@
 	</div>
 {/if}
 
+{#if done === 'inbox' || done === 'review'}
+	<p class="success">
+		{done === 'inbox' ? 'Plus aucun document à classer' : 'Plus aucun document à vérifier'}{result.total
+			? ` (hors documents passés : ${result.total} restant${result.total > 1 ? 's' : ''})`
+			: ''}.
+	</p>
+{/if}
+
 <div class="tabs">
 	{#each tabs as t (t.label)}
 		<button
@@ -202,6 +295,11 @@
 </div>
 
 <div class="row filters">
+	{#if canWrite && (filters.status === 'inbox' || filters.status === 'review') && !filters.trash && result.total}
+		<button onclick={() => startQueue(filters.status as 'inbox' | 'review')}
+			>{filters.status === 'inbox' ? 'Classer un par un' : 'Revoir un par un'}</button
+		>
+	{/if}
 	<select
 		aria-label="Catégorie"
 		value={filters.category_id}
@@ -234,8 +332,65 @@
 		<option value="added">Ajout récent</option>
 		<option value="date">Date du document</option>
 		<option value="title">Titre</option>
+		<option value="added_asc">Ajout ancien</option>
 	</select>
 </div>
+
+{#if bulkReport}
+	<div class="card report">
+		<p class={bulkReport.errors.length ? '' : 'success'}>
+			{bulkReport.updated} document{bulkReport.updated > 1 ? 's' : ''} modifié{bulkReport.updated > 1 ? 's' : ''}.
+			{#if bulkReport.errors.length}Les documents refusés restent sélectionnés :{/if}
+		</p>
+		{#each bulkReport.errors as e (e.id)}
+			<p class="error"><a href="/documents/{e.id}">{e.title}</a> : {e.message}</p>
+		{/each}
+		<button class="secondary small" onclick={() => (bulkReport = null)}>Fermer</button>
+	</div>
+{/if}
+
+{#if selectable && selected.size}
+	<div class="card bulk">
+		<div class="row">
+			<strong>{selected.size} sélectionné{selected.size > 1 ? 's' : ''}</strong>
+			<button class="secondary small" onclick={() => selected.clear()}>Désélectionner</button>
+			{#if selected.size > 1}
+				<button class="secondary small" disabled={bulkBusy} onclick={mergeSelected}>Fusionner…</button>
+			{/if}
+		</div>
+		<div class="row">
+			<select aria-label="Catégorie" bind:value={bulk.category}>
+				<option value={NO_CHANGE}>Catégorie : inchangée</option>
+				<option value={NONE}>Catégorie : aucune</option>
+				{#each catalog.categories as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
+			</select>
+			<select aria-label="Correspondant" bind:value={bulk.correspondent}>
+				<option value={NO_CHANGE}>Correspondant : inchangé</option>
+				<option value={NONE}>Correspondant : aucun</option>
+				{#each catalog.correspondents as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
+			</select>
+			<select aria-label="Ajouter une étiquette" bind:value={bulk.addTag}>
+				<option value="">Ajouter une étiquette…</option>
+				{#each catalog.tags as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
+			</select>
+			<select aria-label="Retirer une étiquette" bind:value={bulk.removeTag}>
+				<option value="">Retirer une étiquette…</option>
+				{#each catalog.tags as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
+			</select>
+			<select aria-label="État" bind:value={bulk.status}>
+				<option value="">État : inchangé</option>
+				{#each Object.entries(statusLabels) as [value, label] (value)}<option {value}>{label}</option>{/each}
+			</select>
+			{#if folders.length}
+				<select aria-label="Dossier" bind:value={bulk.folder}>
+					<option value="">Ajouter à un dossier…</option>
+					{#each folders as f (f.id)}<option value={f.id}>{f.title}</option>{/each}
+				</select>
+			{/if}
+			<button disabled={bulkBusy || bulkEmpty} onclick={applyBulk}>Appliquer</button>
+		</div>
+	</div>
+{/if}
 
 {#if error}<p class="error">{error}</p>{/if}
 
@@ -247,6 +402,11 @@
 		<table>
 			<thead>
 				<tr>
+					{#if selectable}
+						<th class="check-col"
+							><input type="checkbox" aria-label="Tout sélectionner" checked={allSelected} onchange={toggleAll} /></th
+						>
+					{/if}
 					<th class="thumb-col"></th>
 					<th>Titre</th>
 					<th>Catégorie</th>
@@ -258,7 +418,17 @@
 			</thead>
 			<tbody>
 				{#each result.items as d (d.id)}
-					<tr>
+					<tr class:selected={selected.has(d.id)}>
+						{#if selectable}
+							<td class="check-col"
+								><input
+									type="checkbox"
+									aria-label="Sélectionner {d.title}"
+									checked={selected.has(d.id)}
+									onchange={(e) => (e.currentTarget.checked ? selected.add(d.id) : selected.delete(d.id))}
+								/></td
+							>
+						{/if}
 						<td class="thumb-col">
 							<a href="/documents/{d.id}" tabindex="-1" aria-hidden="true">
 								{#if d.thumbnail_file_id}
@@ -373,6 +543,28 @@
 	}
 	.thumb.placeholder {
 		background: var(--bg);
+	}
+	.check-col {
+		width: 1.5rem;
+		padding-right: 0;
+	}
+	.check-col input {
+		margin: 0;
+	}
+	tr.selected {
+		background: color-mix(in srgb, var(--accent) 7%, transparent);
+	}
+	.bulk {
+		position: sticky;
+		top: 0.5rem;
+		z-index: 2;
+	}
+	.bulk select {
+		width: auto;
+		margin: 0;
+	}
+	.bulk .row + .row {
+		margin-top: 0.5rem;
 	}
 	.pager {
 		justify-content: center;

@@ -110,6 +110,8 @@ pub struct Detail {
     /// Propositions de classement et leurs motifs.
     pub suggestions: Value,
     pub processing: jobs::Processing,
+    /// Écarts à vérifier (statut « à vérifier »).
+    pub review_notes: Value,
 }
 
 const SUMMARY_SELECT: &str =
@@ -130,7 +132,7 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
         .await?
         .ok_or(Error::NotFound)?;
     #[allow(clippy::type_complexity)]
-    let (notes, source, created_by, storage_path, content, extracted, suggestions): (
+    let (notes, source, created_by, storage_path, content, extracted, suggestions, review_notes): (
         String,
         String,
         Option<Uuid>,
@@ -138,8 +140,9 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
         String,
         Value,
         Value,
+        Value,
     ) = sqlx::query_as(
-        "SELECT notes, source, created_by, storage_path, content, extracted, suggestions
+        "SELECT notes, source, created_by, storage_path, content, extracted, suggestions, review_notes
          FROM documents WHERE id = $1",
     )
     .bind(id)
@@ -190,6 +193,7 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
         extracted,
         suggestions,
         processing,
+        review_notes,
     })
 }
 
@@ -200,6 +204,8 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
 pub enum Sort {
     #[default]
     Added,
+    /// Plus anciens d'abord (file de classement).
+    AddedAsc,
     Date,
     Title,
 }
@@ -277,6 +283,7 @@ pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<Page> {
     push_filters(&mut qb, f);
     qb.push(match f.sort {
         Sort::Added => " ORDER BY d.created_at DESC, d.id DESC",
+        Sort::AddedAsc => " ORDER BY d.created_at, d.id",
         Sort::Date => " ORDER BY d.document_date DESC NULLS LAST, d.created_at DESC",
         Sort::Title => " ORDER BY lower(d.title), d.id",
     });
@@ -717,7 +724,9 @@ pub async fn update(pool: &PgPool, storage: &Storage, id: Uuid, upd: Update) -> 
     let mut tx = pool.begin().await?;
     sqlx::query(
         "UPDATE documents SET title = $2, category_id = $3, correspondent_id = $4,
-         document_date = $5, notes = $6, status = $7, updated_at = now() WHERE id = $1",
+         document_date = $5, notes = $6, status = $7, updated_at = now(),
+         review_notes = CASE WHEN $7 = 'review' THEN review_notes ELSE '[]'::jsonb END
+         WHERE id = $1",
     )
     .bind(id)
     .bind(&title)
@@ -821,6 +830,15 @@ pub async fn purge(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
         storage.remove_thumbnail(f).await;
     }
     storage.remove_document_dir(&rel).await
+}
+
+/// Supprime immédiatement un document et ses fichiers (après une fusion, par exemple).
+pub async fn delete_now(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    sqlx::query("UPDATE documents SET deleted_at = coalesce(deleted_at, now()) WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    purge(pool, storage, id).await
 }
 
 /// Purge les documents restés dans la corbeille plus de `days` jours.

@@ -1104,3 +1104,190 @@ async fn file_de_taches_echecs_et_relance(pool: PgPool) {
         .unwrap();
     assert!(jobs::claim(&pool).await.unwrap().is_some());
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn fusion_detachement_lot_et_revue(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    user(&pool, "bob", Role::Reader).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    let r = c
+        .upload(
+            "/documents",
+            &[
+                ("recto.pdf", PDF),
+                ("verso.png", PNG),
+                ("note.txt", b"Note de frais"),
+            ],
+            &[],
+        )
+        .await;
+    let ids: Vec<String> = (0..3)
+        .map(|i| r.body["documents"][i]["id"].as_str().unwrap().to_owned())
+        .collect();
+    let tag = c.post("/tags", json!({ "name": "Voiture" })).await.body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.send(
+        "PATCH",
+        &format!("/documents/{}", ids[1]),
+        Some(json!({ "tag_ids": [tag], "notes": "Au dos" })),
+        true,
+    )
+    .await;
+
+    // Fusion : la cible reçoit les fichiers, étiquettes et notes ; la source disparaît.
+    let bad = c
+        .post(
+            &format!("/documents/{}/merge", ids[0]),
+            json!({ "source_ids": [ids[0]] }),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let m = c
+        .post(
+            &format!("/documents/{}/merge", ids[0]),
+            json!({ "source_ids": [ids[1]] }),
+        )
+        .await;
+    assert_eq!(m.status, StatusCode::OK, "{}", m.body);
+    assert_eq!(m.body["files"].as_array().unwrap().len(), 2);
+    assert_eq!(m.body["tag_ids"], json!([tag]));
+    assert!(m.body["notes"].as_str().unwrap().contains("Au dos"));
+    assert_eq!(
+        c.get(&format!("/documents/{}", ids[1])).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let on_disk = files_on_disk(dir.path());
+    assert_eq!(
+        on_disk.iter().filter(|f| f.ends_with("verso.png")).count(),
+        1,
+        "{on_disk:?}"
+    );
+
+    // Détachement : le second fichier redevient un document.
+    let fid = m.body["files"][1]["id"].as_str().unwrap().to_owned();
+    let d = c
+        .post(
+            &format!("/documents/{}/files/{fid}/detach", ids[0]),
+            json!({}),
+        )
+        .await;
+    assert_eq!(d.status, StatusCode::OK, "{}", d.body);
+    assert_eq!(d.body["files"][0]["original_name"], "verso.png");
+    let back = c.get(&format!("/documents/{}", ids[0])).await;
+    assert_eq!(back.body["files"].as_array().unwrap().len(), 1);
+    let fid0 = back.body["files"][0]["id"].as_str().unwrap().to_owned();
+    let last = c
+        .post(
+            &format!("/documents/{}/files/{fid0}/detach", ids[0]),
+            json!({}),
+        )
+        .await;
+    assert_eq!(last.status, StatusCode::BAD_REQUEST);
+
+    // Découpage : réservé aux PDF d'un seul fichier.
+    let s = c
+        .post(
+            &format!("/documents/{}/split", ids[2]),
+            json!({ "after_pages": [1] }),
+        )
+        .await;
+    assert_eq!(s.status, StatusCode::BAD_REQUEST);
+
+    // Modification en lot : un refus (champ obligatoire) n'empêche pas les autres.
+    let cats = c.get("/categories").await;
+    let facture = cats
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Facture")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let new_id = d.body["id"].as_str().unwrap().to_owned();
+    let all = [ids[0].clone(), ids[2].clone(), new_id.clone()];
+    let b = c
+        .post(
+            "/documents/bulk",
+            json!({ "ids": all, "category_id": facture, "add_tag_ids": [tag] }),
+        )
+        .await;
+    assert_eq!(b.status, StatusCode::OK, "{}", b.body);
+    assert_eq!(b.body["updated"], 3);
+    let one = c.get(&format!("/documents/{}", ids[2])).await;
+    assert_eq!(one.body["category_id"], facture.as_str());
+    assert_eq!(one.body["tag_ids"], json!([tag]));
+    let b = c
+        .post(
+            "/documents/bulk",
+            json!({ "ids": all, "status": "filed", "category_id": null, "remove_tag_ids": [tag] }),
+        )
+        .await;
+    assert_eq!(b.body["updated"], 0, "{}", b.body);
+    assert_eq!(b.body["errors"].as_array().unwrap().len(), 3);
+    let b = c
+        .post(
+            "/documents/bulk",
+            json!({ "ids": all, "category_id": null }),
+        )
+        .await;
+    assert_eq!(b.body["updated"], 3);
+    assert!(c.get(&format!("/documents/{}", ids[2])).await.body["category_id"].is_null());
+    assert_eq!(
+        c.post("/documents/bulk", json!({ "ids": [] })).await.status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Revue : les écarts disparaissent quand le document quitte « à vérifier ».
+    sqlx::query("UPDATE documents SET status = 'review', review_notes = $2 WHERE id = $1::uuid")
+        .bind(&ids[2])
+        .bind(json!([{ "field": "title", "current": "note", "proposed": "Note de frais", "message": "titre Mayan" }]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r = c.get("/documents?status=review").await;
+    assert_eq!(r.body["total"], 1);
+    assert_eq!(
+        c.get(&format!("/documents/{}", ids[2])).await.body["review_notes"][0]["field"],
+        "title"
+    );
+    c.send(
+        "PATCH",
+        &format!("/documents/{}", ids[2]),
+        Some(json!({ "status": "inbox" })),
+        true,
+    )
+    .await;
+    assert_eq!(
+        c.get(&format!("/documents/{}", ids[2])).await.body["review_notes"],
+        json!([])
+    );
+
+    // Lecteur : aucune réorganisation.
+    let mut r = Client::with_storage(&pool, dir.path());
+    r.login("bob", PASSWORD, None).await;
+    assert_eq!(
+        r.post(
+            "/documents/bulk",
+            json!({ "ids": all, "category_id": null })
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        r.post(
+            &format!("/documents/{}/merge", ids[0]),
+            json!({ "source_ids": [ids[2]] })
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+}

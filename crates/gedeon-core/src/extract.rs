@@ -109,7 +109,7 @@ impl Tools {
         Ok(text)
     }
 
-    async fn pdf_pages(&self, work: &Path, pdf: &Path) -> Option<i32> {
+    pub async fn pdf_pages(&self, work: &Path, pdf: &Path) -> Option<i32> {
         let out = self.run(work, "pdfinfo", &[pdf.as_os_str()]).await.ok()?;
         String::from_utf8_lossy(&out)
             .lines()
@@ -242,7 +242,20 @@ impl Tools {
 
     /// Vignette JPEG de la première page (400 px de large au plus).
     pub async fn thumbnail(&self, work: &Path, pdf: &Path) -> Result<PathBuf> {
-        let base = work.join("thumb");
+        self.page_thumbnail(work, pdf, 1, 400).await
+    }
+
+    /// Miniature JPEG d'une page (`size` px pour le plus grand côté).
+    pub async fn page_thumbnail(
+        &self,
+        work: &Path,
+        pdf: &Path,
+        page: usize,
+        size: u32,
+    ) -> Result<PathBuf> {
+        let base = work.join(format!("thumb-{page}"));
+        let page_s = page.to_string();
+        let size_s = size.to_string();
         self.run(
             work,
             "pdftoppm",
@@ -251,18 +264,50 @@ impl Tools {
                 "-jpegopt".as_ref(),
                 "quality=75".as_ref(),
                 "-f".as_ref(),
-                "1".as_ref(),
+                page_s.as_ref(),
                 "-l".as_ref(),
-                "1".as_ref(),
+                page_s.as_ref(),
                 "-scale-to".as_ref(),
-                "400".as_ref(),
+                size_s.as_ref(),
                 "-singlefile".as_ref(),
                 pdf.as_os_str(),
                 base.as_os_str(),
             ],
         )
         .await?;
-        Ok(work.join("thumb.jpg"))
+        Ok(base.with_extension("jpg"))
+    }
+
+    /// Découpe un PDF en morceaux de pages consécutives (`ranges` : bornes incluses,
+    /// base 1). Retourne un PDF par morceau, dans l'ordre.
+    pub async fn split_pdf(
+        &self,
+        work: &Path,
+        pdf: &Path,
+        ranges: &[(usize, usize)],
+    ) -> Result<Vec<PathBuf>> {
+        let pages_dir = work.join("pages");
+        tokio::fs::create_dir_all(&pages_dir).await?;
+        let pattern = pages_dir.join("p-%d.pdf");
+        self.run(work, "pdfseparate", &[pdf.as_os_str(), pattern.as_os_str()])
+            .await?;
+        let mut parts = Vec::new();
+        for (i, (a, b)) in ranges.iter().enumerate() {
+            let out = work.join(format!("part-{}.pdf", i + 1));
+            let inputs: Vec<PathBuf> = (*a..=*b)
+                .map(|p| pages_dir.join(format!("p-{p}.pdf")))
+                .collect();
+            if inputs.len() == 1 {
+                tokio::fs::copy(&inputs[0], &out).await?;
+            } else {
+                let mut args: Vec<&std::ffi::OsStr> =
+                    inputs.iter().map(|p| p.as_os_str()).collect();
+                args.push(out.as_os_str());
+                self.run(work, "pdfunite", &args).await?;
+            }
+            parts.push(out);
+        }
+        Ok(parts)
     }
 
     /// Rendu d'une page en niveaux de gris (pour la lecture des QR-codes).

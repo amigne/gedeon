@@ -8,15 +8,20 @@
 		catalog,
 		errorMessage,
 		formatDate,
+		formatDay,
 		formatIban,
 		formatSize,
 		query,
+		queue,
 		session,
+		SplitTool,
 		statusLabels,
 		type DocumentDetail,
 		type DocumentPage,
 		type Field,
 		type Folder,
+		type ReviewNote,
+		type SplitResult,
 		type Status,
 		type Tag,
 		type UploadResult
@@ -25,6 +30,38 @@
 	let id = $derived(page.params.id as string);
 	let canWrite = $derived(session.user?.role !== 'reader');
 	let isAdmin = $derived(session.user?.role === 'admin');
+
+	// Mode « classement enchaîné » (?file=inbox) ou « revue » (?file=review).
+	let mode = $derived.by(() => {
+		const m = page.url.searchParams.get('file');
+		return queue.isQueueMode(m) ? m : null;
+	});
+	let remaining = $state<number | null>(null);
+	$effect(() => {
+		const m = mode;
+		void id;
+		remaining = null;
+		if (m) queue.next(m).then((r) => (remaining = r.remaining)).catch(() => {});
+	});
+
+	async function goNext(skipCurrent: boolean) {
+		if (!mode) return;
+		if (skipCurrent) queue.skip(mode, id);
+		const r = await queue.next(mode, id);
+		if (r.id) goto(queue.queueUrl(mode, r.id));
+		else goto(`/documents${query({ status: mode, done: mode })}`);
+	}
+
+	async function fileAndNext() {
+		if (await save('filed')) await goNext(false);
+	}
+
+	function queueKey(e: KeyboardEvent) {
+		if (mode && !readonly && (e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+			e.preventDefault();
+			fileAndNext();
+		}
+	}
 
 	let doc = $state<DocumentDetail | null>(null);
 	let error = $state('');
@@ -180,7 +217,7 @@
 		return list;
 	});
 
-	async function save(status?: Status) {
+	async function save(status?: Status): Promise<boolean> {
 		saving = true;
 		error = '';
 		notice = '';
@@ -204,8 +241,10 @@
 			);
 			notice = 'Modifications enregistrées.';
 			catalog.load(true);
+			return true;
 		} catch (e) {
 			error = errorMessage(e);
+			return false;
 		} finally {
 			saving = false;
 		}
@@ -214,6 +253,97 @@
 	function submit(e: SubmitEvent) {
 		e.preventDefault();
 		save();
+	}
+
+	// --- Revue des écarts (F-26) ---
+	const applicable = ['title', 'category_id', 'correspondent_id', 'document_date', 'tag_ids'];
+	const reviewLabels: Record<string, string> = {
+		title: 'Titre',
+		category_id: 'Catégorie',
+		correspondent_id: 'Correspondant',
+		document_date: 'Date',
+		tag_ids: 'Étiquettes'
+	};
+	function reviewValue(field: string, v: unknown): string {
+		if (v === null || v === undefined || v === '') return '—';
+		if (field === 'category_id') return catalog.category(String(v))?.name ?? String(v);
+		if (field === 'correspondent_id') return catalog.correspondent(String(v))?.name ?? String(v);
+		if (field === 'document_date') return formatDay(String(v));
+		if (field === 'tag_ids' && Array.isArray(v))
+			return v.map((t) => catalog.tag(String(t))?.name ?? String(t)).join(', ') || '—';
+		return typeof v === 'string' ? v : JSON.stringify(v);
+	}
+	function isApplied(n: ReviewNote): boolean {
+		if (!applicable.includes(n.field)) return false;
+		const cur = (form as Record<string, unknown>)[n.field];
+		if (n.field === 'tag_ids')
+			return Array.isArray(n.proposed) && n.proposed.every((t) => form.tag_ids.includes(String(t)));
+		return (cur ?? '') === (n.proposed ?? '');
+	}
+	function applyNote(n: ReviewNote) {
+		const v = n.proposed;
+		if (n.field === 'title' && typeof v === 'string') form.title = v;
+		else if (n.field === 'category_id') form.category_id = v ? String(v) : '';
+		else if (n.field === 'correspondent_id') form.correspondent_id = v ? String(v) : '';
+		else if (n.field === 'document_date') form.document_date = v ? String(v) : '';
+		else if (n.field === 'tag_ids' && Array.isArray(v))
+			form.tag_ids = [...new Set([...form.tag_ids, ...v.map(String)])];
+	}
+
+	// --- Découpage, détachement et fusion ---
+	let splitting = $state(false);
+	let canSplit = $derived(
+		!!doc && doc.files.length === 1 && doc.files[0].mime_type === 'application/pdf' && (doc.files[0].page_count ?? 0) > 1
+	);
+	function splitDone(r: SplitResult) {
+		splitting = false;
+		if (r.folder_id) goto(`/dossiers/${r.folder_id}`);
+		else if (r.documents[0]) goto(mode ? queue.queueUrl(mode, r.documents[0]) : `/documents/${r.documents[0]}`);
+	}
+
+	async function detach(fid: string, name: string) {
+		const ok = await ask({
+			title: 'Détacher le fichier ?',
+			message: `« ${name} » deviendra un document à part, à classer séparément.`,
+			confirmLabel: 'Détacher'
+		});
+		if (!ok) return;
+		error = '';
+		try {
+			const d = await api.post<DocumentDetail>(`/documents/${id}/files/${fid}/detach`);
+			await load();
+			notice = `Fichier détaché : nouveau document « ${d.title} ».`;
+		} catch (e) {
+			error = errorMessage(e);
+		}
+	}
+
+	let mergeSearch = $state('');
+	let mergeResults = $state<DocumentPage['items']>([]);
+	let mergeTimer: ReturnType<typeof setTimeout>;
+	function searchMerge() {
+		clearTimeout(mergeTimer);
+		const q = mergeSearch.trim();
+		if (q.length < 2) {
+			mergeResults = [];
+			return;
+		}
+		mergeTimer = setTimeout(async () => {
+			const r = await api.get<DocumentPage>(`/documents${query({ q, limit: 8 })}`);
+			mergeResults = r.items.filter((d) => d.id !== id);
+		}, 250);
+	}
+	async function mergeWith(other: DocumentPage['items'][number]) {
+		const ok = await ask({
+			title: 'Fusionner les documents ?',
+			message: `Les fichiers, étiquettes, dossiers et notes de « ${other.title} » seront réunis dans ce document, puis « ${other.title} » sera supprimé. Sa catégorie et ses champs ne sont pas repris.`,
+			confirmLabel: 'Fusionner',
+			danger: true
+		});
+		if (!ok) return;
+		mergeSearch = '';
+		mergeResults = [];
+		await act(api.post(`/documents/${id}/merge`, { source_ids: [other.id] }), `« ${other.title} » a été fusionné dans ce document.`);
 	}
 
 	// --- Étiquettes ---
@@ -386,7 +516,21 @@
 	<title>{doc?.title ?? 'Document'} · Gedeon</title>
 </svelte:head>
 
-<p><a href="/documents">← Documents</a></p>
+<svelte:window onkeydown={queueKey} />
+
+{#if mode}
+	<div class="card queue-bar row">
+		<strong>{mode === 'inbox' ? 'Classement' : 'Revue'}</strong>
+		<span class="muted"
+			>{remaining === null ? '' : `${remaining} document${remaining > 1 ? 's' : ''} ${mode === 'inbox' ? 'à classer' : 'à vérifier'}`}</span
+		>
+		<span class="spacer"></span>
+		<button class="secondary small" onclick={() => goNext(true)}>Passer</button>
+		<a href="/documents?status={mode}">Quitter</a>
+	</div>
+{:else}
+	<p><a href="/documents">← Documents</a></p>
+{/if}
 
 {#if error}<p class="error">{error}</p>{/if}
 {#if notice}<p class="success">{notice}</p>{/if}
@@ -406,6 +550,16 @@
 		</div>
 	{/if}
 
+	{#if splitting && doc.files[0]}
+		<SplitTool
+			documentId={id}
+			fileId={doc.files[0].id}
+			pages={doc.files[0].page_count ?? 0}
+			title={doc.title}
+			ondone={splitDone}
+			oncancel={() => (splitting = false)}
+		/>
+	{:else}
 	<div class="layout">
 		<section class="preview card">
 			{#if doc.files.length > 1}
@@ -459,6 +613,39 @@
 				<p class="sugg-note">
 					<span class="sugg">suggéré</span> Champs pré-remplis automatiquement : vérifiez-les avant d’enregistrer.
 				</p>
+			{/if}
+			{#if doc.review_notes?.length}
+				<div class="card warn review">
+					<h2>Écarts à vérifier</h2>
+					<table>
+						<thead><tr><th>Champ</th><th>Actuel</th><th>Proposé</th><th></th></tr></thead>
+						<tbody>
+							{#each doc.review_notes as n, i (i)}
+								<tr>
+									<td>{reviewLabels[n.field] ?? n.field}</td>
+									<td>{reviewValue(n.field, n.current)}</td>
+									<td>
+										{reviewValue(n.field, n.proposed)}
+										{#if n.message}<br /><span class="muted small">{n.message}</span>{/if}
+									</td>
+									<td>
+										{#if !readonly && applicable.includes(n.field)}
+											{#if isApplied(n)}
+												<span class="muted small">appliqué</span>
+											{:else}
+												<button type="button" class="secondary small" onclick={() => applyNote(n)}>Appliquer</button>
+											{/if}
+										{/if}
+									</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+					<p class="muted small">
+						Appliquez les propositions retenues, corrigez au besoin, puis validez : le document passe à « classé » et
+						les écarts disparaissent.
+					</p>
+				</div>
 			{/if}
 			<form class="card" onsubmit={submit}>
 				<label
@@ -579,11 +766,18 @@
 								{/each}
 							</select>
 						</label>
-						<button disabled={saving}>Enregistrer</button>
-						{#if form.status !== 'filed'}
-							<button type="button" class="secondary" disabled={saving} onclick={() => save('filed')}
-								>Enregistrer et classer</button
+						{#if mode}
+							<button type="button" disabled={saving} onclick={fileAndNext} title="Ctrl+Entrée"
+								>{mode === 'inbox' ? 'Classer et suivant' : 'Valider et suivant'}</button
 							>
+							<button class="secondary" disabled={saving}>Enregistrer</button>
+						{:else}
+							<button disabled={saving}>Enregistrer</button>
+							{#if form.status !== 'filed'}
+								<button type="button" class="secondary" disabled={saving} onclick={() => save('filed')}
+									>Enregistrer et classer</button
+								>
+							{/if}
 						{/if}
 					</div>
 				{:else}
@@ -625,6 +819,7 @@
 							{#if f.ocr_name}<span class="badge">OCR</span>{/if}
 							{#if f.process_error}<span class="badge err" title={f.process_error}>erreur</span>{/if}
 							{#if !readonly && doc.files.length > 1}
+								<button class="secondary small" onclick={() => detach(f.id, f.original_name)}>Détacher</button>
 								<button class="danger small" onclick={() => removeFile(f.id, f.original_name)}>Retirer</button>
 							{/if}
 						</li>
@@ -635,7 +830,26 @@
 					<button class="secondary small" onclick={reprocess} disabled={doc.processing === 'pending'}
 						>Relancer le traitement</button
 					>
+					{#if canSplit}
+						<button class="secondary small" onclick={() => (splitting = true)} disabled={doc.processing === 'pending'}
+							>Découper…</button
+						>
+					{/if}
 					<input bind:this={fileInput} type="file" multiple hidden onchange={(e) => addFiles(e.currentTarget.files)} />
+					<div class="suggest merge">
+						<input
+							placeholder="Fusionner avec un autre document (titre)…"
+							bind:value={mergeSearch}
+							oninput={searchMerge}
+						/>
+						{#if mergeResults.length}
+							<ul>
+								{#each mergeResults as d (d.id)}
+									<li><button type="button" onclick={() => mergeWith(d)}>{d.title}</button></li>
+								{/each}
+							</ul>
+						{/if}
+					</div>
 				{/if}
 			</div>
 
@@ -715,6 +929,7 @@
 			{/if}
 		</section>
 	</div>
+	{/if}
 {:else if !error}
 	<p class="muted">Chargement…</p>
 {/if}
@@ -726,6 +941,24 @@
 {/snippet}
 
 <style>
+	.queue-bar {
+		align-items: center;
+		position: sticky;
+		top: 0.5rem;
+		z-index: 2;
+	}
+	.queue-bar .spacer {
+		flex: 1;
+	}
+	.review table {
+		width: 100%;
+	}
+	.review h2 {
+		margin-top: 0;
+	}
+	.merge {
+		margin-top: 0.75rem;
+	}
 	.layout {
 		display: grid;
 		grid-template-columns: minmax(0, 3fr) minmax(20rem, 2fr);

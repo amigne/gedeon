@@ -11,6 +11,7 @@ use axum::{Json, Router};
 use gedeon_core::config::{Config, ServerConfig};
 use gedeon_core::crypto::SecretBox;
 use gedeon_core::db;
+use gedeon_core::extract::Tools;
 use gedeon_core::sessions::SessionPolicy;
 use gedeon_core::storage::Storage;
 use serde_json::json;
@@ -37,6 +38,10 @@ pub struct AppState {
     pub storage: Storage,
     /// Taille maximale d'un fichier déposé, en octets.
     pub max_file_bytes: u64,
+    /// Outils externes (miniatures de pages, découpage).
+    pub tools: Tools,
+    /// Limite les rendus de pages simultanés dans le serveur web.
+    pub render_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -52,6 +57,8 @@ impl AppState {
             login_limiter: Arc::new(LoginLimiter::new(10, Duration::from_secs(300))),
             storage: Storage::new(&config.storage.data_dir),
             max_file_bytes: config.storage.max_file_mb * 1024 * 1024,
+            tools: Tools::new(&config.processing)?,
+            render_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
 }
@@ -168,6 +175,8 @@ pub mod tests {
             login_limiter: Arc::new(LoginLimiter::new(1000, Duration::from_secs(60))),
             storage: Storage::new(std::env::temp_dir().join("gedeon-test-unused")),
             max_file_bytes: 1024 * 1024,
+            tools: Tools::new(&Default::default()).unwrap(),
+            render_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
 

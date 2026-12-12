@@ -184,6 +184,26 @@ export interface DocumentDetail extends DocumentSummary {
 	extracted: { qr_bill?: QrBill | null; dates?: string[] };
 	suggestions: Suggestions;
 	processing: 'idle' | 'pending' | 'failed';
+	review_notes: ReviewNote[];
+}
+
+/** Écart à vérifier : `field` vaut title, category_id, correspondent_id, document_date ou tag_ids
+ * (valeur applicable directement), ou un autre libellé (information seule). */
+export interface ReviewNote {
+	field: string;
+	current?: unknown;
+	proposed?: unknown;
+	message?: string;
+}
+
+export interface SplitResult {
+	documents: string[];
+	folder_id: string | null;
+}
+
+export interface BulkResult {
+	updated: number;
+	errors: { id: string; title: string; message: string }[];
 }
 
 export interface DocumentPage {

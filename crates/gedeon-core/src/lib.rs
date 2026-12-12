@@ -12,6 +12,7 @@ pub mod error;
 pub mod extract;
 pub mod folders;
 pub mod jobs;
+pub mod organize;
 pub mod password;
 pub mod processing;
 pub mod qrbill;

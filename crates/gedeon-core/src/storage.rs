@@ -60,6 +60,26 @@ impl Storage {
 
     pub async fn remove_thumbnail(&self, file_id: Uuid) {
         let _ = fs::remove_file(self.thumbnail_path(file_id)).await;
+        let _ = fs::remove_dir_all(self.page_thumbnails_dir(file_id)).await;
+    }
+
+    fn page_thumbnails_dir(&self, file_id: Uuid) -> PathBuf {
+        self.root
+            .join("cache")
+            .join("pages")
+            .join(file_id.to_string())
+    }
+
+    /// Miniature d'une page (outil de découpage), en cache.
+    pub fn page_thumbnail_path(&self, file_id: Uuid, page: u32) -> PathBuf {
+        self.page_thumbnails_dir(file_id)
+            .join(format!("{page}.jpg"))
+    }
+
+    pub async fn put_page_thumbnail(&self, file_id: Uuid, page: u32, src: &Path) -> Result<()> {
+        fs::create_dir_all(self.page_thumbnails_dir(file_id)).await?;
+        fs::rename(src, self.page_thumbnail_path(file_id, page)).await?;
+        Ok(())
     }
 
     /// Dossier de travail temporaire (sur le même disque que les documents,
@@ -157,6 +177,22 @@ impl Storage {
             max_size,
             head: Vec::with_capacity(SNIFF_LEN),
         })
+    }
+
+    /// Copie un fichier existant dans la zone de dépôt (découpage, fusion, détachement).
+    pub async fn stage_copy(&self, src: &Path) -> Result<StagedFile> {
+        use tokio::io::AsyncReadExt;
+        let mut input = fs::File::open(src).await?;
+        let mut up = self.begin_upload(u64::MAX).await?;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = input.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            up.write(&buf[..n]).await?;
+        }
+        up.finish().await
     }
 
     /// Place un fichier téléversé dans le dossier du document.

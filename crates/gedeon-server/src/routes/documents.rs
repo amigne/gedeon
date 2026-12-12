@@ -6,10 +6,10 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use gedeon_core::audit;
 use gedeon_core::documents::{
     self, Detail, Incoming, IngestOptions, Ingested, ListFilter, Page, Update,
 };
+use gedeon_core::{audit, organize};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -29,6 +29,11 @@ pub fn router(max_request_bytes: usize) -> Router<AppState> {
         .route("/{id}/files/{file_id}/content", get(content))
         .route("/{id}/files/{file_id}/thumbnail", get(thumbnail))
         .route("/{id}/reprocess", post(reprocess))
+        .route("/{id}/files/{file_id}/pages/{page}", get(page_thumbnail))
+        .route("/{id}/files/{file_id}/detach", post(detach))
+        .route("/{id}/split", post(split))
+        .route("/{id}/merge", post(merge))
+        .route("/bulk", post(bulk))
         .route("/{id}/links", post(link))
         .route("/{id}/links/{other}", delete(unlink))
         .layer(DefaultBodyLimit::max(max_request_bytes))
@@ -402,6 +407,131 @@ async fn thumbnail(
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
     file_security_headers(h, false);
     Ok(res)
+}
+
+/// Miniature d'une page d'un PDF (outil de découpage), produite à la demande.
+async fn page_thumbnail(
+    State(s): State<AppState>,
+    _auth: Auth,
+    Path((id, file_id, page)): Path<(Uuid, Uuid, u32)>,
+) -> ApiResult<Response> {
+    let (file, path) = documents::file(&s.pool, &s.storage, id, file_id).await?;
+    let pages = file
+        .page_count
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    if file.mime_type != "application/pdf" || page == 0 || page > pages {
+        return Err(gedeon_core::Error::NotFound.into());
+    }
+    let cached = s.storage.page_thumbnail_path(file.id, page);
+    if !tokio::fs::try_exists(&cached).await.unwrap_or(false) {
+        let _slot = s
+            .render_slots
+            .acquire()
+            .await
+            .map_err(|_| gedeon_core::Error::NotFound)?;
+        if !tokio::fs::try_exists(&cached).await.unwrap_or(false) {
+            let work = s.storage.work_dir().await?;
+            let made = s
+                .tools
+                .page_thumbnail(&work, &path, page as usize, 300)
+                .await;
+            let stored = match made {
+                Ok(jpg) => s.storage.put_page_thumbnail(file.id, page, &jpg).await,
+                Err(e) => Err(e),
+            };
+            s.storage.remove_work_dir(&work).await;
+            stored?;
+        }
+    }
+    let bytes = tokio::fs::read(&cached)
+        .await
+        .map_err(|_| gedeon_core::Error::NotFound)?;
+    let mut res = bytes.into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    file_security_headers(h, false);
+    Ok(res)
+}
+
+async fn detach(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path((id, file_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<Detail>> {
+    auth.require_writer()?;
+    let new_id =
+        organize::detach_file(&s.pool, &s.storage, id, file_id, Some(auth.user.id)).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "document.file_detached",
+        Some(&id.to_string()),
+        json!({ "file_id": file_id, "new_document": new_id }),
+    )
+    .await?;
+    Ok(Json(documents::get(&s.pool, new_id).await?))
+}
+
+async fn split(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<Uuid>,
+    Json(req): Json<organize::SplitRequest>,
+) -> ApiResult<Json<organize::SplitResult>> {
+    auth.require_writer()?;
+    let out = organize::split(&s.pool, &s.storage, &s.tools, id, &req, Some(auth.user.id)).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "document.split",
+        Some(&id.to_string()),
+        json!({ "documents": out.documents, "folder_id": out.folder_id }),
+    )
+    .await?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct MergeRequest {
+    source_ids: Vec<Uuid>,
+}
+
+async fn merge(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<Uuid>,
+    Json(req): Json<MergeRequest>,
+) -> ApiResult<Json<Detail>> {
+    auth.require_writer()?;
+    let d = organize::merge(&s.pool, &s.storage, id, &req.source_ids).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "document.merged",
+        Some(&id.to_string()),
+        json!({ "sources": req.source_ids }),
+    )
+    .await?;
+    Ok(Json(d))
+}
+
+async fn bulk(
+    State(s): State<AppState>,
+    auth: Auth,
+    Json(req): Json<organize::BulkUpdate>,
+) -> ApiResult<Json<organize::BulkResult>> {
+    auth.require_writer()?;
+    let out = organize::bulk_update(&s.pool, &s.storage, &req).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "document.bulk_updated",
+        None,
+        json!({ "count": out.updated, "errors": out.errors.len() }),
+    )
+    .await?;
+    Ok(Json(out))
 }
 
 /// Relance le traitement complet (OCR, extraction, suggestions).
