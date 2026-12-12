@@ -1535,3 +1535,150 @@ fn urlencoding(v: &str) -> String {
         })
         .collect()
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn sources_dossier_surveille_et_imap(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("admin", PASSWORD, None).await;
+    let tag = c.post("/tags", json!({ "name": "Scanner" })).await.body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Paramétrage : réservé aux administrateurs, chemins contrôlés, mot de passe jamais renvoyé.
+    let mut e = Client::with_storage(&pool, dir.path());
+    e.login("alice", PASSWORD, None).await;
+    assert_eq!(e.get("/sources").await.status, StatusCode::FORBIDDEN);
+    let bad = c
+        .post(
+            "/sources",
+            json!({ "kind": "folder", "name": "x", "settings": { "path": "../data" } }),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let f = c
+        .post("/sources", json!({ "kind": "folder", "name": "Scanner", "settings": { "path": "scan" }, "tag_ids": [tag] }))
+        .await;
+    assert_eq!(f.status, StatusCode::CREATED, "{}", f.body);
+    assert_eq!(f.body["interval_secs"], 60);
+    let no_pwd = c
+        .post("/sources", json!({ "kind": "imap", "name": "Courriel", "settings": { "host": "imap.example.org", "username": "ged", "allowed_senders": ["@example.org"] } }))
+        .await;
+    assert_eq!(no_pwd.status, StatusCode::BAD_REQUEST);
+    let m = c
+        .post("/sources", json!({ "kind": "imap", "name": "Courriel", "password": "s3cret-app", "enabled": false,
+               "settings": { "host": "imap.example.org", "username": "ged", "allowed_senders": ["@example.org"] } }))
+        .await;
+    assert_eq!(m.status, StatusCode::CREATED, "{}", m.body);
+    assert_eq!(m.body["has_password"], true);
+    assert!(!m.body.to_string().contains("s3cret"));
+    let raw: Vec<u8> = sqlx::query_scalar("SELECT secret FROM sources WHERE name = 'Courriel'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&raw).contains("s3cret"));
+    // Modification sans mot de passe : l'ancien est conservé.
+    let mid = m.body["id"].as_str().unwrap();
+    let u = c
+        .send("PUT", &format!("/sources/{mid}"), Some(json!({ "kind": "imap", "name": "Courriel", "enabled": false,
+               "settings": { "host": "imap.example.org", "username": "ged2", "allowed_senders": ["@example.org"] } })), true)
+        .await;
+    assert_eq!(u.status, StatusCode::OK, "{}", u.body);
+    assert_eq!(u.body["has_password"], true);
+
+    // Relève du dossier : fichier complet importé et retiré, doublon et type refusé mis de côté.
+    let scan = inbox.path().join("scan");
+    std::fs::create_dir_all(&scan).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let put = |name: &str, data: &[u8]| {
+        let p = scan.join(name);
+        std::fs::write(&p, data).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+    put("courrier.txt", b"Lettre de la commune.");
+    put("copie.txt", b"Lettre de la commune.");
+    put("page.html", b"<html><script>alert(1)</script></html>");
+    put(".cache", b"ignored");
+    std::fs::write(scan.join("en-cours.pdf"), b"%PDF-1.4 en cours").unwrap(); // trop récent
+    let runner = gedeon_core::sources::Runner::new(
+        pool.clone(),
+        gedeon_core::storage::Storage::new(dir.path()),
+        gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        gedeon_core::config::SourcesConfig {
+            watch_root: inbox.path().to_path_buf(),
+            imap_ca_file: None,
+        },
+        1024 * 1024,
+    );
+    assert_eq!(
+        runner.run_due().await.unwrap(),
+        1,
+        "la source IMAP désactivée n'est pas relevée"
+    );
+    let src = c.get("/sources").await;
+    let folder = src
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Scanner")
+        .unwrap()
+        .clone();
+    assert!(folder["last_error"].is_null(), "{folder}");
+    assert_eq!(folder["last_report"]["imported"], 1, "{folder}");
+    assert_eq!(folder["last_report"]["duplicates"], 1);
+    assert_eq!(folder["last_report"]["rejected"], 1);
+    let mut left: Vec<String> = std::fs::read_dir(&scan)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, [".cache", "doublons", "en-cours.pdf", "erreurs"]);
+    assert!(scan.join("erreurs/page.html.erreur.txt").exists());
+    let docs = c.get("/documents?status=inbox").await;
+    assert_eq!(docs.body["total"], 1);
+    assert_eq!(docs.body["items"][0]["tag_ids"], json!([tag]));
+    // Pas de relève avant l'échéance, sauf demande explicite.
+    assert_eq!(runner.run_due().await.unwrap(), 0);
+    let fid = folder["id"].as_str().unwrap();
+    assert_eq!(
+        c.post(&format!("/sources/{fid}/run"), json!({}))
+            .await
+            .status,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(runner.run_due().await.unwrap(), 1);
+
+    // Dossier absent : l'erreur est consignée sur la source.
+    std::fs::remove_dir_all(&scan).unwrap();
+    c.post(&format!("/sources/{fid}/run"), json!({})).await;
+    runner.run_due().await.unwrap();
+    let src = c.get("/sources").await;
+    let folder = src
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Scanner")
+        .unwrap()
+        .clone();
+    assert!(
+        folder["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("introuvable")
+    );
+
+    // Étiquette supprimée : retirée des sources.
+    c.send("DELETE", &format!("/tags/{tag}"), None, true).await;
+    assert_eq!(c.get("/sources").await.body[1]["tag_ids"], json!([]));
+}

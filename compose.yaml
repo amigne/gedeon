@@ -7,6 +7,7 @@
 #   GEDEON_IMAGE     image à utiliser (par défaut : construite localement)
 #   GEDEON_PORT      port d'écoute sur l'hôte (par défaut : 8080)
 #   GEDEON_DATA_DIR  dossier des documents sur l'hôte (par défaut : ./data)
+#   GEDEON_INBOX_DIR dossiers surveillés (scanner…) sur l'hôte (par défaut : ./inbox)
 #   GEDEON_UID/GID   propriétaire des fichiers sur l'hôte (par défaut : 1000)
 #
 # Premier administrateur :
@@ -27,6 +28,7 @@ x-gedeon: &gedeon
   secrets: [database_url, secret_key]
   volumes:
     - ${GEDEON_DATA_DIR:-./data}:/data
+    - ${GEDEON_INBOX_DIR:-./inbox}:/inbox
   depends_on:
     db:
       condition: service_healthy

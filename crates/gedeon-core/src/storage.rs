@@ -179,6 +179,15 @@ impl Storage {
         })
     }
 
+    /// Place des octets en mémoire (pièce jointe d'un courriel) dans la zone de dépôt.
+    pub async fn stage_bytes(&self, data: &[u8], limit: u64) -> Result<StagedFile> {
+        let mut up = self.begin_upload(limit).await?;
+        for chunk in data.chunks(64 * 1024) {
+            up.write(chunk).await?;
+        }
+        up.finish().await
+    }
+
     /// Copie un fichier existant dans la zone de dépôt (découpage, fusion, détachement).
     pub async fn stage_copy(&self, src: &Path) -> Result<StagedFile> {
         use tokio::io::AsyncReadExt;

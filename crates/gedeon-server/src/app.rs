@@ -78,6 +78,7 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         .nest("/folders", routes::folders::router())
         .merge(routes::processing::router())
         .merge(routes::saved::router())
+        .merge(routes::sources::router())
         .fallback(api_not_found)
         // Les réponses de l'API contiennent des données personnelles : jamais en cache.
         .layer(SetResponseHeaderLayer::overriding(

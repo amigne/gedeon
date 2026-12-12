@@ -147,6 +147,23 @@ async fn worker(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
     if n > 0 {
         tracing::info!(documents = n, "documents jamais traités mis en file");
     }
+    // Sources automatiques : relevées en parallèle des traitements (un OCR long ne
+    // retarde pas l'arrivée des documents).
+    let runner = gedeon_core::sources::Runner::new(
+        pool.clone(),
+        storage.clone(),
+        config.security.secret_box()?,
+        config.sources.clone(),
+        config.storage.max_file_mb * 1024 * 1024,
+    );
+    let sources_task = tokio::spawn(async move {
+        loop {
+            if let Err(e) = runner.run_due().await {
+                tracing::error!(erreur = %e, "relève des sources");
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
     tracing::info!("worker démarré");
 
     let policy = config.session.policy();
@@ -203,6 +220,7 @@ async fn worker(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
             }
         }
     }
+    sources_task.abort();
     tracing::info!("worker arrêté");
     Ok(())
 }

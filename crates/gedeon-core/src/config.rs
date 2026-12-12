@@ -33,6 +33,28 @@ pub struct Config {
     pub session: SessionConfig,
     #[serde(default)]
     pub processing: ProcessingConfig,
+    #[serde(default)]
+    pub sources: SourcesConfig,
+}
+
+/// Sources automatiques (dossiers surveillés, boîtes IMAP).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SourcesConfig {
+    /// Seuls les sous-dossiers de cette racine peuvent être surveillés.
+    pub watch_root: PathBuf,
+    /// Autorité de certification supplémentaire (PEM) pour les serveurs IMAP
+    /// à certificat interne. Les autorités publiques sont toujours reconnues.
+    pub imap_ca_file: Option<PathBuf>,
+}
+
+impl Default for SourcesConfig {
+    fn default() -> Self {
+        Self {
+            watch_root: PathBuf::from("/inbox"),
+            imap_ca_file: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

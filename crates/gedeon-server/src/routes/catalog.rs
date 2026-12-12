@@ -283,6 +283,7 @@ async fn delete_tag(
     let ids = ids_for(&s, DOCS_OF_TAG, id).await?;
     catalog::delete_tag(&s.pool, id).await?;
     gedeon_core::suggest::forget_tag(&s.pool, id, None).await?;
+    gedeon_core::sources::forget_tag(&s.pool, id, None).await?;
     documents::sync_metadata_where(&s.pool, &s.storage, &ids).await?;
     audit::record(
         &s.pool,
@@ -305,6 +306,7 @@ async fn merge_tag(
     let src = catalog::get_tag(&s.pool, id).await?;
     let merged = catalog::merge_tags(&s.pool, id, m.target_id).await?;
     gedeon_core::suggest::forget_tag(&s.pool, id, Some(m.target_id)).await?;
+    gedeon_core::sources::forget_tag(&s.pool, id, Some(m.target_id)).await?;
     resync(&s, DOCS_OF_TAG, m.target_id).await?;
     audit::record(
         &s.pool,

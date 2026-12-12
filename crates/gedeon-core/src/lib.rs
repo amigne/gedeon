@@ -18,6 +18,7 @@ pub mod processing;
 pub mod qrbill;
 pub mod saved;
 pub mod sessions;
+pub mod sources;
 pub mod storage;
 pub mod suggest;
 pub mod text;

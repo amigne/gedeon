@@ -55,6 +55,16 @@ ocr_languages = "fra+eng"
 # Durée maximale d'un outil (OCR…) sur un fichier, en secondes.
 timeout_secs = 900
 
+[sources]
+# Racine des dossiers surveillés : une source « dossier » ne peut relever qu'un
+# sous-dossier de cette racine (ex. « scanner » → /inbox/scanner). Dans Docker,
+# monter ici le dossier alimenté par le scanner (FTP, SMB…) ; Gedeon doit pouvoir
+# y supprimer les fichiers importés.
+watch_root = "/inbox"
+# Autorité de certification supplémentaire (PEM) pour un serveur IMAP à certificat
+# interne. Les autorités publiques sont toujours reconnues ; TLS est obligatoire.
+# imap_ca_file = "/etc/gedeon/ca.pem"
+
 [log]
 # "text" ou "json".
 format = "text"
