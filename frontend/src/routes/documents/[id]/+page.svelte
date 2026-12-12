@@ -20,6 +20,7 @@
 		type DocumentPage,
 		type Field,
 		type Folder,
+		type FolderDetail,
 		type ReviewNote,
 		type SplitResult,
 		type Status,
@@ -480,6 +481,22 @@
 	$effect(() => {
 		if (canWrite) api.get<Folder[]>('/folders').then((f) => (folders = f));
 	});
+	// Contenu d'un dossier, chargé au premier dépliage.
+	let folderContents = $state<Record<string, FolderDetail['documents'] | 'loading' | 'error'>>({});
+	$effect(() => {
+		void id;
+		folderContents = {};
+	});
+	async function toggleFolder(e: Event, fid: string) {
+		if (!(e.currentTarget as HTMLDetailsElement).open || folderContents[fid]) return;
+		folderContents[fid] = 'loading';
+		try {
+			folderContents[fid] = (await api.get<FolderDetail>(`/folders/${fid}`)).documents;
+		} catch {
+			folderContents[fid] = 'error';
+		}
+	}
+
 	async function addToFolder() {
 		if (!folderChoice) return;
 		await act(
@@ -858,15 +875,44 @@
 				{#if doc.folders.length}
 					<ul class="plain">
 						{#each doc.folders as f (f.id)}
-							<li class="row">
-								<a href="/dossiers/{f.id}">{f.title}</a>
-								{#if !readonly}
-									<button
-										class="secondary small"
-										onclick={() => act(api.delete(`/folders/${f.id}/documents/${id}`), 'Retiré du dossier.')}
-										>Retirer</button
-									>
-								{/if}
+							{@const content = folderContents[f.id]}
+							<li>
+								<details class="folder" ontoggle={(e) => toggleFolder(e, f.id)}>
+									<summary class="row">
+										<span class="folder-title">{f.title}</span>
+										<a href="/dossiers/{f.id}" class="small">Ouvrir le dossier</a>
+										{#if !readonly}
+											<button
+												class="secondary small"
+												onclick={(e) => {
+													e.preventDefault();
+													act(api.delete(`/folders/${f.id}/documents/${id}`), 'Retiré du dossier.');
+												}}>Retirer</button
+											>
+										{/if}
+									</summary>
+									{#if content === 'loading' || content === undefined}
+										<p class="muted small">Chargement…</p>
+									{:else if content === 'error'}
+										<p class="error small">Impossible de charger le dossier.</p>
+									{:else if content.length <= 1}
+										<p class="muted small">Aucun autre document dans ce dossier.</p>
+									{:else}
+										<ol class="folder-docs">
+											{#each content as d (d.id)}
+												<li class:current={d.id === id}>
+													{#if d.id === id}
+														<strong>{d.title}</strong> <span class="muted small">(ce document)</span>
+													{:else}
+														<a href={mode ? queue.queueUrl(mode, d.id) : `/documents/${d.id}`}>{d.title}</a>
+													{/if}
+													{#if d.document_date}<span class="muted small"> · {formatDay(d.document_date)}</span>{/if}
+													{#if d.category_id}<span class="muted small"> · {catalog.category(d.category_id)?.name ?? ''}</span>{/if}
+												</li>
+											{/each}
+										</ol>
+									{/if}
+								</details>
 							</li>
 						{/each}
 					</ul>
@@ -955,6 +1001,20 @@
 	}
 	.review h2 {
 		margin-top: 0;
+	}
+	.folder summary {
+		cursor: pointer;
+		align-items: center;
+	}
+	.folder-title {
+		font-weight: 600;
+	}
+	.folder-docs {
+		margin: 0.4rem 0 0.6rem 1.2rem;
+		padding-left: 1rem;
+	}
+	.folder-docs li {
+		margin: 0.15rem 0;
 	}
 	.merge {
 		margin-top: 0.75rem;
