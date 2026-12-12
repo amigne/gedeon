@@ -27,6 +27,8 @@ pub fn router(max_request_bytes: usize) -> Router<AppState> {
         .route("/{id}/files", post(add_files))
         .route("/{id}/files/{file_id}", delete(remove_file))
         .route("/{id}/files/{file_id}/content", get(content))
+        .route("/{id}/files/{file_id}/thumbnail", get(thumbnail))
+        .route("/{id}/reprocess", post(reprocess))
         .route("/{id}/links", post(link))
         .route("/{id}/links/{other}", delete(unlink))
         .layer(DefaultBodyLimit::max(max_request_bytes))
@@ -150,6 +152,7 @@ async fn upload(
                 source: "upload",
                 created_by: Some(auth.user.id),
                 allow_duplicates: form.allow_duplicates,
+                priority: gedeon_core::jobs::PRIORITY_INTERACTIVE,
             },
         )
         .await?;
@@ -278,6 +281,7 @@ async fn remove_file(
 struct ContentQuery {
     #[serde(default)]
     download: bool,
+    version: Option<String>,
 }
 
 /// `Content-Disposition` avec un nom de fichier encodé (RFC 6266 / 5987).
@@ -314,41 +318,56 @@ async fn content(
     Path((id, file_id)): Path<(Uuid, Uuid)>,
     Query(q): Query<ContentQuery>,
 ) -> ApiResult<Response> {
-    let (file, path) = documents::file(&s.pool, &s.storage, id, file_id).await?;
+    let (file, original) = documents::file(&s.pool, &s.storage, id, file_id).await?;
+    // `version=ocr` : PDF avec couche texte produit par l'OCR.
+    let (path, mime, name) = if q.version.as_deref() == Some("ocr") {
+        let ocr = file.ocr_name.clone().ok_or(gedeon_core::Error::NotFound)?;
+        let path = original.with_file_name(&ocr);
+        (path, "application/pdf".to_owned(), ocr)
+    } else {
+        (original, file.mime_type.clone(), file.stored_name.clone())
+    };
     let handle = tokio::fs::File::open(&path).await.map_err(|e| {
         tracing::error!(chemin = %path.display(), erreur = %e, "fichier introuvable sur disque");
         gedeon_core::Error::NotFound
     })?;
-    let previewable = file.mime_type == "application/pdf"
-        || file.mime_type.starts_with("image/")
-        || file.mime_type == "text/plain";
+    let size = handle
+        .metadata()
+        .await
+        .map_err(gedeon_core::Error::from)?
+        .len();
+    let previewable =
+        mime == "application/pdf" || mime.starts_with("image/") || mime == "text/plain";
     let inline = previewable && !q.download;
-    let mime = if file.mime_type == "text/plain" {
+    let content_type = if mime == "text/plain" {
         "text/plain; charset=utf-8"
     } else {
-        file.mime_type.as_str()
+        mime.as_str()
     };
     let body = Body::from_stream(tokio_util::io::ReaderStream::new(handle));
     let mut res = body.into_response();
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_str(mime).unwrap_or(HeaderValue::from_static("application/octet-stream")),
+        HeaderValue::from_str(content_type)
+            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(file.size));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
     h.insert(
         header::CONTENT_DISPOSITION,
-        disposition(
-            if inline { "inline" } else { "attachment" },
-            &file.stored_name,
-        ),
+        disposition(if inline { "inline" } else { "attachment" }, &name),
     );
-    // Aperçu intégré à l'application : seul le site lui-même peut afficher le fichier.
+    file_security_headers(h, mime == "application/pdf");
+    Ok(res)
+}
+
+/// En-têtes d'un fichier servi : affichable uniquement dans l'application elle-même.
+fn file_security_headers(h: &mut axum::http::HeaderMap, pdf: bool) {
     h.insert(
         header::X_FRAME_OPTIONS,
         HeaderValue::from_static("SAMEORIGIN"),
     );
-    let csp = if file.mime_type == "application/pdf" {
+    let csp = if pdf {
         // Le lecteur PDF de Chrome s'appuie sur un <embed> : default-src/object-src
         // le bloqueraient. Le type est fixé et `nosniff` empêche toute réinterprétation.
         "frame-ancestors 'self'"
@@ -363,7 +382,37 @@ async fn content(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
     );
+}
+
+/// Vignette JPEG de la première page (produite par le worker).
+async fn thumbnail(
+    State(s): State<AppState>,
+    _auth: Auth,
+    Path((id, file_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Response> {
+    let (file, _) = documents::file(&s.pool, &s.storage, id, file_id).await?;
+    if !file.has_thumbnail {
+        return Err(gedeon_core::Error::NotFound.into());
+    }
+    let bytes = tokio::fs::read(s.storage.thumbnail_path(file.id))
+        .await
+        .map_err(|_| gedeon_core::Error::NotFound)?;
+    let mut res = bytes.into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    file_security_headers(h, false);
     Ok(res)
+}
+
+/// Relance le traitement complet (OCR, extraction, suggestions).
+async fn reprocess(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    auth.require_writer()?;
+    gedeon_core::processing::reprocess(&s.pool, id).await?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 #[derive(Deserialize)]

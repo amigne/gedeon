@@ -871,3 +871,236 @@ async fn dossiers_liens_et_fichiers(pool: PgPool) {
     );
     assert_eq!(c.get("/documents").await.body["total"], 2);
 }
+
+// --- Traitement (M3) --------------------------------------------------------------
+
+async fn run_worker_once(pool: &PgPool, dir: &std::path::Path) -> usize {
+    use gedeon_core::{jobs, processing::Processor, storage::Storage};
+    let p = Processor::new(pool.clone(), Storage::new(dir), &Default::default()).unwrap();
+    let mut n = 0;
+    while let Some(job) = jobs::claim(pool).await.unwrap() {
+        match p.run(&job).await {
+            Ok(()) => jobs::complete(pool, job.id).await.unwrap(),
+            Err(e) => jobs::fail(pool, &job, &e.to_string()).await.unwrap(),
+        }
+        n += 1;
+    }
+    n
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn traitement_texte_date_et_suggestions(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    // Catalogue : un correspondant avec alias, une règle par mot-clé.
+    let corr = c
+        .post(
+            "/correspondents",
+            json!({ "name": "Services Industriels", "aliases": ["SIL"] }),
+        )
+        .await;
+    let corr_id = corr.body["id"].as_str().unwrap().to_owned();
+    let cats = c.get("/categories").await;
+    let facture = cats
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Facture")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tag = c.post("/tags", json!({ "name": "Énergie" })).await;
+    let tag_id = tag.body["id"].as_str().unwrap().to_owned();
+    let r = c
+        .post("/rules", json!({ "name": "Électricité", "kind": "keyword", "pattern": "kWh", "category_id": facture, "tag_ids": [tag_id] }))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    assert_eq!(
+        c.post(
+            "/rules",
+            json!({ "name": "x", "kind": "regex", "pattern": "(", "category_id": facture })
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+
+    let text = "SIL - Services industriels\nLausanne, le 14 mars 2025\nConsommation : 1'234 kWh\nÉchéance : 15.04.2025\n";
+    let up = c
+        .upload("/documents", &[("releve.txt", text.as_bytes())], &[])
+        .await;
+    let id = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(up.body["documents"][0]["processing"], "pending");
+    assert_eq!(
+        c.get("/documents").await.body["items"][0]["processing_pending"],
+        true
+    );
+    assert_eq!(c.get("/jobs/stats").await.body["queued"], 1);
+
+    assert_eq!(run_worker_once(&pool, dir.path()).await, 1);
+
+    let d = c.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(d["processing"], "idle");
+    assert!(d["content"].as_str().unwrap().contains("kWh"));
+    assert!(d["files"][0]["processed_at"].is_string());
+    assert_eq!(d["files"][0]["has_thumbnail"], false);
+    let s = &d["suggestions"];
+    assert_eq!(s["document_date"], "2025-03-14", "{s}");
+    assert_eq!(s["category_id"], facture.as_str());
+    assert_eq!(s["correspondent_id"], corr_id.as_str());
+    assert_eq!(s["tag_ids"][0], tag_id.as_str());
+    assert_eq!(s["reasons"]["category_id"], "règle « Électricité »");
+    // Les suggestions ne modifient pas le document.
+    assert!(d["category_id"].is_null());
+    assert_eq!(d["status"], "inbox");
+
+    // Pas de vignette pour un fichier texte.
+    let fid = d["files"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        c.raw_get(&format!("/documents/{id}/files/{fid}/thumbnail"))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        c.raw_get(&format!("/documents/{id}/files/{fid}/content?version=ocr"))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Similarité : deux documents classés de ce correspondant dans « Contrat »
+    // suffisent à proposer cette catégorie, sans règle.
+    let contrat = cats
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Contrat")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for i in 0..2 {
+        let r = c
+            .upload(
+                "/documents",
+                &[(&format!("c{i}.txt"), format!("contrat {i}").as_bytes())],
+                &[],
+            )
+            .await;
+        let did = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+        let r = c
+            .send("PATCH", &format!("/documents/{did}"), Some(json!({ "category_id": contrat, "correspondent_id": corr_id, "status": "filed" })), true)
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    let r = c
+        .upload(
+            "/documents",
+            &[("lettre.txt", "Courrier des Services Industriels".as_bytes())],
+            &[],
+        )
+        .await;
+    let lettre = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    run_worker_once(&pool, dir.path()).await;
+    let s = &c.get(&format!("/documents/{lettre}")).await.body["suggestions"];
+    assert_eq!(s["correspondent_id"], corr_id.as_str());
+    assert_eq!(s["category_id"], contrat.as_str(), "{s}");
+
+    // Relance : remet le document en file.
+    let r = c
+        .post(&format!("/documents/{id}/reprocess"), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    assert_eq!(
+        c.get(&format!("/documents/{id}")).await.body["processing"],
+        "pending"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn file_de_taches_echecs_et_relance(pool: PgPool) {
+    use gedeon_core::jobs;
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("admin", PASSWORD, None).await;
+    let up = c.upload("/documents", &[("a.txt", b"bonjour")], &[]).await;
+    let id: uuid::Uuid = up.body["documents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Un second dépôt sur le même document ne crée pas de deuxième tâche en attente.
+    jobs::enqueue(&pool, jobs::PROCESS_DOCUMENT, id, 50)
+        .await
+        .unwrap();
+    assert_eq!(jobs::stats(&pool).await.unwrap().queued, 1);
+
+    // Trois échecs : abandon, visible dans la liste des échecs.
+    for _ in 0..3 {
+        sqlx::query("UPDATE jobs SET run_after = now() - interval '1 second'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let job = jobs::claim(&pool).await.unwrap().expect("tâche prête");
+        jobs::fail(&pool, &job, "outil absent").await.unwrap();
+    }
+    assert!(jobs::claim(&pool).await.unwrap().is_none());
+    let failed = c.get("/jobs/failed").await;
+    assert_eq!(failed.body[0]["last_error"], "outil absent");
+    assert_eq!(
+        c.get(&format!("/documents/{id}")).await.body["processing"],
+        "failed"
+    );
+    let job_id = failed.body[0]["id"].as_i64().unwrap();
+    assert_eq!(
+        c.post(&format!("/jobs/{job_id}/retry"), json!({}))
+            .await
+            .status,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        c.get("/jobs/failed").await.body.as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(run_worker_once(&pool, dir.path()).await, 1);
+    assert_eq!(
+        c.get(&format!("/documents/{id}")).await.body["processing"],
+        "idle"
+    );
+
+    // Rattrapage : un fichier jamais traité (document antérieur au worker) est remis en file.
+    sqlx::query("UPDATE document_files SET processed_at = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs::enqueue_unprocessed(&pool).await.unwrap(), 1);
+    assert_eq!(jobs::enqueue_unprocessed(&pool).await.unwrap(), 0);
+    assert_eq!(run_worker_once(&pool, dir.path()).await, 1);
+
+    // Tâche « en cours » abandonnée (worker arrêté) : remise en file.
+    jobs::enqueue(&pool, jobs::PROCESS_DOCUMENT, id, 50)
+        .await
+        .unwrap();
+    let job = jobs::claim(&pool).await.unwrap().unwrap();
+    assert_eq!(
+        jobs::requeue_stale(&pool, chrono::Duration::zero())
+            .await
+            .unwrap(),
+        1
+    );
+    sqlx::query("UPDATE jobs SET run_after = now() WHERE id = $1")
+        .bind(job.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(jobs::claim(&pool).await.unwrap().is_some());
+}

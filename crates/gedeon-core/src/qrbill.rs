@@ -1,0 +1,230 @@
+//! Lecture des QR-factures suisses (Swiss QR Code, F-12), sans IA.
+//!
+//! Le QR-code est décodé sur un rendu en niveaux de gris de la page, puis son
+//! contenu (format « SPC », lignes séparées par des retours à la ligne) est analysé
+//! selon les directives SIX (Swiss Payment Standards, version 2.x).
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::text::fold;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Party {
+    pub name: String,
+    /// Lignes d'adresse non vides (rue, numéro, NPA, localité).
+    pub address: Vec<String>,
+    pub country: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QrBill {
+    /// IBAN ou QR-IBAN, sans espaces.
+    pub iban: String,
+    pub creditor: Party,
+    /// Montant décimal (« 1250.50 ») ; absent si laissé libre.
+    pub amount: Option<String>,
+    pub currency: String,
+    pub debtor: Option<Party>,
+    /// QRR, SCOR ou NON.
+    pub reference_type: String,
+    pub reference: Option<String>,
+    pub message: Option<String>,
+    pub billing_info: Option<String>,
+}
+
+fn party(lines: &[&str]) -> Option<Party> {
+    // Type d'adresse, nom, 4 lignes d'adresse (structurée : rue, numéro, NPA, lieu ;
+    // combinée : 2 lignes et 2 vides), pays.
+    let [_kind, name, a1, a2, a3, a4, country] = lines else {
+        return None;
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let address = [a1, a2, a3, a4]
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Some(Party {
+        name: name.to_owned(),
+        address,
+        country: country.trim().to_owned(),
+    })
+}
+
+fn opt(s: Option<&&str>) -> Option<String> {
+    s.map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Analyse le contenu d'un QR-code ; `None` s'il ne s'agit pas d'une QR-facture valide.
+pub fn parse(payload: &str) -> Option<QrBill> {
+    let lines: Vec<&str> = payload.trim_start_matches('\u{feff}').lines().collect();
+    if lines.len() < 31 || lines[0].trim() != "SPC" || !lines[1].trim().starts_with("02") {
+        return None;
+    }
+    let iban: String = lines[3]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_uppercase();
+    if !(iban.starts_with("CH") || iban.starts_with("LI")) || iban.len() != 21 {
+        return None;
+    }
+    let creditor = party(&lines[4..11])?;
+    // lignes 11 à 17 : créancier final (réservé, vide).
+    let amount = opt(lines.get(18)).filter(|a| {
+        a.split_once('.')
+            .map_or(a.bytes().all(|b| b.is_ascii_digit()), |(i, f)| {
+                !i.is_empty()
+                    && i.bytes().all(|b| b.is_ascii_digit())
+                    && f.len() <= 2
+                    && f.bytes().all(|b| b.is_ascii_digit())
+            })
+    });
+    let currency = lines[19].trim().to_owned();
+    if currency != "CHF" && currency != "EUR" {
+        return None;
+    }
+    let debtor = party(&lines[20..27]);
+    let reference_type = lines[27].trim().to_owned();
+    if !["QRR", "SCOR", "NON"].contains(&reference_type.as_str()) {
+        return None;
+    }
+    let reference = opt(lines.get(28)).map(|r| r.replace(' ', ""));
+    let message = opt(lines.get(29));
+    // ligne 30 : « EPD » (fin des données de paiement), puis informations de facturation.
+    let billing_info = if lines.get(30).map(|l| l.trim()) == Some("EPD") {
+        opt(lines.get(31))
+    } else {
+        None
+    };
+    Some(QrBill {
+        iban,
+        creditor,
+        amount,
+        currency,
+        debtor,
+        reference_type,
+        reference,
+        message,
+        billing_info,
+    })
+}
+
+/// Cherche une QR-facture dans une image (PNG en niveaux de gris).
+pub fn decode_image(path: &Path) -> Option<QrBill> {
+    let img = image::open(path).ok()?.to_luma8();
+    decode_luma(&img)
+}
+
+pub fn decode_luma(img: &image::GrayImage) -> Option<QrBill> {
+    let mut prepared = rqrr::PreparedImage::prepare(img.clone());
+    prepared
+        .detect_grids()
+        .into_iter()
+        .filter_map(|g| g.decode().ok().map(|(_, content)| content))
+        .find_map(|c| parse(&c))
+}
+
+/// Indices (base 1) des pages qui mentionnent une section de paiement, d'après le
+/// texte extrait (pages séparées par un saut de page). Évite de rendre toutes les pages.
+pub fn candidate_pages(text: &str) -> Vec<usize> {
+    const HINTS: &[&str] = &[
+        "section paiement",
+        "recepisse",
+        "payable par",
+        "compte / payable",
+        "zahlteil",
+        "empfangsschein",
+        "zahlbar durch",
+        "konto / zahlbar",
+        "payment part",
+        "receipt",
+        "payable by",
+        "account / payable",
+        "sezione pagamento",
+        "ricevuta",
+        "qr-facture",
+        "qr-rechnung",
+        "qr-bill",
+    ];
+    text.split('\u{c}')
+        .enumerate()
+        .filter(|(_, page)| {
+            let p = fold(page);
+            HINTS.iter().any(|h| p.contains(h))
+        })
+        .map(|(i, _)| i + 1)
+        .take(5)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exemple fictif conforme aux directives SIX.
+    pub const SAMPLE: &str = "SPC\r\n0200\r\n1\r\nCH44 3199 9123 0008 8901 2\r\nS\r\nRobert Schneider AG\r\nRue du Lac\r\n1268\r\n2501\r\nBiel\r\nCH\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n1949.75\r\nCHF\r\nS\r\nPia-Maria Rutschmann-Schnyder\r\nGrosse Marktgasse\r\n28\r\n9400\r\nRorschach\r\nCH\r\nQRR\r\n210000000003139471430009017\r\nOrdre du 15.10.2020\r\nEPD\r\n//S1/10/1234/11/201021/30/102673386/32/7.7/40/0:30\r\n";
+
+    #[test]
+    fn analyse_d_une_qr_facture() {
+        let b = parse(SAMPLE).unwrap();
+        assert_eq!(b.iban, "CH4431999123000889012");
+        assert_eq!(b.creditor.name, "Robert Schneider AG");
+        assert_eq!(
+            b.creditor.address,
+            vec!["Rue du Lac", "1268", "2501", "Biel"]
+        );
+        assert_eq!(b.amount.as_deref(), Some("1949.75"));
+        assert_eq!(b.currency, "CHF");
+        assert_eq!(b.debtor.unwrap().name, "Pia-Maria Rutschmann-Schnyder");
+        assert_eq!(b.reference_type, "QRR");
+        assert_eq!(b.reference.as_deref(), Some("210000000003139471430009017"));
+        assert_eq!(b.message.as_deref(), Some("Ordre du 15.10.2020"));
+        assert!(b.billing_info.unwrap().starts_with("//S1/"));
+    }
+
+    #[test]
+    fn contenus_refuses() {
+        assert!(parse("https://exemple.ch").is_none());
+        assert!(parse(&SAMPLE.replace("CHF", "USD")).is_none());
+        assert!(parse(&SAMPLE.replace("CH44 3199", "DE44 3199")).is_none());
+        // Montant libre : accepté sans montant.
+        assert_eq!(parse(&SAMPLE.replace("1949.75", "")).unwrap().amount, None);
+    }
+
+    #[test]
+    fn decodage_depuis_une_image() {
+        let code = qrcode::QrCode::with_error_correction_level(SAMPLE, qrcode::EcLevel::M).unwrap();
+        let width = code.width();
+        let scale = 4;
+        let margin = 16;
+        let size = u32::try_from(width * scale + 2 * margin).unwrap();
+        let colors = code.to_colors();
+        let img = image::GrayImage::from_fn(size, size, |x, y| {
+            let (x, y) = (x as usize, y as usize);
+            let inside = |v: usize| v >= margin && v < margin + width * scale;
+            let dark = inside(x)
+                && inside(y)
+                && colors[((y - margin) / scale) * width + (x - margin) / scale]
+                    == qrcode::Color::Dark;
+            image::Luma([if dark { 0 } else { 255 }])
+        });
+        let b = decode_luma(&img).expect("QR-facture décodée");
+        assert_eq!(b.creditor.name, "Robert Schneider AG");
+    }
+
+    #[test]
+    fn pages_candidates() {
+        let t = "Facture\n\u{c}Section paiement\nCompte / Payable à\n\u{c}Annexe";
+        assert_eq!(candidate_pages(t), vec![2]);
+        assert!(candidate_pages("Lettre sans paiement").is_empty());
+    }
+}

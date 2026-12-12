@@ -8,18 +8,97 @@
 		type Category,
 		type CategoryField,
 		type Correspondent,
+		ruleKindLabels,
 		type Field,
 		type FieldKind,
+		type Rule,
+		type RuleKind,
 		type Tag
 	} from '#lib';
 
-	type Tab = 'categories' | 'fields' | 'correspondents' | 'tags';
+	type Tab = 'categories' | 'fields' | 'correspondents' | 'tags' | 'rules';
 	const tabs: [Tab, string][] = [
 		['categories', 'Catégories'],
 		['fields', 'Champs'],
 		['correspondents', 'Correspondants'],
-		['tags', 'Étiquettes']
+		['tags', 'Étiquettes'],
+		['rules', 'Règles']
 	];
+
+	// --- Règles de suggestion ---
+	let rules = $state<Rule[]>([]);
+	async function loadRules() {
+		try {
+			rules = await api.get<Rule[]>('/rules');
+		} catch (e) {
+			error = errorMessage(e);
+		}
+	}
+	$effect(() => {
+		if (tab === 'rules') loadRules();
+	});
+	type RuleForm = {
+		id: string | null;
+		name: string;
+		kind: RuleKind;
+		pattern: string;
+		category_id: string;
+		correspondent_id: string;
+		tag_ids: string[];
+		enabled: boolean;
+	};
+	let ruleEdit = $state<RuleForm | null>(null);
+	function editRule(r?: Rule) {
+		ruleEdit = r
+			? {
+					id: r.id,
+					name: r.name,
+					kind: r.kind,
+					pattern: r.pattern,
+					category_id: r.category_id ?? '',
+					correspondent_id: r.correspondent_id ?? '',
+					tag_ids: [...r.tag_ids],
+					enabled: r.enabled
+				}
+			: {
+					id: null,
+					name: '',
+					kind: 'keyword',
+					pattern: '',
+					category_id: '',
+					correspondent_id: '',
+					tag_ids: [],
+					enabled: true
+				};
+	}
+	async function saveRule(e: SubmitEvent) {
+		e.preventDefault();
+		if (!ruleEdit) return;
+		const body = {
+			...ruleEdit,
+			category_id: ruleEdit.category_id || null,
+			correspondent_id: ruleEdit.correspondent_id || null
+		};
+		const ok = await run(
+			ruleEdit.id ? api.put(`/rules/${ruleEdit.id}`, body) : api.post('/rules', body),
+			'Règle enregistrée. Elle s’applique aux prochains documents traités.'
+		);
+		if (ok) {
+			ruleEdit = null;
+			loadRules();
+		}
+	}
+	async function removeRule(r: Rule) {
+		const ok = await ask({ title: `Supprimer la règle « ${r.name} » ?`, confirmLabel: 'Supprimer', danger: true });
+		if (ok && (await run(api.delete(`/rules/${r.id}`), 'Règle supprimée.'))) loadRules();
+	}
+	function ruleTargets(r: Rule): string {
+		const parts = [];
+		if (r.category_id) parts.push(catalog.category(r.category_id)?.name ?? '?');
+		if (r.correspondent_id) parts.push(catalog.correspondent(r.correspondent_id)?.name ?? '?');
+		for (const t of r.tag_ids) parts.push(catalog.tag(t)?.name ?? '?');
+		return parts.join(' · ');
+	}
 	let tab = $state<Tab>('categories');
 	let error = $state('');
 	let notice = $state('');
@@ -397,6 +476,84 @@
 			</tbody>
 		</table>
 	</div>
+{:else if tab === 'rules'}
+	<p class="muted">
+		Les règles proposent une catégorie, un correspondant ou des étiquettes quand un document est traité. Elles
+		ne classent rien d’elles-mêmes : les propositions sont pré-remplies, vous validez. Les correspondants sont
+		aussi reconnus par leur nom et leurs alias, sans règle.
+	</p>
+	{#if ruleEdit}
+		<form class="card" onsubmit={saveRule}>
+			<div class="grid2">
+				<label>Nom <input bind:value={ruleEdit.name} required maxlength="100" /></label>
+				<label
+					>Type
+					<select bind:value={ruleEdit.kind}>
+						{#each Object.entries(ruleKindLabels) as [k, l] (k)}<option value={k}>{l}</option>{/each}
+					</select>
+				</label>
+			</div>
+			<label
+				>{ruleEdit.kind === 'keyword'
+					? 'Mot ou expression (sans tenir compte des accents ni des majuscules)'
+					: ruleEdit.kind === 'regex'
+						? 'Expression régulière (insensible à la casse)'
+						: 'IBAN du créancier (QR-facture ou texte)'}
+				<input bind:value={ruleEdit.pattern} required maxlength="500" />
+			</label>
+			<div class="grid2">
+				<label
+					>Catégorie proposée
+					<select bind:value={ruleEdit.category_id}>
+						<option value="">—</option>
+						{#each catalog.categories as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
+					</select>
+				</label>
+				<label
+					>Correspondant proposé
+					<select bind:value={ruleEdit.correspondent_id}>
+						<option value="">—</option>
+						{#each catalog.correspondents as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
+					</select>
+				</label>
+			</div>
+			<label
+				>Étiquettes proposées
+				<select multiple bind:value={ruleEdit.tag_ids} size="5">
+					{#each catalog.tags as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
+				</select>
+			</label>
+			<label class="inline"><input type="checkbox" bind:checked={ruleEdit.enabled} />Active</label>
+			<div class="row">
+				<button>Enregistrer</button>
+				<button type="button" class="secondary" onclick={() => (ruleEdit = null)}>Annuler</button>
+			</div>
+		</form>
+	{:else}
+		<button onclick={() => editRule()}>Nouvelle règle</button>
+	{/if}
+	<div class="card table-wrap">
+		<table>
+			<thead><tr><th>Nom</th><th>Condition</th><th>Propose</th><th></th></tr></thead>
+			<tbody>
+				{#each rules as r (r.id)}
+					<tr class:disabled={!r.enabled}>
+						<td>{r.name}{r.enabled ? '' : ' (inactive)'}</td>
+						<td><span class="muted">{ruleKindLabels[r.kind]} :</span> <code>{r.pattern}</code></td>
+						<td>{ruleTargets(r)}</td>
+						<td>
+							<div class="row">
+								<button class="secondary small" onclick={() => editRule(r)}>Modifier</button>
+								<button class="danger small" onclick={() => removeRule(r)}>Supprimer</button>
+							</div>
+						</td>
+					</tr>
+				{:else}
+					<tr><td colspan="4" class="muted">Aucune règle.</td></tr>
+				{/each}
+			</tbody>
+		</table>
+	</div>
 {:else}
 	<p class="muted">
 		Les étiquettes sont libres et cumulables. Un préfixe suivi de « : » crée une famille
@@ -483,6 +640,9 @@
 	.merge select {
 		width: auto;
 		margin: 0;
+	}
+	tr.disabled td {
+		opacity: 0.6;
 	}
 	.filter {
 		width: 14rem;

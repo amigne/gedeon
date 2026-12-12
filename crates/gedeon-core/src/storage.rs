@@ -42,6 +42,62 @@ impl Storage {
         self.root.join("tmp")
     }
 
+    /// Données régénérables (vignettes) : exclues des sauvegardes.
+    fn thumbnails_dir(&self) -> PathBuf {
+        self.root.join("cache").join("thumbnails")
+    }
+
+    pub fn thumbnail_path(&self, file_id: Uuid) -> PathBuf {
+        self.thumbnails_dir().join(format!("{file_id}.jpg"))
+    }
+
+    /// Range une vignette produite dans un dossier de travail.
+    pub async fn put_thumbnail(&self, file_id: Uuid, src: &Path) -> Result<()> {
+        fs::create_dir_all(self.thumbnails_dir()).await?;
+        fs::rename(src, self.thumbnail_path(file_id)).await?;
+        Ok(())
+    }
+
+    pub async fn remove_thumbnail(&self, file_id: Uuid) {
+        let _ = fs::remove_file(self.thumbnail_path(file_id)).await;
+    }
+
+    /// Dossier de travail temporaire (sur le même disque que les documents,
+    /// pour des déplacements atomiques). À supprimer avec `remove_work_dir`.
+    pub async fn work_dir(&self) -> Result<PathBuf> {
+        let dir = self.tmp_dir().join(format!("work-{}", Uuid::now_v7()));
+        fs::create_dir_all(&dir).await?;
+        Ok(dir)
+    }
+
+    /// Supprime les dossiers de travail abandonnés (au démarrage du worker uniquement :
+    /// le serveur peut redémarrer pendant qu'un traitement est en cours).
+    pub async fn clean_work_dirs(&self) -> Result<()> {
+        let tmp = self.tmp_dir();
+        fs::create_dir_all(&tmp).await?;
+        let mut entries = fs::read_dir(&tmp).await?;
+        while let Some(e) = entries.next_entry().await? {
+            if e.file_name().to_string_lossy().starts_with("work-") {
+                let _ = fs::remove_dir_all(e.path()).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn remove_work_dir(&self, dir: &Path) {
+        if dir.starts_with(self.tmp_dir()) {
+            let _ = fs::remove_dir_all(dir).await;
+        }
+    }
+
+    /// Place un fichier dérivé (version OCR) dans le dossier du document, en
+    /// remplaçant une version précédente.
+    pub async fn put_derived(&self, src: &Path, rel_dir: &str, name: &str) -> Result<()> {
+        let dest = self.file_path(rel_dir, name)?;
+        fs::rename(src, dest).await?;
+        Ok(())
+    }
+
     /// Crée les dossiers de travail et vide les téléversements abandonnés.
     pub async fn init(&self) -> Result<()> {
         fs::create_dir_all(self.documents_dir()).await?;
@@ -49,7 +105,8 @@ impl Storage {
         fs::create_dir_all(&tmp).await?;
         let mut entries = fs::read_dir(&tmp).await?;
         while let Some(e) = entries.next_entry().await? {
-            if e.file_name().to_string_lossy().ends_with(".part") {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".part") {
                 let _ = fs::remove_file(e.path()).await;
             }
         }

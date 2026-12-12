@@ -1,10 +1,47 @@
 <script lang="ts">
-	import { api, formatDate, session, statusLabels, type DocumentPage, type Version } from '#lib';
+	import {
+		api,
+		errorMessage,
+		formatDate,
+		session,
+		statusLabels,
+		type DocumentPage,
+		type FailedJob,
+		type JobStats,
+		type Version
+	} from '#lib';
 
 	const version = api.get<Version>('/version');
 	const inbox = api.get<DocumentPage>('/documents?status=inbox&limit=1');
 	const review = api.get<DocumentPage>('/documents?status=review&limit=1');
 	const recent = api.get<DocumentPage>('/documents?limit=8');
+	let canWrite = $derived(session.user?.role !== 'reader');
+	let stats = $state<JobStats | null>(null);
+	let failed = $state<FailedJob[]>([]);
+	let jobError = $state('');
+
+	async function loadJobs() {
+		try {
+			stats = await api.get<JobStats>('/jobs/stats');
+			failed = stats.failed && canWrite ? await api.get<FailedJob[]>('/jobs/failed') : [];
+		} catch (e) {
+			jobError = errorMessage(e);
+		}
+	}
+	$effect(() => {
+		loadJobs();
+		const t = setInterval(loadJobs, 10000);
+		return () => clearInterval(t);
+	});
+
+	async function retry(id: number) {
+		try {
+			await api.post(`/jobs/${id}/retry`);
+			loadJobs();
+		} catch (e) {
+			jobError = errorMessage(e);
+		}
+	}
 </script>
 
 <svelte:head>
@@ -23,6 +60,32 @@
 		<span>{statusLabels.review}</span>
 	</a>
 </div>
+
+{#if stats && stats.queued + stats.running > 0}
+	<p class="muted">
+		Traitement en cours : {stats.queued + stats.running} document{stats.queued + stats.running > 1 ? 's' : ''}
+		en file (OCR, extraction).
+	</p>
+{/if}
+{#if jobError}<p class="error">{jobError}</p>{/if}
+{#if failed.length}
+	<div class="card failed">
+		<h2>Traitements en échec</h2>
+		<table>
+			<tbody>
+				{#each failed as j (j.id)}
+					<tr>
+						<td>
+							{#if j.document_id}<a href="/documents/{j.document_id}">{j.title ?? 'Document'}</a>{/if}
+							<div class="muted small">{j.last_error}</div>
+						</td>
+						<td><button class="secondary small" onclick={() => retry(j.id)}>Relancer</button></td>
+					</tr>
+				{/each}
+			</tbody>
+		</table>
+	</div>
+{/if}
 
 <div class="card">
 	<h2>Derniers documents ajoutés</h2>
@@ -63,5 +126,8 @@
 	}
 	.small {
 		font-size: 0.85rem;
+	}
+	.failed {
+		border-color: var(--danger);
 	}
 </style>

@@ -49,6 +49,12 @@ max_file_mb = 100
 # Jours avant la suppression définitive des documents mis à la corbeille.
 trash_days = 30
 
+[processing]
+# Langues de l'OCR (paquets tesseract-ocr-* installés dans l'image : fra, eng).
+ocr_languages = "fra+eng"
+# Durée maximale d'un outil (OCR…) sur un fichier, en secondes.
+timeout_secs = 900
+
 [log]
 # "text" ou "json".
 format = "text"

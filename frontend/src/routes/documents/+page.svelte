@@ -61,6 +61,13 @@
 		load();
 	});
 
+	// Tant que des documents sont en traitement, la liste se met à jour toute seule.
+	$effect(() => {
+		if (!result.items.some((d) => d.processing_pending)) return;
+		const t = setTimeout(load, 4000);
+		return () => clearTimeout(t);
+	});
+
 	let search = $state('');
 	$effect(() => {
 		search = filters.q;
@@ -240,6 +247,7 @@
 		<table>
 			<thead>
 				<tr>
+					<th class="thumb-col"></th>
 					<th>Titre</th>
 					<th>Catégorie</th>
 					<th>Correspondant</th>
@@ -251,8 +259,23 @@
 			<tbody>
 				{#each result.items as d (d.id)}
 					<tr>
+						<td class="thumb-col">
+							<a href="/documents/{d.id}" tabindex="-1" aria-hidden="true">
+								{#if d.thumbnail_file_id}
+									<img
+										class="thumb"
+										src="/api/v1/documents/{d.id}/files/{d.thumbnail_file_id}/thumbnail"
+										alt=""
+										loading="lazy"
+									/>
+								{:else}
+									<span class="thumb placeholder"></span>
+								{/if}
+							</a>
+						</td>
 						<td>
 							<a href="/documents/{d.id}">{d.title}</a>
+							{#if d.processing_pending}<span class="badge">Traitement…</span>{/if}
 							{#if d.status !== 'filed'}<span class="badge">{statusLabels[d.status]}</span>{/if}
 							{#if d.file_count > 1}<span class="muted"> · {d.file_count} fichiers</span>{/if}
 						</td>
@@ -333,6 +356,23 @@
 	}
 	.nowrap {
 		white-space: nowrap;
+	}
+	.thumb-col {
+		width: 3.5rem;
+		padding-right: 0;
+	}
+	.thumb {
+		display: block;
+		width: 3rem;
+		height: 4rem;
+		object-fit: cover;
+		object-position: top;
+		border: 1px solid var(--border);
+		border-radius: 4px;
+		background: #fff;
+	}
+	.thumb.placeholder {
+		background: var(--bg);
 	}
 	.pager {
 		justify-content: center;

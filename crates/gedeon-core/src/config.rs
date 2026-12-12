@@ -31,6 +31,8 @@ pub struct Config {
     pub security: SecurityConfig,
     #[serde(default)]
     pub session: SessionConfig,
+    #[serde(default)]
+    pub processing: ProcessingConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -192,6 +194,48 @@ impl Default for StorageConfig {
             data_dir: PathBuf::from("/data"),
             trash_days: 30,
             max_file_mb: 100,
+        }
+    }
+}
+
+/// Traitement des documents par le worker (OCR, vignettes, extraction).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProcessingConfig {
+    /// Langues Tesseract, séparées par « + » (ex. « fra+eng », « fra+deu+eng »).
+    pub ocr_languages: String,
+    /// Durée maximale d'un outil externe sur un fichier (secondes).
+    pub timeout_secs: u64,
+    /// En dessous de ce nombre de caractères par page, un PDF est considéré comme
+    /// une image et passe par l'OCR.
+    pub min_chars_per_page: usize,
+}
+
+impl Default for ProcessingConfig {
+    fn default() -> Self {
+        Self {
+            ocr_languages: "fra+eng".into(),
+            timeout_secs: 900,
+            min_chars_per_page: 50,
+        }
+    }
+}
+
+impl ProcessingConfig {
+    /// Langues validées (lettres, chiffres, « _ » et « + » uniquement) : la valeur
+    /// est passée en argument à des programmes externes.
+    pub fn languages(&self) -> crate::Result<&str> {
+        let l = self.ocr_languages.trim();
+        let ok = !l.is_empty()
+            && l.split('+').all(|p| {
+                !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            });
+        if ok {
+            Ok(l)
+        } else {
+            Err(crate::Error::Validation(format!(
+                "processing.ocr_languages invalide : « {l} »"
+            )))
         }
     }
 }

@@ -17,8 +17,9 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use gedeon_core::config::{Config, LogFormat};
 use gedeon_core::crypto::SecretBox;
+use gedeon_core::processing::Processor;
 use gedeon_core::storage::Storage;
-use gedeon_core::{db, documents, sessions};
+use gedeon_core::{db, documents, jobs, sessions};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -132,29 +133,104 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
 }
 
 async fn worker(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
-    tracing::info!("worker démarré");
-    let policy = config.session.policy();
     let storage = Storage::new(&config.storage.data_dir);
-    let mut tick = tokio::time::interval(Duration::from_secs(3600));
+    storage.init().await?;
+    storage.clean_work_dirs().await?;
+    let processor = Processor::new(pool.clone(), storage.clone(), &config.processing)
+        .context("configuration du traitement")?;
+    // Un seul worker par instance : les tâches « en cours » au démarrage ont été interrompues.
+    let n = jobs::requeue_stale(&pool, chrono::Duration::zero()).await?;
+    if n > 0 {
+        tracing::info!(taches = n, "tâches interrompues remises en file");
+    }
+    let n = jobs::enqueue_unprocessed(&pool).await?;
+    if n > 0 {
+        tracing::info!(documents = n, "documents jamais traités mis en file");
+    }
+    tracing::info!("worker démarré");
+
+    let policy = config.session.policy();
+    let mut last_maintenance: Option<std::time::Instant> = None;
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
-        tokio::select! {
-            _ = tick.tick() => {
-                match sessions::purge_expired(&pool, policy).await {
-                    Ok(0) => {}
-                    Ok(n) => tracing::info!(sessions = n, "sessions expirées supprimées"),
-                    Err(e) => tracing::error!(erreur = %e, "purge des sessions"),
-                }
-                match documents::purge_expired(&pool, &storage, config.storage.trash_days).await {
-                    Ok(0) => {}
-                    Ok(n) => tracing::info!(documents = n, "corbeille : documents expirés supprimés"),
-                    Err(e) => tracing::error!(erreur = %e, "purge de la corbeille"),
+        if last_maintenance.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) {
+            maintain(&config, &pool, &storage, policy).await;
+            last_maintenance = Some(std::time::Instant::now());
+        }
+        // La réservation n'est jamais interrompue : une tâche réservée puis perdue
+        // resterait bloquée.
+        match jobs::claim(&pool).await {
+            Ok(Some(job)) => {
+                tracing::info!(tache = job.id, type_ = %job.kind, document = ?job.document_id, "traitement");
+                let started = std::time::Instant::now();
+                tokio::select! {
+                    result = processor.run(&job) => {
+                        let outcome = match &result {
+                            Ok(()) => jobs::complete(&pool, job.id).await,
+                            Err(e) => {
+                                tracing::warn!(tache = job.id, erreur = %e, "échec du traitement");
+                                jobs::fail(&pool, &job, &e.to_string()).await
+                            }
+                        };
+                        if let Err(e) = outcome {
+                            tracing::error!(erreur = %e, "mise à jour de la file de tâches");
+                        }
+                        tracing::info!(
+                            tache = job.id,
+                            duree_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            ok = result.is_ok(),
+                            "traitement terminé"
+                        );
+                    }
+                    () = &mut shutdown => {
+                        // Les outils externes sont arrêtés (kill_on_drop) ; la tâche sera reprise.
+                        let _ = jobs::release(&pool, job.id).await;
+                        break;
+                    }
                 }
             }
-            () = shutdown_signal() => break,
+            Ok(None) => tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(3)) => {}
+                () = &mut shutdown => break,
+            },
+            Err(e) => {
+                tracing::error!(erreur = %e, "lecture de la file de tâches");
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(10)) => {}
+                    () = &mut shutdown => break,
+                }
+            }
         }
     }
     tracing::info!("worker arrêté");
     Ok(())
+}
+
+/// Tâches d'entretien périodiques (toutes les heures).
+async fn maintain(
+    config: &Config,
+    pool: &sqlx::PgPool,
+    storage: &Storage,
+    policy: gedeon_core::sessions::SessionPolicy,
+) {
+    match sessions::purge_expired(pool, policy).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(sessions = n, "sessions expirées supprimées"),
+        Err(e) => tracing::error!(erreur = %e, "purge des sessions"),
+    }
+    match documents::purge_expired(pool, storage, config.storage.trash_days).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(documents = n, "corbeille : documents expirés supprimés"),
+        Err(e) => tracing::error!(erreur = %e, "purge de la corbeille"),
+    }
+    if let Err(e) = jobs::purge_finished(pool, 30).await {
+        tracing::error!(erreur = %e, "purge de l'historique des tâches");
+    }
+    // Filet de sécurité : tâche bloquée bien au-delà de toute durée raisonnable.
+    if let Err(e) = jobs::requeue_stale(pool, chrono::Duration::hours(12)).await {
+        tracing::error!(erreur = %e, "tâches bloquées");
+    }
 }
 
 /// Attend Ctrl+C ou SIGTERM (arrêt du conteneur).

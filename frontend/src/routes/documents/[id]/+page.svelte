@@ -8,6 +8,7 @@
 		catalog,
 		errorMessage,
 		formatDate,
+		formatIban,
 		formatSize,
 		query,
 		session,
@@ -56,15 +57,86 @@
 			fields: Object.fromEntries(d.fields.map((f) => [f.field_id, f.value]))
 		};
 		if (!d.files.some((f) => f.id === selectedFile)) selectedFile = d.files[0]?.id ?? null;
+		applySuggestions();
+		baseline = JSON.stringify(form);
+	}
+
+	// --- Suggestions (pré-remplissage des champs vides, jamais enregistré sans validation) ---
+	let suggested = $state<Record<string, string>>({});
+	let baseline = '';
+	let dirty = $derived(doc !== null && JSON.stringify(form) !== baseline);
+
+	function applySuggestions() {
+		suggested = {};
+		const d = doc;
+		if (!d || !canWrite || d.deleted_at || d.status === 'filed') return;
+		const s = d.suggestions ?? {};
+		const why = (k: string) => s.reasons?.[k] ?? 'suggestion';
+		if (!form.category_id && s.category_id && catalog.category(s.category_id)) {
+			form.category_id = s.category_id;
+			suggested.category_id = why('category_id');
+		}
+		if (!form.correspondent_id && s.correspondent_id && catalog.correspondent(s.correspondent_id)) {
+			form.correspondent_id = s.correspondent_id;
+			suggested.correspondent_id = why('correspondent_id');
+		}
+		if (!form.document_date && s.document_date) {
+			form.document_date = s.document_date;
+			suggested.document_date = why('document_date');
+		}
+		const newTags = (s.tag_ids ?? []).filter((t) => catalog.tag(t) && !form.tag_ids.includes(t));
+		if (newTags.length) {
+			form.tag_ids = [...form.tag_ids, ...newTags];
+			suggested.tag_ids = why('tag_ids');
+		}
+		// Montant de la QR-facture : premier champ « montant » vide de la catégorie.
+		if (s.amount) {
+			const cat = catalog.category(form.category_id || null);
+			const target = cat?.fields
+				.map((cf) => catalog.field(cf.field_id))
+				.find((f) => f?.kind === 'monetary' && (form.fields[f.id] ?? '') === '');
+			if (target) {
+				form.fields[target.id] = s.amount;
+				suggested[`field:${target.id}`] = why('amount');
+			}
+		}
 	}
 
 	async function load() {
 		try {
-			fill(await api.get<DocumentDetail>(`/documents/${id}`));
+			const [d] = await Promise.all([api.get<DocumentDetail>(`/documents/${id}`), catalog.load()]);
+			fill(d);
 			error = '';
 		} catch (e) {
 			error = errorMessage(e);
 		}
+	}
+
+	// Pendant le traitement, la fiche se met à jour ; les saisies en cours ne sont pas écrasées.
+	$effect(() => {
+		if (doc?.processing !== 'pending') return;
+		const t = setTimeout(async () => {
+			try {
+				const d = await api.get<DocumentDetail>(`/documents/${id}`);
+				if (d.processing === 'pending') {
+					if (dirty) doc = d;
+					else fill(d);
+				} else if (dirty) {
+					doc = d;
+					notice = 'Traitement terminé : de nouvelles suggestions sont disponibles.';
+				} else {
+					fill(d);
+					if (Object.keys(suggested).length) notice = 'Traitement terminé : champs pré-remplis.';
+				}
+			} catch {
+				/* nouvel essai au prochain passage */
+			}
+		}, 3000);
+		return () => clearTimeout(t);
+	});
+
+	async function reprocess() {
+		await act(api.post(`/documents/${id}/reprocess`), 'Traitement relancé.');
 	}
 
 	$effect(() => {
@@ -79,6 +151,16 @@
 
 	let file = $derived(doc?.files.find((f) => f.id === selectedFile) ?? null);
 	let fileUrl = $derived(file ? `/api/v1/documents/${id}/files/${file.id}/content` : '');
+	// Aperçu : la version OCR (texte sélectionnable, TIFF multipage) si elle existe.
+	let preview = $derived.by(() => {
+		if (!file) return null;
+		const m = file.mime_type;
+		if (m === 'image/jpeg' || m === 'image/png' || m === 'image/webp') return { kind: 'img', url: fileUrl };
+		if (file.ocr_name) return { kind: 'frame', url: `${fileUrl}?version=ocr` };
+		if (m === 'application/pdf' || m === 'text/plain') return { kind: 'frame', url: fileUrl };
+		return null;
+	});
+	let qr = $derived(doc?.extracted?.qr_bill ?? null);
 	let readonly = $derived(!canWrite || !!doc?.deleted_at);
 
 	// Champs : ceux de la catégorie choisie, puis ceux déjà renseignés hors catégorie.
@@ -336,21 +418,48 @@
 				</div>
 			{/if}
 			{#if file}
-				{#if file.mime_type === 'application/pdf' || file.mime_type === 'text/plain'}
-					<iframe src={fileUrl} title={file.original_name}></iframe>
-				{:else if file.mime_type.startsWith('image/') && !file.mime_type.includes('heif') && !file.mime_type.includes('tiff')}
-					<img src={fileUrl} alt={file.original_name} />
+				{#if preview?.kind === 'frame'}
+					<iframe src={preview.url} title={file.original_name}></iframe>
+				{:else if preview?.kind === 'img'}
+					<img src={preview.url} alt={file.original_name} />
+				{:else if doc.processing === 'pending'}
+					<p class="muted">Aperçu en préparation…</p>
 				{:else}
 					<p class="muted">Aperçu indisponible pour ce type de fichier.</p>
 				{/if}
 				<div class="row file-actions">
-					<a href="{fileUrl}?download=true">Télécharger</a>
-					<span class="muted">{file.original_name} · {formatSize(file.size)}</span>
+					<a href="{fileUrl}?download=true">Télécharger l’original</a>
+					{#if file.ocr_name}
+						<a href="{fileUrl}?version=ocr&download=true">Télécharger la version OCR (PDF)</a>
+					{/if}
+					<span class="muted"
+						>{file.original_name} · {formatSize(file.size)}{file.page_count
+							? ` · ${file.page_count} page${file.page_count > 1 ? 's' : ''}`
+							: ''}</span
+					>
 				</div>
 			{/if}
 		</section>
 
 		<section class="meta">
+			{#if doc.processing === 'pending'}
+				<div class="card info">Traitement en cours (texte, OCR, suggestions)… La fiche se met à jour d’elle-même.</div>
+			{:else if doc.processing === 'failed'}
+				<div class="card warn">
+					<p>Le traitement a échoué :</p>
+					<ul>
+						{#each doc.files.filter((f) => f.process_error) as f (f.id)}
+							<li><strong>{f.original_name}</strong> : {f.process_error}</li>
+						{/each}
+					</ul>
+					{#if canWrite}<button class="secondary small" onclick={reprocess}>Relancer le traitement</button>{/if}
+				</div>
+			{/if}
+			{#if Object.keys(suggested).length}
+				<p class="sugg-note">
+					<span class="sugg">suggéré</span> Champs pré-remplis automatiquement : vérifiez-les avant d’enregistrer.
+				</p>
+			{/if}
 			<form class="card" onsubmit={submit}>
 				<label
 					>Titre
@@ -358,19 +467,19 @@
 				</label>
 				<div class="grid2">
 					<label
-						>Catégorie
+						>Catégorie {@render badge('category_id', form.category_id === doc.suggestions.category_id)}
 						<select bind:value={form.category_id} disabled={readonly}>
 							<option value="">—</option>
 							{#each catalog.categories as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
 						</select>
 					</label>
 					<label
-						>Date du document
+						>Date du document {@render badge('document_date', form.document_date === doc.suggestions.document_date)}
 						<input type="date" bind:value={form.document_date} disabled={readonly} />
 					</label>
 				</div>
 				<label
-					>Correspondant
+					>Correspondant {@render badge('correspondent_id', form.correspondent_id === doc.suggestions.correspondent_id)}
 					<div class="row nowrap">
 						<select bind:value={form.correspondent_id} disabled={readonly}>
 							<option value="">—</option>
@@ -387,6 +496,7 @@
 						{#each shownFields as { field, required } (field.id)}
 							<label>
 								{field.name}{required ? ' *' : ''}
+								{@render badge(`field:${field.id}`, form.fields[field.id] === doc.suggestions.amount)}
 								{#if field.kind === 'select'}
 									<select bind:value={form.fields[field.id]} disabled={readonly}>
 										<option value={null}>—</option>
@@ -418,7 +528,7 @@
 				{/if}
 
 				<div class="field-block">
-					<span class="label">Étiquettes</span>
+					<span class="label">Étiquettes {@render badge('tag_ids', true)}</span>
 					<div class="row tags">
 						{#each form.tag_ids as tid (tid)}
 							{@const t = catalog.tag(tid)}
@@ -481,6 +591,30 @@
 				{/if}
 			</form>
 
+			{#if qr}
+				<div class="card">
+					<h2>QR-facture</h2>
+					<dl class="qr">
+						<dt>Créancier</dt>
+						<dd>{qr.creditor.name}<br /><span class="muted">{qr.creditor.address.join(', ')}</span></dd>
+						<dt>Compte</dt>
+						<dd><code>{formatIban(qr.iban)}</code></dd>
+						<dt>Montant</dt>
+						<dd>{qr.amount ? `${qr.currency} ${qr.amount}` : 'libre'}</dd>
+						{#if qr.reference}<dt>Référence</dt><dd><code>{qr.reference}</code></dd>{/if}
+						{#if qr.message}<dt>Communication</dt><dd>{qr.message}</dd>{/if}
+						{#if qr.debtor}<dt>Payable par</dt><dd>{qr.debtor.name}</dd>{/if}
+					</dl>
+				</div>
+			{/if}
+
+			{#if doc.content}
+				<details class="card text">
+					<summary>Texte extrait ({doc.content.length.toLocaleString('fr-CH')} caractères)</summary>
+					<pre>{doc.content}</pre>
+				</details>
+			{/if}
+
 			<div class="card">
 				<h2>Fichiers</h2>
 				<ul class="plain">
@@ -488,6 +622,8 @@
 						<li class="row">
 							<span>{i + 1}. {f.original_name}</span>
 							<span class="muted">{formatSize(f.size)}</span>
+							{#if f.ocr_name}<span class="badge">OCR</span>{/if}
+							{#if f.process_error}<span class="badge err" title={f.process_error}>erreur</span>{/if}
 							{#if !readonly && doc.files.length > 1}
 								<button class="danger small" onclick={() => removeFile(f.id, f.original_name)}>Retirer</button>
 							{/if}
@@ -496,6 +632,9 @@
 				</ul>
 				{#if !readonly}
 					<button class="secondary small" onclick={() => fileInput?.click()}>Ajouter des fichiers</button>
+					<button class="secondary small" onclick={reprocess} disabled={doc.processing === 'pending'}
+						>Relancer le traitement</button
+					>
 					<input bind:this={fileInput} type="file" multiple hidden onchange={(e) => addFiles(e.currentTarget.files)} />
 				{/if}
 			</div>
@@ -580,6 +719,12 @@
 	<p class="muted">Chargement…</p>
 {/if}
 
+{#snippet badge(key: string, still: boolean)}
+	{#if suggested[key] && still}
+		<span class="sugg" title={suggested[key]}>suggéré · {suggested[key]}</span>
+	{/if}
+{/snippet}
+
 <style>
 	.layout {
 		display: grid;
@@ -610,6 +755,60 @@
 	}
 	.warn {
 		border-color: var(--danger);
+	}
+	.warn ul {
+		margin: 0.25rem 0 0.75rem;
+		padding-left: 1.2rem;
+	}
+	.warn p {
+		margin: 0;
+	}
+	.info {
+		border-color: var(--accent);
+	}
+	.sugg {
+		display: inline-block;
+		margin-left: 0.3rem;
+		padding: 0 0.4rem;
+		border-radius: 4px;
+		font-size: 0.75rem;
+		font-weight: normal;
+		background: color-mix(in srgb, var(--accent) 15%, transparent);
+		color: var(--accent);
+	}
+	.sugg-note {
+		font-size: 0.85rem;
+		color: var(--muted);
+	}
+	.sugg-note .sugg {
+		margin: 0 0.3rem 0 0;
+	}
+	.badge.err {
+		border-color: var(--danger);
+		color: var(--danger);
+	}
+	.qr {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		gap: 0.25rem 0.75rem;
+		margin: 0;
+	}
+	.qr dt {
+		color: var(--muted);
+	}
+	.qr dd {
+		margin: 0;
+	}
+	.text summary {
+		cursor: pointer;
+		font-weight: 500;
+	}
+	.text pre {
+		white-space: pre-wrap;
+		max-height: 24rem;
+		overflow: auto;
+		font-size: 0.8rem;
+		margin: 0.75rem 0 0;
 	}
 	.nowrap {
 		flex-wrap: nowrap;

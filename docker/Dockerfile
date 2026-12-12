@@ -24,7 +24,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM debian:trixie-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates tini ocrmypdf tesseract-ocr-fra tesseract-ocr-eng \
+      ca-certificates tini ocrmypdf poppler-utils tesseract-ocr-fra tesseract-ocr-eng \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin gedeon \
  && mkdir -p /data /etc/gedeon \

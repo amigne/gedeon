@@ -29,6 +29,10 @@ pub enum Error {
     #[error("{0}")]
     Conflict(String),
 
+    /// Échec d'un outil de traitement (OCR, rendu…).
+    #[error("traitement : {0}")]
+    Processing(String),
+
     #[error("tâche interrompue : {0}")]
     Task(#[from] tokio::task::JoinError),
 }

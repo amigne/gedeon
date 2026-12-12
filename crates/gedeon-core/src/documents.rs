@@ -10,6 +10,7 @@ use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use crate::catalog::{self, Field};
+use crate::jobs;
 use crate::storage::{self, StagedFile, Storage};
 use crate::{Error, Result};
 
@@ -38,6 +39,12 @@ pub struct DocumentFile {
     #[serde(serialize_with = "hex")]
     pub sha256: Vec<u8>,
     pub created_at: DateTime<Utc>,
+    /// Version PDF avec couche texte produite par l'OCR.
+    pub ocr_name: Option<String>,
+    pub page_count: Option<i32>,
+    pub has_thumbnail: bool,
+    pub processed_at: Option<DateTime<Utc>>,
+    pub process_error: Option<String>,
 }
 
 fn hex<S: serde::Serializer>(bytes: &[u8], s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -58,6 +65,10 @@ pub struct Summary {
     pub deleted_at: Option<DateTime<Utc>>,
     pub file_count: i64,
     pub tag_ids: Vec<Uuid>,
+    /// Fichier dont la vignette représente le document.
+    pub thumbnail_file_id: Option<Uuid>,
+    /// Traitement (OCR…) en attente ou en cours.
+    pub processing_pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -92,13 +103,24 @@ pub struct Detail {
     pub fields: Vec<FieldValue>,
     pub folders: Vec<FolderRef>,
     pub links: Vec<LinkRef>,
+    /// Texte extrait de l'ensemble des fichiers.
+    pub content: String,
+    /// Données lues dans le document (QR-facture, dates).
+    pub extracted: Value,
+    /// Propositions de classement et leurs motifs.
+    pub suggestions: Value,
+    pub processing: jobs::Processing,
 }
 
 const SUMMARY_SELECT: &str =
     "SELECT d.id, d.title, d.category_id, d.correspondent_id, d.document_date,
        d.status, d.created_at, d.updated_at, d.deleted_at,
        (SELECT count(*) FROM document_files f WHERE f.document_id = d.id) AS file_count,
-       ARRAY(SELECT dt.tag_id FROM document_tags dt WHERE dt.document_id = d.id) AS tag_ids
+       ARRAY(SELECT dt.tag_id FROM document_tags dt WHERE dt.document_id = d.id) AS tag_ids,
+       (SELECT f.id FROM document_files f WHERE f.document_id = d.id AND f.has_thumbnail
+        ORDER BY f.position LIMIT 1) AS thumbnail_file_id,
+       EXISTS (SELECT 1 FROM jobs j WHERE j.document_id = d.id
+               AND j.status IN ('queued', 'running')) AS processing_pending
 FROM documents d";
 
 pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
@@ -107,13 +129,23 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
         .fetch_optional(pool)
         .await?
         .ok_or(Error::NotFound)?;
-    let (notes, source, created_by, storage_path): (String, String, Option<Uuid>, String) =
-        sqlx::query_as(
-            "SELECT notes, source, created_by, storage_path FROM documents WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_one(pool)
-        .await?;
+    #[allow(clippy::type_complexity)]
+    let (notes, source, created_by, storage_path, content, extracted, suggestions): (
+        String,
+        String,
+        Option<Uuid>,
+        String,
+        String,
+        Value,
+        Value,
+    ) = sqlx::query_as(
+        "SELECT notes, source, created_by, storage_path, content, extracted, suggestions
+         FROM documents WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    let processing = jobs::document_state(pool, id).await?;
     let files = sqlx::query_as::<_, DocumentFile>(
         "SELECT * FROM document_files WHERE document_id = $1 ORDER BY position",
     )
@@ -154,6 +186,10 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
         fields,
         folders,
         links,
+        content,
+        extracted,
+        suggestions,
+        processing,
     })
 }
 
@@ -287,6 +323,8 @@ pub struct IngestOptions<'a> {
     pub created_by: Option<Uuid>,
     /// Accepte un fichier déjà présent dans un autre document.
     pub allow_duplicates: bool,
+    /// Priorité du traitement (OCR…) dans la file de tâches.
+    pub priority: i16,
 }
 
 struct Accepted {
@@ -445,7 +483,10 @@ pub async fn ingest(
     let mut placed = Vec::new();
     let result = attach(&mut tx, storage, id, &rel_dir, 0, accepted, &mut placed).await;
     match result {
-        Ok(()) => tx.commit().await?,
+        Ok(()) => {
+            jobs::enqueue(&mut *tx, jobs::PROCESS_DOCUMENT, id, opts.priority).await?;
+            tx.commit().await?
+        }
         Err(e) => {
             drop(tx);
             storage.remove_document_dir(&rel_dir).await?;
@@ -502,6 +543,13 @@ pub async fn add_files(
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        jobs::enqueue(
+            &mut *tx,
+            jobs::PROCESS_DOCUMENT,
+            id,
+            jobs::PRIORITY_INTERACTIVE,
+        )
+        .await?;
         tx.commit().await?;
         sync_metadata(pool, storage, id).await?;
     }
@@ -533,6 +581,12 @@ pub async fn remove_file(pool: &PgPool, storage: &Storage, id: Uuid, file_id: Uu
     storage
         .remove_file(&doc.storage_path, &file.stored_name)
         .await?;
+    if let Some(ocr) = &file.ocr_name {
+        storage.remove_file(&doc.storage_path, ocr).await?;
+    }
+    storage.remove_thumbnail(file_id).await;
+    // Le contenu et les suggestions dépendent des fichiers : nouveau calcul.
+    jobs::enqueue(pool, jobs::PROCESS_DOCUMENT, id, jobs::PRIORITY_INTERACTIVE).await?;
     sync_metadata(pool, storage, id).await
 }
 
@@ -751,6 +805,11 @@ pub async fn restore(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
 
 /// Supprime définitivement un document de la corbeille (base et fichiers).
 pub async fn purge(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    let file_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM document_files WHERE document_id = $1")
+            .bind(id)
+            .fetch_all(pool)
+            .await?;
     let rel: Option<String> = sqlx::query_scalar(
         "DELETE FROM documents WHERE id = $1 AND deleted_at IS NOT NULL RETURNING storage_path",
     )
@@ -758,6 +817,9 @@ pub async fn purge(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
     .fetch_optional(pool)
     .await?;
     let rel = rel.ok_or(Error::NotFound)?;
+    for f in file_ids {
+        storage.remove_thumbnail(f).await;
+    }
     storage.remove_document_dir(&rel).await
 }
 
@@ -869,6 +931,8 @@ pub async fn export_metadata(pool: &PgPool, id: Uuid) -> Result<Value> {
         "links": d.links.iter().map(|l| json!({ "document_id": l.document_id, "title": l.title, "note": l.note })).collect::<Vec<_>>(),
         "files": d.files.iter().map(|f| json!({
             "name": f.stored_name,
+            "ocr_name": f.ocr_name,
+            "page_count": f.page_count,
             "original_name": f.original_name,
             "mime_type": f.mime_type,
             "size": f.size,

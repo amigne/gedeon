@@ -95,6 +95,8 @@ export interface DocumentSummary {
 	deleted_at: string | null;
 	file_count: number;
 	tag_ids: string[];
+	thumbnail_file_id: string | null;
+	processing_pending: boolean;
 }
 
 export interface DocumentFile {
@@ -106,6 +108,68 @@ export interface DocumentFile {
 	size: number;
 	sha256: string;
 	created_at: string;
+	ocr_name: string | null;
+	page_count: number | null;
+	has_thumbnail: boolean;
+	processed_at: string | null;
+	process_error: string | null;
+}
+
+export interface QrBillParty {
+	name: string;
+	address: string[];
+	country: string;
+}
+
+export interface QrBill {
+	iban: string;
+	creditor: QrBillParty;
+	amount: string | null;
+	currency: string;
+	debtor: QrBillParty | null;
+	reference_type: string;
+	reference: string | null;
+	message: string | null;
+	billing_info: string | null;
+}
+
+export interface Suggestions {
+	category_id?: string;
+	correspondent_id?: string;
+	document_date?: string;
+	tag_ids?: string[];
+	amount?: string;
+	reasons?: Record<string, string>;
+}
+
+export type RuleKind = 'keyword' | 'regex' | 'iban';
+
+export interface Rule {
+	id: string;
+	name: string;
+	kind: RuleKind;
+	pattern: string;
+	category_id: string | null;
+	correspondent_id: string | null;
+	tag_ids: string[];
+	enabled: boolean;
+	position: number;
+}
+
+export interface JobStats {
+	queued: number;
+	running: number;
+	failed: number;
+}
+
+export interface FailedJob {
+	id: number;
+	kind: string;
+	document_id: string | null;
+	title: string | null;
+	attempts: number;
+	last_error: string | null;
+	finished_at: string | null;
 }
 
 export interface DocumentDetail extends DocumentSummary {
@@ -116,6 +180,10 @@ export interface DocumentDetail extends DocumentSummary {
 	fields: { field_id: string; value: unknown }[];
 	folders: { id: string; title: string }[];
 	links: { document_id: string; title: string; note: string }[];
+	content: string;
+	extracted: { qr_bill?: QrBill | null; dates?: string[] };
+	suggestions: Suggestions;
+	processing: 'idle' | 'pending' | 'failed';
 }
 
 export interface DocumentPage {
@@ -242,6 +310,17 @@ export const fieldKindLabels: Record<FieldKind, string> = {
 	select: 'Liste de choix',
 	boolean: 'Oui / non'
 };
+
+export const ruleKindLabels: Record<RuleKind, string> = {
+	keyword: 'Mot-clé',
+	regex: 'Expression régulière',
+	iban: 'IBAN'
+};
+
+/** IBAN groupé par 4 caractères. */
+export function formatIban(iban: string): string {
+	return iban.replace(/(.{4})/g, '$1 ').trim();
+}
 
 export function formatDay(iso: string | null): string {
 	if (!iso) return '';
