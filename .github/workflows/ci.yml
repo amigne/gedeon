@@ -11,6 +11,19 @@ permissions:
 jobs:
   rust:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: gedeon
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: gedeon
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U gedeon" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://gedeon:ci@localhost:5432/gedeon
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

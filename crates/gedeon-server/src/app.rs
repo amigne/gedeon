@@ -1,5 +1,6 @@
 //! Routeur HTTP.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
@@ -7,8 +8,10 @@ use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use gedeon_core::config::ServerConfig;
+use gedeon_core::config::{Config, ServerConfig};
+use gedeon_core::crypto::SecretBox;
 use gedeon_core::db;
+use gedeon_core::sessions::SessionPolicy;
 use serde_json::json;
 use sqlx::PgPool;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -17,18 +20,49 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
+use crate::auth::LoginLimiter;
 use crate::frontend::{self, Frontend};
+use crate::routes;
 
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
+    pub secrets: SecretBox,
+    pub session_policy: SessionPolicy,
+    pub cookie_secure: bool,
+    pub instance_name: Arc<str>,
+    pub trust_forwarded_for: bool,
+    pub login_limiter: Arc<LoginLimiter>,
+}
+
+impl AppState {
+    pub fn new(pool: PgPool, config: &Config) -> gedeon_core::Result<Self> {
+        Ok(Self {
+            pool,
+            secrets: config.security.secret_box()?,
+            session_policy: config.session.policy(),
+            cookie_secure: config.session.cookie_secure,
+            instance_name: config.server.instance_name.as_str().into(),
+            trust_forwarded_for: config.server.trust_forwarded_for,
+            // 10 tentatives de connexion par adresse et par tranche de 5 minutes.
+            login_limiter: Arc::new(LoginLimiter::new(10, Duration::from_secs(300))),
+        })
+    }
 }
 
 pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .route("/version", get(version))
-        .fallback(api_not_found);
+        .nest("/auth", routes::auth::router())
+        .nest("/users", routes::users::router())
+        .nest("/audit", routes::audit::router())
+        .fallback(api_not_found)
+        // Les réponses de l'API contiennent des données personnelles : jamais en cache.
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ));
 
     let csp = frontend
         .as_ref()
@@ -99,7 +133,7 @@ async fn api_not_found() -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
@@ -107,13 +141,28 @@ mod tests {
     use sqlx::postgres::PgPoolOptions;
     use tower::ServiceExt;
 
+    pub fn test_state(pool: PgPool) -> AppState {
+        AppState {
+            pool,
+            secrets: SecretBox::from_bytes([7; 32]),
+            session_policy: SessionPolicy {
+                idle: chrono::Duration::hours(1),
+                absolute: chrono::Duration::days(1),
+            },
+            cookie_secure: false,
+            instance_name: "Gedeon".into(),
+            trust_forwarded_for: false,
+            login_limiter: Arc::new(LoginLimiter::new(1000, Duration::from_secs(60))),
+        }
+    }
+
     /// Routeur dont la base est injoignable (aucune connexion n'est tentée avant usage).
     fn test_router(frontend: Option<Frontend>) -> Router {
         let pool = PgPoolOptions::new()
             .acquire_timeout(Duration::from_millis(200))
             .connect_lazy("postgres://x:x@127.0.0.1:1/x")
             .unwrap();
-        router(AppState { pool }, frontend, &ServerConfig::default())
+        router(test_state(pool), frontend, &ServerConfig::default())
     }
 
     async fn get_path(app: Router, path: &str) -> Response {

@@ -14,6 +14,23 @@ pub enum Error {
 
     #[error("erreur d'entrée/sortie : {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("erreur cryptographique : {0}")]
+    Crypto(String),
+
+    /// Donnée fournie invalide ; le message est destiné à l'utilisateur.
+    #[error("{0}")]
+    Validation(String),
+
+    #[error("introuvable")]
+    NotFound,
+
+    /// Conflit avec l'état existant (doublon…) ; message destiné à l'utilisateur.
+    #[error("{0}")]
+    Conflict(String),
+
+    #[error("tâche interrompue : {0}")]
+    Task(#[from] tokio::task::JoinError),
 }
 
 impl From<figment::Error> for Error {

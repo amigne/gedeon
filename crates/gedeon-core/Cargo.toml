@@ -7,11 +7,20 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+argon2 = "0.6.0"
+base64 = "0.23.1"
+chacha20poly1305 = "0.11.0"
 chrono = { version = "0.4.46", features = ["serde"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
+rand = "0.10.5"
 serde = { version = "1.0.230", features = ["derive"] }
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "uuid", "chrono"] }
+serde_json = "1.0.157"
+sha2 = "0.11.0"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "uuid", "chrono", "json", "ipnetwork"] }
+subtle = "2.6.1"
 thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt"] }
+totp-rs = { version = "5.7.2", features = ["otpauth", "gen_secret"] }
 tracing = "0.1.44"
 uuid = { version = "1.26.1", features = ["v7", "serde"] }
 

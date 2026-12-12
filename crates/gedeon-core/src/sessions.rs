@@ -1,0 +1,154 @@
+//! Sessions de navigation. Le navigateur détient un jeton aléatoire ; la base
+//! n'en conserve que l'empreinte, si bien qu'une fuite de la base ne permet pas
+//! de reprendre une session.
+
+use std::net::IpAddr;
+
+use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
+use sqlx::{FromRow, PgPool};
+use uuid::Uuid;
+
+use crate::Result;
+use crate::accounts::User;
+use crate::crypto::{random_token, sha256};
+
+/// Durées de vie d'une session.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionPolicy {
+    /// Inactivité au-delà de laquelle la session expire.
+    pub idle: Duration,
+    /// Durée maximale, quelle que soit l'activité.
+    pub absolute: Duration,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct Session {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    #[serde(skip)]
+    pub csrf_token: String,
+    pub ip: Option<IpAddr>,
+    pub user_agent: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Ouvre une session et retourne le jeton à confier au navigateur.
+pub async fn create(
+    pool: &PgPool,
+    user_id: Uuid,
+    ip: Option<IpAddr>,
+    user_agent: Option<&str>,
+    policy: SessionPolicy,
+) -> Result<(String, Session)> {
+    let token = random_token();
+    let user_agent = user_agent.map(|ua| ua.chars().take(512).collect::<String>());
+    let session = sqlx::query_as::<_, Session>(
+        "INSERT INTO sessions (id, token_hash, user_id, csrf_token, ip, user_agent, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING id, user_id, csrf_token, ip, user_agent, created_at, last_seen_at, expires_at",
+    )
+    .bind(Uuid::now_v7())
+    .bind(sha256(token.as_bytes()).as_slice())
+    .bind(user_id)
+    .bind(random_token())
+    .bind(ip)
+    .bind(user_agent)
+    .bind(Utc::now() + policy.absolute)
+    .fetch_one(pool)
+    .await?;
+    Ok((token, session))
+}
+
+/// Retrouve la session valide associée à `token` et son compte (actif).
+/// Prolonge la session (activité) au plus une fois par minute.
+pub async fn resolve(
+    pool: &PgPool,
+    token: &str,
+    policy: SessionPolicy,
+) -> Result<Option<(Session, User)>> {
+    let hash = sha256(token.as_bytes());
+    let now = Utc::now();
+    let session = sqlx::query_as::<_, Session>(
+        "SELECT s.id, s.user_id, s.csrf_token, s.ip, s.user_agent, s.created_at, s.last_seen_at,
+                s.expires_at
+         FROM sessions s JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash = $1 AND s.expires_at > $2 AND s.last_seen_at > $3 AND NOT u.disabled",
+    )
+    .bind(hash.as_slice())
+    .bind(now)
+    .bind(now - policy.idle)
+    .fetch_optional(pool)
+    .await?;
+    let Some(mut session) = session else {
+        return Ok(None);
+    };
+    let user = crate::accounts::get(pool, session.user_id).await?;
+    if now - session.last_seen_at > Duration::minutes(1) {
+        sqlx::query("UPDATE sessions SET last_seen_at = $2 WHERE id = $1")
+            .bind(session.id)
+            .bind(now)
+            .execute(pool)
+            .await?;
+        session.last_seen_at = now;
+    }
+    Ok(Some((session, user)))
+}
+
+pub async fn delete(pool: &PgPool, id: Uuid) -> Result<()> {
+    sqlx::query("DELETE FROM sessions WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Supprime une session si elle appartient à `user_id`. Retourne `false` sinon.
+pub async fn delete_owned(pool: &PgPool, id: Uuid, user_id: Uuid) -> Result<bool> {
+    Ok(
+        sqlx::query("DELETE FROM sessions WHERE id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .execute(pool)
+            .await?
+            .rows_affected()
+            == 1,
+    )
+}
+
+/// Ferme toutes les sessions d'un compte, sauf éventuellement `except`.
+pub async fn delete_for_user(pool: &PgPool, user_id: Uuid, except: Option<Uuid>) -> Result<u64> {
+    Ok(
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND id IS DISTINCT FROM $2")
+            .bind(user_id)
+            .bind(except)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub async fn list_for_user(pool: &PgPool, user_id: Uuid) -> Result<Vec<Session>> {
+    Ok(sqlx::query_as::<_, Session>(
+        "SELECT id, user_id, csrf_token, ip, user_agent, created_at, last_seen_at, expires_at
+         FROM sessions WHERE user_id = $1 AND expires_at > now() ORDER BY last_seen_at DESC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Supprime les sessions expirées (tâche périodique).
+pub async fn purge_expired(pool: &PgPool, policy: SessionPolicy) -> Result<u64> {
+    let now = Utc::now();
+    Ok(
+        sqlx::query("DELETE FROM sessions WHERE expires_at <= $1 OR last_seen_at <= $2")
+            .bind(now)
+            .bind(now - policy.idle)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+    )
+}

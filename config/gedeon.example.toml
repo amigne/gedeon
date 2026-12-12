@@ -13,6 +13,11 @@ bind = "0.0.0.0:8080"
 # frontend_dir = "/usr/share/gedeon/frontend"
 # Taille maximale d'une requête (Mo).
 max_request_mb = 200
+# Nom affiché dans les applications d'authentification (2FA).
+instance_name = "Gedeon"
+# true uniquement derrière un reverse proxy de confiance (Traefik, Caddy, nginx) :
+# l'adresse du client est alors lue dans X-Forwarded-For.
+trust_forwarded_for = false
 
 [database]
 # Soit l'URL directement…
@@ -20,6 +25,21 @@ max_request_mb = 200
 # …soit un fichier la contenant (recommandé : secret Docker).
 url_file = "/run/secrets/database_url"
 max_connections = 10
+
+[security]
+# Clé maîtresse (32 octets en base64) chiffrant les secrets stockés en base.
+# Générée par scripts/init-secrets.sh ou « gedeon generate-secret-key ».
+# À SAUVEGARDER : sa perte rend ces secrets illisibles.
+secret_key_file = "/run/secrets/secret_key"
+
+[session]
+# Reconnexion requise après cette inactivité (heures).
+idle_hours = 168
+# Durée maximale d'une session (jours).
+max_days = 30
+# Cookie de session réservé à HTTPS. Ne mettre false qu'en développement
+# ou si Gedeon est servi en HTTP sur un réseau de confiance.
+cookie_secure = true
 
 [storage]
 # Racine des documents et des données de travail.

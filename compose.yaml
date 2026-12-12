@@ -8,6 +8,9 @@
 #   GEDEON_PORT      port d'écoute sur l'hôte (par défaut : 8080)
 #   GEDEON_DATA_DIR  dossier des documents sur l'hôte (par défaut : ./data)
 #   GEDEON_UID/GID   propriétaire des fichiers sur l'hôte (par défaut : 1000)
+#
+# Premier administrateur :
+#   docker compose run --rm app user create --role admin <identifiant>
 
 name: gedeon
 
@@ -20,7 +23,8 @@ x-gedeon: &gedeon
     dockerfile: docker/Dockerfile
   environment:
     GEDEON_DATABASE__URL_FILE: /run/secrets/database_url
-  secrets: [database_url]
+    GEDEON_SECURITY__SECRET_KEY_FILE: /run/secrets/secret_key
+  secrets: [database_url, secret_key]
   volumes:
     - ${GEDEON_DATA_DIR:-./data}:/data
   depends_on:
@@ -67,6 +71,8 @@ secrets:
     file: ./secrets/db_password
   database_url:
     file: ./secrets/database_url
+  secret_key:
+    file: ./secrets/secret_key
 
 volumes:
   db:

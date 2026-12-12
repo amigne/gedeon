@@ -1,15 +1,23 @@
 //! Binaire `gedeon` : serveur web, traitements en tâche de fond, administration.
 
+#[cfg(test)]
+mod api_tests;
 mod app;
+mod auth;
+mod cli;
+mod error;
 mod frontend;
+mod routes;
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use gedeon_core::config::{Config, LogFormat};
-use gedeon_core::db;
+use gedeon_core::crypto::SecretBox;
+use gedeon_core::{db, sessions};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -36,11 +44,21 @@ enum Command {
     Worker,
     /// Applique les migrations de la base puis s'arrête.
     Migrate,
+    /// Gestion des comptes (création du premier administrateur, dépannage).
+    #[command(subcommand)]
+    User(cli::UserCommand),
+    /// Génère une clé maîtresse (à placer dans security.secret_key_file).
+    GenerateSecretKey,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Command::GenerateSecretKey = cli.command {
+        println!("{}", SecretBox::generate_base64());
+        return Ok(());
+    }
+
     let config = Config::load(&cli.config).context("chargement de la configuration")?;
     init_tracing(&config);
 
@@ -55,14 +73,18 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Serve => serve(config, pool).await,
-        Command::Worker => worker(pool).await,
+        Command::Worker => worker(config, pool).await,
+        Command::User(cmd) => cli::run_user(&pool, cmd).await,
+        Command::GenerateSecretKey => unreachable!(),
     }
 }
 
 fn init_tracing(config: &Config) {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&config.log.filter));
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr);
     match config.log.format {
         LogFormat::Json => builder.json().init(),
         LogFormat::Text => builder.init(),
@@ -70,6 +92,11 @@ fn init_tracing(config: &Config) {
 }
 
 async fn serve(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
+    if !config.session.cookie_secure {
+        tracing::warn!(
+            "session.cookie_secure = false : le cookie de session peut circuler en clair (développement uniquement)"
+        );
+    }
     let frontend = match &config.server.frontend_dir {
         Some(dir) => Some(frontend::Frontend::load(dir).context("chargement du frontend")?),
         None => {
@@ -77,26 +104,38 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
             None
         }
     };
-    let router = app::router(app::AppState { pool }, frontend, &config.server);
+    if gedeon_core::accounts::count(&pool).await? == 0 {
+        tracing::warn!(
+            "aucun compte : créez un administrateur avec « gedeon user create --role admin <identifiant> »"
+        );
+    }
+    let state = app::AppState::new(pool, &config)?;
+    let router = app::router(state, frontend, &config.server);
     let listener = tokio::net::TcpListener::bind(config.server.bind)
         .await
         .with_context(|| format!("écoute sur {}", config.server.bind))?;
     tracing::info!(adresse = %config.server.bind, "serveur démarré");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     tracing::info!("serveur arrêté");
     Ok(())
 }
 
-async fn worker(pool: sqlx::PgPool) -> anyhow::Result<()> {
+async fn worker(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
     tracing::info!("worker démarré");
-    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    let policy = config.session.policy();
+    let mut tick = tokio::time::interval(Duration::from_secs(3600));
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                if let Err(e) = db::ping(&pool).await {
-                    tracing::error!(erreur = %e, "base de données injoignable");
+                match sessions::purge_expired(&pool, policy).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(sessions = n, "sessions expirées supprimées"),
+                    Err(e) => tracing::error!(erreur = %e, "purge des sessions"),
                 }
             }
             () = shutdown_signal() => break,

@@ -3,6 +3,8 @@
 //!
 //! Les secrets peuvent être lus depuis un fichier (`*_file`), ce qui permet
 //! d'utiliser les secrets Docker sans les exposer dans l'environnement.
+//!
+//! `GEDEON_CONFIG` (chemin du fichier) n'est pas une clé de configuration.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -12,6 +14,8 @@ use figment::Figment;
 use figment::providers::{Env, Format, Toml};
 use serde::Deserialize;
 
+use crate::crypto::SecretBox;
+use crate::sessions::SessionPolicy;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -24,6 +28,9 @@ pub struct Config {
     pub storage: StorageConfig,
     #[serde(default)]
     pub log: LogConfig,
+    pub security: SecurityConfig,
+    #[serde(default)]
+    pub session: SessionConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -35,6 +42,11 @@ pub struct ServerConfig {
     pub frontend_dir: Option<PathBuf>,
     /// Taille maximale d'une requête, en mégaoctets.
     pub max_request_mb: usize,
+    /// Nom de l'instance, affiché dans les applications d'authentification.
+    pub instance_name: String,
+    /// Faire confiance à l'en-tête `X-Forwarded-For` (uniquement derrière un
+    /// reverse proxy de confiance) pour connaître l'adresse du client.
+    pub trust_forwarded_for: bool,
 }
 
 impl Default for ServerConfig {
@@ -43,6 +55,8 @@ impl Default for ServerConfig {
             bind: ([0, 0, 0, 0], 8080).into(),
             frontend_dir: None,
             max_request_mb: 200,
+            instance_name: "Gedeon".into(),
+            trust_forwarded_for: false,
         }
     }
 }
@@ -88,6 +102,76 @@ impl fmt::Debug for DatabaseConfig {
             .field("url_file", &self.url_file)
             .field("max_connections", &self.max_connections)
             .finish()
+    }
+}
+
+/// Clé maîtresse (32 octets en base64) chiffrant les secrets stockés en base.
+/// Sa perte rend ces secrets illisibles (2FA à réactiver, identifiants à ressaisir).
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityConfig {
+    #[serde(default)]
+    pub secret_key: Option<String>,
+    #[serde(default)]
+    pub secret_key_file: Option<PathBuf>,
+}
+
+impl SecurityConfig {
+    pub fn secret_box(&self) -> Result<SecretBox> {
+        let encoded = match (&self.secret_key, &self.secret_key_file) {
+            (Some(_), Some(_)) => {
+                return Err(Error::Config(
+                    "security.secret_key et security.secret_key_file sont exclusifs".into(),
+                ));
+            }
+            (Some(k), None) => k.clone(),
+            (None, Some(path)) => std::fs::read_to_string(path)?,
+            (None, None) => {
+                return Err(Error::Config(
+                    "security.secret_key ou security.secret_key_file est requis".into(),
+                ));
+            }
+        };
+        SecretBox::from_base64(&encoded)
+    }
+}
+
+impl fmt::Debug for SecurityConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecurityConfig")
+            .field("secret_key", &self.secret_key.as_ref().map(|_| "<masquée>"))
+            .field("secret_key_file", &self.secret_key_file)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SessionConfig {
+    /// Inactivité (heures) au-delà de laquelle il faut se reconnecter.
+    pub idle_hours: i64,
+    /// Durée maximale d'une session (jours).
+    pub max_days: i64,
+    /// Cookie réservé à HTTPS. À désactiver uniquement en développement.
+    pub cookie_secure: bool,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            idle_hours: 168,
+            max_days: 30,
+            cookie_secure: true,
+        }
+    }
+}
+
+impl SessionConfig {
+    pub fn policy(&self) -> SessionPolicy {
+        SessionPolicy {
+            idle: chrono::Duration::hours(self.idle_hours.max(1)),
+            absolute: chrono::Duration::days(self.max_days.max(1)),
+        }
     }
 }
 
@@ -139,9 +223,10 @@ impl Config {
 
     fn from_figment(figment: Figment) -> Result<Self> {
         let config: Config = figment
-            .merge(Env::prefixed("GEDEON_").split("__"))
+            .merge(Env::prefixed("GEDEON_").ignore(&["CONFIG"]).split("__"))
             .extract()?;
         config.database.resolve_url()?;
+        config.security.secret_box()?;
         Ok(config)
     }
 }
@@ -150,8 +235,16 @@ impl Config {
 mod tests {
     use super::*;
 
+    const KEY: &str = "[security]\nsecret_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n";
+
     fn parse(toml: &str) -> Result<Config> {
-        Config::from_figment(Figment::new().merge(Toml::string(toml)))
+        Config::from_figment(Figment::new().merge(Toml::string(&format!("{KEY}{toml}"))))
+    }
+
+    #[test]
+    fn cle_maitresse_requise() {
+        let r = Config::from_figment(Figment::new().merge(Toml::string("[database]\nurl = \"x\"")));
+        assert!(r.is_err());
     }
 
     #[test]
@@ -180,7 +273,7 @@ mod tests {
 
     #[test]
     fn le_mot_de_passe_n_apparait_pas_dans_debug() {
-        let c = parse("[database]\nurl = \"postgres://u:secret@h/db\"").unwrap();
-        assert!(!format!("{c:?}").contains("secret"));
+        let c = parse("[database]\nurl = \"postgres://u:Mdp-Tres-Prive@h/db\"").unwrap();
+        assert!(!format!("{c:?}").contains("Mdp-Tres-Prive"));
     }
 }
