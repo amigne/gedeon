@@ -6,6 +6,7 @@
 		api,
 		ask,
 		catalog,
+		Dropzone,
 		errorMessage,
 		formatDate,
 		formatDay,
@@ -16,8 +17,7 @@
 		type BulkResult,
 		type DocumentDetail,
 		type DocumentPage,
-		type Folder,
-		type UploadResult
+		type Folder
 	} from '#lib';
 
 	const PAGE_SIZE = 50;
@@ -162,39 +162,6 @@
 		}
 	}
 
-	// --- Dépôt ---
-	let dragging = $state(false);
-	let uploading = $state(false);
-	let single = $state(false);
-	let report = $state<UploadResult | null>(null);
-	let fileInput = $state<HTMLInputElement>();
-
-	async function send(files: FileList | File[]) {
-		const list = Array.from(files);
-		if (list.length === 0) return;
-		const form = new FormData();
-		if (single) form.append('mode', 'single');
-		for (const f of list) form.append('files', f, f.name);
-		uploading = true;
-		error = '';
-		report = null;
-		try {
-			report = await api.upload<UploadResult>('/documents', form);
-			load();
-		} catch (e) {
-			error = errorMessage(e);
-		} finally {
-			uploading = false;
-			if (fileInput) fileInput.value = '';
-		}
-	}
-
-	function onDrop(e: DragEvent) {
-		e.preventDefault();
-		dragging = false;
-		if (e.dataTransfer?.files) send(e.dataTransfer.files);
-	}
-
 	const tabs = [
 		{ label: 'Tous', status: '', trash: false },
 		{ label: statusLabels.inbox, status: 'inbox', trash: false },
@@ -217,64 +184,7 @@
 </div>
 
 {#if canWrite && !filters.trash}
-	<div
-		class="dropzone card"
-		class:dragging
-		role="region"
-		aria-label="Déposer des fichiers"
-		ondragover={(e) => {
-			e.preventDefault();
-			dragging = true;
-		}}
-		ondragleave={() => (dragging = false)}
-		ondrop={onDrop}
-	>
-		{#if uploading}
-			<p>Envoi en cours…</p>
-		{:else}
-			<p>
-				Glissez des fichiers ici ou
-				<button class="secondary small" onclick={() => fileInput?.click()}>choisissez-les</button>
-			</p>
-			<label class="inline muted">
-				<input type="checkbox" bind:checked={single} /> Regrouper tous les fichiers en un seul document
-			</label>
-		{/if}
-		<input
-			bind:this={fileInput}
-			type="file"
-			multiple
-			hidden
-			accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff,.heic,.heif,.webp,.txt,.md,.docx,.odt"
-			onchange={(e) => send(e.currentTarget.files ?? [])}
-		/>
-	</div>
-{/if}
-
-{#if report}
-	<div class="card report">
-		{#if report.documents.length}
-			<p class="success">
-				{report.documents.length} document{report.documents.length > 1 ? 's' : ''} ajouté{report
-					.documents.length > 1
-					? 's'
-					: ''}.
-				{#if report.documents.length === 1}
-					<a href="/documents/{report.documents[0].id}">Classer maintenant</a>
-				{/if}
-			</p>
-		{/if}
-		{#each report.duplicates as d (d.name)}
-			<p>
-				<strong>{d.name}</strong> existe déjà :
-				<a href="/documents/{d.document_id}">{d.title}</a>{d.in_trash ? ' (dans la corbeille)' : ''}.
-			</p>
-		{/each}
-		{#each report.rejected as r (r.name)}
-			<p class="error"><strong>{r.name}</strong> : {r.reason}</p>
-		{/each}
-		<button class="secondary small" onclick={() => (report = null)}>Fermer</button>
-	</div>
+	<Dropzone onuploaded={() => load()} />
 {/if}
 
 {#if done === 'inbox' || done === 'review'}
@@ -489,23 +399,6 @@
 <style>
 	.search input {
 		width: 18rem;
-		margin: 0;
-	}
-	.dropzone {
-		border: 2px dashed var(--border);
-		text-align: center;
-	}
-	.dropzone.dragging {
-		border-color: var(--accent);
-		background: color-mix(in srgb, var(--accent) 8%, var(--surface));
-	}
-	.dropzone p {
-		margin: 0 0 0.5rem;
-	}
-	.inline {
-		display: inline-flex;
-		align-items: center;
-		font-weight: normal;
 		margin: 0;
 	}
 	.report p {

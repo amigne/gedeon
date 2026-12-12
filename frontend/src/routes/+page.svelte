@@ -1,8 +1,11 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
 	import {
 		api,
+		Dropzone,
 		errorMessage,
 		formatDate,
+		query,
 		session,
 		statusLabels,
 		type DocumentPage,
@@ -12,9 +15,22 @@
 	} from '#lib';
 
 	const version = api.get<Version>('/version');
-	const inbox = api.get<DocumentPage>('/documents?status=inbox&limit=1');
-	const review = api.get<DocumentPage>('/documents?status=review&limit=1');
-	const recent = api.get<DocumentPage>('/documents?limit=8');
+	let inbox = $state(api.get<DocumentPage>('/documents?status=inbox&limit=1'));
+	let review = $state(api.get<DocumentPage>('/documents?status=review&limit=1'));
+	let recent = $state(api.get<DocumentPage>('/documents?limit=8'));
+
+	function refresh() {
+		inbox = api.get<DocumentPage>('/documents?status=inbox&limit=1');
+		recent = api.get<DocumentPage>('/documents?limit=8');
+		loadJobs();
+	}
+
+	let search = $state('');
+	function submitSearch(e: SubmitEvent) {
+		e.preventDefault();
+		const q = search.trim();
+		goto(`/documents${query({ q: q || null })}`);
+	}
 	let canWrite = $derived(session.user?.role !== 'reader');
 	let stats = $state<JobStats | null>(null);
 	let failed = $state<FailedJob[]>([]);
@@ -49,6 +65,20 @@
 </svelte:head>
 
 <h1>Bonjour {session.user?.display_name}</h1>
+
+<form class="search" role="search" onsubmit={submitSearch}>
+	<input
+		type="search"
+		placeholder="Rechercher un document…"
+		aria-label="Rechercher un document"
+		bind:value={search}
+	/>
+	<button>Rechercher</button>
+</form>
+
+{#if canWrite}
+	<Dropzone large onuploaded={refresh} />
+{/if}
 
 <div class="grid2">
 	<a class="card stat" href="/documents?status=inbox">
@@ -113,6 +143,20 @@
 {/await}
 
 <style>
+	.search {
+		display: flex;
+		gap: 0.5rem;
+		margin-bottom: 1rem;
+	}
+	.search input {
+		flex: 1;
+		margin: 0;
+		font-size: 1.15rem;
+		padding: 0.7rem 0.9rem;
+	}
+	.search button {
+		padding-inline: 1.4rem;
+	}
 	.stat {
 		display: flex;
 		align-items: baseline;
