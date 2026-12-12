@@ -1,0 +1,27 @@
+# Configuration réelle : contient des données personnelles, ne JAMAIS commiter.
+# Seuls les fichiers *.example.* sont versionnés.
+/config/*
+!/config/*.example.*
+*.local.toml
+*.local.yaml
+*.local.yml
+.env
+.env.*
+!.env.example
+
+# Données, sauvegardes, rapports de migration
+/data/
+/backups/
+/migration-reports/
+*.age
+*.tar.zst
+
+# Secrets
+*.key
+*.pem
+
+# Build
+/target/
+node_modules/
+/frontend/build/
+/frontend/.svelte-kit/
