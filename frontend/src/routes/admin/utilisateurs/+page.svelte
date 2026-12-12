@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { ApiError, api, roleLabels, session, type Role, type User } from '#lib';
+	import { ApiError, api, ask, askText, roleLabels, session, type Role, type User } from '#lib';
 
 	let users = $state<User[]>([]);
 	let error = $state('');
@@ -58,14 +58,30 @@
 		);
 	}
 
-	function resetPassword(u: User) {
-		const pwd = prompt(`Nouveau mot de passe pour ${u.display_name} (12 caractères minimum) :`);
+	async function resetPassword(u: User) {
+		const pwd = await askText({
+			title: `Nouveau mot de passe pour ${u.display_name}`,
+			message: 'Ses autres sessions seront fermées. Communiquez-lui ce mot de passe par un canal sûr.',
+			input: {
+				label: 'Mot de passe (12 caractères minimum)',
+				type: 'password',
+				minlength: 12,
+				maxlength: 256,
+				autocomplete: 'new-password'
+			},
+			confirmLabel: 'Redéfinir'
+		});
 		if (pwd) act(api.post(`/users/${u.id}/password`, { new_password: pwd }), 'Mot de passe redéfini.');
 	}
 
-	function resetTotp(u: User) {
-		if (confirm(`Désactiver la double authentification de ${u.display_name} ?`))
-			act(api.delete(`/users/${u.id}/totp`), 'Double authentification désactivée.');
+	async function resetTotp(u: User) {
+		const ok = await ask({
+			title: 'Désactiver la double authentification ?',
+			message: `${u.display_name} pourra se connecter avec son seul mot de passe jusqu’à sa réactivation.`,
+			confirmLabel: 'Désactiver',
+			danger: true
+		});
+		if (ok) act(api.delete(`/users/${u.id}/totp`), 'Double authentification désactivée.');
 	}
 
 	load();

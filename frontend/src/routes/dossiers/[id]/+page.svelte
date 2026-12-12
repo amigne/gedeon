@@ -3,6 +3,7 @@
 	import { page } from '$app/state';
 	import {
 		api,
+		ask,
 		catalog,
 		errorMessage,
 		formatDay,
@@ -60,7 +61,13 @@
 	}
 
 	async function remove() {
-		if (!confirm('Supprimer ce dossier ? Les documents qu’il contient sont conservés.')) return;
+		const ok = await ask({
+			title: 'Supprimer ce dossier ?',
+			message: 'Les documents qu’il contient sont conservés.',
+			confirmLabel: 'Supprimer',
+			danger: true
+		});
+		if (!ok) return;
 		try {
 			await api.delete(`/folders/${id}`);
 			goto('/dossiers');

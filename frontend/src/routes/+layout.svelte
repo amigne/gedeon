@@ -2,7 +2,7 @@
 	import '../app.css';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { session } from '#lib';
+	import { Dialog, session } from '#lib';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
@@ -58,6 +58,7 @@
 	<main>
 		{@render children()}
 	</main>
+	<Dialog />
 {:else}
 	<p class="loading muted">Chargement…</p>
 {/if}

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import {
 		api,
+		ask,
 		catalog,
 		errorMessage,
 		fieldKindLabels,
@@ -41,9 +42,16 @@
 		}
 	}
 
-	function confirmDelete(name: string, count: number) {
-		const extra = count ? ` Elle concerne ${count} document${count > 1 ? 's' : ''}.` : '';
-		return confirm(`Supprimer « ${name} » ?${extra}`);
+	/** Confirme puis exécute une suppression. */
+	async function remove(name: string, count: number, path: string, done: string, detail = '') {
+		const docs = count ? `${count} document${count > 1 ? 's' : ''} concerné${count > 1 ? 's' : ''}. ` : '';
+		const ok = await ask({
+			title: `Supprimer « ${name} » ?`,
+			message: (docs + detail).trim() || undefined,
+			confirmLabel: 'Supprimer',
+			danger: true
+		});
+		if (ok) await run(api.delete(path), done);
 	}
 
 	// --- Catégories ---
@@ -128,8 +136,12 @@
 	async function mergeCorrespondent() {
 		if (!corrEdit?.id || !mergeTarget) return;
 		const target = catalog.correspondent(mergeTarget);
-		if (!confirm(`Fusionner « ${corrEdit.name} » dans « ${target?.name} » ? Ses documents seront réattribués.`))
-			return;
+		const confirmed = await ask({
+			title: 'Fusionner les correspondants ?',
+			message: `« ${corrEdit.name} » sera fusionné dans « ${target?.name} » : ses documents lui seront réattribués et son nom deviendra un alias.`,
+			confirmLabel: 'Fusionner'
+		});
+		if (!confirmed) return;
 		const ok = await run(
 			api.post(`/correspondents/${corrEdit.id}/merge`, { target_id: mergeTarget }),
 			'Correspondants fusionnés.'
@@ -170,7 +182,12 @@
 	async function mergeTag() {
 		if (!tagEdit?.id || !tagMerge) return;
 		const target = catalog.tag(tagMerge);
-		if (!confirm(`Fusionner « ${tagEdit.name} » dans « ${target?.name} » ?`)) return;
+		const confirmed = await ask({
+			title: 'Fusionner les étiquettes ?',
+			message: `Les documents portant « ${tagEdit.name} » recevront « ${target?.name} », puis « ${tagEdit.name} » sera supprimée.`,
+			confirmLabel: 'Fusionner'
+		});
+		if (!confirmed) return;
 		const ok = await run(api.post(`/tags/${tagEdit.id}/merge`, { target_id: tagMerge }), 'Étiquettes fusionnées.');
 		if (ok) tagEdit = null;
 	}
@@ -243,8 +260,13 @@
 								<button
 									class="danger small"
 									onclick={() =>
-										confirmDelete(c.name, c.document_count) &&
-										run(api.delete(`/categories/${c.id}`), 'Catégorie supprimée.')}>Supprimer</button
+										remove(
+											c.name,
+											c.document_count,
+											`/categories/${c.id}`,
+											'Catégorie supprimée.',
+											'Ils deviendront « sans catégorie ».'
+										)}>Supprimer</button
 								>
 							</div>
 						</td>
@@ -300,8 +322,13 @@
 								<button
 									class="danger small"
 									onclick={() =>
-										confirm(`Supprimer le champ « ${f.name} » et toutes ses valeurs ?`) &&
-										run(api.delete(`/fields/${f.id}`), 'Champ supprimé.')}>Supprimer</button
+										remove(
+											f.name,
+											0,
+											`/fields/${f.id}`,
+											'Champ supprimé.',
+											'Toutes les valeurs de ce champ seront effacées des documents.'
+										)}>Supprimer</button
 								>
 							</div>
 						</td>
@@ -358,8 +385,7 @@
 								<button
 									class="danger small"
 									onclick={() =>
-										confirmDelete(c.name, c.document_count) &&
-										run(api.delete(`/correspondents/${c.id}`), 'Correspondant supprimé.')}
+										remove(c.name, c.document_count, `/correspondents/${c.id}`, 'Correspondant supprimé.')}
 									>Supprimer</button
 								>
 							</div>
@@ -420,9 +446,8 @@
 						<button aria-label="Modifier {t.name}" onclick={() => editTag(t)}>✎</button>
 						<button
 							aria-label="Supprimer {t.name}"
-							onclick={() =>
-								confirmDelete(t.name, t.document_count) &&
-								run(api.delete(`/tags/${t.id}`), 'Étiquette supprimée.')}>×</button
+							onclick={() => remove(t.name, t.document_count, `/tags/${t.id}`, 'Étiquette supprimée.')}
+							>×</button
 						>
 					</span>
 				{/each}

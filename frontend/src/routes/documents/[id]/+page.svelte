@@ -3,6 +3,8 @@
 	import { page } from '$app/state';
 	import {
 		api,
+		ask,
+		askText,
 		catalog,
 		errorMessage,
 		formatDate,
@@ -175,8 +177,12 @@
 
 	// --- Correspondant créé à la volée ---
 	async function newCorrespondent() {
-		const name = prompt('Nom du nouveau correspondant');
-		if (!name?.trim()) return;
+		const name = await askText({
+			title: 'Nouveau correspondant',
+			input: { label: 'Nom', maxlength: 200, placeholder: 'ex. Banque Cantonale' },
+			confirmLabel: 'Créer'
+		});
+		if (!name) return;
 		try {
 			const c = await api.post<{ id: string }>('/correspondents', { name });
 			await catalog.load(true);
@@ -208,7 +214,13 @@
 	}
 
 	async function removeFile(fid: string, name: string) {
-		if (!confirm(`Retirer le fichier « ${name} » de ce document ?`)) return;
+		const ok = await ask({
+			title: 'Retirer le fichier ?',
+			message: `« ${name} » sera retiré de ce document et supprimé du disque.`,
+			confirmLabel: 'Retirer',
+			danger: true
+		});
+		if (!ok) return;
 		await act(api.delete(`/documents/${id}/files/${fid}`), 'Fichier retiré.');
 	}
 
@@ -225,12 +237,23 @@
 
 	// --- Corbeille ---
 	async function trash() {
-		if (!confirm('Mettre ce document à la corbeille ?')) return;
+		const ok = await ask({
+			title: 'Mettre à la corbeille ?',
+			message: `Le document pourra être restauré pendant la durée de conservation de la corbeille.`,
+			confirmLabel: 'Mettre à la corbeille',
+			danger: true
+		});
+		if (!ok) return;
 		await act(api.delete(`/documents/${id}`), 'Document mis à la corbeille.');
 	}
 	async function purge() {
-		if (!confirm('Supprimer définitivement ce document et ses fichiers ? Cette action est irréversible.'))
-			return;
+		const ok = await ask({
+			title: 'Supprimer définitivement ?',
+			message: 'Le document et ses fichiers seront effacés. Cette action est irréversible.',
+			confirmLabel: 'Supprimer définitivement',
+			danger: true
+		});
+		if (!ok) return;
 		try {
 			await api.delete(`/documents/${id}/purge`);
 			goto('/documents?trash=true');
