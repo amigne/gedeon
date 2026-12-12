@@ -25,3 +25,6 @@
 node_modules/
 /frontend/build/
 /frontend/.svelte-kit/
+
+# Secrets de déploiement
+/secrets/

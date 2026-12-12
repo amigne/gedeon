@@ -1,0 +1,13 @@
+[package]
+name = "gedeon-migrate-mayan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+
+[lints]
+workspace = true

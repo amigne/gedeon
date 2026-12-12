@@ -1,0 +1,32 @@
+# Exemple de configuration de Gedeon.
+#
+# Copier vers /etc/gedeon/gedeon.toml (ou indiquer le chemin avec --config /
+# GEDEON_CONFIG). Toute clé peut être surchargée par une variable
+# d'environnement : GEDEON_<SECTION>__<CLÉ>, ex. GEDEON_SERVER__BIND.
+#
+# Ne versionnez jamais votre configuration réelle.
+
+[server]
+# Adresse d'écoute de l'interface web et de l'API.
+bind = "0.0.0.0:8080"
+# Dossier du frontend compilé (déjà renseigné dans l'image Docker).
+# frontend_dir = "/usr/share/gedeon/frontend"
+# Taille maximale d'une requête (Mo).
+max_request_mb = 200
+
+[database]
+# Soit l'URL directement…
+# url = "postgres://gedeon:motdepasse@localhost:5432/gedeon"
+# …soit un fichier la contenant (recommandé : secret Docker).
+url_file = "/run/secrets/database_url"
+max_connections = 10
+
+[storage]
+# Racine des documents et des données de travail.
+data_dir = "/data"
+
+[log]
+# "text" ou "json".
+format = "text"
+# Filtre des journaux (syntaxe tracing), surchargeable par RUST_LOG.
+filter = "info"

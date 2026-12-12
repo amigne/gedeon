@@ -1,0 +1,19 @@
+[package]
+name = "gedeon-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono = { version = "0.4.46", features = ["serde"] }
+figment = { version = "0.10.19", features = ["toml", "env"] }
+serde = { version = "1.0.230", features = ["derive"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "uuid", "chrono"] }
+thiserror = "2.0.21"
+tracing = "0.1.44"
+uuid = { version = "1.26.1", features = ["v7", "serde"] }
+
+[lints]
+workspace = true
