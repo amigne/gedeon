@@ -45,6 +45,104 @@ export interface TotpSetup {
 	qr_svg: string;
 }
 
+export type Status = 'inbox' | 'filed' | 'review';
+export type FieldKind = 'text' | 'number' | 'monetary' | 'date' | 'select' | 'boolean';
+
+export interface Field {
+	id: string;
+	name: string;
+	kind: FieldKind;
+	options: { choices?: string[]; currency?: string };
+}
+
+export interface CategoryField {
+	field_id: string;
+	required: boolean;
+}
+
+export interface Category {
+	id: string;
+	name: string;
+	fields: CategoryField[];
+	document_count: number;
+}
+
+export interface Correspondent {
+	id: string;
+	name: string;
+	notes: string;
+	aliases: string[];
+	document_count: number;
+}
+
+export interface Tag {
+	id: string;
+	name: string;
+	color: string | null;
+	family: string | null;
+	document_count: number;
+}
+
+export interface DocumentSummary {
+	id: string;
+	title: string;
+	category_id: string | null;
+	correspondent_id: string | null;
+	document_date: string | null;
+	status: Status;
+	created_at: string;
+	updated_at: string;
+	deleted_at: string | null;
+	file_count: number;
+	tag_ids: string[];
+}
+
+export interface DocumentFile {
+	id: string;
+	position: number;
+	original_name: string;
+	stored_name: string;
+	mime_type: string;
+	size: number;
+	sha256: string;
+	created_at: string;
+}
+
+export interface DocumentDetail extends DocumentSummary {
+	notes: string;
+	source: string;
+	created_by: string | null;
+	files: DocumentFile[];
+	fields: { field_id: string; value: unknown }[];
+	folders: { id: string; title: string }[];
+	links: { document_id: string; title: string; note: string }[];
+}
+
+export interface DocumentPage {
+	total: number;
+	items: DocumentSummary[];
+}
+
+export interface UploadResult {
+	documents: DocumentDetail[];
+	duplicates: { name: string; document_id: string; title: string; in_trash: boolean }[];
+	rejected: { name: string; reason: string }[];
+}
+
+export interface Folder {
+	id: string;
+	title: string;
+	folder_date: string | null;
+	notes: string;
+	created_at: string;
+	updated_at: string;
+	document_count: number;
+}
+
+export interface FolderDetail extends Folder {
+	documents: DocumentSummary[];
+}
+
 export interface Version {
 	name: string;
 	version: string;
@@ -93,12 +191,73 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 	return data as T;
 }
 
+/** Envoi de fichiers (multipart). */
+async function upload<T>(path: string, form: FormData): Promise<T> {
+	const headers: Record<string, string> = { Accept: 'application/json' };
+	if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+	const res = await fetch(`/api/v1${path}`, {
+		method: 'POST',
+		headers,
+		credentials: 'same-origin',
+		body: form
+	});
+	const data = await res.json().catch(() => ({}));
+	if (!res.ok) {
+		if (res.status === 401) onUnauthorized();
+		throw new ApiError(res.status, data.error ?? 'unknown', data.message ?? res.statusText);
+	}
+	return data as T;
+}
+
 export const api = {
 	get: <T>(path: string) => request<T>('GET', path),
 	post: <T>(path: string, body?: unknown) => request<T>('POST', path, body ?? {}),
+	put: <T>(path: string, body: unknown) => request<T>('PUT', path, body),
 	patch: <T>(path: string, body: unknown) => request<T>('PATCH', path, body),
-	delete: <T>(path: string) => request<T>('DELETE', path)
+	delete: <T>(path: string) => request<T>('DELETE', path),
+	upload
 };
+
+/** Construit une chaîne de requête en ignorant les valeurs vides. */
+export function query(params: Record<string, string | number | boolean | null | undefined>): string {
+	const q = new URLSearchParams();
+	for (const [k, v] of Object.entries(params)) {
+		if (v !== null && v !== undefined && v !== '' && v !== false) q.set(k, String(v));
+	}
+	const s = q.toString();
+	return s ? `?${s}` : '';
+}
+
+export const statusLabels: Record<Status, string> = {
+	inbox: 'À classer',
+	filed: 'Classé',
+	review: 'À vérifier'
+};
+
+export const fieldKindLabels: Record<FieldKind, string> = {
+	text: 'Texte',
+	number: 'Nombre',
+	monetary: 'Montant',
+	date: 'Date',
+	select: 'Liste de choix',
+	boolean: 'Oui / non'
+};
+
+export function formatDay(iso: string | null): string {
+	if (!iso) return '';
+	const [y, m, d] = iso.split('-');
+	return `${d}.${m}.${y}`;
+}
+
+export function formatSize(bytes: number): string {
+	if (bytes < 1024) return `${bytes} o`;
+	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} Ko`;
+	return `${(bytes / 1024 / 1024).toFixed(1)} Mo`;
+}
+
+export function errorMessage(e: unknown): string {
+	return e instanceof ApiError ? e.message : 'Une erreur est survenue.';
+}
 
 export const roleLabels: Record<Role, string> = {
 	admin: 'Administrateur',

@@ -17,7 +17,8 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use gedeon_core::config::{Config, LogFormat};
 use gedeon_core::crypto::SecretBox;
-use gedeon_core::{db, sessions};
+use gedeon_core::storage::Storage;
+use gedeon_core::{db, documents, sessions};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -110,6 +111,11 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
         );
     }
     let state = app::AppState::new(pool, &config)?;
+    state
+        .storage
+        .init()
+        .await
+        .with_context(|| format!("dossier de données {}", config.storage.data_dir.display()))?;
     let router = app::router(state, frontend, &config.server);
     let listener = tokio::net::TcpListener::bind(config.server.bind)
         .await
@@ -128,6 +134,7 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
 async fn worker(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
     tracing::info!("worker démarré");
     let policy = config.session.policy();
+    let storage = Storage::new(&config.storage.data_dir);
     let mut tick = tokio::time::interval(Duration::from_secs(3600));
     loop {
         tokio::select! {
@@ -136,6 +143,11 @@ async fn worker(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
                     Ok(0) => {}
                     Ok(n) => tracing::info!(sessions = n, "sessions expirées supprimées"),
                     Err(e) => tracing::error!(erreur = %e, "purge des sessions"),
+                }
+                match documents::purge_expired(&pool, &storage, config.storage.trash_days).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(documents = n, "corbeille : documents expirés supprimés"),
+                    Err(e) => tracing::error!(erreur = %e, "purge de la corbeille"),
                 }
             }
             () = shutdown_signal() => break,

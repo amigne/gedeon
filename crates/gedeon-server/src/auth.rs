@@ -111,7 +111,6 @@ impl Auth {
         }
     }
 
-    #[allow(dead_code)] // utilisé à partir du jalon M2
     pub fn require_writer(&self) -> Result<(), ApiError> {
         if self.user.role.can_write() {
             Ok(())

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
-use crate::app::{router, tests::test_state};
+use crate::app::{router, tests::test_state, tests::test_state_with_storage};
 
 const PASSWORD: &str = "une phrase de passe solide";
 
@@ -36,6 +36,81 @@ impl Client {
             cookie: None,
             csrf: None,
         }
+    }
+
+    fn with_storage(pool: &PgPool, dir: &std::path::Path) -> Self {
+        Self {
+            app: router(
+                test_state_with_storage(pool.clone(), dir),
+                None,
+                &ServerConfig::default(),
+            ),
+            cookie: None,
+            csrf: None,
+        }
+    }
+
+    /// Envoi multipart : `files` = (nom, contenu), `fields` = (nom, valeur).
+    async fn upload(
+        &mut self,
+        path: &str,
+        files: &[(&str, &[u8])],
+        fields: &[(&str, &str)],
+    ) -> Reply {
+        let boundary = "----gedeon-test-boundary";
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes(),
+            );
+        }
+        for (name, content) in files {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(content);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let mut req = Request::post(format!("/api/v1{path}")).header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        );
+        if let Some(c) = &self.cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        if let Some(t) = &self.csrf {
+            req = req.header("x-csrf-token", t);
+        }
+        let res = self
+            .app
+            .clone()
+            .oneshot(req.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        Reply {
+            status,
+            body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            set_cookie: None,
+        }
+    }
+
+    /// Requête brute (pour lire le contenu d'un fichier et ses en-têtes).
+    async fn raw_get(&mut self, path: &str) -> axum::response::Response {
+        let mut req = Request::get(format!("/api/v1{path}"));
+        if let Some(c) = &self.cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        self.app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
     }
 
     async fn send(
@@ -357,4 +432,442 @@ async fn compte_desactive(pool: PgPool) {
         e.login("eve", PASSWORD, None).await.status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+// --- Documents (M2) ---------------------------------------------------------------
+
+const PDF: &[u8] = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n";
+const PNG: &[u8] =
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00";
+
+fn files_on_disk(dir: &std::path::Path) -> Vec<String> {
+    fn walk(d: &std::path::Path, out: &mut Vec<String>, root: &std::path::Path) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out, root);
+            } else {
+                out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, &mut out, dir);
+    out.sort();
+    out
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn depot_doublons_et_types_refuses(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    let r = c
+        .upload(
+            "/documents",
+            &[
+                ("Facture EDF.pdf", PDF),
+                ("photo.png", PNG),
+                ("virus.pdf", b"MZ\x90\x00\x03"),
+            ],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    assert_eq!(r.body["documents"].as_array().unwrap().len(), 2);
+    assert_eq!(r.body["rejected"][0]["name"], "virus.pdf");
+    let doc = &r.body["documents"][0];
+    assert_eq!(doc["title"], "Facture EDF");
+    assert_eq!(doc["status"], "inbox");
+    assert_eq!(doc["files"][0]["mime_type"], "application/pdf");
+    assert_eq!(doc["files"][0]["stored_name"], "01-Facture-EDF.pdf");
+    let id = doc["id"].as_str().unwrap().to_owned();
+    let file_id = doc["files"][0]["id"].as_str().unwrap().to_owned();
+
+    // Fichiers et metadata.json sur disque, rien dans tmp/.
+    let disk = files_on_disk(dir.path());
+    assert!(
+        disk.iter()
+            .any(|p| p.ends_with(&format!("{id}/01-Facture-EDF.pdf"))),
+        "{disk:?}"
+    );
+    assert!(
+        disk.iter()
+            .any(|p| p.ends_with(&format!("{id}/metadata.json")))
+    );
+    assert!(!disk.iter().any(|p| p.starts_with("tmp/")), "{disk:?}");
+
+    // Même fichier redéposé : signalé comme doublon, non importé.
+    let r = c.upload("/documents", &[("copie.pdf", PDF)], &[]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["duplicates"][0]["document_id"], id.as_str());
+    assert_eq!(r.body["documents"].as_array().unwrap().len(), 0);
+
+    // Téléchargement : contenu exact et en-têtes d'aperçu sûrs.
+    let res = c
+        .raw_get(&format!("/documents/{id}/files/{file_id}/content"))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "application/pdf");
+    assert_eq!(res.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+    assert!(
+        res.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with("inline")
+    );
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&bytes[..], PDF);
+
+    // Plusieurs fichiers dans un seul document.
+    let r = c
+        .upload(
+            "/documents",
+            &[
+                ("p1.pdf", b"%PDF-1.4 page 1"),
+                ("p2.pdf", b"%PDF-1.4 page 2"),
+            ],
+            &[("mode", "single"), ("title", "Envoi groupé")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert_eq!(r.body["documents"][0]["title"], "Envoi groupé");
+    assert_eq!(r.body["documents"][0]["files"].as_array().unwrap().len(), 2);
+
+    // Liste.
+    let r = c.get("/documents?status=inbox").await;
+    assert_eq!(r.body["total"], 3);
+    let r = c.get("/documents?q=edf").await;
+    assert_eq!(r.body["total"], 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn classement_champs_obligatoires_et_metadata(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    let r = c.upload("/documents", &[("scan.pdf", PDF)], &[]).await;
+    let id = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+
+    // Catalogue : catégorie avec un champ obligatoire, correspondant, étiquette.
+    let amount = c
+        .post(
+            "/fields",
+            json!({ "name": "Total", "kind": "monetary", "options": { "currency": "CHF" } }),
+        )
+        .await;
+    assert_eq!(amount.status, StatusCode::CREATED, "{}", amount.body);
+    let amount_id = amount.body["id"].as_str().unwrap().to_owned();
+    let cat = c
+        .post("/categories", json!({ "name": "Note de frais", "fields": [{ "field_id": amount_id, "required": true }] }))
+        .await;
+    assert_eq!(cat.status, StatusCode::CREATED, "{}", cat.body);
+    let cat_id = cat.body["id"].as_str().unwrap().to_owned();
+    let corr = c
+        .post(
+            "/correspondents",
+            json!({ "name": "Garage du Centre", "aliases": ["GDC SA"] }),
+        )
+        .await;
+    let corr_id = corr.body["id"].as_str().unwrap().to_owned();
+    let tag = c.post("/tags", json!({ "name": "Impôts : 2025" })).await;
+    assert_eq!(tag.body["name"], "Impôts:2025");
+    assert_eq!(tag.body["family"], "Impôts");
+    let tag_id = tag.body["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        c.post("/tags", json!({ "name": "impôts:2025" }))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+
+    // Classement refusé sans le champ obligatoire.
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({ "status": "filed", "category_id": cat_id })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(
+        r.body["message"].as_str().unwrap().contains("Total"),
+        "{}",
+        r.body
+    );
+
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({
+                "title": "Révision voiture",
+                "status": "filed",
+                "category_id": cat_id,
+                "correspondent_id": corr_id,
+                "document_date": "2025-03-14",
+                "fields": { amount_id.clone(): "1'250,5" },
+                "tag_ids": [tag_id],
+            })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["status"], "filed");
+    assert_eq!(r.body["fields"][0]["value"], "1250.50");
+
+    // metadata.json lisible sans Gedeon.
+    let meta_path = files_on_disk(dir.path())
+        .into_iter()
+        .find(|p| p.ends_with("metadata.json"))
+        .unwrap();
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join(meta_path)).unwrap()).unwrap();
+    assert_eq!(meta["title"], "Révision voiture");
+    assert_eq!(meta["category"], "Note de frais");
+    assert_eq!(meta["correspondent"], "Garage du Centre");
+    assert_eq!(meta["tags"][0], "Impôts:2025");
+    assert_eq!(meta["fields"][0]["value"], "1250.50");
+
+    // Renommer l'étiquette met à jour metadata.json.
+    let r = c
+        .send(
+            "PUT",
+            &format!("/tags/{tag_id}"),
+            Some(json!({ "name": "Impôts:2025-bis" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let meta_path = files_on_disk(dir.path())
+        .into_iter()
+        .find(|p| p.ends_with("metadata.json"))
+        .unwrap();
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join(meta_path)).unwrap()).unwrap();
+    assert_eq!(meta["tags"][0], "Impôts:2025-bis");
+
+    // Filtres.
+    assert_eq!(
+        c.get(&format!("/documents?tag_id={tag_id}")).await.body["total"],
+        1
+    );
+    assert_eq!(
+        c.get(&format!("/documents?category_id={cat_id}"))
+            .await
+            .body["total"],
+        1
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn corbeille_purge_et_droits_lecteur(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "bob", Role::Reader).await;
+    let mut a = Client::with_storage(&pool, dir.path());
+    a.login("admin", PASSWORD, None).await;
+    let mut b = Client::with_storage(&pool, dir.path());
+    b.login("bob", PASSWORD, None).await;
+
+    let r = a.upload("/documents", &[("contrat.pdf", PDF)], &[]).await;
+    let id = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+
+    // Le lecteur consulte mais ne modifie rien.
+    assert_eq!(
+        b.get(&format!("/documents/{id}")).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        b.upload("/documents", &[("x.pdf", b"%PDF-1.4 x")], &[])
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        b.send("DELETE", &format!("/documents/{id}"), None, true)
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        b.post("/tags", json!({ "name": "x" })).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        b.post("/folders", json!({ "title": "x" })).await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    // Corbeille : invisible dans la liste, visible dans la corbeille, restaurable.
+    assert_eq!(
+        a.send("DELETE", &format!("/documents/{id}"), None, true)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(a.get("/documents").await.body["total"], 0);
+    assert_eq!(a.get("/documents?trash=true").await.body["total"], 1);
+    // Un doublon d'un document en corbeille est signalé comme tel.
+    let r = a.upload("/documents", &[("re.pdf", PDF)], &[]).await;
+    assert_eq!(r.body["duplicates"][0]["in_trash"], true);
+    assert_eq!(
+        a.post(&format!("/documents/{id}/restore"), json!({}))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(a.get("/documents").await.body["total"], 1);
+
+    // Purge : uniquement depuis la corbeille, fichiers effacés.
+    assert_eq!(
+        a.send("DELETE", &format!("/documents/{id}/purge"), None, true)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    a.send("DELETE", &format!("/documents/{id}"), None, true)
+        .await;
+    assert_eq!(
+        a.send("DELETE", &format!("/documents/{id}/purge"), None, true)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert!(files_on_disk(dir.path()).iter().all(|p| !p.contains(&id)));
+    assert_eq!(
+        a.get(&format!("/documents/{id}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    let actions: Vec<String> = sqlx::query_scalar("SELECT action FROM audit_log ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    for expected in [
+        "document.created",
+        "document.trashed",
+        "document.restored",
+        "document.purged",
+    ] {
+        assert!(
+            actions.iter().any(|a| a == expected),
+            "{expected} absent de {actions:?}"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn dossiers_liens_et_fichiers(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    let r = c
+        .upload(
+            "/documents",
+            &[("lettre.pdf", PDF), ("annexe.png", PNG)],
+            &[],
+        )
+        .await;
+    let d1 = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let d2 = r.body["documents"][1]["id"].as_str().unwrap().to_owned();
+
+    // Dossier regroupant les deux documents.
+    let f = c
+        .post(
+            "/folders",
+            json!({ "title": "Sinistre dégât des eaux", "folder_date": "2025-06-01" }),
+        )
+        .await;
+    assert_eq!(f.status, StatusCode::CREATED, "{}", f.body);
+    let fid = f.body["id"].as_str().unwrap().to_owned();
+    let r = c
+        .post(
+            &format!("/folders/{fid}/documents"),
+            json!({ "document_ids": [d1, d2] }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = c.get(&format!("/folders/{fid}")).await;
+    assert_eq!(r.body["document_count"], 2);
+    assert_eq!(r.body["documents"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        c.get(&format!("/documents/{d1}")).await.body["folders"][0]["title"],
+        "Sinistre dégât des eaux"
+    );
+    assert_eq!(
+        c.get(&format!("/documents?folder_id={fid}")).await.body["total"],
+        2
+    );
+
+    // Lien libre, visible des deux côtés.
+    let r = c
+        .post(
+            &format!("/documents/{d1}/links"),
+            json!({ "document_id": d2, "note": "réponse" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        c.get(&format!("/documents/{d2}")).await.body["links"][0]["document_id"],
+        d1.as_str()
+    );
+    assert_eq!(
+        c.post(
+            &format!("/documents/{d1}/links"),
+            json!({ "document_id": d1 })
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        c.send("DELETE", &format!("/documents/{d2}/links/{d1}"), None, true)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+
+    // Ajout puis retrait d'un fichier ; le dernier fichier ne peut pas être retiré.
+    let r = c
+        .upload(
+            &format!("/documents/{d1}/files"),
+            &[("verso.pdf", b"%PDF-1.4 verso")],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let files = r.body["documents"][0]["files"].as_array().unwrap().clone();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[1]["stored_name"], "02-verso.pdf");
+    let f0 = files[0]["id"].as_str().unwrap();
+    let f1 = files[1]["id"].as_str().unwrap();
+    assert_eq!(
+        c.send("DELETE", &format!("/documents/{d1}/files/{f1}"), None, true)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        c.send("DELETE", &format!("/documents/{d1}/files/{f0}"), None, true)
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Suppression du dossier : les documents restent.
+    assert_eq!(
+        c.send("DELETE", &format!("/folders/{fid}"), None, true)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(c.get("/documents").await.body["total"], 2);
 }

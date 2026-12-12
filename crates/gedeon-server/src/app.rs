@@ -12,6 +12,7 @@ use gedeon_core::config::{Config, ServerConfig};
 use gedeon_core::crypto::SecretBox;
 use gedeon_core::db;
 use gedeon_core::sessions::SessionPolicy;
+use gedeon_core::storage::Storage;
 use serde_json::json;
 use sqlx::PgPool;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -33,6 +34,9 @@ pub struct AppState {
     pub instance_name: Arc<str>,
     pub trust_forwarded_for: bool,
     pub login_limiter: Arc<LoginLimiter>,
+    pub storage: Storage,
+    /// Taille maximale d'un fichier déposé, en octets.
+    pub max_file_bytes: u64,
 }
 
 impl AppState {
@@ -46,6 +50,8 @@ impl AppState {
             trust_forwarded_for: config.server.trust_forwarded_for,
             // 10 tentatives de connexion par adresse et par tranche de 5 minutes.
             login_limiter: Arc::new(LoginLimiter::new(10, Duration::from_secs(300))),
+            storage: Storage::new(&config.storage.data_dir),
+            max_file_bytes: config.storage.max_file_mb * 1024 * 1024,
         })
     }
 }
@@ -57,6 +63,12 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         .nest("/auth", routes::auth::router())
         .nest("/users", routes::users::router())
         .nest("/audit", routes::audit::router())
+        .merge(routes::catalog::router())
+        .nest(
+            "/documents",
+            routes::documents::router(config.max_request_mb * 1024 * 1024),
+        )
+        .nest("/folders", routes::folders::router())
         .fallback(api_not_found)
         // Les réponses de l'API contiennent des données personnelles : jamais en cache.
         .layer(SetResponseHeaderLayer::overriding(
@@ -153,6 +165,16 @@ pub mod tests {
             instance_name: "Gedeon".into(),
             trust_forwarded_for: false,
             login_limiter: Arc::new(LoginLimiter::new(1000, Duration::from_secs(60))),
+            storage: Storage::new(std::env::temp_dir().join("gedeon-test-unused")),
+            max_file_bytes: 1024 * 1024,
+        }
+    }
+
+    /// État de test avec un stockage dans un dossier temporaire.
+    pub fn test_state_with_storage(pool: PgPool, dir: &std::path::Path) -> AppState {
+        AppState {
+            storage: Storage::new(dir),
+            ..test_state(pool)
         }
     }
 

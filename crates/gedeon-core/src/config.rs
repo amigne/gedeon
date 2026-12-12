@@ -180,12 +180,18 @@ impl SessionConfig {
 pub struct StorageConfig {
     /// Racine des données (documents, vignettes, file d'arrivée…).
     pub data_dir: PathBuf,
+    /// Délai (jours) avant la suppression définitive des documents mis à la corbeille.
+    pub trash_days: i64,
+    /// Taille maximale d'un fichier déposé (Mo).
+    pub max_file_mb: u64,
 }
 
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             data_dir: PathBuf::from("/data"),
+            trash_days: 30,
+            max_file_mb: 100,
         }
     }
 }

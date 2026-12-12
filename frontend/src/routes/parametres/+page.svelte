@@ -1,0 +1,478 @@
+<script lang="ts">
+	import {
+		api,
+		catalog,
+		errorMessage,
+		fieldKindLabels,
+		type Category,
+		type CategoryField,
+		type Correspondent,
+		type Field,
+		type FieldKind,
+		type Tag
+	} from '#lib';
+
+	type Tab = 'categories' | 'fields' | 'correspondents' | 'tags';
+	const tabs: [Tab, string][] = [
+		['categories', 'Catégories'],
+		['fields', 'Champs'],
+		['correspondents', 'Correspondants'],
+		['tags', 'Étiquettes']
+	];
+	let tab = $state<Tab>('categories');
+	let error = $state('');
+	let notice = $state('');
+
+	$effect(() => {
+		catalog.load(true).catch((e) => (error = errorMessage(e)));
+	});
+
+	async function run(p: Promise<unknown>, text: string) {
+		error = '';
+		notice = '';
+		try {
+			await p;
+			notice = text;
+			await catalog.load(true);
+			return true;
+		} catch (e) {
+			error = errorMessage(e);
+			return false;
+		}
+	}
+
+	function confirmDelete(name: string, count: number) {
+		const extra = count ? ` Elle concerne ${count} document${count > 1 ? 's' : ''}.` : '';
+		return confirm(`Supprimer « ${name} » ?${extra}`);
+	}
+
+	// --- Catégories ---
+	let catEdit = $state<{ id: string | null; name: string; fields: CategoryField[] } | null>(null);
+	function editCategory(c?: Category) {
+		catEdit = c
+			? { id: c.id, name: c.name, fields: c.fields.map((f) => ({ ...f })) }
+			: { id: null, name: '', fields: [] };
+	}
+	function toggleField(fid: string) {
+		if (!catEdit) return;
+		catEdit.fields = catEdit.fields.some((f) => f.field_id === fid)
+			? catEdit.fields.filter((f) => f.field_id !== fid)
+			: [...catEdit.fields, { field_id: fid, required: false }];
+	}
+	async function saveCategory(e: SubmitEvent) {
+		e.preventDefault();
+		if (!catEdit) return;
+		const body = { name: catEdit.name, fields: catEdit.fields };
+		const ok = await run(
+			catEdit.id ? api.put(`/categories/${catEdit.id}`, body) : api.post('/categories', body),
+			'Catégorie enregistrée.'
+		);
+		if (ok) catEdit = null;
+	}
+
+	// --- Champs ---
+	let fieldEdit = $state<{ id: string | null; name: string; kind: FieldKind; choices: string; currency: string } | null>(
+		null
+	);
+	function editField(f?: Field) {
+		fieldEdit = f
+			? {
+					id: f.id,
+					name: f.name,
+					kind: f.kind,
+					choices: (f.options.choices ?? []).join('\n'),
+					currency: f.options.currency ?? 'CHF'
+				}
+			: { id: null, name: '', kind: 'text', choices: '', currency: 'CHF' };
+	}
+	async function saveField(e: SubmitEvent) {
+		e.preventDefault();
+		if (!fieldEdit) return;
+		const options =
+			fieldEdit.kind === 'select'
+				? { choices: fieldEdit.choices.split('\n').map((s) => s.trim()).filter(Boolean) }
+				: fieldEdit.kind === 'monetary'
+					? { currency: fieldEdit.currency }
+					: {};
+		const body = { name: fieldEdit.name, kind: fieldEdit.kind, options };
+		const ok = await run(
+			fieldEdit.id ? api.put(`/fields/${fieldEdit.id}`, body) : api.post('/fields', body),
+			'Champ enregistré.'
+		);
+		if (ok) fieldEdit = null;
+	}
+
+	// --- Correspondants ---
+	let corrEdit = $state<{ id: string | null; name: string; notes: string; aliases: string } | null>(null);
+	let mergeTarget = $state('');
+	function editCorrespondent(c?: Correspondent) {
+		mergeTarget = '';
+		corrEdit = c
+			? { id: c.id, name: c.name, notes: c.notes, aliases: c.aliases.join('\n') }
+			: { id: null, name: '', notes: '', aliases: '' };
+	}
+	async function saveCorrespondent(e: SubmitEvent) {
+		e.preventDefault();
+		if (!corrEdit) return;
+		const body = {
+			name: corrEdit.name,
+			notes: corrEdit.notes,
+			aliases: corrEdit.aliases.split('\n').map((s) => s.trim()).filter(Boolean)
+		};
+		const ok = await run(
+			corrEdit.id ? api.put(`/correspondents/${corrEdit.id}`, body) : api.post('/correspondents', body),
+			'Correspondant enregistré.'
+		);
+		if (ok) corrEdit = null;
+	}
+	async function mergeCorrespondent() {
+		if (!corrEdit?.id || !mergeTarget) return;
+		const target = catalog.correspondent(mergeTarget);
+		if (!confirm(`Fusionner « ${corrEdit.name} » dans « ${target?.name} » ? Ses documents seront réattribués.`))
+			return;
+		const ok = await run(
+			api.post(`/correspondents/${corrEdit.id}/merge`, { target_id: mergeTarget }),
+			'Correspondants fusionnés.'
+		);
+		if (ok) corrEdit = null;
+	}
+
+	// --- Étiquettes ---
+	let tagEdit = $state<{ id: string | null; name: string; color: string; useColor: boolean } | null>(null);
+	let tagMerge = $state('');
+	let tagFilter = $state('');
+	let tagGroups = $derived.by(() => {
+		const groups = new Map<string, Tag[]>();
+		const f = tagFilter.trim().toLowerCase();
+		for (const t of catalog.tags) {
+			if (f && !t.name.toLowerCase().includes(f)) continue;
+			const k = t.family ?? '';
+			groups.set(k, [...(groups.get(k) ?? []), t]);
+		}
+		return [...groups.entries()].sort(([a], [b]) => (a === '' ? 1 : b === '' ? -1 : a.localeCompare(b)));
+	});
+	function editTag(t?: Tag) {
+		tagMerge = '';
+		tagEdit = t
+			? { id: t.id, name: t.name, color: t.color ?? '#2f5d8a', useColor: !!t.color }
+			: { id: null, name: '', color: '#2f5d8a', useColor: false };
+	}
+	async function saveTag(e: SubmitEvent) {
+		e.preventDefault();
+		if (!tagEdit) return;
+		const body = { name: tagEdit.name, color: tagEdit.useColor ? tagEdit.color : null };
+		const ok = await run(
+			tagEdit.id ? api.put(`/tags/${tagEdit.id}`, body) : api.post('/tags', body),
+			'Étiquette enregistrée.'
+		);
+		if (ok) tagEdit = null;
+	}
+	async function mergeTag() {
+		if (!tagEdit?.id || !tagMerge) return;
+		const target = catalog.tag(tagMerge);
+		if (!confirm(`Fusionner « ${tagEdit.name} » dans « ${target?.name} » ?`)) return;
+		const ok = await run(api.post(`/tags/${tagEdit.id}/merge`, { target_id: tagMerge }), 'Étiquettes fusionnées.');
+		if (ok) tagEdit = null;
+	}
+</script>
+
+<svelte:head>
+	<title>Paramètres · Gedeon</title>
+</svelte:head>
+
+<h1>Paramètres du classement</h1>
+
+<div class="tabs">
+	{#each tabs as [key, label] (key)}
+		<button class:active={tab === key} onclick={() => (tab = key)}>{label}</button>
+	{/each}
+</div>
+
+{#if error}<p class="error">{error}</p>{/if}
+{#if notice}<p class="success">{notice}</p>{/if}
+
+{#if tab === 'categories'}
+	<p class="muted">
+		La catégorie dit <em>ce qu’est</em> un document (facture, contrat…). Chaque document en a une seule ;
+		elle détermine les champs proposés.
+	</p>
+	{#if catEdit}
+		<form class="card" onsubmit={saveCategory}>
+			<label>Nom <input bind:value={catEdit.name} required maxlength="100" /></label>
+			<span class="label">Champs proposés</span>
+			<ul class="plain">
+				{#each catalog.fields as f (f.id)}
+					{@const sel = catEdit.fields.find((x) => x.field_id === f.id)}
+					<li class="row">
+						<label class="inline"
+							><input type="checkbox" checked={!!sel} onchange={() => toggleField(f.id)} />{f.name}</label
+						>
+						<span class="muted">{fieldKindLabels[f.kind]}</span>
+						{#if sel}
+							<label class="inline muted"
+								><input type="checkbox" bind:checked={sel.required} />obligatoire pour classer</label
+							>
+						{/if}
+					</li>
+				{/each}
+			</ul>
+			<div class="row">
+				<button>Enregistrer</button>
+				<button type="button" class="secondary" onclick={() => (catEdit = null)}>Annuler</button>
+			</div>
+		</form>
+	{:else}
+		<button onclick={() => editCategory()}>Nouvelle catégorie</button>
+	{/if}
+	<div class="card table-wrap">
+		<table>
+			<thead><tr><th>Nom</th><th>Champs</th><th>Documents</th><th></th></tr></thead>
+			<tbody>
+				{#each catalog.categories as c (c.id)}
+					<tr>
+						<td>{c.name}</td>
+						<td class="muted">
+							{c.fields
+								.map((f) => (catalog.field(f.field_id)?.name ?? '?') + (f.required ? ' *' : ''))
+								.join(', ')}
+						</td>
+						<td>{c.document_count}</td>
+						<td>
+							<div class="row">
+								<button class="secondary small" onclick={() => editCategory(c)}>Modifier</button>
+								<button
+									class="danger small"
+									onclick={() =>
+										confirmDelete(c.name, c.document_count) &&
+										run(api.delete(`/categories/${c.id}`), 'Catégorie supprimée.')}>Supprimer</button
+								>
+							</div>
+						</td>
+					</tr>
+				{/each}
+			</tbody>
+		</table>
+	</div>
+{:else if tab === 'fields'}
+	<p class="muted">
+		Les champs personnalisés complètent un document (montant, numéro de contrat, échéance…). On les associe
+		aux catégories.
+	</p>
+	{#if fieldEdit}
+		<form class="card" onsubmit={saveField}>
+			<div class="grid2">
+				<label>Nom <input bind:value={fieldEdit.name} required maxlength="100" /></label>
+				<label
+					>Type
+					<select bind:value={fieldEdit.kind} disabled={!!fieldEdit.id}>
+						{#each Object.entries(fieldKindLabels) as [k, l] (k)}<option value={k}>{l}</option>{/each}
+					</select>
+				</label>
+			</div>
+			{#if fieldEdit.kind === 'select'}
+				<label>Choix (un par ligne) <textarea rows="4" bind:value={fieldEdit.choices}></textarea></label>
+			{:else if fieldEdit.kind === 'monetary'}
+				<label>Devise <input bind:value={fieldEdit.currency} maxlength="3" /></label>
+			{/if}
+			<div class="row">
+				<button>Enregistrer</button>
+				<button type="button" class="secondary" onclick={() => (fieldEdit = null)}>Annuler</button>
+			</div>
+		</form>
+	{:else}
+		<button onclick={() => editField()}>Nouveau champ</button>
+	{/if}
+	<div class="card table-wrap">
+		<table>
+			<thead><tr><th>Nom</th><th>Type</th><th></th></tr></thead>
+			<tbody>
+				{#each catalog.fields as f (f.id)}
+					<tr>
+						<td>{f.name}</td>
+						<td class="muted">
+							{fieldKindLabels[f.kind]}
+							{#if f.options.currency}({f.options.currency}){/if}
+							{#if f.options.choices}: {f.options.choices.join(', ')}{/if}
+						</td>
+						<td>
+							<div class="row">
+								<button class="secondary small" onclick={() => editField(f)}>Modifier</button>
+								<button
+									class="danger small"
+									onclick={() =>
+										confirm(`Supprimer le champ « ${f.name} » et toutes ses valeurs ?`) &&
+										run(api.delete(`/fields/${f.id}`), 'Champ supprimé.')}>Supprimer</button
+								>
+							</div>
+						</td>
+					</tr>
+				{/each}
+			</tbody>
+		</table>
+	</div>
+{:else if tab === 'correspondents'}
+	<p class="muted">
+		Le correspondant est l’émetteur ou le destinataire d’un document. Les alias (variantes du nom) serviront
+		au classement automatique.
+	</p>
+	{#if corrEdit}
+		<form class="card" onsubmit={saveCorrespondent}>
+			<label>Nom <input bind:value={corrEdit.name} required maxlength="200" /></label>
+			<div class="grid2">
+				<label>Alias (un par ligne) <textarea rows="3" bind:value={corrEdit.aliases}></textarea></label>
+				<label>Notes <textarea rows="3" bind:value={corrEdit.notes}></textarea></label>
+			</div>
+			<div class="row">
+				<button>Enregistrer</button>
+				<button type="button" class="secondary" onclick={() => (corrEdit = null)}>Annuler</button>
+			</div>
+			{#if corrEdit.id}
+				<div class="row merge">
+					<select bind:value={mergeTarget} aria-label="Fusionner dans">
+						<option value="">Fusionner dans…</option>
+						{#each catalog.correspondents.filter((c) => c.id !== corrEdit?.id) as c (c.id)}
+							<option value={c.id}>{c.name}</option>
+						{/each}
+					</select>
+					<button type="button" class="secondary small" disabled={!mergeTarget} onclick={mergeCorrespondent}
+						>Fusionner</button
+					>
+				</div>
+			{/if}
+		</form>
+	{:else}
+		<button onclick={() => editCorrespondent()}>Nouveau correspondant</button>
+	{/if}
+	<div class="card table-wrap">
+		<table>
+			<thead><tr><th>Nom</th><th>Alias</th><th>Documents</th><th></th></tr></thead>
+			<tbody>
+				{#each catalog.correspondents as c (c.id)}
+					<tr>
+						<td><a href="/documents?correspondent_id={c.id}">{c.name}</a></td>
+						<td class="muted">{c.aliases.join(', ')}</td>
+						<td>{c.document_count}</td>
+						<td>
+							<div class="row">
+								<button class="secondary small" onclick={() => editCorrespondent(c)}>Modifier</button>
+								<button
+									class="danger small"
+									onclick={() =>
+										confirmDelete(c.name, c.document_count) &&
+										run(api.delete(`/correspondents/${c.id}`), 'Correspondant supprimé.')}
+									>Supprimer</button
+								>
+							</div>
+						</td>
+					</tr>
+				{:else}
+					<tr><td colspan="4" class="muted">Aucun correspondant.</td></tr>
+				{/each}
+			</tbody>
+		</table>
+	</div>
+{:else}
+	<p class="muted">
+		Les étiquettes sont libres et cumulables. Un préfixe suivi de « : » crée une famille
+		(ex. <code>Impôts:2025</code>, <code>Personne:Marie</code>).
+	</p>
+	{#if tagEdit}
+		<form class="card" onsubmit={saveTag}>
+			<div class="grid2">
+				<label>Nom <input bind:value={tagEdit.name} required maxlength="100" /></label>
+				<div>
+					<label class="inline"><input type="checkbox" bind:checked={tagEdit.useColor} />Couleur</label>
+					{#if tagEdit.useColor}<input type="color" bind:value={tagEdit.color} />{/if}
+				</div>
+			</div>
+			<div class="row">
+				<button>Enregistrer</button>
+				<button type="button" class="secondary" onclick={() => (tagEdit = null)}>Annuler</button>
+			</div>
+			{#if tagEdit.id}
+				<div class="row merge">
+					<select bind:value={tagMerge} aria-label="Fusionner dans">
+						<option value="">Fusionner dans…</option>
+						{#each catalog.tags.filter((t) => t.id !== tagEdit?.id) as t (t.id)}
+							<option value={t.id}>{t.name}</option>
+						{/each}
+					</select>
+					<button type="button" class="secondary small" disabled={!tagMerge} onclick={mergeTag}
+						>Fusionner</button
+					>
+				</div>
+			{/if}
+		</form>
+	{:else}
+		<div class="row">
+			<button onclick={() => editTag()}>Nouvelle étiquette</button>
+			<input class="filter" type="search" placeholder="Filtrer…" bind:value={tagFilter} />
+		</div>
+	{/if}
+	{#each tagGroups as [family, tags] (family)}
+		<div class="card">
+			<h2>{family || 'Sans famille'}</h2>
+			<div class="row">
+				{#each tags as t (t.id)}
+					<span class="tag" style:--tag={t.color}>
+						<a href="/documents?tag_id={t.id}">{t.name}</a>
+						<span class="muted">{t.document_count}</span>
+						<button aria-label="Modifier {t.name}" onclick={() => editTag(t)}>✎</button>
+						<button
+							aria-label="Supprimer {t.name}"
+							onclick={() =>
+								confirmDelete(t.name, t.document_count) &&
+								run(api.delete(`/tags/${t.id}`), 'Étiquette supprimée.')}>×</button
+						>
+					</span>
+				{/each}
+			</div>
+		</div>
+	{:else}
+		<p class="muted">Aucune étiquette.</p>
+	{/each}
+{/if}
+
+<style>
+	.label {
+		font-weight: 500;
+		display: block;
+		margin-bottom: 0.25rem;
+	}
+	.plain {
+		list-style: none;
+		padding: 0;
+		margin: 0 0 0.75rem;
+	}
+	.inline {
+		display: inline-flex;
+		align-items: center;
+		margin: 0;
+		font-weight: normal;
+	}
+	.merge {
+		margin-top: 1rem;
+		padding-top: 0.75rem;
+		border-top: 1px solid var(--border);
+	}
+	.merge select {
+		width: auto;
+		margin: 0;
+	}
+	.filter {
+		width: 14rem;
+		margin: 0;
+	}
+	.tag a {
+		color: inherit;
+		text-decoration: none;
+	}
+	h2 {
+		font-size: 1rem;
+	}
+	.card + .card,
+	button + .card,
+	.row + .card {
+		margin-top: 1rem;
+	}
+</style>

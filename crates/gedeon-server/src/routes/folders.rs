@@ -1,0 +1,111 @@
+//! Dossiers.
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use gedeon_core::audit;
+use gedeon_core::folders::{self, Folder, FolderDetail, FolderInput};
+use serde::Deserialize;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::app::AppState;
+use crate::auth::Auth;
+use crate::error::ApiResult;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/", get(list).post(create))
+        .route("/{id}", get(read).put(update).delete(remove))
+        .route("/{id}/documents", post(add_documents))
+        .route("/{id}/documents/{document_id}", delete(remove_document))
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    q: Option<String>,
+}
+
+async fn list(
+    State(s): State<AppState>,
+    _auth: Auth,
+    Query(q): Query<ListQuery>,
+) -> ApiResult<Json<Vec<Folder>>> {
+    Ok(Json(folders::list(&s.pool, q.q.as_deref()).await?))
+}
+
+async fn read(
+    State(s): State<AppState>,
+    _auth: Auth,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<FolderDetail>> {
+    Ok(Json(folders::get(&s.pool, id).await?))
+}
+
+async fn create(
+    State(s): State<AppState>,
+    auth: Auth,
+    Json(input): Json<FolderInput>,
+) -> ApiResult<(StatusCode, Json<FolderDetail>)> {
+    auth.require_writer()?;
+    Ok((
+        StatusCode::CREATED,
+        Json(folders::create(&s.pool, input).await?),
+    ))
+}
+
+async fn update(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<Uuid>,
+    Json(input): Json<FolderInput>,
+) -> ApiResult<Json<FolderDetail>> {
+    auth.require_writer()?;
+    Ok(Json(folders::update(&s.pool, &s.storage, id, input).await?))
+}
+
+async fn remove(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    auth.require_writer()?;
+    let f = folders::get(&s.pool, id).await?;
+    folders::delete(&s.pool, &s.storage, id).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "folder.deleted",
+        Some(&f.folder.title),
+        json!({ "documents": f.folder.document_count }),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct DocumentIds {
+    document_ids: Vec<Uuid>,
+}
+
+async fn add_documents(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path(id): Path<Uuid>,
+    Json(req): Json<DocumentIds>,
+) -> ApiResult<StatusCode> {
+    auth.require_writer()?;
+    folders::add_documents(&s.pool, &s.storage, id, &req.document_ids).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_document(
+    State(s): State<AppState>,
+    auth: Auth,
+    Path((id, document_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<StatusCode> {
+    auth.require_writer()?;
+    folders::remove_document(&s.pool, &s.storage, id, document_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}

@@ -34,6 +34,13 @@
 	<header>
 		<nav>
 			<a class="brand" href="/">Gedeon</a>
+			<a href="/documents" class:active={page.url.pathname.startsWith('/documents')}>Documents</a>
+			<a href="/dossiers" class:active={page.url.pathname.startsWith('/dossiers')}>Dossiers</a>
+			{#if session.user.role !== 'reader'}
+				<a href="/parametres" class:active={page.url.pathname.startsWith('/parametres')}
+					>Paramètres</a
+				>
+			{/if}
 			{#if session.user.role === 'admin'}
 				<a href="/admin/utilisateurs" class:active={page.url.pathname.startsWith('/admin/utilisateurs')}
 					>Utilisateurs</a
@@ -94,7 +101,7 @@
 	}
 
 	main {
-		max-width: 64rem;
+		max-width: 80rem;
 		margin: 1.5rem auto;
 		padding: 0 1rem;
 	}

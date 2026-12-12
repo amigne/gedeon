@@ -44,6 +44,10 @@ cookie_secure = true
 [storage]
 # Racine des documents et des données de travail.
 data_dir = "/data"
+# Taille maximale d'un fichier déposé (Mo). server.max_request_mb limite l'envoi complet.
+max_file_mb = 100
+# Jours avant la suppression définitive des documents mis à la corbeille.
+trash_days = 30
 
 [log]
 # "text" ou "json".

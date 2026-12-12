@@ -1,0 +1,923 @@
+//! Documents : dépôt, consultation, classement, corbeille, liens libres.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
+use uuid::Uuid;
+
+use crate::catalog::{self, Field};
+use crate::storage::{self, StagedFile, Storage};
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize)]
+#[sqlx(type_name = "document_status", rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    /// À classer.
+    Inbox,
+    /// Classé.
+    Filed,
+    /// À vérifier (écart détecté, migration…).
+    Review,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct DocumentFile {
+    pub id: Uuid,
+    #[serde(skip)]
+    pub document_id: Uuid,
+    pub position: i32,
+    pub original_name: String,
+    pub stored_name: String,
+    pub mime_type: String,
+    pub size: i64,
+    #[serde(serialize_with = "hex")]
+    pub sha256: Vec<u8>,
+    pub created_at: DateTime<Utc>,
+}
+
+fn hex<S: serde::Serializer>(bytes: &[u8], s: S) -> std::result::Result<S::Ok, S::Error> {
+    s.serialize_str(&bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// Ligne de liste.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct Summary {
+    pub id: Uuid,
+    pub title: String,
+    pub category_id: Option<Uuid>,
+    pub correspondent_id: Option<Uuid>,
+    pub document_date: Option<NaiveDate>,
+    pub status: Status,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub deleted_at: Option<DateTime<Utc>>,
+    pub file_count: i64,
+    pub tag_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FieldValue {
+    pub field_id: Uuid,
+    pub value: Value,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct FolderRef {
+    pub id: Uuid,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct LinkRef {
+    pub document_id: Uuid,
+    pub title: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Detail {
+    #[serde(flatten)]
+    pub summary: Summary,
+    pub notes: String,
+    pub source: String,
+    pub created_by: Option<Uuid>,
+    #[serde(skip)]
+    pub storage_path: String,
+    pub files: Vec<DocumentFile>,
+    pub fields: Vec<FieldValue>,
+    pub folders: Vec<FolderRef>,
+    pub links: Vec<LinkRef>,
+}
+
+const SUMMARY_SELECT: &str =
+    "SELECT d.id, d.title, d.category_id, d.correspondent_id, d.document_date,
+       d.status, d.created_at, d.updated_at, d.deleted_at,
+       (SELECT count(*) FROM document_files f WHERE f.document_id = d.id) AS file_count,
+       ARRAY(SELECT dt.tag_id FROM document_tags dt WHERE dt.document_id = d.id) AS tag_ids
+FROM documents d";
+
+pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
+    let summary = sqlx::query_as::<_, Summary>(&format!("{SUMMARY_SELECT} WHERE d.id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(Error::NotFound)?;
+    let (notes, source, created_by, storage_path): (String, String, Option<Uuid>, String) =
+        sqlx::query_as(
+            "SELECT notes, source, created_by, storage_path FROM documents WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+    let files = sqlx::query_as::<_, DocumentFile>(
+        "SELECT * FROM document_files WHERE document_id = $1 ORDER BY position",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    let fields = sqlx::query_as::<_, (Uuid, Value)>(
+        "SELECT field_id, value FROM document_field_values WHERE document_id = $1",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|(field_id, value)| FieldValue { field_id, value })
+    .collect();
+    let folders = sqlx::query_as::<_, FolderRef>(
+        "SELECT f.id, f.title FROM folders f JOIN folder_documents fd ON fd.folder_id = f.id
+         WHERE fd.document_id = $1 ORDER BY f.title",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    let links = sqlx::query_as::<_, LinkRef>(
+        "SELECT d.id AS document_id, d.title, l.note FROM document_links l
+         JOIN documents d ON d.id = CASE WHEN l.a_id = $1 THEN l.b_id ELSE l.a_id END
+         WHERE (l.a_id = $1 OR l.b_id = $1) AND d.deleted_at IS NULL ORDER BY d.title",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    Ok(Detail {
+        summary,
+        notes,
+        source,
+        created_by,
+        storage_path,
+        files,
+        fields,
+        folders,
+        links,
+    })
+}
+
+// --- Liste -----------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sort {
+    #[default]
+    Added,
+    Date,
+    Title,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ListFilter {
+    pub status: Option<Status>,
+    pub category_id: Option<Uuid>,
+    pub correspondent_id: Option<Uuid>,
+    pub tag_id: Option<Uuid>,
+    pub folder_id: Option<Uuid>,
+    /// Recherche simple dans le titre (la recherche plein texte arrive au jalon M5).
+    pub q: Option<String>,
+    /// Corbeille au lieu des documents actifs.
+    #[serde(default)]
+    pub trash: bool,
+    #[serde(default)]
+    pub sort: Sort,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Page {
+    pub total: i64,
+    pub items: Vec<Summary>,
+}
+
+fn push_filters(qb: &mut QueryBuilder<'_, Postgres>, f: &ListFilter) {
+    qb.push(if f.trash {
+        " WHERE d.deleted_at IS NOT NULL"
+    } else {
+        " WHERE d.deleted_at IS NULL"
+    });
+    if let Some(s) = f.status {
+        qb.push(" AND d.status = ").push_bind(s);
+    }
+    if let Some(c) = f.category_id {
+        qb.push(" AND d.category_id = ").push_bind(c);
+    }
+    if let Some(c) = f.correspondent_id {
+        qb.push(" AND d.correspondent_id = ").push_bind(c);
+    }
+    if let Some(t) = f.tag_id {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM document_tags x WHERE x.document_id = d.id AND x.tag_id = ",
+        )
+        .push_bind(t)
+        .push(")");
+    }
+    if let Some(fo) = f.folder_id {
+        qb.push(" AND EXISTS (SELECT 1 FROM folder_documents x WHERE x.document_id = d.id AND x.folder_id = ")
+            .push_bind(fo)
+            .push(")");
+    }
+    if let Some(q) = f.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        let pattern = format!(
+            "%{}%",
+            q.replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        qb.push(" AND unaccent(d.title) ILIKE unaccent(")
+            .push_bind(pattern)
+            .push(")");
+    }
+}
+
+pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<Page> {
+    let mut count = QueryBuilder::<Postgres>::new("SELECT count(*) FROM documents d");
+    push_filters(&mut count, f);
+    let total: i64 = count.build_query_scalar().fetch_one(pool).await?;
+
+    let mut qb = QueryBuilder::<Postgres>::new(SUMMARY_SELECT);
+    push_filters(&mut qb, f);
+    qb.push(match f.sort {
+        Sort::Added => " ORDER BY d.created_at DESC, d.id DESC",
+        Sort::Date => " ORDER BY d.document_date DESC NULLS LAST, d.created_at DESC",
+        Sort::Title => " ORDER BY lower(d.title), d.id",
+    });
+    qb.push(" LIMIT ")
+        .push_bind(f.limit.unwrap_or(50).clamp(1, 500))
+        .push(" OFFSET ")
+        .push_bind(f.offset.unwrap_or(0).max(0));
+    let items = qb.build_query_as::<Summary>().fetch_all(pool).await?;
+    Ok(Page { total, items })
+}
+
+// --- Dépôt -----------------------------------------------------------------------
+
+/// Fichier reçu, en attente d'intégration.
+pub struct Incoming {
+    pub original_name: String,
+    pub staged: StagedFile,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Duplicate {
+    pub name: String,
+    pub document_id: Uuid,
+    pub title: String,
+    pub in_trash: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Rejected {
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Ingested {
+    pub document: Option<Detail>,
+    pub duplicates: Vec<Duplicate>,
+    pub rejected: Vec<Rejected>,
+}
+
+pub struct IngestOptions<'a> {
+    pub title: Option<&'a str>,
+    pub source: &'a str,
+    pub created_by: Option<Uuid>,
+    /// Accepte un fichier déjà présent dans un autre document.
+    pub allow_duplicates: bool,
+}
+
+struct Accepted {
+    original_name: String,
+    staged: StagedFile,
+    mime: &'static str,
+    ext: &'static str,
+}
+
+/// Contrôle type et doublons ; retourne les fichiers acceptés.
+async fn screen(
+    pool: &PgPool,
+    files: Vec<Incoming>,
+    allow_duplicates: bool,
+    out: &mut Ingested,
+) -> Result<Vec<Accepted>> {
+    let mut accepted = Vec::new();
+    let mut seen: Vec<[u8; 32]> = Vec::new();
+    for f in files {
+        let Some((mime, ext)) = storage::detect_mime(&f.staged.head, &f.original_name) else {
+            out.rejected.push(Rejected {
+                name: f.original_name,
+                reason: "type de fichier non pris en charge (PDF, images, texte, DOCX, ODT)".into(),
+            });
+            f.staged.discard().await;
+            continue;
+        };
+        if f.staged.size == 0 {
+            out.rejected.push(Rejected {
+                name: f.original_name,
+                reason: "fichier vide".into(),
+            });
+            f.staged.discard().await;
+            continue;
+        }
+        if !allow_duplicates {
+            let existing: Option<(Uuid, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+                "SELECT d.id, d.title, d.deleted_at FROM document_files f
+                 JOIN documents d ON d.id = f.document_id WHERE f.sha256 = $1
+                 ORDER BY d.deleted_at NULLS FIRST LIMIT 1",
+            )
+            .bind(f.staged.sha256.as_slice())
+            .fetch_optional(pool)
+            .await?;
+            if let Some((document_id, title, deleted)) = existing {
+                out.duplicates.push(Duplicate {
+                    name: f.original_name,
+                    document_id,
+                    title,
+                    in_trash: deleted.is_some(),
+                });
+                f.staged.discard().await;
+                continue;
+            }
+            if seen.contains(&f.staged.sha256) {
+                f.staged.discard().await;
+                continue;
+            }
+            seen.push(f.staged.sha256);
+        }
+        accepted.push(Accepted {
+            original_name: f.original_name,
+            staged: f.staged,
+            mime,
+            ext,
+        });
+    }
+    Ok(accepted)
+}
+
+fn default_title(original_name: &str) -> String {
+    let stem = std::path::Path::new(original_name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().replace(['_', '-'], " "))
+        .unwrap_or_default();
+    let t = stem.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t: String = t.chars().take(300).collect();
+    if t.is_empty() {
+        "Document sans titre".into()
+    } else {
+        t
+    }
+}
+
+/// Place les fichiers sur disque puis les enregistre en base.
+async fn attach(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    storage: &Storage,
+    document_id: Uuid,
+    rel_dir: &str,
+    first_position: usize,
+    files: Vec<Accepted>,
+    placed: &mut Vec<String>,
+) -> Result<()> {
+    for (i, f) in files.into_iter().enumerate() {
+        let position = first_position + i;
+        let stored = storage::stored_name(position, &f.original_name, f.ext);
+        let size = i64::try_from(f.staged.size).unwrap_or(i64::MAX);
+        let sha = f.staged.sha256;
+        storage.commit(f.staged, rel_dir, &stored).await?;
+        placed.push(stored.clone());
+        sqlx::query(
+            "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
+                                         mime_type, size, sha256)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(document_id)
+        .bind(i32::try_from(position).unwrap_or(i32::MAX))
+        .bind(f.original_name.chars().take(255).collect::<String>())
+        .bind(&stored)
+        .bind(f.mime)
+        .bind(size)
+        .bind(sha.as_slice())
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Crée un document à partir d'un ou plusieurs fichiers.
+pub async fn ingest(
+    pool: &PgPool,
+    storage: &Storage,
+    files: Vec<Incoming>,
+    opts: IngestOptions<'_>,
+) -> Result<Ingested> {
+    let mut out = Ingested::default();
+    let accepted = screen(pool, files, opts.allow_duplicates, &mut out).await?;
+    if accepted.is_empty() {
+        return Ok(out);
+    }
+    let id = Uuid::now_v7();
+    let now = Utc::now();
+    let rel_dir = Storage::document_rel_dir(id, now);
+    let title = opts
+        .title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| t.chars().take(300).collect())
+        .unwrap_or_else(|| default_title(&accepted[0].original_name));
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO documents (id, title, storage_path, source, created_by, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $6)",
+    )
+    .bind(id)
+    .bind(&title)
+    .bind(&rel_dir)
+    .bind(opts.source)
+    .bind(opts.created_by)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    let mut placed = Vec::new();
+    let result = attach(&mut tx, storage, id, &rel_dir, 0, accepted, &mut placed).await;
+    match result {
+        Ok(()) => tx.commit().await?,
+        Err(e) => {
+            drop(tx);
+            storage.remove_document_dir(&rel_dir).await?;
+            return Err(e);
+        }
+    }
+    sync_metadata(pool, storage, id).await?;
+    out.document = Some(get(pool, id).await?);
+    Ok(out)
+}
+
+/// Ajoute des fichiers à un document existant.
+pub async fn add_files(
+    pool: &PgPool,
+    storage: &Storage,
+    id: Uuid,
+    files: Vec<Incoming>,
+    allow_duplicates: bool,
+) -> Result<Ingested> {
+    let mut out = Ingested::default();
+    let doc = get(pool, id).await?;
+    if doc.summary.deleted_at.is_some() {
+        for f in files {
+            f.staged.discard().await;
+        }
+        return Err(Error::Validation(
+            "le document est dans la corbeille".into(),
+        ));
+    }
+    let accepted = screen(pool, files, allow_duplicates, &mut out).await?;
+    if !accepted.is_empty() {
+        let next = doc.files.iter().map(|f| f.position + 1).max().unwrap_or(0);
+        let mut tx = pool.begin().await?;
+        let mut placed = Vec::new();
+        let first = usize::try_from(next).unwrap_or(0);
+        if let Err(e) = attach(
+            &mut tx,
+            storage,
+            id,
+            &doc.storage_path,
+            first,
+            accepted,
+            &mut placed,
+        )
+        .await
+        {
+            drop(tx);
+            for name in placed {
+                storage.remove_file(&doc.storage_path, &name).await?;
+            }
+            return Err(e);
+        }
+        sqlx::query("UPDATE documents SET updated_at = now() WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        sync_metadata(pool, storage, id).await?;
+    }
+    out.document = Some(get(pool, id).await?);
+    Ok(out)
+}
+
+/// Retire un fichier d'un document (au moins un fichier doit rester).
+pub async fn remove_file(pool: &PgPool, storage: &Storage, id: Uuid, file_id: Uuid) -> Result<()> {
+    let doc = get(pool, id).await?;
+    let file = doc
+        .files
+        .iter()
+        .find(|f| f.id == file_id)
+        .ok_or(Error::NotFound)?;
+    if doc.files.len() == 1 {
+        return Err(Error::Validation(
+            "un document doit garder au moins un fichier ; supprimez plutôt le document".into(),
+        ));
+    }
+    sqlx::query("DELETE FROM document_files WHERE id = $1")
+        .bind(file_id)
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE documents SET updated_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    storage
+        .remove_file(&doc.storage_path, &file.stored_name)
+        .await?;
+    sync_metadata(pool, storage, id).await
+}
+
+/// Fichier d'un document et son chemin sur disque.
+pub async fn file(
+    pool: &PgPool,
+    storage: &Storage,
+    id: Uuid,
+    file_id: Uuid,
+) -> Result<(DocumentFile, PathBuf)> {
+    let f = sqlx::query_as::<_, DocumentFile>(
+        "SELECT * FROM document_files WHERE id = $1 AND document_id = $2",
+    )
+    .bind(file_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(Error::NotFound)?;
+    let rel: String = sqlx::query_scalar("SELECT storage_path FROM documents WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+    let path = storage.file_path(&rel, &f.stored_name)?;
+    Ok((f, path))
+}
+
+// --- Modification ----------------------------------------------------------------
+
+fn deserialize_some<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+/// Modification partielle. Pour les champs facultatifs, `null` efface la valeur
+/// et l'absence la laisse inchangée.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Update {
+    pub title: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub category_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub correspondent_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub document_date: Option<Option<NaiveDate>>,
+    pub notes: Option<String>,
+    pub status: Option<Status>,
+    /// Valeurs des champs personnalisés ; `null` efface. Les champs absents sont inchangés.
+    pub fields: Option<HashMap<Uuid, Value>>,
+    /// Remplace l'ensemble des étiquettes.
+    pub tag_ids: Option<Vec<Uuid>>,
+}
+
+pub async fn update(pool: &PgPool, storage: &Storage, id: Uuid, upd: Update) -> Result<Detail> {
+    let current = get(pool, id).await?;
+    if current.summary.deleted_at.is_some() {
+        return Err(Error::Validation(
+            "le document est dans la corbeille".into(),
+        ));
+    }
+    let title = match &upd.title {
+        Some(t) => {
+            let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            if t.is_empty() || t.chars().count() > 300 {
+                return Err(Error::Validation("titre : 1 à 300 caractères".into()));
+            }
+            t
+        }
+        None => current.summary.title.clone(),
+    };
+    let category_id = upd.category_id.unwrap_or(current.summary.category_id);
+    let correspondent_id = upd
+        .correspondent_id
+        .unwrap_or(current.summary.correspondent_id);
+    let document_date = upd.document_date.unwrap_or(current.summary.document_date);
+    let notes = upd.notes.clone().unwrap_or_else(|| current.notes.clone());
+    let status = upd.status.unwrap_or(current.summary.status);
+
+    // Valeurs de champs après modification.
+    let all_fields: HashMap<Uuid, Field> = catalog::list_fields(pool)
+        .await?
+        .into_iter()
+        .map(|f| (f.id, f))
+        .collect();
+    let mut values: HashMap<Uuid, Value> = current
+        .fields
+        .iter()
+        .map(|f| (f.field_id, f.value.clone()))
+        .collect();
+    if let Some(new_values) = &upd.fields {
+        for (field_id, raw) in new_values {
+            let field = all_fields
+                .get(field_id)
+                .ok_or_else(|| Error::Validation("champ personnalisé inconnu".into()))?;
+            match catalog::validate_value(field, raw)? {
+                Value::Null => values.remove(field_id),
+                v => values.insert(*field_id, v),
+            };
+        }
+    }
+
+    // Un document classé doit avoir une catégorie et ses champs obligatoires.
+    if status == Status::Filed {
+        let Some(cat_id) = category_id else {
+            return Err(Error::Validation(
+                "un document classé doit avoir une catégorie".into(),
+            ));
+        };
+        let category = catalog::get_category(pool, cat_id)
+            .await
+            .map_err(|_| Error::Validation("catégorie inconnue".into()))?;
+        let missing: Vec<&str> = category
+            .fields
+            .iter()
+            .filter(|cf| cf.required && !values.contains_key(&cf.field_id))
+            .filter_map(|cf| all_fields.get(&cf.field_id).map(|f| f.name.as_str()))
+            .collect();
+        if !missing.is_empty() {
+            return Err(Error::Validation(format!(
+                "champs obligatoires manquants : {}",
+                missing.join(", ")
+            )));
+        }
+    }
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE documents SET title = $2, category_id = $3, correspondent_id = $4,
+         document_date = $5, notes = $6, status = $7, updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&title)
+    .bind(category_id)
+    .bind(correspondent_id)
+    .bind(document_date)
+    .bind(&notes)
+    .bind(status)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| match &e {
+        sqlx::Error::Database(d) if d.is_foreign_key_violation() => {
+            Error::Validation("catégorie ou correspondant inconnu".into())
+        }
+        _ => e.into(),
+    })?;
+    if upd.fields.is_some() {
+        sqlx::query("DELETE FROM document_field_values WHERE document_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        for (field_id, value) in &values {
+            sqlx::query(
+                "INSERT INTO document_field_values (document_id, field_id, value) VALUES ($1, $2, $3)",
+            )
+            .bind(id)
+            .bind(field_id)
+            .bind(value)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    if let Some(tags) = &upd.tag_ids {
+        sqlx::query("DELETE FROM document_tags WHERE document_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        for tag in tags {
+            sqlx::query("INSERT INTO document_tags (document_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                .bind(id)
+                .bind(tag)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| match &e {
+                    sqlx::Error::Database(d) if d.is_foreign_key_violation() => {
+                        Error::Validation("étiquette inconnue".into())
+                    }
+                    _ => e.into(),
+                })?;
+        }
+    }
+    tx.commit().await?;
+    sync_metadata(pool, storage, id).await?;
+    get(pool, id).await
+}
+
+// --- Corbeille -------------------------------------------------------------------
+
+pub async fn trash(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    let n =
+        sqlx::query("UPDATE documents SET deleted_at = now() WHERE id = $1 AND deleted_at IS NULL")
+            .bind(id)
+            .execute(pool)
+            .await?
+            .rows_affected();
+    if n == 0 {
+        return Err(Error::NotFound);
+    }
+    sync_metadata(pool, storage, id).await
+}
+
+pub async fn restore(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    let n = sqlx::query(
+        "UPDATE documents SET deleted_at = NULL WHERE id = $1 AND deleted_at IS NOT NULL",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(Error::NotFound);
+    }
+    sync_metadata(pool, storage, id).await
+}
+
+/// Supprime définitivement un document de la corbeille (base et fichiers).
+pub async fn purge(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    let rel: Option<String> = sqlx::query_scalar(
+        "DELETE FROM documents WHERE id = $1 AND deleted_at IS NOT NULL RETURNING storage_path",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let rel = rel.ok_or(Error::NotFound)?;
+    storage.remove_document_dir(&rel).await
+}
+
+/// Purge les documents restés dans la corbeille plus de `days` jours.
+pub async fn purge_expired(pool: &PgPool, storage: &Storage, days: i64) -> Result<u64> {
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM documents WHERE deleted_at < $1")
+        .bind(Utc::now() - Duration::days(days.max(1)))
+        .fetch_all(pool)
+        .await?;
+    for id in &ids {
+        purge(pool, storage, *id).await?;
+    }
+    Ok(ids.len() as u64)
+}
+
+// --- Liens libres ----------------------------------------------------------------
+
+fn ordered(a: Uuid, b: Uuid) -> (Uuid, Uuid) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+pub async fn link(pool: &PgPool, storage: &Storage, a: Uuid, b: Uuid, note: &str) -> Result<()> {
+    if a == b {
+        return Err(Error::Validation(
+            "un document ne peut pas être lié à lui-même".into(),
+        ));
+    }
+    get(pool, a).await?;
+    get(pool, b).await?;
+    let (x, y) = ordered(a, b);
+    sqlx::query(
+        "INSERT INTO document_links (a_id, b_id, note) VALUES ($1, $2, $3)
+         ON CONFLICT (a_id, b_id) DO UPDATE SET note = EXCLUDED.note",
+    )
+    .bind(x)
+    .bind(y)
+    .bind(note.trim().chars().take(500).collect::<String>())
+    .execute(pool)
+    .await?;
+    sync_metadata(pool, storage, a).await?;
+    sync_metadata(pool, storage, b).await
+}
+
+pub async fn unlink(pool: &PgPool, storage: &Storage, a: Uuid, b: Uuid) -> Result<()> {
+    let (x, y) = ordered(a, b);
+    let n = sqlx::query("DELETE FROM document_links WHERE a_id = $1 AND b_id = $2")
+        .bind(x)
+        .bind(y)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(Error::NotFound);
+    }
+    sync_metadata(pool, storage, a).await?;
+    sync_metadata(pool, storage, b).await
+}
+
+// --- metadata.json ---------------------------------------------------------------
+
+/// Version autonome des métadonnées (noms plutôt qu'identifiants), écrite à côté
+/// des fichiers pour qu'un document reste compréhensible sans Gedeon.
+pub async fn export_metadata(pool: &PgPool, id: Uuid) -> Result<Value> {
+    let d = get(pool, id).await?;
+    let category: Option<String> = match d.summary.category_id {
+        Some(c) => {
+            sqlx::query_scalar("SELECT name FROM categories WHERE id = $1")
+                .bind(c)
+                .fetch_optional(pool)
+                .await?
+        }
+        None => None,
+    };
+    let correspondent: Option<String> = match d.summary.correspondent_id {
+        Some(c) => {
+            sqlx::query_scalar("SELECT name FROM correspondents WHERE id = $1")
+                .bind(c)
+                .fetch_optional(pool)
+                .await?
+        }
+        None => None,
+    };
+    let tags: Vec<String> = sqlx::query_scalar(
+        "SELECT t.name FROM tags t JOIN document_tags dt ON dt.tag_id = t.id
+         WHERE dt.document_id = $1 ORDER BY lower(t.name)",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    let fields: Vec<(String, String, Value)> = sqlx::query_as(
+        "SELECT f.name, f.kind::text, v.value FROM document_field_values v
+         JOIN custom_fields f ON f.id = v.field_id WHERE v.document_id = $1 ORDER BY lower(f.name)",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    Ok(json!({
+        "format": "gedeon-metadata/1",
+        "id": d.summary.id,
+        "title": d.summary.title,
+        "status": d.summary.status,
+        "category": category,
+        "correspondent": correspondent,
+        "document_date": d.summary.document_date,
+        "tags": tags,
+        "fields": fields.into_iter().map(|(name, kind, value)| json!({ "name": name, "kind": kind, "value": value })).collect::<Vec<_>>(),
+        "notes": d.notes,
+        "folders": d.folders.iter().map(|f| json!({ "id": f.id, "title": f.title })).collect::<Vec<_>>(),
+        "links": d.links.iter().map(|l| json!({ "document_id": l.document_id, "title": l.title, "note": l.note })).collect::<Vec<_>>(),
+        "files": d.files.iter().map(|f| json!({
+            "name": f.stored_name,
+            "original_name": f.original_name,
+            "mime_type": f.mime_type,
+            "size": f.size,
+            "sha256": f.sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        })).collect::<Vec<_>>(),
+        "source": d.source,
+        "created_at": d.summary.created_at,
+        "updated_at": d.summary.updated_at,
+        "deleted_at": d.summary.deleted_at,
+    }))
+}
+
+pub async fn sync_metadata(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    let rel: String = sqlx::query_scalar("SELECT storage_path FROM documents WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(Error::NotFound)?;
+    let meta = export_metadata(pool, id).await?;
+    storage.write_metadata(&rel, &meta).await
+}
+
+/// Réécrit `metadata.json` pour tous les documents touchés par un changement
+/// du catalogue (renommage d'une catégorie, d'une étiquette…).
+pub async fn sync_metadata_where(pool: &PgPool, storage: &Storage, ids: &[Uuid]) -> Result<()> {
+    for id in ids {
+        sync_metadata(pool, storage, *id).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titres_par_defaut() {
+        assert_eq!(
+            default_title("2024-03-15_facture_EDF.pdf"),
+            "2024 03 15 facture EDF"
+        );
+        assert_eq!(default_title(""), "Document sans titre");
+        assert_eq!(default_title("___.pdf"), "Document sans titre");
+    }
+
+    #[test]
+    fn liens_ordonnes() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        assert_eq!(ordered(b, a), (a, b));
+    }
+}

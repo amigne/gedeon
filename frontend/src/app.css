@@ -170,3 +170,97 @@ th {
 .table-wrap {
 	overflow-x: auto;
 }
+
+textarea {
+	display: block;
+	width: 100%;
+	margin-top: 0.25rem;
+	padding: 0.5rem 0.6rem;
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	background: var(--bg);
+	color: var(--text);
+	font: inherit;
+	resize: vertical;
+}
+
+textarea:focus {
+	outline: 2px solid var(--accent);
+	outline-offset: 1px;
+}
+
+input[type='checkbox'] {
+	display: inline-block;
+	width: auto;
+	margin: 0 0.35rem 0 0;
+}
+
+.tag {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.25rem;
+	padding: 0 0.45rem;
+	border-radius: 999px;
+	font-size: 0.8rem;
+	background: color-mix(in srgb, var(--tag, var(--accent)) 15%, transparent);
+	border: 1px solid color-mix(in srgb, var(--tag, var(--accent)) 45%, transparent);
+	color: var(--text);
+	white-space: nowrap;
+}
+
+.tag button {
+	border: none;
+	background: none;
+	color: inherit;
+	padding: 0 0.1rem;
+	line-height: 1;
+}
+
+.tabs {
+	display: flex;
+	gap: 0.25rem;
+	flex-wrap: wrap;
+	border-bottom: 1px solid var(--border);
+	margin-bottom: 1rem;
+}
+
+.tabs button {
+	background: none;
+	border: none;
+	border-bottom: 2px solid transparent;
+	border-radius: 0;
+	color: var(--muted);
+	padding: 0.4rem 0.75rem;
+}
+
+.tabs button.active {
+	color: var(--text);
+	border-bottom-color: var(--accent);
+}
+
+.grid2 {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+	gap: 0 1rem;
+}
+
+.toolbar {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 0.75rem;
+	flex-wrap: wrap;
+	margin-bottom: 1rem;
+}
+
+.toolbar h1 {
+	margin: 0;
+}
+
+td a {
+	text-decoration: none;
+}
+
+td a:hover {
+	text-decoration: underline;
+}
