@@ -44,7 +44,7 @@ Prérequis : Rust (stable), Node.js 22 et pnpm, Docker.
 ```sh
 # Base de données de développement (écoute uniquement en local)
 docker run -d --name gedeon-dev-db -p 127.0.0.1:55432:5432 \
-  -e POSTGRES_DB=gedeon -e POSTGRES_USER=gedeon -e POSTGRES_PASSWORD=dev postgres:18-alpine
+  -e POSTGRES_DB=gedeon -e POSTGRES_USER=gedeon -e POSTGRES_PASSWORD=dev pgvector/pgvector:pg18-trixie
 
 # Variables de développement
 export GEDEON_DATABASE__URL=postgres://gedeon:dev@localhost:55432/gedeon
@@ -63,6 +63,9 @@ DATABASE_URL=postgres://gedeon:dev@localhost:55432/gedeon cargo test
 
 # Tests de bout en bout : pile éphémère sur 127.0.0.1:8099, détruite à la fin
 ./scripts/e2e.sh
+
+# Mise à jour d'une base 0.0.1 (postgres:18-alpine) vers l'image pgvector
+GEDEON_IMAGE=gedeon:local ./scripts/test-upgrade-db.sh
 ```
 
 ## Licence

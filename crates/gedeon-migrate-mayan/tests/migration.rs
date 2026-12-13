@@ -417,7 +417,7 @@ async fn migration_complete(pool: PgPool) {
     assert!(notes.contains("Doublons Mayan fusionnés"));
     assert_eq!(
         tags_of(&pool, d1).await,
-        vec!["Alice", "Impôts:2024", "from:mayan"]
+        vec!["Alice", "from:mayan", "Impôts:2024"]
     );
     let (cat, corr): (String, String) = sqlx::query_as(
         "SELECT c.name, k.name FROM documents d JOIN categories c ON c.id = d.category_id
