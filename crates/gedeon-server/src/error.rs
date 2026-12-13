@@ -55,6 +55,11 @@ impl From<gedeon_core::Error> for ApiError {
             E::Validation(m) => Self::new(StatusCode::BAD_REQUEST, "invalid", m),
             E::NotFound => Self::new(StatusCode::NOT_FOUND, "not_found", "introuvable"),
             E::Conflict(m) => Self::new(StatusCode::CONFLICT, "conflict", m),
+            E::RateLimited(m) => Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", m),
+            e @ E::Mail(_) => {
+                tracing::warn!(erreur = %e, "envoi d'e-mail");
+                Self::new(StatusCode::BAD_GATEWAY, "mail", e.to_string())
+            }
             other => {
                 tracing::error!(erreur = %other, "erreur interne");
                 Self::new(

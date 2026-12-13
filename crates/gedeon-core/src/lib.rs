@@ -1,6 +1,7 @@
 //! Cœur de Gedeon : configuration, accès à la base, règles métier.
 
 pub mod accounts;
+pub mod alerts;
 pub mod archive;
 pub mod audit;
 pub mod backup;
@@ -14,6 +15,7 @@ pub mod error;
 pub mod extract;
 pub mod folders;
 pub mod jobs;
+pub mod mail;
 pub mod organize;
 pub mod password;
 pub mod processing;

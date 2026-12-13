@@ -326,6 +326,32 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
             }
         })
     };
+    // Alertes aux administrateurs (sauvegardes, sources) : toutes les 5 minutes.
+    let alerts_task = {
+        let pool = pool.clone();
+        let mailer = gedeon_core::mail::Mailer::new(
+            config.security.secret_box()?,
+            config.smtp.ca_file.clone(),
+        );
+        let instance = config.server.instance_name.clone();
+        let backup_enabled =
+            !config.backup.recipients.is_empty() && config.backup.schedule()?.is_some();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            loop {
+                match gedeon_core::alerts::check(&pool, &mailer, &instance, backup_enabled).await {
+                    Ok(c) if c.opened + c.resolved > 0 => tracing::info!(
+                        ouvertes = c.opened,
+                        resolues = c.resolved,
+                        "alertes envoyées aux administrateurs"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::error!(erreur = %e, "vérification des alertes"),
+                }
+                tokio::time::sleep(Duration::from_secs(300)).await;
+            }
+        })
+    };
     tracing::info!("worker démarré");
 
     let policy = config.session.policy();
@@ -384,6 +410,7 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
     }
     sources_task.abort();
     backup_task.abort();
+    alerts_task.abort();
     tracing::info!("worker arrêté");
     Ok(())
 }

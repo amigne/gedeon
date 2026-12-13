@@ -33,6 +33,14 @@ pub enum Error {
     #[error("traitement : {0}")]
     Processing(String),
 
+    /// Échec de l'envoi d'un e-mail (serveur SMTP) ; message destiné à l'utilisateur.
+    #[error("envoi de l'e-mail impossible : {0}")]
+    Mail(String),
+
+    /// Trop de demandes ; message destiné à l'utilisateur.
+    #[error("{0}")]
+    RateLimited(String),
+
     #[error("tâche interrompue : {0}")]
     Task(#[from] tokio::task::JoinError),
 }

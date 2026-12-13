@@ -17,8 +17,10 @@ figment = { version = "0.10.19", features = ["toml", "env"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 image = { version = "0.25.9", default-features = false, features = ["png"] }
 infer = "0.22.0"
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "rustls-tls"] }
 mail-parser = "0.11.9"
 rand = "0.10.5"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"], optional = true }
 regex = "1.13.2"
 nix = { version = "0.32.0", default-features = false, features = ["signal"] }
 rqrr = "0.11.0"
@@ -28,6 +30,7 @@ serde_json = "1.0.157"
 sha2 = "0.11.0"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "uuid", "chrono", "json", "ipnetwork"] }
 subtle = "2.6.1"
+tempfile = { version = "3.27.0", optional = true }
 tar = { version = "0.4.46", default-features = false }
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "process", "rt", "time"] }
@@ -40,9 +43,14 @@ webpki-roots = "1.0.12"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 zstd = "0.14.5"
 
+[features]
+# Faux serveur SMTP pour les tests (gedeon-server l'active en dev-dependency).
+testing = ["dep:rcgen", "dep:tempfile"]
+
 [lints]
 workspace = true
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 qrcode = { version = "0.15.0", default-features = false }
 tempfile = "3.27.0"

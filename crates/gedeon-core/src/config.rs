@@ -37,6 +37,18 @@ pub struct Config {
     pub sources: SourcesConfig,
     #[serde(default)]
     pub backup: BackupConfig,
+    #[serde(default)]
+    pub smtp: SmtpConfig,
+}
+
+/// Envoi d'e-mails : les réglages du serveur sont saisis dans l'interface
+/// (Paramètres) ; seul le certificat d'une autorité interne se configure ici.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmtpConfig {
+    /// Autorité de certification supplémentaire (PEM) pour un serveur SMTP à
+    /// certificat interne. Les autorités publiques sont toujours reconnues.
+    pub ca_file: Option<PathBuf>,
 }
 
 /// Sauvegardes : archives `tar.zst` chiffrées avec age (clé publique uniquement).

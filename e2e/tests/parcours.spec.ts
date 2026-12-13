@@ -166,3 +166,49 @@ test('en-têtes de sécurité et API protégée', async ({ request }) => {
 	const health = await request.get('/health');
 	expect(health.status()).toBe(200);
 });
+
+test('envoi par e-mail : réglages SMTP et boîte d’envoi', async ({ page }) => {
+	await login(page, ADMIN, PASSWORD);
+
+	// Réglages : un port local fermé (aucun accès au réseau pendant les tests).
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'E-mail', exact: true }).click();
+	await page.getByLabel('Serveur', { exact: true }).fill('127.0.0.1');
+	await page.getByLabel('Port', { exact: true }).fill('9');
+	await page.getByLabel('STARTTLS obligatoire (port 587)').check();
+	await expect(page.getByLabel('Port', { exact: true })).toHaveValue('9');
+	await page.getByLabel('Adresse de l’expéditeur').fill('ged@example.org');
+	await page.getByRole('button', { name: 'Enregistrer' }).click();
+	await expect(page.getByText('Réglages enregistrés.')).toBeVisible();
+	const settings = await (await page.request.get('/api/v1/settings/smtp')).json();
+	expect(settings).toMatchObject({ configured: true, tls: 'starttls', port: 9, has_password: false });
+
+	// Un document, puis l'envoi depuis sa fiche : l'erreur du serveur est affichée.
+	const word = unique('Courriel');
+	await page.goto('/');
+	await page.locator('input[type="file"]').setInputFiles({
+		name: `note ${word}.txt`,
+		mimeType: 'text/plain',
+		buffer: Buffer.from(`Note fictive ${word}`)
+	});
+	await expect(page.getByText('1 document ajouté')).toBeVisible();
+	await page.goto('/documents');
+	await page.getByPlaceholder(/^Rechercher/).fill(word);
+	await page.getByRole('button', { name: 'Rechercher' }).click();
+	await page.getByRole('link', { name: `note ${word}` }).click();
+	await page.getByRole('button', { name: 'Envoyer par e-mail…' }).click();
+	const dialog = page.getByRole('dialog');
+	await expect(dialog.getByLabel('Objet')).toHaveValue(`note ${word}`);
+	await dialog.getByLabel(/^Destinataires/).fill('alice@example.org, bob@example.org');
+	const sent = page.waitForResponse((r) => r.url().endsWith('/api/v1/email'));
+	await dialog.getByRole('button', { name: 'Envoyer', exact: true }).click();
+	expect((await sent).status()).toBe(502);
+	await expect(dialog.getByText(/envoi de l’e-mail impossible|envoi de l'e-mail impossible/)).toBeVisible();
+	await dialog.getByRole('button', { name: 'Annuler' }).click();
+	await expect(dialog).toHaveCount(0);
+
+	// L'échec est journalisé avec les destinataires.
+	const audit = await (await page.request.get('/api/v1/audit')).json();
+	const entry = audit.find((e: { action: string }) => e.action === 'documents.email_failed');
+	expect(entry?.details.to).toEqual(['alice@example.org', 'bob@example.org']);
+});

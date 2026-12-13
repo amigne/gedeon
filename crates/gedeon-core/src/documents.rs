@@ -667,11 +667,29 @@ pub async fn ingest(
     files: Vec<Incoming>,
     opts: IngestOptions<'_>,
 ) -> Result<Ingested> {
+    ingest_with_companions(pool, storage, files, Vec::new(), opts).await
+}
+
+/// Comme [`ingest`], avec des fichiers d'accompagnement (texte d'un e-mail…)
+/// ajoutés après les fichiers principaux. Ils ne sont jamais refusés comme
+/// doublons et ne créent pas de document à eux seuls : si aucun fichier principal
+/// n'est accepté, ils sont abandonnés.
+pub async fn ingest_with_companions(
+    pool: &PgPool,
+    storage: &Storage,
+    files: Vec<Incoming>,
+    companions: Vec<Incoming>,
+    opts: IngestOptions<'_>,
+) -> Result<Ingested> {
     let mut out = Ingested::default();
-    let accepted = screen(pool, files, opts.allow_duplicates, &mut out).await?;
+    let mut accepted = screen(pool, files, opts.allow_duplicates, &mut out).await?;
     if accepted.is_empty() {
+        for c in companions {
+            c.staged.discard().await;
+        }
         return Ok(out);
     }
+    accepted.extend(screen(pool, companions, true, &mut out).await?);
     let id = Uuid::now_v7();
     let now = Utc::now();
     let rel_dir = Storage::document_rel_dir(id, now);

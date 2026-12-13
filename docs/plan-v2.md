@@ -56,7 +56,7 @@ Les principes de travail de la V1 restent valables : voir [plan-v1.md](plan-v1.m
   - La taille totale est plafonnée.
   - L'envoi est inscrit au journal d'audit.
 - Notifications aux administrateurs, en attente depuis M8 : échec ou retard de sauvegarde, source en défaut.
-- E-mails reçus (F-03) : le corps devient un fichier texte du même document, au lieu d'un document séparé. Le cas d'un message avec plusieurs pièces jointes reste à trancher.
+- E-mails reçus (F-03) : le corps devient un fichier texte du même document, au lieu d'un document séparé. Message à plusieurs pièces jointes : le texte est joint à chacun des documents qui en sont issus (décision de l'utilisateur).
 
 ### V2.2 — Échéances
 

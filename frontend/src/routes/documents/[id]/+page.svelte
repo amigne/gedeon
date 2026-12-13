@@ -25,7 +25,8 @@
 		type SplitResult,
 		type Status,
 		type Tag,
-		type UploadResult
+		type UploadResult,
+		EmailDialog
 	} from '#lib';
 
 	let id = $derived(page.params.id as string);
@@ -65,6 +66,7 @@
 	}
 
 	let doc = $state<DocumentDetail | null>(null);
+	let emailOpen = $state(false);
 	let error = $state('');
 	let notice = $state('');
 	let saving = $state(false);
@@ -623,6 +625,9 @@
 					{#if doc.files.length > 1}
 						<a href={zipUrl} download>Tous les fichiers (ZIP)</a>
 					{/if}
+					{#if !doc.deleted_at}
+						<button class="secondary small" onclick={() => (emailOpen = true)}>Envoyer par e-mail…</button>
+					{/if}
 					<span class="muted"
 						>{file.original_name} · {formatSize(file.size)}{file.page_count
 							? ` · ${file.page_count} page${file.page_count > 1 ? 's' : ''}`
@@ -1008,6 +1013,10 @@
 		<span class="sugg" title={suggested[key]}>suggéré · {suggested[key]}</span>
 	{/if}
 {/snippet}
+
+{#if emailOpen && doc}
+	<EmailDialog documentIds={[doc.id]} subject={doc.title} count={1} onclose={() => (emailOpen = false)} />
+{/if}
 
 <style>
 	.queue-bar {

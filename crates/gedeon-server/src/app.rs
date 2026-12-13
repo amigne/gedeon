@@ -12,6 +12,7 @@ use gedeon_core::config::{Config, ServerConfig};
 use gedeon_core::crypto::SecretBox;
 use gedeon_core::db;
 use gedeon_core::extract::Tools;
+use gedeon_core::mail::Mailer;
 use gedeon_core::sessions::SessionPolicy;
 use gedeon_core::storage::Storage;
 use serde_json::json;
@@ -44,6 +45,8 @@ pub struct AppState {
     pub render_slots: Arc<tokio::sync::Semaphore>,
     /// Paramètres de sauvegarde (affichés aux administrateurs).
     pub backup: Arc<gedeon_core::config::BackupConfig>,
+    /// Envoi d'e-mails (réglages SMTP lus en base à chaque envoi).
+    pub mailer: Mailer,
 }
 
 impl AppState {
@@ -62,6 +65,7 @@ impl AppState {
             tools: Tools::new(&config.processing)?,
             render_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             backup: Arc::new(config.backup.clone()),
+            mailer: Mailer::new(config.security.secret_box()?, config.smtp.ca_file.clone()),
         })
     }
 }
@@ -83,6 +87,7 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         .merge(routes::saved::router())
         .merge(routes::sources::router())
         .merge(routes::backups::router())
+        .merge(routes::mail::router())
         .fallback(api_not_found)
         // Les réponses de l'API contiennent des données personnelles : jamais en cache.
         .layer(SetResponseHeaderLayer::overriding(
@@ -184,6 +189,7 @@ pub mod tests {
             tools: Tools::new(&Default::default()).unwrap(),
             render_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             backup: Arc::new(Default::default()),
+            mailer: Mailer::new(SecretBox::from_bytes([7; 32]), None),
         }
     }
 

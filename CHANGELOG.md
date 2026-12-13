@@ -17,6 +17,16 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Ajouté
 
+- **Envoi de documents par e-mail** (F-42) depuis la liste, la fiche ou un dossier :
+  destinataires, objet, message, originaux ou PDF avec texte. Ouvert aux lecteurs.
+  Plafonds : 10 destinataires, 50 documents, taille totale réglable, 20 envois par heure
+  et par compte. Chaque envoi est journalisé.
+- Réglages SMTP dans **Paramètres › E-mail** (administrateurs) : TLS implicite ou
+  STARTTLS obligatoire, jamais en clair ; mot de passe chiffré ; e-mail de test. Nouvelle
+  option `smtp.ca_file` pour un serveur à certificat interne.
+- Alertes par e-mail aux administrateurs : échec de sauvegarde, sauvegarde sans réussite
+  depuis deux jours, source en défaut. Un message à l'ouverture de l'incident, un à sa
+  résolution.
 - Extension PostgreSQL `vector` (pgvector), socle de la recherche par le sens.
 - Test de mise à jour d'une base 0.0.1 (`scripts/test-upgrade-db.sh`), lancé en CI.
 - Banc d'essai des modèles d'embeddings (`tools/embed-bench`, outil de développement) et
@@ -24,6 +34,10 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Modifié
 
+- E-mails reçus (F-03) : avec l'option « Conserver aussi le texte du message », le texte
+  devient un fichier `message.txt` de chaque document issu des pièces jointes, au lieu
+  d'un document séparé. Sans pièce jointe, ou si la pièce jointe est refusée, il reste un
+  document à part.
 - OCR : l'allemand s'ajoute au français et à l'anglais (paquet `tesseract-ocr-deu` dans
   l'image, `processing.ocr_languages = "fra+deu+eng"` par défaut). L'OCR est un peu plus
   lent ; une installation qui n'en a pas besoin peut revenir à `"fra+eng"`.

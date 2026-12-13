@@ -10,3 +10,5 @@ export { saved, listQuery, highlight, type SavedSearch } from './saved.svelte';
 export { default as SourcesSettings } from './SourcesSettings.svelte';
 export { default as Thumb } from './Thumb.svelte';
 export { default as BackupSettings } from './BackupSettings.svelte';
+export { default as MailSettings } from './MailSettings.svelte';
+export { default as EmailDialog } from './EmailDialog.svelte';

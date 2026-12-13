@@ -50,6 +50,14 @@ impl Client {
         }
     }
 
+    fn with_state(state: crate::app::AppState) -> Self {
+        Self {
+            app: router(state, None, &ServerConfig::default()),
+            cookie: None,
+            csrf: None,
+        }
+    }
+
     /// Envoi multipart : `files` = (nom, contenu), `fields` = (nom, valeur).
     async fn upload(
         &mut self,
@@ -2539,6 +2547,9 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
         ("POST", "/saved-searches".into(), false),
         ("PUT", format!("/saved-searches/{id}"), false),
         ("DELETE", format!("/saved-searches/{id}"), false),
+        ("PUT", "/settings/smtp".into(), true),
+        ("POST", "/settings/smtp/test".into(), true),
+        ("POST", "/email".into(), false),
         ("POST", "/sources".into(), true),
         ("PUT", format!("/sources/{id}"), true),
         ("DELETE", format!("/sources/{id}"), true),
@@ -2575,6 +2586,7 @@ async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
         "/folders",
         "/saved-searches",
         "/documents/archive?ids=",
+        "/settings/smtp",
     ] {
         let r = anon.get(path).await;
         assert_eq!(
@@ -2606,7 +2618,7 @@ async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
             r.status
         );
     }
-    for path in ["/users", "/audit", "/backups", "/sources"] {
+    for path in ["/users", "/audit", "/backups", "/sources", "/settings/smtp"] {
         assert_eq!(
             reader.get(path).await.status,
             StatusCode::FORBIDDEN,
@@ -2731,4 +2743,768 @@ async fn cas_limites_depot_et_consultation(pool: PgPool) {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     assert!(tmp_files(dir.path()).is_empty());
+}
+
+// --- V2.1 : e-mail --------------------------------------------------------------------
+
+use gedeon_core::mail::testing::{FakeSmtp, Mode};
+
+/// État de test dont l'expéditeur fait confiance au certificat du faux serveur.
+fn mail_state(pool: &PgPool, dir: &std::path::Path, smtp: &FakeSmtp) -> crate::app::AppState {
+    crate::app::AppState {
+        mailer: gedeon_core::mail::Mailer::new(
+            gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+            Some(smtp.ca_file.clone()),
+        ),
+        ..test_state_with_storage(pool.clone(), dir)
+    }
+}
+
+async fn user_with_email(pool: &PgPool, username: &str, role: Role, email: &str) {
+    accounts::create(
+        pool,
+        NewUser {
+            username: username.into(),
+            display_name: username.into(),
+            email: Some(email.into()),
+            role,
+            password: PASSWORD.into(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+fn smtp_settings(smtp: &FakeSmtp, tls: &str) -> Value {
+    json!({
+        "host": "127.0.0.1", "port": smtp.port, "tls": tls,
+        "from_address": "ged@example.org", "from_name": "Gedeon",
+        "username": "ged", "password": "secret-smtp", "max_total_mb": 15
+    })
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn envoi_smtp_reglages_et_test(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let smtp = FakeSmtp::start(Mode::Implicit, None).await;
+    user_with_email(&pool, "admin", Role::Admin, "admin@example.org").await;
+    user(&pool, "lea", Role::Reader).await;
+    let mut a = Client::with_state(mail_state(&pool, dir.path(), &smtp));
+    a.login("admin", PASSWORD, None).await;
+    let mut r = Client::with_state(mail_state(&pool, dir.path(), &smtp));
+    r.login("lea", PASSWORD, None).await;
+
+    // Réglages : administrateurs seulement.
+    let st = a.get("/settings/smtp").await;
+    assert_eq!(st.status, StatusCode::OK);
+    assert_eq!(st.body["configured"], false);
+    assert_eq!(r.get("/settings/smtp").await.status, StatusCode::FORBIDDEN);
+    let put = r
+        .send(
+            "PUT",
+            "/settings/smtp",
+            Some(smtp_settings(&smtp, "implicit")),
+            true,
+        )
+        .await;
+    assert_eq!(put.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        r.post("/settings/smtp/test", json!({})).await.status,
+        StatusCode::FORBIDDEN
+    );
+    // Non configuré : l'envoi est refusé clairement.
+    let t = a.post("/settings/smtp/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::BAD_REQUEST, "{}", t.body);
+
+    // Valeurs refusées : jamais en clair, en-têtes sans retour à la ligne.
+    for (key, value) in [
+        ("tls", json!("none")),
+        ("host", json!("smtp example.org")),
+        ("from_address", json!("pas-une-adresse")),
+        ("from_name", json!("Gedeon\r\nBcc: x@evil.org")),
+        ("max_total_mb", json!(0)),
+        ("max_total_mb", json!(51)),
+    ] {
+        let mut body = smtp_settings(&smtp, "implicit");
+        body[key] = value.clone();
+        let res = a.send("PUT", "/settings/smtp", Some(body), true).await;
+        assert!(
+            res.status.is_client_error(),
+            "{key} = {value} : {}",
+            res.status
+        );
+    }
+    let mut no_pwd = smtp_settings(&smtp, "implicit");
+    no_pwd.as_object_mut().unwrap().remove("password");
+    let res = a
+        .send("PUT", "/settings/smtp", Some(no_pwd.clone()), true)
+        .await;
+    assert_eq!(
+        res.status,
+        StatusCode::BAD_REQUEST,
+        "identifiant sans mot de passe"
+    );
+
+    let saved = a
+        .send(
+            "PUT",
+            "/settings/smtp",
+            Some(smtp_settings(&smtp, "implicit")),
+            true,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["configured"], true);
+    assert_eq!(saved.body["has_password"], true);
+    assert!(!saved.body.to_string().contains("secret-smtp"));
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT secret FROM smtp_settings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&stored).contains("secret-smtp"),
+        "chiffré au repos"
+    );
+    // Mot de passe absent : inchangé.
+    let res = a.send("PUT", "/settings/smtp", Some(no_pwd), true).await;
+    assert_eq!(res.body["has_password"], true);
+
+    // E-mail de test : vers l'adresse du compte, avec authentification.
+    let t = a.post("/settings/smtp/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::OK, "{}", t.body);
+    let msgs = smtp.messages();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].to, ["<admin@example.org>"]);
+    assert_eq!(
+        msgs[0].auth,
+        Some(("ged".to_owned(), "secret-smtp".to_owned()))
+    );
+    assert_eq!(msgs[0].subject(), "[Gedeon] E-mail de test");
+    let t = a
+        .post(
+            "/settings/smtp/test",
+            json!({ "to": "x@example.org\r\nBcc: y@evil.org" }),
+        )
+        .await;
+    assert_eq!(t.status, StatusCode::BAD_REQUEST);
+    assert_eq!(smtp.messages().len(), 1);
+
+    // Mauvais mot de passe : erreur du serveur rapportée (502), sans le mot de passe.
+    let mut bad = smtp_settings(&smtp, "implicit");
+    bad["password"] = json!("mauvais");
+    a.send("PUT", "/settings/smtp", Some(bad), true).await;
+    let t = a.post("/settings/smtp/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::BAD_GATEWAY, "{}", t.body);
+    assert!(!t.body.to_string().contains("mauvais"));
+    let audit: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT action, details FROM audit_log WHERE action LIKE 'smtp.%' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|(a, d)| a == "smtp.test" && d["ok"] == false)
+    );
+    assert!(!format!("{audit:?}").contains("secret-smtp"));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn envoi_smtp_starttls_obligatoire(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user_with_email(&pool, "admin", Role::Admin, "admin@example.org").await;
+
+    // STARTTLS proposé : la session passe en TLS avant toute authentification.
+    let smtp = FakeSmtp::start(Mode::Starttls, None).await;
+    let mut a = Client::with_state(mail_state(&pool, dir.path(), &smtp));
+    a.login("admin", PASSWORD, None).await;
+    a.send(
+        "PUT",
+        "/settings/smtp",
+        Some(smtp_settings(&smtp, "starttls")),
+        true,
+    )
+    .await;
+    let t = a.post("/settings/smtp/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::OK, "{}", t.body);
+    assert_eq!(smtp.messages().len(), 1);
+    assert!(smtp.plaintext_commands.lock().unwrap().is_empty());
+
+    // Serveur sans STARTTLS : rien n'est envoyé, ni le mot de passe ni le message.
+    let plain = FakeSmtp::start(Mode::PlainOnly, None).await;
+    let mut a = Client::with_state(mail_state(&pool, dir.path(), &plain));
+    a.login("admin", PASSWORD, None).await;
+    a.send(
+        "PUT",
+        "/settings/smtp",
+        Some(smtp_settings(&plain, "starttls")),
+        true,
+    )
+    .await;
+    let t = a.post("/settings/smtp/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::BAD_GATEWAY, "{}", t.body);
+    assert!(plain.messages().is_empty());
+    let cmds = plain.plaintext_commands.lock().unwrap().clone();
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| c.to_ascii_uppercase().starts_with("AUTH")
+                || c.to_ascii_uppercase().starts_with("MAIL")),
+        "{cmds:?}"
+    );
+
+    // TLS implicite vers un serveur en clair : échec de la négociation.
+    a.send(
+        "PUT",
+        "/settings/smtp",
+        Some(smtp_settings(&plain, "implicit")),
+        true,
+    )
+    .await;
+    let t = a.post("/settings/smtp/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::BAD_GATEWAY, "{}", t.body);
+    assert!(plain.messages().is_empty());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn envoi_de_documents_par_e_mail(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let smtp = FakeSmtp::start(Mode::Implicit, None).await;
+    user_with_email(&pool, "admin", Role::Admin, "admin@example.org").await;
+    user(&pool, "alice", Role::Editor).await;
+    user_with_email(&pool, "lea", Role::Reader, "lea@example.org").await;
+    let state = || mail_state(&pool, dir.path(), &smtp);
+    let mut e = Client::with_state(state());
+    e.login("alice", PASSWORD, None).await;
+    let mut r = Client::with_state(state());
+    r.login("lea", PASSWORD, None).await;
+
+    let up = e
+        .upload(
+            "/documents",
+            &[("facture.pdf", PDF), ("photo.png", PNG)],
+            &[],
+        )
+        .await;
+    let d1 = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let d2 = up.body["documents"][1]["id"].as_str().unwrap().to_owned();
+    let body = |ids: Vec<&str>| {
+        json!({ "document_ids": ids, "to": ["alice@example.org", "bob@example.org"],
+                "subject": "Factures 2025", "message": "Bonjour,\nvoici les documents." })
+    };
+
+    // Non configuré.
+    let res = r.post("/email", body(vec![&d1])).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.body);
+    let mut a = Client::with_state(state());
+    a.login("admin", PASSWORD, None).await;
+    a.send(
+        "PUT",
+        "/settings/smtp",
+        Some(smtp_settings(&smtp, "implicit")),
+        true,
+    )
+    .await;
+
+    // CSRF exigé, même pour un lecteur.
+    let res = r.send("POST", "/email", Some(body(vec![&d1])), false).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(res.body["error"], "csrf");
+
+    // Le lecteur peut envoyer (cahier des charges, F-42).
+    let res = r.post("/email", body(vec![&d1, &d2])).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(res.body["files"], 2);
+    let msgs = smtp.messages();
+    assert_eq!(msgs.len(), 1);
+    let m = &msgs[0];
+    assert_eq!(m.to, ["<alice@example.org>", "<bob@example.org>"]);
+    assert_eq!(m.subject(), "Factures 2025");
+    assert!(m.data.contains("Reply-To: lea@example.org"), "{}", m.data);
+    assert_eq!(m.attachment_names(), ["facture.pdf", "photo.png"]);
+    assert!(m.data.contains("Content-Type: application/pdf"));
+    assert!(m.text().contains("voici les documents"), "{}", m.text());
+    assert!(m.text().contains("Envoyé par lea"), "{}", m.text());
+
+    // Journal : destinataires, documents, taille.
+    let (target, details): (Option<String>, Value) =
+        sqlx::query_as("SELECT target, details FROM audit_log WHERE action = 'documents.email'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(target, None);
+    assert_eq!(
+        details["to"],
+        json!(["alice@example.org", "bob@example.org"])
+    );
+    assert_eq!(details["documents"], json!([d1, d2]));
+    assert_eq!(
+        details["bytes"].as_u64().unwrap(),
+        (PDF.len() + PNG.len()) as u64
+    );
+
+    // Saisies refusées, rien n'est envoyé.
+    let cases = [
+        json!({ "document_ids": [d1], "to": ["pas-une-adresse"], "subject": "x" }),
+        json!({ "document_ids": [d1], "to": ["a@example.org\r\nBcc: x@evil.org"], "subject": "x" }),
+        json!({ "document_ids": [d1], "to": [], "subject": "x" }),
+        json!({ "document_ids": [d1], "to": (0..11).map(|i| format!("u{i}@example.org")).collect::<Vec<_>>(), "subject": "x" }),
+        json!({ "document_ids": [d1], "to": ["a@example.org"], "subject": "Facture\r\nBcc: x@evil.org" }),
+        json!({ "document_ids": [d1], "to": ["a@example.org"], "subject": "Facture\nX-Injecte: oui" }),
+        json!({ "document_ids": [d1], "to": ["a@example.org"], "subject": "" }),
+        json!({ "document_ids": [d1], "to": ["a@example.org"], "subject": "x", "message": "é".repeat(10_001) }),
+        json!({ "document_ids": [d1], "to": ["a@example.org"], "subject": "x", "version": "zip" }),
+        json!({ "document_ids": [], "to": ["a@example.org"], "subject": "x" }),
+        json!({ "document_ids": [uuid::Uuid::now_v7()], "to": ["a@example.org"], "subject": "x" }),
+        json!({ "document_ids": [d1], "to": ["a@example.org"], "subject": "x", "bcc": ["b@example.org"] }),
+    ];
+    for c in cases {
+        let res = r.post("/email", c.clone()).await;
+        assert!(res.status.is_client_error(), "{c} : {}", res.status);
+    }
+    assert_eq!(
+        smtp.messages().len(),
+        1,
+        "aucun envoi pour une saisie refusée"
+    );
+
+    // Nom de fichier hostile (issu du titre) : retours à la ligne neutralisés.
+    sqlx::query("UPDATE documents SET title = $1 WHERE id = $2::uuid")
+        .bind("photo\r\nX-Injecte: oui\r\nContent-Type: text/html")
+        .bind(&d2)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = r.post("/email", body(vec![&d2])).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let last = smtp.messages().pop().unwrap();
+    assert!(!last.data.contains("\r\nX-Injecte"), "{}", last.data);
+    assert_eq!(
+        last.attachment_names(),
+        ["photo__X-Injecte_ oui__Content-Type_ text_html.png"]
+    );
+    assert!(
+        !last.data.contains("\r\nContent-Type: text/html"),
+        "{}",
+        last.data
+    );
+
+    // Dossier : tous ses documents ; documents et dossier à la fois refusés.
+    let f = e.post("/folders", json!({ "title": "Assurance" })).await;
+    let fid = f.body["id"].as_str().unwrap().to_owned();
+    e.post(
+        &format!("/folders/{fid}/documents"),
+        json!({ "document_ids": [d1, d2] }),
+    )
+    .await;
+    let res = r
+        .post("/email", json!({ "folder_id": fid, "to": ["a@example.org"], "subject": "Dossier", "version": "ocr" }))
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(res.body["documents"], 2);
+    let res = r
+        .post("/email", json!({ "folder_id": fid, "document_ids": [d1], "to": ["a@example.org"], "subject": "x" }))
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+
+    // Taille totale plafonnée.
+    sqlx::query("UPDATE smtp_settings SET max_total_mb = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let big: Vec<u8> = PDF
+        .iter()
+        .copied()
+        .chain((0..700_000).map(|i| (i % 251) as u8))
+        .collect();
+    let big2: Vec<u8> = PDF
+        .iter()
+        .copied()
+        .chain((0..700_000).map(|i| (i % 241) as u8))
+        .collect();
+    let up = e
+        .upload("/documents", &[("a.pdf", &big), ("b.pdf", &big2)], &[])
+        .await;
+    assert_eq!(up.status, StatusCode::CREATED, "{}", up.body);
+    let b1 = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let b2 = up.body["documents"][1]["id"].as_str().unwrap().to_owned();
+    let before = smtp.messages().len();
+    let res = r.post("/email", body(vec![&b1, &b2])).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.body);
+    assert!(
+        res.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("volumineuse")
+    );
+    assert_eq!(
+        r.post("/email", body(vec![&b1])).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(smtp.messages().len(), before + 1);
+
+    // Document dans la corbeille : refusé.
+    e.send("DELETE", &format!("/documents/{b2}"), None, true)
+        .await;
+    let res = r.post("/email", body(vec![&b2])).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.body);
+
+    // Refus du serveur : 502, échec journalisé.
+    let refusing = FakeSmtp::start(Mode::Implicit, Some(550)).await;
+    a.send(
+        "PUT",
+        "/settings/smtp",
+        Some(smtp_settings(&refusing, "implicit")),
+        true,
+    )
+    .await;
+    let mut r2 = Client::with_state(mail_state(&pool, dir.path(), &refusing));
+    r2.login("lea", PASSWORD, None).await;
+    let res = r2.post("/email", body(vec![&d1])).await;
+    assert_eq!(res.status, StatusCode::BAD_GATEWAY, "{}", res.body);
+    let failed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'documents.email_failed'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(failed, 1);
+
+    // Limitation de débit : 20 envois par heure et par compte.
+    let lea: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username = 'lea'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        sqlx::query("INSERT INTO audit_log (user_id, username, action) VALUES ($1, 'lea', 'documents.email')")
+            .bind(lea)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let res = r2.post("/email", body(vec![&d1])).await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS, "{}", res.body);
+    // Un autre compte n'est pas concerné.
+    let mut e2 = Client::with_state(mail_state(&pool, dir.path(), &refusing));
+    e2.login("alice", PASSWORD, None).await;
+    assert_eq!(
+        e2.post("/email", body(vec![&d1])).await.status,
+        StatusCode::BAD_GATEWAY
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn alertes_aux_administrateurs(pool: PgPool) {
+    use gedeon_core::alerts;
+    let smtp = FakeSmtp::start(Mode::Implicit, None).await;
+    let mailer = gedeon_core::mail::Mailer::new(
+        gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        Some(smtp.ca_file.clone()),
+    );
+    let secrets = gedeon_core::crypto::SecretBox::from_bytes([7; 32]);
+    let check = || alerts::check(&pool, &mailer, "Gedeon", true);
+    sqlx::query("UPDATE backup_state SET last_error = 'disque plein', last_run_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Sans SMTP ni administrateur joignable : rien, incident laissé pour plus tard.
+    assert_eq!(check().await.unwrap(), alerts::Checked::default());
+    let input: gedeon_core::mail::SettingsInput =
+        serde_json::from_value(smtp_settings(&smtp, "implicit")).unwrap();
+    gedeon_core::mail::save(&pool, &secrets, &input)
+        .await
+        .unwrap();
+    user(&pool, "sans-adresse", Role::Admin).await;
+    user_with_email(&pool, "redacteur", Role::Editor, "redac@example.org").await;
+    assert_eq!(check().await.unwrap(), alerts::Checked::default());
+    assert_eq!(table_count(&pool, "alerts").await, 0);
+    user_with_email(&pool, "admin", Role::Admin, "admin@example.org").await;
+    user_with_email(&pool, "admin2", Role::Admin, "admin2@example.org").await;
+
+    // Ouverture : une seule alerte, quel que soit le nombre de vérifications.
+    let c = check().await.unwrap();
+    assert_eq!(c.opened, 1);
+    for _ in 0..3 {
+        assert_eq!(check().await.unwrap(), alerts::Checked::default());
+    }
+    let msgs = smtp.messages();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].to, ["<admin@example.org>", "<admin2@example.org>"]);
+    assert!(msgs[0].text().contains("disque plein"));
+
+    // Sans planification (sauvegarde désactivée) : pas d'incident de sauvegarde.
+    assert!(alerts::current(&pool, false).await.unwrap().is_empty());
+
+    // Résolution : un avis, puis plus rien.
+    sqlx::query("UPDATE backup_state SET last_error = NULL, last_ok_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(check().await.unwrap().resolved, 1);
+    assert_eq!(check().await.unwrap(), alerts::Checked::default());
+    let msgs = smtp.messages();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(
+        msgs[1].subject(),
+        "[Gedeon] Résolu : Échec de la sauvegarde"
+    );
+    assert!(msgs[0].subject().ends_with("Échec de la sauvegarde"));
+    assert_eq!(table_count(&pool, "alerts").await, 0);
+
+    // Sauvegarde sans réussite depuis plus de deux jours.
+    sqlx::query("UPDATE backup_state SET last_ok_at = now() - interval '3 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(check().await.unwrap().opened, 1);
+    sqlx::query("UPDATE backup_state SET last_ok_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(check().await.unwrap().resolved, 1);
+
+    // Source en défaut depuis plus d'une heure (une erreur passagère ne suffit pas).
+    let id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO sources (id, kind, name, settings, last_error, last_ok_at)
+         VALUES ($1, 'folder', 'Scanner', '{\"path\":\"scan\"}', 'dossier introuvable', now() - interval '10 minutes')",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(check().await.unwrap(), alerts::Checked::default());
+    sqlx::query("UPDATE sources SET last_ok_at = now() - interval '2 hours' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(check().await.unwrap().opened, 1);
+    assert_eq!(check().await.unwrap(), alerts::Checked::default());
+    // Source désactivée : incident clos.
+    sqlx::query("UPDATE sources SET enabled = false WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(check().await.unwrap().resolved, 1);
+
+    // Échec d'envoi : nouvel essai à la vérification suivante, sans doublon.
+    let down = FakeSmtp::start(Mode::Implicit, Some(451)).await;
+    let mut input = input.clone();
+    input.port = down.port;
+    gedeon_core::mail::save(&pool, &secrets, &input)
+        .await
+        .unwrap();
+    let down_mailer = gedeon_core::mail::Mailer::new(
+        gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        Some(down.ca_file.clone()),
+    );
+    sqlx::query("UPDATE backup_state SET last_error = 'clé absente'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let c = alerts::check(&pool, &down_mailer, "Gedeon", true)
+        .await
+        .unwrap();
+    assert_eq!(c.opened, 0);
+    input.port = smtp.port;
+    gedeon_core::mail::save(&pool, &secrets, &input)
+        .await
+        .unwrap();
+    let before = smtp.messages().len();
+    assert_eq!(check().await.unwrap().opened, 1);
+    assert_eq!(smtp.messages().len(), before + 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn courriel_recu_corps_joint_au_document(pool: PgPool) {
+    use gedeon_core::sources::{self, ImapSettings, Report, Runner, SourceInput, SourceKind};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    storage.init().await.unwrap();
+    let secrets = gedeon_core::crypto::SecretBox::from_bytes([7; 32]);
+    let runner = Runner::new(
+        pool.clone(),
+        storage,
+        secrets.clone(),
+        Default::default(),
+        1024 * 1024,
+    );
+    let src = sources::create(
+        &pool,
+        &secrets,
+        &SourceInput {
+            kind: SourceKind::Imap,
+            name: "Courriel".into(),
+            enabled: false,
+            settings: json!({ "host": "imap.example.org", "username": "ged",
+                              "allowed_senders": ["@example.org"], "keep_body": true }),
+            password: Some("x".into()),
+            tag_ids: vec![],
+            interval_secs: None,
+        },
+    )
+    .await
+    .unwrap();
+    let settings: ImapSettings = serde_json::from_value(src.settings.clone()).unwrap();
+    let pdf_b64 = "JVBERi0xLjQKMSAwIG9iajw8Pj5lbmRvYmoKdHJhaWxlcjw8Pj4KJSVFT0YK";
+    let mail = |subject: &str, body: &str, parts: &[(&str, &str, &str)]| {
+        let mut m = format!(
+            "From: Scanner <scan@example.org>\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+             --b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n"
+        );
+        for (name, ctype, b64) in parts {
+            m.push_str(&format!(
+                "--b\r\nContent-Type: {ctype}\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n"
+            ));
+        }
+        m.push_str("--b--\r\n");
+        m.into_bytes()
+    };
+    let files_of = |title: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT f.original_name FROM document_files f JOIN documents d ON d.id = f.document_id
+                 WHERE d.title = $1 ORDER BY f.position",
+            )
+            .bind(title)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Une pièce jointe : le texte du message devient un fichier du même document.
+    let mut report = Report::default();
+    let raw = mail(
+        "Facture mars",
+        "Voici la facture de mars.",
+        &[("facture-mars.pdf", "application/pdf", pdf_b64)],
+    );
+    assert!(
+        runner
+            .import_message(&src, &settings, &raw, &mut report)
+            .await
+            .unwrap()
+    );
+    assert_eq!(report.imported, 1);
+    assert_eq!(
+        files_of("facture mars").await,
+        ["facture-mars.pdf", "message.txt"]
+    );
+    assert_eq!(table_count(&pool, "documents").await, 1);
+
+    // Même facture renvoyée avec le même texte : doublon, et pas de document « texte » seul.
+    let mut report = Report::default();
+    runner
+        .import_message(&src, &settings, &raw, &mut report)
+        .await
+        .unwrap();
+    assert_eq!((report.imported, report.duplicates), (0, 1));
+    assert_eq!(table_count(&pool, "documents").await, 1);
+
+    // Autre facture, même texte : le texte n'est pas refusé comme doublon.
+    let other = "JVBERi0xLjQKJSBhdXRyZQoxIDAgb2JqPDw+PmVuZG9iagp0cmFpbGVyPDw+PgolJUVPRgo=";
+    let mut report = Report::default();
+    let raw = mail(
+        "Facture avril",
+        "Voici la facture de mars.",
+        &[("facture-avril.pdf", "application/pdf", other)],
+    );
+    runner
+        .import_message(&src, &settings, &raw, &mut report)
+        .await
+        .unwrap();
+    assert_eq!(report.imported, 1, "{:?}", report.events);
+    assert_eq!(
+        files_of("facture avril").await,
+        ["facture-avril.pdf", "message.txt"]
+    );
+
+    // Plusieurs pièces jointes : le texte est joint à chacun des documents.
+    let a = "JVBERi0xLjQKJSBwcmVtaWVyCjEgMCBvYmo8PD4+ZW5kb2JqCnRyYWlsZXI8PD4+CiUlRU9GCg==";
+    let b = "JVBERi0xLjQKJSBzZWNvbmQKMSAwIG9iajw8Pj5lbmRvYmoKdHJhaWxlcjw8Pj4KJSVFT0YK";
+    let mut report = Report::default();
+    let raw = mail(
+        "Contrat et annexe",
+        "Contrat signé et son annexe.",
+        &[
+            ("contrat.pdf", "application/pdf", a),
+            ("annexe.pdf", "application/pdf", b),
+        ],
+    );
+    runner
+        .import_message(&src, &settings, &raw, &mut report)
+        .await
+        .unwrap();
+    assert_eq!(report.imported, 2, "{:?}", report.events);
+    assert_eq!(files_of("contrat").await, ["contrat.pdf", "message.txt"]);
+    assert_eq!(files_of("annexe").await, ["annexe.pdf", "message.txt"]);
+    assert_eq!(table_count(&pool, "documents").await, 4);
+
+    // Sans pièce jointe : le texte seul devient le document.
+    let mut report = Report::default();
+    let raw = mail("Rappel de cotisation", "Merci de régler avant le 30.", &[]);
+    runner
+        .import_message(&src, &settings, &raw, &mut report)
+        .await
+        .unwrap();
+    assert_eq!(report.imported, 1);
+    assert_eq!(
+        files_of("Rappel de cotisation").await,
+        ["Rappel de cotisation.txt"]
+    );
+
+    // Pièce jointe refusée (type non pris en charge) : le texte est conservé seul.
+    let mut report = Report::default();
+    let raw = mail(
+        "Programme",
+        "Texte à garder.",
+        &[("outil.exe", "application/octet-stream", "TVqQAAMAAAAEAAAA")],
+    );
+    runner
+        .import_message(&src, &settings, &raw, &mut report)
+        .await
+        .unwrap();
+    assert_eq!(
+        (report.imported, report.rejected),
+        (1, 1),
+        "{:?}",
+        report.events
+    );
+    assert_eq!(files_of("Programme").await, ["Programme.txt"]);
+
+    // Expéditeur non autorisé : ignoré.
+    let mut report = Report::default();
+    let raw = String::from_utf8(mail("x", "y", &[]))
+        .unwrap()
+        .replace("scan@example.org", "x@autre.org");
+    assert!(
+        !runner
+            .import_message(&src, &settings, raw.as_bytes(), &mut report)
+            .await
+            .unwrap()
+    );
+
+    // Option désactivée : le texte n'est pas conservé.
+    let mut no_body = settings.clone();
+    no_body.keep_body = false;
+    let mut report = Report::default();
+    let third = "JVBERi0xLjQKJSB0cm9pc2llbWUKMSAwIG9iajw8Pj5lbmRvYmoKdHJhaWxlcjw8Pj4KJSVFT0YK";
+    let raw = mail(
+        "Facture mai",
+        "Texte ignoré.",
+        &[("facture-mai.pdf", "application/pdf", third)],
+    );
+    runner
+        .import_message(&src, &no_body, &raw, &mut report)
+        .await
+        .unwrap();
+    assert_eq!(files_of("facture mai").await, ["facture-mai.pdf"]);
 }

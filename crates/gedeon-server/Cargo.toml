@@ -30,6 +30,7 @@ uuid = "1.26.1"
 workspace = true
 
 [dev-dependencies]
+gedeon-core = { path = "../gedeon-core", features = ["testing"] }
 age = { version = "0.13.0", default-features = false, features = ["legacy"] }
 http-body-util = "0.1.5"
 tempfile = "3.27.0"

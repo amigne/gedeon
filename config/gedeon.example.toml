@@ -66,6 +66,12 @@ watch_root = "/inbox"
 # interne. Les autorités publiques sont toujours reconnues ; TLS est obligatoire.
 # imap_ca_file = "/etc/gedeon/ca.pem"
 
+[smtp]
+# Envoi d'e-mails : serveur, expéditeur et identifiants se règlent dans l'interface
+# (Paramètres › E-mail). Seule l'autorité d'un serveur à certificat interne se
+# déclare ici (PEM). TLS est obligatoire : implicite (465) ou STARTTLS (587).
+# ca_file = "/etc/gedeon/ca.pem"
+
 [backup]
 # Dossier des archives (gedeon-AAAAMMJJ-HHMMSS.tar.zst.age). Un outil tiers
 # (rclone…) peut les copier ailleurs : elles sont chiffrées.

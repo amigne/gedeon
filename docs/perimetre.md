@@ -72,7 +72,7 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
 - **F-02 Dossier surveillé** : relève périodique d'un dossier (alimenté par exemple par le FTP d'un scanner réseau). Un fichier n'est pris qu'une fois complètement écrit (taille stable). Les fichiers traités sont retirés du dossier ; les fichiers en erreur sont déplacés dans un sous-dossier d'erreurs.
 - **F-03 Boîte e-mail** : relève IMAP (TLS) d'une boîte dédiée.
   - Liste d'expéditeurs autorisés ; les autres messages sont ignorés (et signalés).
-  - Chaque pièce jointe exploitable devient un document ; le corps du message peut être conservé en option, comme **fichier du même document** (texte), jamais comme document distinct.
+  - Chaque pièce jointe exploitable devient un document ; le corps du message peut être conservé en option, comme **fichier du même document** (texte), jamais comme document distinct. Message à plusieurs pièces jointes : le texte est joint à chacun des documents qui en sont issus. Message sans pièce jointe : le texte devient le document.
   - Les messages traités sont déplacés ou supprimés selon la configuration.
   - Les identifiants sont stockés chiffrés ; compatibilité avec les mots de passe d'application.
 - **F-04 Formats** : PDF, images (JPEG, PNG, TIFF, HEIC), texte. Bureautique (DOCX, ODT) : stockée et indexée si possible, convertie en PDF pour l'aperçu en option.
@@ -258,4 +258,3 @@ Workflows et circuits de validation, signature électronique, droits par documen
 
 - Conditions de confidentialité du fournisseur LLM par défaut (Anthropic) : non-entraînement sur les données transmises et durée de conservation, à vérifier avant la V2.
 - Technologie exacte de l'application mobile et option WireGuard (V3).
-- Corps d'un e-mail à plusieurs pièces jointes (donc plusieurs documents) : à quel document le joindre.

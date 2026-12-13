@@ -22,7 +22,8 @@
 		type BulkResult,
 		type DocumentDetail,
 		type DocumentPage,
-		type Folder
+		type Folder,
+		EmailDialog
 	} from '#lib';
 
 	const PAGE_SIZE = 50;
@@ -168,6 +169,9 @@
 	// Sélection : modification en lot (rédacteurs) et téléchargement ZIP (tous).
 	let selectable = $derived(!filters.trash);
 	const MAX_ZIP = 200;
+	// Envoi par e-mail : 50 documents au plus (limite du serveur).
+	const MAX_EMAIL = 50;
+	let emailIds = $state<string[] | null>(null);
 	let zipUrl = $derived(`/api/v1/documents/archive?ids=${[...selected].join(',')}`);
 	let allSelected = $derived(result.items.length > 0 && result.items.every((d) => selected.has(d.id)));
 	function toggleAll() {
@@ -467,6 +471,10 @@
 	</div>
 {/if}
 
+{#if emailIds}
+	<EmailDialog documentIds={emailIds} count={emailIds.length} onclose={() => (emailIds = null)} />
+{/if}
+
 {#if selectable && selected.size}
 	<div class="card bulk">
 		<div class="row">
@@ -479,6 +487,9 @@
 				>
 			{:else}
 				<span class="muted">Téléchargement : {MAX_ZIP} documents au plus.</span>
+			{/if}
+			{#if selected.size <= MAX_EMAIL}
+				<button class="secondary small" onclick={() => (emailIds = [...selected])}>Envoyer par e-mail…</button>
 			{/if}
 			{#if canWrite && selected.size > 1}
 				<button class="secondary small" disabled={bulkBusy} onclick={mergeSelected}>Fusionner…</button>

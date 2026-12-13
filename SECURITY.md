@@ -41,7 +41,7 @@ Il ne protège pas contre :
   passe, double authentification).
 - Cookie de session `HttpOnly`, `Secure`, `SameSite=Strict`. Expiration après inactivité
   et durée maximale. Sessions révocables depuis **Mon compte**.
-- Jeton anti-CSRF exigé sur toute requête qui modifie des données.
+- Jeton anti-CSRF exigé sur toute requête qui modifie des données, envoi d'e-mail compris.
 
 **Autorisations**
 
@@ -67,9 +67,20 @@ Il ne protège pas contre :
 - Messages ignorés lorsque le serveur de réception signale un échec DMARC ou SPF, sans
   signature DKIM valide.
 
+**Envoi d'e-mails**
+
+- SMTP en TLS uniquement : TLS implicite ou STARTTLS obligatoire. Sans STARTTLS proposé
+  par le serveur, rien n'est envoyé, identifiants compris.
+- Objet, nom de l'expéditeur et adresses refusés s'ils contiennent un retour à la ligne
+  ou un caractère de contrôle ; noms de pièces jointes assainis. Pas d'injection
+  d'en-tête.
+- 10 destinataires, 50 documents et une taille totale configurable au plus par envoi ;
+  20 envois par heure et par compte. Chaque envoi est journalisé (destinataires,
+  documents, taille).
+
 **Secrets**
 
-- Secrets TOTP et mots de passe IMAP chiffrés en base (ChaCha20-Poly1305) par une clé
+- Secrets TOTP et mots de passe IMAP et SMTP chiffrés en base (ChaCha20-Poly1305) par une clé
   maîtresse hors de la base.
 
 **Sauvegardes**
@@ -103,6 +114,10 @@ Il ne protège pas contre :
   fichier plafonnée.
 - **Aperçu des PDF.** L'aperçu passe par le lecteur PDF intégré du navigateur. Il est
   autorisé dans les pages de Gedeon uniquement (`frame-ancestors 'self'`).
+- **Envoi par les lecteurs.** Le cahier des charges autorise les lecteurs à envoyer des
+  documents par e-mail, à n'importe quelle adresse. Un compte compromis peut donc faire
+  sortir des documents, dans la limite du débit autorisé ; le journal d'audit en garde la
+  trace. Réservez les comptes aux personnes de confiance.
 - **Authentification des courriels.** Le contrôle de l'expéditeur dépend des en-têtes
   `Authentication-Results` du serveur de réception. Sans ces en-têtes, seule l'adresse
   `From`, falsifiable, est vérifiée. Réservez la boîte surveillée à Gedeon et gardez sa
