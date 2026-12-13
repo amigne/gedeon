@@ -19,7 +19,7 @@ use gedeon_core::config::{Config, LogFormat};
 use gedeon_core::crypto::SecretBox;
 use gedeon_core::processing::Processor;
 use gedeon_core::storage::Storage;
-use gedeon_core::{db, documents, jobs, sessions};
+use gedeon_core::{backup, db, documents, jobs, sessions};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -51,6 +51,24 @@ enum Command {
     User(cli::UserCommand),
     /// Génère une clé maîtresse (à placer dans security.secret_key_file).
     GenerateSecretKey,
+    /// Crée une sauvegarde chiffrée maintenant (dans backup.dir), puis applique la rétention.
+    Backup,
+    /// Restaure une sauvegarde dans une installation neuve (base et dossier de données vides).
+    Restore {
+        /// Archive `gedeon-….tar.zst.age`.
+        archive: PathBuf,
+        /// Fichier d'identité age contenant la clé privée (AGE-SECRET-KEY-1…).
+        #[arg(short, long)]
+        identity: PathBuf,
+        /// Écrit ici la clé maîtresse de la sauvegarde si elle diffère de la clé configurée.
+        #[arg(long)]
+        key_out: Option<PathBuf>,
+        /// Écrit ici le fichier de configuration contenu dans la sauvegarde.
+        #[arg(long)]
+        config_out: Option<PathBuf>,
+    },
+    /// Reconstruit la base à partir des metadata.json (perte de la base sans sauvegarde).
+    Rebuild,
 }
 
 #[tokio::main]
@@ -67,6 +85,16 @@ async fn main() -> anyhow::Result<()> {
     let pool = db::connect(&config.database)
         .await
         .context("connexion à la base de données")?;
+    // La restauration amène elle-même le schéma au niveau de la sauvegarde.
+    if let Command::Restore {
+        archive,
+        identity,
+        key_out,
+        config_out,
+    } = cli.command
+    {
+        return restore(&config, &pool, archive, identity, key_out, config_out).await;
+    }
     db::migrate(&pool).await.context("migration de la base")?;
 
     match cli.command {
@@ -75,10 +103,117 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Serve => serve(config, pool).await,
-        Command::Worker => worker(config, pool).await,
+        Command::Worker => worker(config, pool, cli.config.clone()).await,
         Command::User(cmd) => cli::run_user(&pool, cmd).await,
-        Command::GenerateSecretKey => unreachable!(),
+        Command::Backup => {
+            let storage = Storage::new(&config.storage.data_dir);
+            storage.init().await?;
+            let report = backup::create(&pool, &storage, &config, Some(&cli.config), VERSION)
+                .await
+                .context("sauvegarde")?;
+            println!(
+                "Sauvegarde créée : {} ({} octets, {} documents, {} fichiers).",
+                report.archive.display(),
+                report.size,
+                report.documents,
+                report.files_archived
+            );
+            if report.files_vanished > 0 {
+                println!(
+                    "{} fichiers ont disparu pendant la sauvegarde (purge simultanée).",
+                    report.files_vanished
+                );
+            }
+            for name in report.pruned {
+                println!("Rétention : {name} supprimée.");
+            }
+            Ok(())
+        }
+        Command::Rebuild => {
+            let storage = Storage::new(&config.storage.data_dir);
+            storage.init().await?;
+            let r = gedeon_core::rebuild::rebuild(&pool, &storage, &config.storage.data_dir)
+                .await
+                .context("reconstruction")?;
+            println!(
+                "Reconstruction terminée : {} documents, {} fichiers, {} catégories, {} correspondants, \
+                 {} étiquettes, {} champs, {} dossiers, {} liens.",
+                r.documents,
+                r.files,
+                r.categories,
+                r.correspondents,
+                r.tags,
+                r.fields,
+                r.folders,
+                r.links
+            );
+            for w in &r.warnings {
+                println!("Attention : {w}");
+            }
+            println!(
+                "Le texte est réextrait par le worker. Recréez les comptes avec « gedeon user create »."
+            );
+            Ok(())
+        }
+        Command::GenerateSecretKey | Command::Restore { .. } => unreachable!(),
     }
+}
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+async fn restore(
+    config: &Config,
+    pool: &sqlx::PgPool,
+    archive: PathBuf,
+    identity: PathBuf,
+    key_out: Option<PathBuf>,
+    config_out: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let storage = Storage::new(&config.storage.data_dir);
+    storage.init().await?;
+    let opts = gedeon_core::restore::Options {
+        archive,
+        identity,
+        key_out,
+        config_out,
+    };
+    let r = gedeon_core::restore::restore(
+        pool,
+        &storage,
+        &config.storage.data_dir,
+        &config.security.secret_key_text()?,
+        &opts,
+    )
+    .await
+    .context("restauration")?;
+    println!(
+        "Restauration terminée : sauvegarde du {} (Gedeon {}), {} documents, {} fichiers, {} lignes.",
+        r.created_at.format("%Y-%m-%d %H:%M UTC"),
+        r.gedeon_version,
+        r.documents,
+        r.files_restored,
+        r.rows
+    );
+    if let Some(k) = &r.key_written {
+        println!(
+            "Clé maîtresse de la sauvegarde écrite dans {} : installez-la à la place de la clé actuelle \
+             (security.secret_key_file) avant de démarrer Gedeon.",
+            k.display()
+        );
+    }
+    if let Some(c) = &r.config_written {
+        println!("Configuration sauvegardée écrite dans {}.", c.display());
+    }
+    if r.damaged.is_empty() {
+        println!("Tous les fichiers sont présents et intacts.");
+    } else {
+        println!("{} fichiers manquants ou altérés :", r.damaged.len());
+        for d in &r.damaged {
+            println!("  {d}");
+        }
+        anyhow::bail!("restauration incomplète");
+    }
+    Ok(())
 }
 
 fn init_tracing(config: &Config) {
@@ -132,7 +267,7 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn worker(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
+async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> anyhow::Result<()> {
     let storage = Storage::new(&config.storage.data_dir);
     storage.init().await?;
     storage.clean_work_dirs().await?;
@@ -164,6 +299,33 @@ async fn worker(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
     });
+    // Sauvegardes : planifiées ou demandées depuis l'interface, hors de la boucle des
+    // traitements (une sauvegarde peut durer).
+    if let Err(e) = backup::clean_partial(&config.backup.dir).await {
+        tracing::warn!(erreur = %e, "nettoyage des sauvegardes interrompues");
+    }
+    let backup_task = {
+        let (pool, storage, config) = (pool.clone(), storage.clone(), config.clone());
+        let config_file = config_file.clone();
+        tokio::spawn(async move {
+            loop {
+                match backup::run_if_due(&pool, &storage, &config, Some(&config_file), VERSION)
+                    .await
+                {
+                    Ok(Some(r)) => tracing::info!(
+                        archive = %r.archive.display(),
+                        octets = r.size,
+                        documents = r.documents,
+                        supprimees = r.pruned.len(),
+                        "sauvegarde terminée"
+                    ),
+                    Ok(None) => {}
+                    Err(e) => tracing::error!(erreur = %e, "échec de la sauvegarde"),
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        })
+    };
     tracing::info!("worker démarré");
 
     let policy = config.session.policy();
@@ -221,6 +383,7 @@ async fn worker(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
         }
     }
     sources_task.abort();
+    backup_task.abort();
     tracing::info!("worker arrêté");
     Ok(())
 }

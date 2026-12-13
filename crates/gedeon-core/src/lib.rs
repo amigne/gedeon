@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod archive;
 pub mod audit;
+pub mod backup;
 pub mod catalog;
 pub mod config;
 pub mod crypto;
@@ -17,6 +18,8 @@ pub mod organize;
 pub mod password;
 pub mod processing;
 pub mod qrbill;
+pub mod rebuild;
+pub mod restore;
 pub mod saved;
 pub mod sessions;
 pub mod sources;

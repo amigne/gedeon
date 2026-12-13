@@ -42,6 +42,8 @@ pub struct AppState {
     pub tools: Tools,
     /// Limite les rendus de pages simultanés dans le serveur web.
     pub render_slots: Arc<tokio::sync::Semaphore>,
+    /// Paramètres de sauvegarde (affichés aux administrateurs).
+    pub backup: Arc<gedeon_core::config::BackupConfig>,
 }
 
 impl AppState {
@@ -59,6 +61,7 @@ impl AppState {
             max_file_bytes: config.storage.max_file_mb * 1024 * 1024,
             tools: Tools::new(&config.processing)?,
             render_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            backup: Arc::new(config.backup.clone()),
         })
     }
 }
@@ -79,6 +82,7 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         .merge(routes::processing::router())
         .merge(routes::saved::router())
         .merge(routes::sources::router())
+        .merge(routes::backups::router())
         .fallback(api_not_found)
         // Les réponses de l'API contiennent des données personnelles : jamais en cache.
         .layer(SetResponseHeaderLayer::overriding(
@@ -179,6 +183,7 @@ pub mod tests {
             max_file_bytes: 1024 * 1024,
             tools: Tools::new(&Default::default()).unwrap(),
             render_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            backup: Arc::new(Default::default()),
         }
     }
 

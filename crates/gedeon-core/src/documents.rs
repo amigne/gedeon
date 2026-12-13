@@ -1133,6 +1133,7 @@ pub async fn export_metadata(pool: &PgPool, id: Uuid) -> Result<Value> {
         "folders": d.folders.iter().map(|f| json!({ "id": f.id, "title": f.title })).collect::<Vec<_>>(),
         "links": d.links.iter().map(|l| json!({ "document_id": l.document_id, "title": l.title, "note": l.note })).collect::<Vec<_>>(),
         "files": d.files.iter().map(|f| json!({
+            "id": f.id,
             "name": f.stored_name,
             "ocr_name": f.ocr_name,
             "page_count": f.page_count,

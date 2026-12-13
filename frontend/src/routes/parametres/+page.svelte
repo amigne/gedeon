@@ -11,6 +11,7 @@
 		ruleKindLabels,
 		session,
 		SourcesSettings,
+		BackupSettings,
 		type Field,
 		type FieldKind,
 		type Rule,
@@ -18,14 +19,19 @@
 		type Tag
 	} from '#lib';
 
-	type Tab = 'categories' | 'fields' | 'correspondents' | 'tags' | 'rules' | 'sources';
+	type Tab = 'categories' | 'fields' | 'correspondents' | 'tags' | 'rules' | 'sources' | 'backups';
 	let tabs = $derived<[Tab, string][]>([
 		['categories', 'Catégories'],
 		['fields', 'Champs'],
 		['correspondents', 'Correspondants'],
 		['tags', 'Étiquettes'],
 		['rules', 'Règles'],
-		...(session.user?.role === 'admin' ? ([['sources', 'Sources']] as [Tab, string][]) : [])
+		...(session.user?.role === 'admin'
+			? ([
+					['sources', 'Sources'],
+					['backups', 'Sauvegardes']
+				] as [Tab, string][])
+			: [])
 	]);
 
 	// --- Règles de suggestion ---
@@ -481,6 +487,8 @@
 	</div>
 {:else if tab === 'sources'}
 	<SourcesSettings />
+{:else if tab === 'backups'}
+	<BackupSettings />
 {:else if tab === 'rules'}
 	<p class="muted">
 		Les règles proposent une catégorie, un correspondant ou des étiquettes quand un document est traité. Elles

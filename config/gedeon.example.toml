@@ -65,6 +65,21 @@ watch_root = "/inbox"
 # interne. Les autorités publiques sont toujours reconnues ; TLS est obligatoire.
 # imap_ca_file = "/etc/gedeon/ca.pem"
 
+[backup]
+# Dossier des archives (gedeon-AAAAMMJJ-HHMMSS.tar.zst.age). Un outil tiers
+# (rclone…) peut les copier ailleurs : elles sont chiffrées.
+dir = "/backups"
+# Clés publiques age des destinataires (créées avec age-keygen sur un poste
+# personnel). La clé privée ne doit jamais se trouver sur le serveur.
+# Sans clé, aucune sauvegarde n'est faite.
+recipients = []
+# Heure de la sauvegarde quotidienne (heure locale, variable TZ). "" : aucune.
+time = "03:00"
+# Rétention : sauvegardes quotidiennes, hebdomadaires et mensuelles conservées.
+keep_daily = 7
+keep_weekly = 4
+keep_monthly = 12
+
 [log]
 # "text" ou "json".
 format = "text"

@@ -35,6 +35,91 @@ pub struct Config {
     pub processing: ProcessingConfig,
     #[serde(default)]
     pub sources: SourcesConfig,
+    #[serde(default)]
+    pub backup: BackupConfig,
+}
+
+/// Sauvegardes : archives `tar.zst` chiffrées avec age (clé publique uniquement).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BackupConfig {
+    /// Dossier où sont déposées les archives.
+    pub dir: PathBuf,
+    /// Clés publiques age (`age1…`) des destinataires. Sans clé, pas de sauvegarde.
+    /// Accepte une liste ou une chaîne séparée par des virgules (variable d'environnement).
+    #[serde(deserialize_with = "string_or_list")]
+    pub recipients: Vec<String>,
+    /// Heure de la sauvegarde quotidienne (« HH:MM », heure locale du conteneur,
+    /// variable TZ). Vide : pas de sauvegarde planifiée.
+    pub time: String,
+    /// Rétention : nombre de sauvegardes quotidiennes, hebdomadaires et mensuelles gardées.
+    pub keep_daily: u32,
+    pub keep_weekly: u32,
+    pub keep_monthly: u32,
+}
+
+fn string_or_list<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    let list = match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) => s.split(',').map(str::to_owned).collect(),
+        OneOrMany::Many(v) => v,
+    };
+    Ok(list
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            dir: PathBuf::from("/backups"),
+            recipients: Vec::new(),
+            time: "03:00".into(),
+            keep_daily: 7,
+            keep_weekly: 4,
+            keep_monthly: 12,
+        }
+    }
+}
+
+impl BackupConfig {
+    /// Heure planifiée, si une sauvegarde quotidienne est configurée.
+    pub fn schedule(&self) -> Result<Option<chrono::NaiveTime>> {
+        let t = self.time.trim();
+        if t.is_empty() || self.recipients.is_empty() {
+            return Ok(None);
+        }
+        chrono::NaiveTime::parse_from_str(t, "%H:%M")
+            .map(Some)
+            .map_err(|_| Error::Config(format!("backup.time invalide : « {t} » (HH:MM attendu)")))
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.schedule()?;
+        if self.keep_daily == 0 {
+            return Err(Error::Config(
+                "backup.keep_daily doit valoir au moins 1".into(),
+            ));
+        }
+        for r in &self.recipients {
+            r.trim().parse::<age::x25519::Recipient>().map_err(|_| {
+                Error::Config(format!(
+                    "backup.recipients : « {} » n'est pas une clé publique age (age1…)",
+                    r.trim()
+                ))
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// Sources automatiques (dossiers surveillés, boîtes IMAP).
@@ -142,6 +227,11 @@ pub struct SecurityConfig {
 
 impl SecurityConfig {
     pub fn secret_box(&self) -> Result<SecretBox> {
+        SecretBox::from_base64(&self.secret_key_text()?)
+    }
+
+    /// Clé maîtresse encodée (base64), telle que configurée.
+    pub fn secret_key_text(&self) -> Result<String> {
         let encoded = match (&self.secret_key, &self.secret_key_file) {
             (Some(_), Some(_)) => {
                 return Err(Error::Config(
@@ -156,7 +246,7 @@ impl SecurityConfig {
                 ));
             }
         };
-        SecretBox::from_base64(&encoded)
+        Ok(encoded.trim().to_owned())
     }
 }
 
@@ -299,6 +389,7 @@ impl Config {
             .extract()?;
         config.database.resolve_url()?;
         config.security.secret_box()?;
+        config.backup.validate()?;
         Ok(config)
     }
 }
@@ -317,6 +408,28 @@ mod tests {
     fn cle_maitresse_requise() {
         let r = Config::from_figment(Figment::new().merge(Toml::string("[database]\nurl = \"x\"")));
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn sauvegarde() {
+        let base = "[database]\nurl = \"postgres://u:p@h/db\"\n[backup]\n";
+        let c = parse(base).unwrap();
+        assert!(c.backup.recipients.is_empty());
+        assert_eq!(c.backup.schedule().unwrap(), None);
+        let k1 = age::x25519::Identity::generate().to_public().to_string();
+        let k2 = age::x25519::Identity::generate().to_public().to_string();
+        let c = parse(&format!(
+            "{base}recipients = \"{k1}, {k2}\"\ntime = \"02:30\""
+        ))
+        .unwrap();
+        assert_eq!(c.backup.recipients, [k1.clone(), k2]);
+        assert_eq!(
+            c.backup.schedule().unwrap(),
+            chrono::NaiveTime::from_hms_opt(2, 30, 0)
+        );
+        assert!(parse(&format!("{base}recipients = [\"{k1}\"]\ntime = \"25:00\"")).is_err());
+        assert!(parse(&format!("{base}recipients = [\"pas-une-cle\"]")).is_err());
+        assert!(parse(&format!("{base}recipients = [\"{k1}\"]\nkeep_daily = 0")).is_err());
     }
 
     #[test]

@@ -1858,3 +1858,369 @@ async fn telechargement_groupe_zip(pool: PgPool) {
         .unwrap_or_default();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+// --- Sauvegarde et pérennité (M8) -------------------------------------------------
+
+/// Base vide supplémentaire sur le même serveur (supprimée par `drop_db`).
+async fn extra_db(pool: &PgPool) -> (PgPool, String) {
+    let name = format!("gedeon_restore_{}", uuid::Uuid::now_v7().simple());
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    let opts = (*pool.connect_options()).clone().database(&name);
+    let other = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    (other, name)
+}
+
+async fn drop_db(pool: &PgPool, other: PgPool, name: &str) {
+    other.close().await;
+    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn table_count(pool: &PgPool, table: &str) -> i64 {
+    sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn backup_config(
+    data: &std::path::Path,
+    backups: &std::path::Path,
+    recipient: &str,
+    key: &str,
+) -> gedeon_core::config::Config {
+    let toml = data
+        .parent()
+        .unwrap()
+        .join(format!("cfg-{}.toml", uuid::Uuid::now_v7()));
+    std::fs::write(
+        &toml,
+        format!(
+            "[database]\nurl = \"postgres://inutilise\"\n[security]\nsecret_key = \"{key}\"\n\
+             [storage]\ndata_dir = \"{}\"\n[backup]\ndir = \"{}\"\nrecipients = [\"{recipient}\"]\ntime = \"\"\n",
+            data.display(),
+            backups.display()
+        ),
+    )
+    .unwrap();
+    gedeon_core::config::Config::load(&toml).unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
+    use age::secrecy::ExposeSecret;
+    use gedeon_core::{backup, rebuild, restore, storage::Storage};
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let backups = root.path().join("backups");
+    std::fs::create_dir_all(&data).unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut c = Client::with_storage(&pool, &data);
+    c.login("admin", PASSWORD, None).await;
+
+    // Données : deux documents classés, un fichier ajouté, catalogue, dossier, lien.
+    let r = c
+        .upload(
+            "/documents",
+            &[("lettre.pdf", PDF), ("annexe.png", PNG)],
+            &[],
+        )
+        .await;
+    let d1 = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let d2 = r.body["documents"][1]["id"].as_str().unwrap().to_owned();
+    c.upload(
+        &format!("/documents/{d1}/files"),
+        &[("verso.pdf", b"%PDF-1.4 verso")],
+        &[],
+    )
+    .await;
+    let cat = c
+        .post("/categories", json!({ "name": "Assurance" }))
+        .await
+        .body["id"]
+        .clone();
+    let tag = c.post("/tags", json!({ "name": "Impôts:2025" })).await.body["id"].clone();
+    let field = c
+        .post("/fields", json!({ "name": "Formule", "kind": "select", "options": { "choices": ["Base", "Confort"] } }))
+        .await
+        .body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{d1}"),
+            Some(
+                json!({ "title": "Police ménage", "document_date": "2025-02-01", "category_id": cat,
+                         "tag_ids": [tag], "notes": "renouvellement tacite",
+                         "fields": { field.clone(): "Confort" } }),
+            ),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let fid = c
+        .post("/folders", json!({ "title": "Assurances" }))
+        .await
+        .body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.post(
+        &format!("/folders/{fid}/documents"),
+        json!({ "document_ids": [d1, d2] }),
+    )
+    .await;
+    c.post(
+        &format!("/documents/{d1}/links"),
+        json!({ "document_id": d2, "note": "annexe" }),
+    )
+    .await;
+
+    // Sans clé publique configurée : refus explicite.
+    assert_eq!(
+        c.post("/backups/run", json!({})).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(c.get("/backups").await.body["configured"], false);
+
+    // Sauvegarde.
+    let identity = age::x25519::Identity::generate();
+    let recipient = identity.to_public().to_string();
+    let key = gedeon_core::crypto::SecretBox::generate_base64();
+    let config = backup_config(&data, &backups, &recipient, &key);
+    let storage = Storage::new(&data);
+    backup::request_run(&pool).await.unwrap();
+    let report = backup::run_if_due(&pool, &storage, &config, None, "test")
+        .await
+        .unwrap()
+        .expect("sauvegarde demandée");
+    assert_eq!(report.documents, 2);
+    assert_eq!(report.files_archived, 3 + 2); // 3 fichiers + 2 metadata.json
+    let st = backup::state(&pool).await.unwrap();
+    assert!(st.last_ok_at.is_some() && st.last_error.is_none() && !st.run_requested);
+    // Rien à faire ensuite (pas d'horaire, pas de demande).
+    assert!(
+        backup::run_if_due(&pool, &storage, &config, None, "test")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(&report.archive).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let bytes = std::fs::read(&report.archive).unwrap();
+        assert!(bytes.starts_with(b"age-encryption.org/v1"));
+        assert!(
+            !bytes.windows(8).any(|w| w == b"%PDF-1.4"),
+            "contenu en clair dans l'archive"
+        );
+    }
+    assert_eq!(backup::list(&backups).await.unwrap().len(), 1);
+
+    let id_file = root.path().join("identity.txt");
+    std::fs::write(
+        &id_file,
+        format!("{}\n", identity.to_string().expose_secret()),
+    )
+    .unwrap();
+    let wrong_file = root.path().join("autre.txt");
+    std::fs::write(
+        &wrong_file,
+        format!(
+            "{}\n",
+            age::x25519::Identity::generate()
+                .to_string()
+                .expose_secret()
+        ),
+    )
+    .unwrap();
+
+    // Restauration dans une base et un dossier neufs.
+    let (target, target_name) = extra_db(&pool).await;
+    let data2 = root.path().join("data2");
+    std::fs::create_dir_all(&data2).unwrap();
+    let storage2 = Storage::new(&data2);
+    let other_key = gedeon_core::crypto::SecretBox::generate_base64();
+    let opts = |identity: &std::path::Path,
+                archive: &std::path::Path,
+                key_out: Option<std::path::PathBuf>| restore::Options {
+        archive: archive.to_path_buf(),
+        identity: identity.to_path_buf(),
+        key_out,
+        config_out: None,
+    };
+    // Mauvaise clé privée.
+    let e = restore::restore(
+        &target,
+        &storage2,
+        &data2,
+        &key,
+        &opts(&wrong_file, &report.archive, None),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("déchiffrement"), "{e}");
+    // Clé maîtresse différente sans --key-out.
+    let e = restore::restore(
+        &target,
+        &storage2,
+        &data2,
+        &other_key,
+        &opts(&id_file, &report.archive, None),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("clé maîtresse"), "{e}");
+    // Archive altérée : refus, rien ne reste.
+    let tampered = root.path().join("altere.tar.zst.age");
+    let mut bytes = std::fs::read(&report.archive).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x55;
+    std::fs::write(&tampered, bytes).unwrap();
+    assert!(
+        restore::restore(
+            &target,
+            &storage2,
+            &data2,
+            &key,
+            &opts(&id_file, &tampered, None)
+        )
+        .await
+        .is_err()
+    );
+    assert!(!data2.join("documents").exists());
+
+    // Restauration réelle, avec extraction de la clé maîtresse.
+    let key_out = root.path().join("cle-restauree");
+    let r = restore::restore(
+        &target,
+        &storage2,
+        &data2,
+        &other_key,
+        &opts(&id_file, &report.archive, Some(key_out.clone())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.documents, 2);
+    assert!(r.damaged.is_empty(), "{:?}", r.damaged);
+    assert_eq!(std::fs::read_to_string(&key_out).unwrap().trim(), key);
+    for t in [
+        "users",
+        "documents",
+        "document_files",
+        "document_tags",
+        "document_field_values",
+        "document_links",
+        "folders",
+        "folder_documents",
+        "categories",
+        "tags",
+        "custom_fields",
+        "audit_log",
+        "jobs",
+    ] {
+        assert_eq!(
+            table_count(&target, t).await,
+            table_count(&pool, t).await,
+            "table {t}"
+        );
+    }
+    assert_eq!(table_count(&target, "sessions").await, 0);
+    // Nouvelle restauration refusée : la cible n'est plus vide.
+    assert!(
+        restore::restore(
+            &target,
+            &storage2,
+            &data2,
+            &key,
+            &opts(&id_file, &report.archive, None)
+        )
+        .await
+        .is_err()
+    );
+
+    // L'instance restaurée fonctionne : connexion (séquence du journal recalée),
+    // recherche, contenu des fichiers.
+    let mut c2 = Client::with_storage(&target, &data2);
+    assert_eq!(
+        c2.login("admin", PASSWORD, None).await.status,
+        StatusCode::OK
+    );
+    let d = c2.get(&format!("/documents/{d1}")).await;
+    assert_eq!(d.body["title"], "Police ménage");
+    assert_eq!(d.body["files"].as_array().unwrap().len(), 2);
+    assert_eq!(c2.get("/documents?q=renouvellement").await.body["total"], 1);
+    let f0 = d.body["files"][0]["id"].as_str().unwrap();
+    let res = c2
+        .raw_get(&format!("/documents/{d1}/files/{f0}/content"))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        PDF
+    );
+    drop(c2);
+    drop_db(&pool, target, &target_name).await;
+
+    // Reconstruction depuis les metadata.json seuls (base perdue, aucune sauvegarde).
+    let (fresh, fresh_name) = extra_db(&pool).await;
+    gedeon_core::db::migrate(&fresh).await.unwrap();
+    let r = rebuild::rebuild(&fresh, &storage, &data).await.unwrap();
+    assert_eq!(
+        (r.documents, r.files, r.tags, r.folders, r.links),
+        (2, 3, 1, 1, 1),
+        "{:?}",
+        r.warnings
+    );
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let (title, cat_name): (String, Option<String>) = sqlx::query_as(
+        "SELECT d.title, c.name FROM documents d LEFT JOIN categories c ON c.id = d.category_id WHERE d.id = $1::uuid",
+    )
+    .bind(&d1)
+    .fetch_one(&fresh)
+    .await
+    .unwrap();
+    assert_eq!(
+        (title.as_str(), cat_name.as_deref()),
+        ("Police ménage", Some("Assurance"))
+    );
+    let value: Value = sqlx::query_scalar("SELECT value FROM document_field_values")
+        .fetch_one(&fresh)
+        .await
+        .unwrap();
+    assert_eq!(value, json!("Confort"));
+    // Mêmes identifiants de fichiers qu'avant : les miniatures restent valables.
+    let same: i64 = sqlx::query_scalar("SELECT count(*) FROM document_files")
+        .fetch_one(&fresh)
+        .await
+        .unwrap();
+    assert_eq!(same, 3);
+    let ids_before: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM document_files ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let ids_after: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM document_files ORDER BY id")
+            .fetch_all(&fresh)
+            .await
+            .unwrap();
+    assert_eq!(ids_before, ids_after);
+    assert_eq!(table_count(&fresh, "jobs").await, 2);
+    // Une seconde reconstruction est refusée.
+    assert!(rebuild::rebuild(&fresh, &storage, &data).await.is_err());
+    drop_db(&pool, fresh, &fresh_name).await;
+}

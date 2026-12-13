@@ -45,6 +45,29 @@
 		goto(`/documents${query({ q: q || null })}`);
 	}
 	let canWrite = $derived(session.user?.role !== 'reader');
+
+	// Administrateurs : alerte si les sauvegardes ne fonctionnent pas.
+	let backupWarning = $state('');
+	$effect(() => {
+		if (session.user?.role !== 'admin') return;
+		api
+			.get<{
+				configured: boolean;
+				schedule: string | null;
+				state: { last_ok_at: string | null; last_error: string | null };
+			}>('/backups')
+			.then((b) => {
+				if (!b.configured) backupWarning = 'Les sauvegardes ne sont pas configurées.';
+				else if (b.state.last_error) backupWarning = `La dernière sauvegarde a échoué : ${b.state.last_error}`;
+				else if (
+					b.schedule &&
+					(!b.state.last_ok_at || Date.now() - new Date(b.state.last_ok_at).getTime() > 2 * 86400_000)
+				)
+					backupWarning = 'Aucune sauvegarde réussie depuis plus de deux jours.';
+				else backupWarning = '';
+			})
+			.catch(() => {});
+	});
 	let stats = $state<JobStats | null>(null);
 	let failed = $state<FailedJob[]>([]);
 	let jobError = $state('');
@@ -88,6 +111,12 @@
 	/>
 	<button>Rechercher</button>
 </form>
+
+{#if backupWarning}
+	<p class="card backup-warning">
+		{backupWarning} <a href="/parametres">Paramètres › Sauvegardes</a>
+	</p>
+{/if}
 
 {#if canWrite}
 	<Dropzone large onuploaded={refresh} />
@@ -168,6 +197,10 @@
 {/await}
 
 <style>
+	.backup-warning {
+		border-color: var(--danger);
+		color: var(--danger);
+	}
 	.thumb-col {
 		width: 2.5rem;
 		padding-right: 0;

@@ -1,0 +1,512 @@
+//! Reconstruction de la base à partir de l'arborescence des documents
+//! (`documents/AAAA/MM/<id>/metadata.json`), en cas de perte de la base sans
+//! sauvegarde exploitable.
+//!
+//! Sont reconstruits : documents, fichiers, catégories, correspondants, étiquettes,
+//! champs et leurs valeurs, dossiers (titre seulement), liens. Sont perdus : comptes
+//! (à recréer), alias, règles, sources, couleurs d'étiquettes, champs requis par
+//! catégorie, dates et notes des dossiers, journal. Le texte est réextrait en tâche
+//! de fond.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::storage::Storage;
+use crate::{Error, Result, jobs};
+
+#[derive(Debug, Default, Serialize)]
+pub struct Report {
+    pub documents: u64,
+    pub files: u64,
+    pub categories: u64,
+    pub correspondents: u64,
+    pub tags: u64,
+    pub fields: u64,
+    pub folders: u64,
+    pub links: u64,
+    /// Problèmes rencontrés (dossier ignoré, fichier manquant…).
+    pub warnings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Meta {
+    format: String,
+    id: Uuid,
+    title: String,
+    status: String,
+    category: Option<String>,
+    correspondent: Option<String>,
+    document_date: Option<NaiveDate>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    fields: Vec<MetaField>,
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
+    folders: Vec<MetaFolder>,
+    #[serde(default)]
+    links: Vec<MetaLink>,
+    files: Vec<MetaFile>,
+    #[serde(default)]
+    source: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    deleted_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+struct MetaField {
+    name: String,
+    kind: String,
+    value: Value,
+}
+
+#[derive(Deserialize)]
+struct MetaFolder {
+    id: Uuid,
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct MetaLink {
+    document_id: Uuid,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize)]
+struct MetaFile {
+    id: Option<Uuid>,
+    name: String,
+    ocr_name: Option<String>,
+    page_count: Option<i32>,
+    original_name: String,
+    mime_type: String,
+    size: i64,
+    sha256: String,
+}
+
+const STATUSES: &[&str] = &["inbox", "filed", "review"];
+const FIELD_KINDS: &[&str] = &["text", "number", "monetary", "date", "select", "boolean"];
+
+/// Catalogue reconstruit au fil des documents (noms insensibles à la casse).
+#[derive(Default)]
+struct Catalog {
+    categories: HashMap<String, Uuid>,
+    correspondents: HashMap<String, Uuid>,
+    tags: HashMap<String, Uuid>,
+    fields: HashMap<String, (Uuid, String)>,
+    choices: HashMap<Uuid, Vec<String>>,
+    folders: HashMap<Uuid, ()>,
+}
+
+async fn named(
+    tx: &mut Transaction<'_, Postgres>,
+    map: &mut HashMap<String, Uuid>,
+    table: &str,
+    name: &str,
+    counter: &mut u64,
+) -> Result<Uuid> {
+    let key = name.to_lowercase();
+    if let Some(id) = map.get(&key) {
+        return Ok(*id);
+    }
+    let id = Uuid::now_v7();
+    sqlx::query(&format!("INSERT INTO {table} (id, name) VALUES ($1, $2)"))
+        .bind(id)
+        .bind(name)
+        .execute(&mut **tx)
+        .await?;
+    map.insert(key, id);
+    *counter += 1;
+    Ok(id)
+}
+
+fn hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() != 64 {
+        return None;
+    }
+    (0..32)
+        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
+        .collect()
+}
+
+/// Dossiers `AAAA/MM/<uuid>` présents sous `documents/`.
+fn document_dirs(root: &Path) -> Result<Vec<(String, Uuid)>> {
+    let mut out = Vec::new();
+    let read = |p: &Path| -> Result<Vec<std::fs::DirEntry>> {
+        let mut v: Vec<_> = std::fs::read_dir(p)?.filter_map(|e| e.ok()).collect();
+        v.sort_by_key(|e| e.file_name());
+        Ok(v)
+    };
+    if !root.is_dir() {
+        return Ok(out);
+    }
+    for y in read(root)? {
+        let yn = y.file_name().to_string_lossy().into_owned();
+        if yn.len() != 4 || !yn.bytes().all(|b| b.is_ascii_digit()) || !y.path().is_dir() {
+            continue;
+        }
+        for m in read(&y.path())? {
+            let mn = m.file_name().to_string_lossy().into_owned();
+            if mn.len() != 2 || !mn.bytes().all(|b| b.is_ascii_digit()) || !m.path().is_dir() {
+                continue;
+            }
+            for d in read(&m.path())? {
+                let dn = d.file_name().to_string_lossy().into_owned();
+                if let (Ok(id), true) = (Uuid::parse_str(&dn), d.path().is_dir()) {
+                    out.push((format!("{yn}/{mn}/{dn}"), id));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Reconstruit la base depuis l'arborescence. La base ne doit contenir ni document
+/// ni dossier (un compte administrateur et le catalogue initial peuvent exister).
+pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Result<Report> {
+    for t in ["documents", "folders"] {
+        let used: bool = sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM {t})"))
+            .fetch_one(pool)
+            .await?;
+        if used {
+            return Err(Error::Validation(format!(
+                "la base contient déjà des données (table {t}) : la reconstruction se fait dans une base neuve"
+            )));
+        }
+    }
+    let root = data_dir.join("documents");
+    let dirs = tokio::task::spawn_blocking(move || document_dirs(&root)).await??;
+
+    let mut report = Report::default();
+    // Catalogue existant (catalogue initial, éléments créés à la main) : réutilisé.
+    let mut cat = Catalog::default();
+    for (table, map) in [
+        ("categories", &mut cat.categories),
+        ("correspondents", &mut cat.correspondents),
+        ("tags", &mut cat.tags),
+    ] {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(&format!("SELECT id, name FROM {table}"))
+            .fetch_all(pool)
+            .await?;
+        map.extend(rows.into_iter().map(|(id, n)| (n.to_lowercase(), id)));
+    }
+    let rows: Vec<(Uuid, String, String)> =
+        sqlx::query_as("SELECT id, name, kind::text FROM custom_fields")
+            .fetch_all(pool)
+            .await?;
+    cat.fields.extend(
+        rows.into_iter()
+            .map(|(id, n, k)| (n.to_lowercase(), (id, k))),
+    );
+    let choices: Vec<(Uuid, Option<Value>)> =
+        sqlx::query_as("SELECT id, options -> 'choices' FROM custom_fields WHERE kind = 'select'")
+            .fetch_all(pool)
+            .await?;
+    for (id, v) in choices {
+        let list: Vec<String> = v
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        cat.choices.insert(id, list);
+    }
+    let mut links: Vec<(Uuid, Uuid, String)> = Vec::new();
+    let mut tx = pool.begin().await?;
+    for (rel, dir_id) in dirs {
+        let dir = storage.document_dir(&rel)?;
+        let raw = match tokio::fs::read(dir.join("metadata.json")).await {
+            Ok(r) => r,
+            Err(_) => {
+                report
+                    .warnings
+                    .push(format!("{rel} : metadata.json absent, dossier ignoré"));
+                continue;
+            }
+        };
+        let meta: Meta = match serde_json::from_slice(&raw) {
+            Ok(m) => m,
+            Err(e) => {
+                report.warnings.push(format!(
+                    "{rel} : metadata.json illisible ({e}), dossier ignoré"
+                ));
+                continue;
+            }
+        };
+        if meta.format != "gedeon-metadata/1" || meta.id != dir_id {
+            report
+                .warnings
+                .push(format!("{rel} : métadonnées incohérentes, dossier ignoré"));
+            continue;
+        }
+        let status = if STATUSES.contains(&meta.status.as_str()) {
+            meta.status.as_str()
+        } else {
+            "inbox"
+        };
+        let title: String = meta.title.trim().chars().take(300).collect();
+        let title = if title.is_empty() {
+            "Document".to_owned()
+        } else {
+            title
+        };
+        let category = match meta
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            Some(n) => Some(
+                named(
+                    &mut tx,
+                    &mut cat.categories,
+                    "categories",
+                    n,
+                    &mut report.categories,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let correspondent = match meta
+            .correspondent
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            Some(n) => Some(
+                named(
+                    &mut tx,
+                    &mut cat.correspondents,
+                    "correspondents",
+                    n,
+                    &mut report.correspondents,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+
+        // Fichiers présents sur disque uniquement.
+        let mut files = Vec::new();
+        for f in &meta.files {
+            let ok_name = |n: &str| !n.is_empty() && !n.contains('/') && !n.starts_with('.');
+            if !ok_name(&f.name) {
+                report
+                    .warnings
+                    .push(format!("{rel} : nom de fichier refusé « {} »", f.name));
+                continue;
+            }
+            let Some(sha) = hex(&f.sha256) else {
+                report
+                    .warnings
+                    .push(format!("{rel}/{} : empreinte invalide", f.name));
+                continue;
+            };
+            if !tokio::fs::try_exists(dir.join(&f.name))
+                .await
+                .unwrap_or(false)
+            {
+                report
+                    .warnings
+                    .push(format!("{rel}/{} : fichier manquant", f.name));
+                continue;
+            }
+            let ocr = match &f.ocr_name {
+                Some(o)
+                    if ok_name(o) && tokio::fs::try_exists(dir.join(o)).await.unwrap_or(false) =>
+                {
+                    Some(o.clone())
+                }
+                _ => None,
+            };
+            files.push((f, sha, ocr));
+        }
+        if files.is_empty() {
+            report
+                .warnings
+                .push(format!("{rel} : aucun fichier, document ignoré"));
+            continue;
+        }
+
+        sqlx::query(
+            "INSERT INTO documents (id, title, category_id, correspondent_id, document_date, notes,
+                status, storage_path, source, created_at, updated_at, deleted_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::document_status, $8, $9, $10, $11, $12)",
+        )
+        .bind(meta.id)
+        .bind(&title)
+        .bind(category)
+        .bind(correspondent)
+        .bind(meta.document_date)
+        .bind(&meta.notes)
+        .bind(status)
+        .bind(&rel)
+        .bind(meta.source.as_deref().unwrap_or("upload"))
+        .bind(meta.created_at)
+        .bind(meta.updated_at)
+        .bind(meta.deleted_at)
+        .execute(&mut *tx)
+        .await?;
+        report.documents += 1;
+
+        for (pos, (f, sha, ocr)) in files.into_iter().enumerate() {
+            let id = f.id.unwrap_or_else(Uuid::now_v7);
+            let thumb = tokio::fs::try_exists(storage.thumbnail_path(id))
+                .await
+                .unwrap_or(false);
+            sqlx::query(
+                "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
+                    mime_type, size, sha256, created_at, ocr_name, page_count, has_thumbnail)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+            )
+            .bind(id)
+            .bind(meta.id)
+            .bind(i32::try_from(pos).unwrap_or(i32::MAX))
+            .bind(&f.original_name)
+            .bind(&f.name)
+            .bind(&f.mime_type)
+            .bind(f.size)
+            .bind(sha)
+            .bind(meta.created_at)
+            .bind(ocr)
+            .bind(f.page_count)
+            .bind(thumb)
+            .execute(&mut *tx)
+            .await?;
+            report.files += 1;
+        }
+
+        for t in meta.tags.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+            let id = named(&mut tx, &mut cat.tags, "tags", t, &mut report.tags).await?;
+            sqlx::query("INSERT INTO document_tags (document_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                .bind(meta.id)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        for f in &meta.fields {
+            let name = f.name.trim();
+            if name.is_empty() || !FIELD_KINDS.contains(&f.kind.as_str()) {
+                continue;
+            }
+            let key = name.to_lowercase();
+            let field_id = match cat.fields.get(&key) {
+                Some((id, kind)) if *kind == f.kind => *id,
+                Some(_) => {
+                    report.warnings.push(format!(
+                        "{rel} : champ « {name} » de type différent, valeur ignorée"
+                    ));
+                    continue;
+                }
+                None => {
+                    let id = Uuid::now_v7();
+                    let options = if f.kind == "monetary" {
+                        json!({ "currency": "CHF" })
+                    } else {
+                        json!({})
+                    };
+                    sqlx::query("INSERT INTO custom_fields (id, name, kind, options) VALUES ($1, $2, $3::field_kind, $4)")
+                        .bind(id)
+                        .bind(name)
+                        .bind(&f.kind)
+                        .bind(options)
+                        .execute(&mut *tx)
+                        .await?;
+                    cat.fields.insert(key, (id, f.kind.clone()));
+                    report.fields += 1;
+                    id
+                }
+            };
+            if f.kind == "select"
+                && let Some(v) = f.value.as_str()
+            {
+                let c = cat.choices.entry(field_id).or_default();
+                if !c.iter().any(|x| x == v) {
+                    c.push(v.to_owned());
+                }
+            }
+            sqlx::query("INSERT INTO document_field_values (document_id, field_id, value) VALUES ($1, $2, $3)")
+                .bind(meta.id)
+                .bind(field_id)
+                .bind(&f.value)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        for (pos, folder) in meta.folders.iter().enumerate() {
+            if let std::collections::hash_map::Entry::Vacant(e) = cat.folders.entry(folder.id) {
+                let title: String = folder.title.trim().chars().take(300).collect();
+                sqlx::query("INSERT INTO folders (id, title) VALUES ($1, $2)")
+                    .bind(folder.id)
+                    .bind(if title.is_empty() {
+                        "Dossier".to_owned()
+                    } else {
+                        title
+                    })
+                    .execute(&mut *tx)
+                    .await?;
+                e.insert(());
+                report.folders += 1;
+            }
+            sqlx::query("INSERT INTO folder_documents (folder_id, document_id, position) VALUES ($1, $2, $3)")
+                .bind(folder.id)
+                .bind(meta.id)
+                .bind(i32::try_from(pos).unwrap_or(0))
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        for l in &meta.links {
+            if l.document_id != meta.id {
+                let (a, b) = if meta.id < l.document_id {
+                    (meta.id, l.document_id)
+                } else {
+                    (l.document_id, meta.id)
+                };
+                links.push((a, b, l.note.clone()));
+            }
+        }
+    }
+
+    for (field, choices) in &cat.choices {
+        sqlx::query("UPDATE custom_fields SET options = $2 WHERE id = $1")
+            .bind(field)
+            .bind(json!({ "choices": choices }))
+            .execute(&mut *tx)
+            .await?;
+    }
+    for (a, b, note) in links {
+        let n = sqlx::query(
+            "INSERT INTO document_links (a_id, b_id, note)
+             SELECT $1, $2, $3 WHERE EXISTS (SELECT 1 FROM documents WHERE id = $1)
+               AND EXISTS (SELECT 1 FROM documents WHERE id = $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(a)
+        .bind(b)
+        .bind(note)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        report.links += n;
+    }
+    // Texte, suggestions et index : réextraits en tâche de fond.
+    sqlx::query("INSERT INTO jobs (kind, document_id, priority) SELECT $1, id, $2 FROM documents")
+        .bind(jobs::PROCESS_DOCUMENT)
+        .bind(jobs::PRIORITY_BACKGROUND)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT gedeon_search_refresh(id) FROM documents")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(report)
+}

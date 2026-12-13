@@ -30,6 +30,7 @@ uuid = "1.26.1"
 workspace = true
 
 [dev-dependencies]
+age = { version = "0.12.1", default-features = false }
 http-body-util = "0.1.5"
 tempfile = "3.27.0"
 totp-rs = "5.7.2"
