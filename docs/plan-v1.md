@@ -32,7 +32,7 @@ gedeon/
 - **File de tâches dans PostgreSQL** (`SELECT … FOR UPDATE SKIP LOCKED`) : pas de Redis ni de broker supplémentaire.
 - **OCR** : OCRmyPDF + Tesseract, appelés comme processus externes par le worker, avec limites de temps et de mémoire.
 - **Frontend** : SPA statique compilée, embarquée dans le binaire ou servie depuis un dossier.
-- **Base** : PostgreSQL 17 avec `pg_trgm` et `unaccent` (et `pgvector` réservé pour la V2).
+- **Base** : PostgreSQL 18 avec `pg_trgm` et `unaccent` (et `pgvector` réservé pour la V2).
 
 ## Jalons
 
