@@ -24,6 +24,8 @@ L'interface est alors disponible sur `http://<hôte>:8080`. Gedeon doit être se
 
 > Sauvegardez `secrets/secret_key` : sans elle, les secrets chiffrés en base (double authentification…) sont perdus.
 
+Voir aussi : [sauvegarde et restauration](docs/sauvegarde.md), [migration depuis Mayan EDMS](docs/migration-mayan.md).
+
 ## Développement
 
 Prérequis : Rust (stable), Node.js 22 et pnpm, Docker.

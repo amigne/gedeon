@@ -3,7 +3,7 @@
 //! sauvegarde exploitable.
 //!
 //! Sont reconstruits : documents, fichiers, catégories, correspondants, étiquettes,
-//! champs et leurs valeurs, dossiers (titre seulement), liens. Sont perdus : comptes
+//! champs et leurs valeurs, dossiers (titre seulement), liens, identifiants d'origine. Sont perdus : comptes
 //! (à recréer), alias, règles, sources, couleurs d'étiquettes, champs requis par
 //! catégorie, dates et notes des dossiers, journal. Le texte est réextrait en tâche
 //! de fond.
@@ -56,6 +56,8 @@ struct Meta {
     files: Vec<MetaFile>,
     #[serde(default)]
     source: Option<String>,
+    #[serde(default)]
+    external_refs: Vec<crate::documents::ExternalRef>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     deleted_at: Option<DateTime<Utc>>,
@@ -355,6 +357,18 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
         .execute(&mut *tx)
         .await?;
         report.documents += 1;
+        for r in &meta.external_refs {
+            sqlx::query(
+                "INSERT INTO document_external_refs (system, external_id, document_id, imported_at)
+                 VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            )
+            .bind(&r.system)
+            .bind(&r.external_id)
+            .bind(meta.id)
+            .bind(meta.created_at)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         for (pos, (f, sha, ocr)) in files.into_iter().enumerate() {
             let id = f.id.unwrap_or_else(Uuid::now_v7);

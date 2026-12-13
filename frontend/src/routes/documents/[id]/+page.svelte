@@ -266,8 +266,14 @@
 		category_id: 'Catégorie',
 		correspondent_id: 'Correspondant',
 		document_date: 'Date',
-		tag_ids: 'Étiquettes'
+		tag_ids: 'Étiquettes',
+		migration: 'Migration'
 	};
+	function originGroups(refs: { system: string; external_id: string }[] | undefined): [string, string[]][] {
+		const m = new Map<string, string[]>();
+		for (const r of refs ?? []) m.set(r.system, [...(m.get(r.system) ?? []), r.external_id]);
+		return [...m];
+	}
 	function reviewValue(field: string, v: unknown): string {
 		if (v === null || v === undefined || v === '') return '—';
 		if (field === 'category_id') return catalog.category(String(v))?.name ?? String(v);
@@ -983,6 +989,9 @@
 
 			<p class="muted small">
 				Ajouté le {formatDate(doc.created_at)} · modifié le {formatDate(doc.updated_at)} · source : {doc.source}
+				{#each originGroups(doc.external_refs) as [system, ids] (system)}
+					· {system === 'mayan' ? 'Mayan' : system} n° {ids.join(', ')}
+				{/each}
 			</p>
 			{#if canWrite && !doc.deleted_at}
 				<button class="danger" onclick={trash}>Mettre à la corbeille</button>

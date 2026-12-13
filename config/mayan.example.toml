@@ -1,0 +1,132 @@
+# Exemple FICTIF de fichier de correspondances Mayan → Gedeon.
+#
+# Le vrai fichier décrit votre installation (noms, tags, correspondants) : gardez-le
+# hors de tout dépôt. Pour partir de votre structure Mayan :
+#   gedeon-migrate-mayan -m mayan.toml inventory -o mayan.toml
+# (avec un fichier ne contenant que la section [mayan]), puis complétez-le.
+# Voir docs/migration-mayan.md.
+
+[mayan]
+url = "https://mayan.example.org"
+# Jeton d'API d'un compte Mayan en lecture seule (fichier lisible par Gedeon seulement).
+token_file = "/run/secrets/mayan_token"
+# Autorité de certification privée éventuelle (PEM).
+# ca_file = "/etc/gedeon/mayan-ca.pem"
+# Adresse IP à joindre à la place de celle du nom (tunnel SSH…).
+# connect_address = "127.0.0.1"
+concurrency = 4
+timeout_secs = 300
+
+[import]
+# Étiquette ajoutée à chaque document importé ("" : aucune).
+tag = "from:mayan"
+# Tag sans règle : "tag" (repris tel quel) ou "ignore".
+unmatched_tags = "tag"
+# Cabinet sans règle : "folder" (dossier), "tag" ou "ignore".
+unmatched_cabinets = "folder"
+# Métadonnée sans règle : "notes" (« Nom : valeur » dans les notes) ou "ignore".
+unmatched_metadata = "notes"
+# Texte OCR de Mayan importé : recherche possible avant le ré-OCR par Gedeon.
+mayan_text = true
+# Sans date trouvée : "none" (Gedeon proposera une date) ou "created" (création Mayan).
+date_fallback = "none"
+
+# Contrôle de cohérence avec le texte : un écart fait passer le document « à vérifier ».
+[check]
+category = true
+correspondent = true
+date = true
+
+[dates]
+formats = ["%d.%m.%Y", "%Y-%m-%d", "%Y.%m.%d", "%d/%m/%Y"]
+min_year = 1950
+
+# Titres peu informatifs : lors de la fusion de doublons, un autre titre est préféré.
+[dedup]
+generic_titles = ['(?i)^scan', '(?i)\.pdf$', '^IMG_\d+']
+
+# Type de document Mayan → catégorie (et étiquettes éventuelles).
+[document_types]
+"Invoices" = { category = "Facture" }
+"Contracts" = { category = "Contrat" }
+"Insurance" = { category = "Assurance", tags = ["assurance"] }
+"Unsorted" = {}
+
+# Métadonnée Mayan → date | correspondent | field | notes | tag | ignore.
+[metadata]
+"date" = { target = "date" }
+"company" = { target = "correspondent" }
+"invoice_number" = { target = "field", field = "Numéro de facture" }
+"amount" = { target = "field", field = "Montant", kind = "monetary" }
+"due_date" = { target = "field", field = "Échéance", kind = "date" }
+"comments" = { target = "notes" }
+"legacy_code" = { target = "ignore" }
+
+# Tags : règles appliquées dans l'ordre, la première qui correspond l'emporte.
+# match = "exact" (défaut, casse et accents ignorés), "prefix" ou "regex".
+# Actions combinables : tag, category, correspondent, folder (+ folder_date), ignore.
+# Modèles : ${0} = valeur entière, ${rest} = suite du préfixe, ${nom} = groupe nommé.
+
+# « +tax2021 » → étiquette « Impôts:2021 ».
+[[tags]]
+match = "regex"
+pattern = '^\+tax(?P<year>\d{4})$'
+tag = "Impôts:${year}"
+
+# Tags de nature → catégorie.
+[[tags]]
+pattern = "#invoice"
+category = "Facture"
+
+[[tags]]
+pattern = "#contract"
+category = "Contrat"
+
+# Tags de personne « @alice » → étiquette « Alice ».
+[[tags]]
+match = "prefix"
+pattern = "@"
+tag = "${rest}"
+
+# Tags d'organisme → correspondant.
+[[tags]]
+pattern = "+electricity"
+correspondent = "Électricité du Lac SA"
+
+# Tags d'événement « 2019.06.15 - Mariage » → dossier daté.
+[[tags]]
+match = "regex"
+pattern = '^(?P<date>\d{4}\.\d{2}\.\d{2}) - (?P<name>.+)$'
+folder = "${name}"
+folder_date = "${date}"
+
+[[tags]]
+pattern = "TODO"
+ignore = true
+
+# Cabinets (chemin complet « Parent/Enfant ») : mêmes règles que les tags.
+[[cabinets]]
+match = "prefix"
+pattern = "Assurances"
+category = "Assurance"
+
+# Analyse des titres et noms de fichiers : groupes nommés date, code, correspondent, title.
+# La première règle qui correspond l'emporte ; un titre tiré du nom de fichier ne
+# remplace qu'un titre peu informatif.
+[[titles]]
+pattern = '^(?P<date>\d{4}\.\d{2}\.\d{2})_(?P<code>[A-Z]{3})_(?P<title>.+?)(?:\.\w{3,4})?$'
+underscores = true
+
+[[titles]]
+source = "label"
+pattern = '^(?P<correspondent>[^:]{2,60}?) : .+$'
+
+# Codes lus dans les titres → catégorie.
+[codes]
+FAC = "Facture"
+CTR = "Contrat"
+
+# Nom retenu d'un correspondant → variantes rencontrées dans Mayan.
+[correspondents]
+"Électricité du Lac SA" = ["EDL", "Electricite du Lac", "EDL SA"]
+"Assurance Exemple SA" = ["Assurance Exemple", "AssEx"]

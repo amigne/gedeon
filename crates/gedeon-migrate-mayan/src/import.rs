@@ -1,0 +1,542 @@
+//! Écriture dans Gedeon : catalogue, documents, références d'origine.
+
+use std::collections::{BTreeMap, HashMap};
+
+use anyhow::{Context, anyhow, bail};
+use chrono::Utc;
+use gedeon_core::catalog::{self, Field, FieldKind};
+use gedeon_core::storage::{self, StagedFile, Storage};
+use gedeon_core::text::fold;
+use gedeon_core::{documents, jobs};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::mapping::Folder;
+use crate::plan::{Note, NoteField, Planned};
+
+/// Système d'origine enregistré dans `document_external_refs`.
+pub const SYSTEM: &str = "mayan";
+/// Provenance des documents importés (colonne `documents.source`).
+pub const SOURCE: &str = "mayan";
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct CatalogCounts {
+    pub categories: usize,
+    pub correspondents: usize,
+    pub aliases: usize,
+    pub tags: usize,
+    pub fields: usize,
+    pub folders: usize,
+}
+
+/// Catalogue Gedeon indexé par nom replié (casse et accents ignorés).
+#[derive(Default)]
+pub struct Catalog {
+    pub categories: HashMap<String, Uuid>,
+    pub correspondents: HashMap<String, Uuid>,
+    pub tags: HashMap<String, Uuid>,
+    pub fields: HashMap<String, Field>,
+    pub folders: HashMap<String, Uuid>,
+}
+
+impl Catalog {
+    pub async fn load(pool: &PgPool) -> anyhow::Result<Self> {
+        let mut c = Self::default();
+        for (table, col, map) in [
+            ("categories", "name", &mut c.categories),
+            ("correspondents", "name", &mut c.correspondents),
+            ("tags", "name", &mut c.tags),
+            ("folders", "title", &mut c.folders),
+        ] {
+            let rows: Vec<(Uuid, String)> = sqlx::query_as(&format!(
+                "SELECT id, {col} FROM {table} ORDER BY created_at"
+            ))
+            .fetch_all(pool)
+            .await?;
+            for (id, name) in rows {
+                map.entry(fold(&name)).or_insert(id);
+            }
+        }
+        for f in catalog::list_fields(pool).await? {
+            c.fields.entry(fold(&f.name)).or_insert(f);
+        }
+        Ok(c)
+    }
+
+    /// Éléments du catalogue nécessaires aux documents planifiés et absents de Gedeon.
+    pub fn missing(&self, plans: &[&Planned], aliases: &BTreeMap<String, Vec<String>>) -> Missing {
+        let mut m = Missing::default();
+        let push = |list: &mut Vec<String>, map: &HashMap<String, Uuid>, name: &str| {
+            if !map.contains_key(&fold(name)) && !list.iter().any(|x| fold(x) == fold(name)) {
+                list.push(name.to_owned());
+            }
+        };
+        for p in plans {
+            if let Some(c) = &p.category {
+                push(&mut m.categories, &self.categories, c);
+            }
+            if let Some(c) = &p.correspondent {
+                push(&mut m.correspondents, &self.correspondents, c);
+            }
+            for t in &p.tags {
+                push(&mut m.tags, &self.tags, t);
+            }
+            for f in &p.folders {
+                if !self.folders.contains_key(&fold(&f.title))
+                    && !m.folders.iter().any(|x| fold(&x.title) == fold(&f.title))
+                {
+                    m.folders.push(f.clone());
+                }
+            }
+            for f in &p.fields {
+                if !self.fields.contains_key(&fold(&f.name))
+                    && !m.fields.iter().any(|(n, _)| fold(n) == fold(&f.name))
+                {
+                    m.fields.push((f.name.clone(), f.kind));
+                }
+            }
+            for n in &p.review {
+                if n.field == NoteField::Category
+                    && let Some(c) = &n.proposed
+                {
+                    push(&mut m.categories, &self.categories, c);
+                }
+                if n.field == NoteField::Correspondent
+                    && let Some(c) = &n.proposed
+                {
+                    push(&mut m.correspondents, &self.correspondents, c);
+                }
+            }
+        }
+        for (canonical, variants) in aliases {
+            for v in variants {
+                if fold(v) != fold(canonical) {
+                    m.aliases.push((canonical.clone(), v.clone()));
+                }
+            }
+        }
+        m
+    }
+
+    /// Crée les éléments manquants (une seule transaction).
+    pub async fn create(&mut self, pool: &PgPool, m: &Missing) -> anyhow::Result<CatalogCounts> {
+        let mut counts = CatalogCounts::default();
+        let mut tx = pool.begin().await?;
+        for (table, list, map, counter) in [
+            (
+                "categories",
+                &m.categories,
+                &mut self.categories,
+                &mut counts.categories,
+            ),
+            (
+                "correspondents",
+                &m.correspondents,
+                &mut self.correspondents,
+                &mut counts.correspondents,
+            ),
+            ("tags", &m.tags, &mut self.tags, &mut counts.tags),
+        ] {
+            for name in list {
+                let id = Uuid::now_v7();
+                let inserted = sqlx::query(&format!(
+                    "INSERT INTO {table} (id, name) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+                ))
+                .bind(id)
+                .bind(name)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                let id = if inserted == 1 {
+                    *counter += 1;
+                    id
+                } else {
+                    sqlx::query_scalar(&format!(
+                        "SELECT id FROM {table} WHERE lower(name) = lower($1)"
+                    ))
+                    .bind(name)
+                    .fetch_one(&mut *tx)
+                    .await?
+                };
+                map.insert(fold(name), id);
+            }
+        }
+        for f in &m.folders {
+            let id = Uuid::now_v7();
+            sqlx::query("INSERT INTO folders (id, title, folder_date) VALUES ($1, $2, $3)")
+                .bind(id)
+                .bind(&f.title)
+                .bind(f.date)
+                .execute(&mut *tx)
+                .await?;
+            self.folders.insert(fold(&f.title), id);
+            counts.folders += 1;
+        }
+        for (name, kind) in &m.fields {
+            let id = Uuid::now_v7();
+            let options = if *kind == FieldKind::Monetary {
+                json!({ "currency": "CHF" })
+            } else {
+                json!({})
+            };
+            sqlx::query(
+                "INSERT INTO custom_fields (id, name, kind, options) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(kind)
+            .bind(&options)
+            .execute(&mut *tx)
+            .await?;
+            self.fields.insert(
+                fold(name),
+                Field {
+                    id,
+                    name: name.clone(),
+                    kind: *kind,
+                    options,
+                },
+            );
+            counts.fields += 1;
+        }
+        for (canonical, alias) in &m.aliases {
+            let Some(cid) = self.correspondents.get(&fold(canonical)).copied() else {
+                continue;
+            };
+            let n = sqlx::query(
+                "INSERT INTO correspondent_aliases (id, correspondent_id, alias)
+                 SELECT $1, $2, $3
+                 WHERE NOT EXISTS (SELECT 1 FROM correspondents WHERE lower(name) = lower($3))
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(Uuid::now_v7())
+            .bind(cid)
+            .bind(alias)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            counts.aliases += usize::try_from(n).unwrap_or(0);
+        }
+        tx.commit().await?;
+        Ok(counts)
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Missing {
+    pub categories: Vec<String>,
+    pub correspondents: Vec<String>,
+    pub tags: Vec<String>,
+    pub folders: Vec<Folder>,
+    pub fields: Vec<(String, FieldKind)>,
+    #[serde(skip)]
+    pub aliases: Vec<(String, String)>,
+}
+
+impl Missing {
+    pub fn counts(&self) -> CatalogCounts {
+        CatalogCounts {
+            categories: self.categories.len(),
+            correspondents: self.correspondents.len(),
+            aliases: self.aliases.len(),
+            tags: self.tags.len(),
+            fields: self.fields.len(),
+            folders: self.folders.len(),
+        }
+    }
+}
+
+/// État d'un groupe Mayan vis-à-vis de Gedeon.
+pub enum Existing {
+    /// Rien n'a encore été importé.
+    New,
+    /// Tous les documents du groupe sont déjà importés.
+    Done,
+    /// Une partie est importée (ou le fichier est déjà dans Gedeon) : on complète.
+    Complete(Uuid),
+    /// Importé puis supprimé définitivement dans Gedeon : ignoré.
+    Deleted,
+}
+
+/// Références déjà enregistrées : identifiant Mayan → document Gedeon (None : purgé).
+pub async fn known_refs(pool: &PgPool) -> anyhow::Result<HashMap<i64, Option<Uuid>>> {
+    let rows: Vec<(String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT external_id, document_id FROM document_external_refs WHERE system = $1",
+    )
+    .bind(SYSTEM)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, doc)| id.parse().ok().map(|id| (id, doc)))
+        .collect())
+}
+
+pub async fn existing(
+    pool: &PgPool,
+    refs: &HashMap<i64, Option<Uuid>>,
+    p: &Planned,
+) -> anyhow::Result<Existing> {
+    let known: Vec<Option<Uuid>> = p
+        .mayan_ids
+        .iter()
+        .filter_map(|id| refs.get(id).copied())
+        .collect();
+    if let Some(doc) = known.iter().flatten().next() {
+        return Ok(if known.len() == p.mayan_ids.len() {
+            Existing::Done
+        } else {
+            Existing::Complete(*doc)
+        });
+    }
+    if !known.is_empty() {
+        return Ok(Existing::Deleted);
+    }
+    let sha = hex(&p.checksum).ok_or_else(|| anyhow!("empreinte invalide"))?;
+    let doc: Option<Uuid> = sqlx::query_scalar(
+        "SELECT f.document_id FROM document_files f JOIN documents d ON d.id = f.document_id
+         WHERE f.sha256 = $1 ORDER BY d.deleted_at NULLS FIRST, d.created_at LIMIT 1",
+    )
+    .bind(&sha)
+    .fetch_optional(pool)
+    .await?;
+    Ok(doc.map_or(Existing::New, Existing::Complete))
+}
+
+pub fn hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() != 64 || !s.is_ascii() {
+        return None;
+    }
+    (0..32)
+        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
+        .collect()
+}
+
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn add_refs(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: Uuid,
+    ids: &[i64],
+) -> anyhow::Result<()> {
+    for id in ids {
+        sqlx::query(
+            "INSERT INTO document_external_refs (system, external_id, document_id)
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(SYSTEM)
+        .bind(id.to_string())
+        .bind(document_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn add_tags_and_folders(
+    tx: &mut Transaction<'_, Postgres>,
+    cat: &Catalog,
+    document_id: Uuid,
+    p: &Planned,
+) -> anyhow::Result<()> {
+    for t in &p.tags {
+        if let Some(tag) = cat.tags.get(&fold(t)) {
+            sqlx::query("INSERT INTO document_tags (document_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                .bind(document_id)
+                .bind(tag)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    for f in &p.folders {
+        if let Some(folder) = cat.folders.get(&fold(&f.title)) {
+            sqlx::query(
+                "INSERT INTO folder_documents (folder_id, document_id, position)
+                 SELECT $1, $2, coalesce(max(position) + 1, 0) FROM folder_documents WHERE folder_id = $1
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(folder)
+            .bind(document_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Complète un document existant : références, étiquettes et dossiers.
+pub async fn complete(
+    pool: &PgPool,
+    storage: &Storage,
+    cat: &Catalog,
+    document_id: Uuid,
+    p: &Planned,
+) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    add_refs(&mut tx, document_id, &p.mayan_ids).await?;
+    add_tags_and_folders(&mut tx, cat, document_id, p).await?;
+    tx.commit().await?;
+    documents::sync_metadata(pool, storage, document_id).await?;
+    Ok(())
+}
+
+/// Écart au format de l'écran de revue (identifiants plutôt que noms).
+fn review_json(cat: &Catalog, n: &Note) -> Value {
+    let id_of = |map: &HashMap<String, Uuid>, v: &Option<String>| {
+        v.as_ref()
+            .and_then(|v| map.get(&fold(v)))
+            .map(|id| json!(id))
+            .unwrap_or(Value::Null)
+    };
+    match n.field {
+        NoteField::Category => json!({
+            "field": "category_id",
+            "current": id_of(&cat.categories, &n.current),
+            "proposed": id_of(&cat.categories, &n.proposed),
+            "message": n.message,
+        }),
+        NoteField::Correspondent => json!({
+            "field": "correspondent_id",
+            "current": id_of(&cat.correspondents, &n.current),
+            "proposed": id_of(&cat.correspondents, &n.proposed),
+            "message": n.message,
+        }),
+        NoteField::Date => json!({
+            "field": "document_date",
+            "current": n.current,
+            "proposed": n.proposed,
+            "message": n.message,
+        }),
+        NoteField::Info => json!({ "field": "migration", "message": n.message }),
+    }
+}
+
+/// Crée le document Gedeon à partir du fichier téléchargé et du plan.
+pub async fn create(
+    pool: &PgPool,
+    storage: &Storage,
+    cat: &Catalog,
+    p: &mut Planned,
+    staged: StagedFile,
+    text: &str,
+) -> anyhow::Result<Uuid> {
+    let file = p.primary.file.clone().context("aucun fichier")?;
+    if to_hex(&staged.sha256) != p.checksum {
+        staged.discard().await;
+        bail!("le fichier reçu ne correspond pas à l'empreinte annoncée par Mayan");
+    }
+    if staged.size == 0 {
+        staged.discard().await;
+        bail!("fichier vide");
+    }
+    let name = if file.filename.trim().is_empty() {
+        format!("mayan-{}", p.primary.id)
+    } else {
+        file.filename.clone()
+    };
+    let Some((mime, ext)) = storage::detect_mime(&staged.head, &name) else {
+        staged.discard().await;
+        bail!("type de fichier non pris en charge ({})", file.mimetype);
+    };
+
+    // Champs : valeurs validées avant toute écriture (les refus deviennent des écarts).
+    let mut values = Vec::new();
+    for f in &p.fields {
+        let Some(field) = cat.fields.get(&fold(&f.name)) else {
+            continue;
+        };
+        match catalog::validate_value(field, &json!(f.value)) {
+            Ok(Value::Null) => {}
+            Ok(v) => values.push((field.id, v)),
+            Err(e) => p.review.push(Note {
+                field: NoteField::Info,
+                current: None,
+                proposed: None,
+                message: format!("valeur « {} » refusée : {e}", f.value),
+            }),
+        }
+    }
+    p.status = crate::plan::status(p);
+    let review: Vec<Value> = p.review.iter().map(|n| review_json(cat, n)).collect();
+
+    let id = Uuid::now_v7();
+    let created = p.primary.created;
+    let rel = Storage::document_rel_dir(id, created);
+    let stored = storage::stored_name(0, &name, ext);
+    let size = i64::try_from(staged.size).unwrap_or(i64::MAX);
+    let sha = staged.sha256;
+    let category = p
+        .category
+        .as_ref()
+        .and_then(|c| cat.categories.get(&fold(c)));
+    let correspondent = p
+        .correspondent
+        .as_ref()
+        .and_then(|c| cat.correspondents.get(&fold(c)));
+
+    storage.commit(staged, &rel, &stored).await?;
+    let result = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO documents (id, title, category_id, correspondent_id, document_date, notes,
+                status, content, storage_path, source, created_at, updated_at, review_notes)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+        )
+        .bind(id)
+        .bind(&p.title)
+        .bind(category)
+        .bind(correspondent)
+        .bind(p.date)
+        .bind(&p.notes)
+        .bind(p.status)
+        .bind(text)
+        .bind(&rel)
+        .bind(SOURCE)
+        .bind(created)
+        .bind(Utc::now())
+        .bind(Value::Array(review))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
+                mime_type, size, sha256, text_content, created_at)
+             VALUES ($1, $2, 0, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(id)
+        .bind(name.chars().take(255).collect::<String>())
+        .bind(&stored)
+        .bind(mime)
+        .bind(size)
+        .bind(sha.as_slice())
+        .bind(text)
+        .bind(created)
+        .execute(&mut *tx)
+        .await?;
+        for (field_id, value) in &values {
+            sqlx::query("INSERT INTO document_field_values (document_id, field_id, value) VALUES ($1, $2, $3)")
+                .bind(id)
+                .bind(field_id)
+                .bind(value)
+                .execute(&mut *tx)
+                .await?;
+        }
+        add_tags_and_folders(&mut tx, cat, id, p).await?;
+        add_refs(&mut tx, id, &p.mayan_ids).await?;
+        // Ré-OCR en tâche de fond : le texte de Gedeon remplacera celui de Mayan.
+        jobs::enqueue(&mut *tx, jobs::PROCESS_DOCUMENT, id, jobs::PRIORITY_BACKGROUND).await?;
+        tx.commit().await?;
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        storage.remove_document_dir(&rel).await.ok();
+        return Err(e);
+    }
+    documents::sync_metadata(pool, storage, id).await?;
+    Ok(id)
+}

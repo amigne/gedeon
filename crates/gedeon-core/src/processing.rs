@@ -176,8 +176,11 @@ impl Processor {
             }
         };
 
+        // Une extraction vide ne remplace pas un texte existant (texte OCR importé
+        // d'un autre logiciel, par exemple) : mieux vaut un texte imparfait que rien.
         sqlx::query(
-            "UPDATE document_files SET text_content = $2, ocr_name = $3, page_count = $4,
+            "UPDATE document_files SET text_content = CASE WHEN $2 = '' THEN text_content ELSE $2 END,
+                    ocr_name = $3, page_count = $4,
                     has_thumbnail = $5, processed_at = now(), process_error = NULL
              WHERE id = $1",
         )

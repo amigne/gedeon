@@ -102,6 +102,13 @@ pub struct LinkRef {
     pub note: String,
 }
 
+/// Identifiant d'origine d'un document importé (migration).
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct ExternalRef {
+    pub system: String,
+    pub external_id: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Detail {
     #[serde(flatten)]
@@ -124,6 +131,8 @@ pub struct Detail {
     pub processing: jobs::Processing,
     /// Écarts à vérifier (statut « à vérifier »).
     pub review_notes: Value,
+    /// Identifiants d'origine (document importé d'un autre logiciel).
+    pub external_refs: Vec<ExternalRef>,
 }
 
 macro_rules! summary_columns {
@@ -194,6 +203,13 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
     .bind(id)
     .fetch_all(pool)
     .await?;
+    let external_refs = sqlx::query_as::<_, ExternalRef>(
+        "SELECT system, external_id FROM document_external_refs WHERE document_id = $1
+         ORDER BY system, length(external_id), external_id",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
     Ok(Detail {
         summary,
         notes,
@@ -209,6 +225,7 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
         suggestions,
         processing,
         review_notes,
+        external_refs,
     })
 }
 
@@ -1143,6 +1160,7 @@ pub async fn export_metadata(pool: &PgPool, id: Uuid) -> Result<Value> {
             "sha256": f.sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(),
         })).collect::<Vec<_>>(),
         "source": d.source,
+        "external_refs": d.external_refs,
         "created_at": d.summary.created_at,
         "updated_at": d.summary.updated_at,
         "deleted_at": d.summary.deleted_at,

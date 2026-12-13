@@ -188,6 +188,8 @@ export interface DocumentDetail extends DocumentSummary {
 	suggestions: Suggestions;
 	processing: 'idle' | 'pending' | 'failed';
 	review_notes: ReviewNote[];
+	/** Identifiants d'origine (document importé d'un autre logiciel). */
+	external_refs: { system: string; external_id: string }[];
 }
 
 /** Écart à vérifier : `field` vaut title, category_id, correspondent_id, document_date ou tag_ids
