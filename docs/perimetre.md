@@ -72,7 +72,7 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
 - **F-02 Dossier surveillé** : relève périodique d'un dossier (alimenté par exemple par le FTP d'un scanner réseau). Un fichier n'est pris qu'une fois complètement écrit (taille stable). Les fichiers traités sont retirés du dossier ; les fichiers en erreur sont déplacés dans un sous-dossier d'erreurs.
 - **F-03 Boîte e-mail** : relève IMAP (TLS) d'une boîte dédiée.
   - Liste d'expéditeurs autorisés ; les autres messages sont ignorés (et signalés).
-  - Chaque pièce jointe exploitable devient un document ; le corps du message peut être conservé en option.
+  - Chaque pièce jointe exploitable devient un document ; le corps du message peut être conservé en option, comme **fichier du même document** (texte), jamais comme document distinct.
   - Les messages traités sont déplacés ou supprimés selon la configuration.
   - Les identifiants sont stockés chiffrés ; compatibilité avec les mots de passe d'application.
 - **F-04 Formats** : PDF, images (JPEG, PNG, TIFF, HEIC), texte. Bureautique (DOCX, ODT) : stockée et indexée si possible, convertie en PDF pour l'aperçu en option.
@@ -119,12 +119,17 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
 ### 5.7 Intelligence artificielle (V2)
 
 - **F-60 Classification assistée par LLM** : catégorie, correspondant, date, champs, étiquettes et points de découpage proposés à partir du texte OCR.
-  - Fournisseur configurable (Anthropic, Mistral, OpenAI, compatible OpenAI…), désactivable.
-  - Seul le texte OCR est envoyé, tronqué ; jamais le fichier.
+  - Fournisseur configurable (Anthropic, Mistral, OpenAI, compatible OpenAI…), désactivable. **Par défaut : Anthropic, Claude Haiku 5.5.**
+  - Seul le texte OCR est envoyé, tronqué ; jamais le fichier. Seule exception : F-63.
   - Utilisation exclusive d'API dont les conditions excluent l'entraînement sur les données transmises.
   - Les suggestions ne sont jamais appliquées sans validation, sauf règle explicite.
 - **F-61 Embeddings locaux** (modèle multilingue léger, exécution CPU) pour la recherche sémantique et la similarité.
-- **F-62 Re-classification** des documents migrés (étiquette `from:mayan`) : les écarts alimentent l'écran de revue (F-26).
+- **F-62 Re-classification** des documents migrés (étiquette `from:mayan`) : les écarts alimentent l'écran de revue (F-26). Traitement en masse par l'**API Batch** d'Anthropic (asynchrone, coût réduit de moitié).
+- **F-63 Relecture par IA des pages mal reconnues** (tickets thermiques, photos de travers, petites polices ; issue #3) :
+  - détection sans IA des lectures douteuses (confiance des mots Tesseract), signalées dans la liste et sur la fiche ;
+  - action « Relire avec l'IA » sur un document ou des pages choisies : **exception à F-60**, l'image des pages est envoyée au fournisseur, **uniquement sur action explicite de l'utilisateur, document par document**, jamais automatiquement ni en masse ; confirmation indiquant ce qui part et vers quel fournisseur ;
+  - texte relu conservé à côté du texte Tesseract et utilisé pour la recherche et la classification ; la couche texte du PDF reste celle de Tesseract ;
+  - propositions de classement soumises à l'écran de revue ; journal d'audit (document, pages, fournisseur, date).
 
 ### 5.8 Accès mobile (V3)
 
@@ -242,7 +247,7 @@ Outil **séparé** (`gedeon-migrate-mayan`), livré dans le même dépôt, **ent
 | Version | Contenu |
 |---|---|
 | **V1** | Arrivée (F-01 à F-06), traitement (F-10 à F-14), classement (F-20 à F-26), recherche plein texte (F-30 à F-33), consultation (F-40, F-41), stockage, sauvegarde, migration Mayan |
-| **V2** | IA (F-60 à F-62), recherche sémantique (F-34), échéances (F-50, F-51), envoi par e-mail (F-42) |
+| **V2** | IA (F-60 à F-63), recherche sémantique (F-34), échéances (F-50, F-51), envoi par e-mail (F-42) |
 | **V3** | Relais externe et application mobile (F-70, F-71) |
 
 ## 12. Hors périmètre
@@ -251,8 +256,7 @@ Workflows et circuits de validation, signature électronique, droits par documen
 
 ## 13. Questions ouvertes
 
-- Liste initiale des catégories et de leurs champs proposée par défaut à l'installation.
-- Choix du fournisseur LLM par défaut (V2) et vérification de ses conditions de confidentialité.
+- Conditions de confidentialité du fournisseur LLM par défaut (Anthropic) : non-entraînement sur les données transmises et durée de conservation, à vérifier avant la V2.
 - Choix du modèle d'embeddings local (taille, qualité en français).
 - Technologie exacte de l'application mobile et option WireGuard (V3).
-- Conservation du corps des e-mails : comme document distinct ou comme fichier du document.
+- Corps d'un e-mail à plusieurs pièces jointes (donc plusieurs documents) : à quel document le joindre.
