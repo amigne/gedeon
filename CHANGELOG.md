@@ -4,7 +4,7 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
-## [0.0.1] - non publiée
+## [0.0.1] - 2026-12-13
 
 Première version publiée.
 
