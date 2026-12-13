@@ -6,7 +6,7 @@ members = ["crates/gedeon-core", "crates/gedeon-server", "crates/gedeon-migrate-
 version = "0.0.1"
 edition = "2024"
 license = "AGPL-3.0-only"
-repository = "https://github.com/OWNER/gedeon"
+repository = "https://github.com/amigne/gedeon"
 rust-version = "1.90"
 
 [workspace.lints.rust]
