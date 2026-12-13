@@ -50,8 +50,9 @@ max_file_mb = 100
 trash_days = 30
 
 [processing]
-# Langues de l'OCR (paquets tesseract-ocr-* installés dans l'image : fra, eng).
-ocr_languages = "fra+eng"
+# Langues de l'OCR (paquets tesseract-ocr-* installés dans l'image : fra, deu, eng).
+# Chaque langue ajoutée ralentit un peu l'OCR.
+ocr_languages = "fra+deu+eng"
 # Durée maximale d'un outil (OCR…) sur un fichier, en secondes.
 timeout_secs = 900
 

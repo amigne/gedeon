@@ -351,7 +351,7 @@ pub struct ProcessingConfig {
 impl Default for ProcessingConfig {
     fn default() -> Self {
         Self {
-            ocr_languages: "fra+eng".into(),
+            ocr_languages: "fra+deu+eng".into(),
             timeout_secs: 900,
             min_chars_per_page: 50,
         }

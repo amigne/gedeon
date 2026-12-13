@@ -4,6 +4,14 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
+## [Non publié]
+
+### Modifié
+
+- OCR : l'allemand s'ajoute au français et à l'anglais (paquet `tesseract-ocr-deu` dans
+  l'image, `processing.ocr_languages = "fra+deu+eng"` par défaut). L'OCR est un peu plus
+  lent ; une installation qui n'en a pas besoin peut revenir à `"fra+eng"`.
+
 ## [0.0.1] - 2026-12-13
 
 Première version publiée.
