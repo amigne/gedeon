@@ -134,7 +134,7 @@ pub async fn fetch_all(
                     let (id, label) = (d.id, String::new());
                     let r = client.details(d).await;
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    if progress && n % 250 == 0 {
+                    if progress && n.is_multiple_of(250) {
                         eprintln!("  {n}/{total}");
                     }
                     (id, label, r)

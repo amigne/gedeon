@@ -165,6 +165,39 @@ impl FromRequestParts<AppState> for Auth {
     }
 }
 
+/// Requête authentifiée d'un éditeur ou d'un administrateur. Le rôle est vérifié
+/// avant la lecture du corps de la requête.
+pub struct Writer(pub Auth);
+
+impl FromRequestParts<AppState> for Writer {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let auth = Auth::from_request_parts(parts, state).await?;
+        auth.require_writer()?;
+        Ok(Self(auth))
+    }
+}
+
+/// Requête authentifiée d'un administrateur (rôle vérifié avant la lecture du corps).
+pub struct Admin(pub Auth);
+
+impl FromRequestParts<AppState> for Admin {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let auth = Auth::from_request_parts(parts, state).await?;
+        auth.require_admin()?;
+        Ok(Self(auth))
+    }
+}
+
 /// Limite le nombre de tentatives de connexion par adresse IP
 /// (fenêtre glissante), en complément du verrouillage par compte.
 pub struct LoginLimiter {

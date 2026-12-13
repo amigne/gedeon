@@ -89,11 +89,6 @@ pub async fn complete(pool: &PgPool, id: i64) -> Result<()> {
     .bind(id)
     .execute(pool)
     .await?;
-    // Une tâche identique attend déjà : celle-ci est simplement close.
-    sqlx::query("UPDATE jobs SET status = 'done', locked_at = NULL, finished_at = now() WHERE id = $1 AND status = 'running'")
-        .bind(id)
-        .execute(pool)
-        .await?;
     Ok(())
 }
 

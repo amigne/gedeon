@@ -324,27 +324,28 @@ pub async fn compute(
     }
 
     // 3. Similarité : catégorie la plus fréquente des documents déjà classés de ce correspondant.
-    if s.category_id.is_none() {
-        if let Some(corr) = s.correspondent_id {
-            let rows: Vec<(Uuid, i64)> = sqlx::query_as(
-                "SELECT category_id, count(*) FROM documents
+    if s.category_id.is_none()
+        && let Some(corr) = s.correspondent_id
+    {
+        let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+            "SELECT category_id, count(*) FROM documents
                  WHERE correspondent_id = $1 AND status = 'filed' AND deleted_at IS NULL
                    AND category_id IS NOT NULL
                  GROUP BY category_id ORDER BY count(*) DESC",
-            )
-            .bind(corr)
-            .fetch_all(pool)
-            .await?;
-            let total: i64 = rows.iter().map(|r| r.1).sum();
-            if let Some((cat, n)) = rows.first() {
-                if *n >= 2 && n * 10 >= total * 6 {
-                    s.category_id = Some(*cat);
-                    s.reasons.insert(
-                        "category_id".into(),
-                        format!("{n} documents classés de ce correspondant sur {total}"),
-                    );
-                }
-            }
+        )
+        .bind(corr)
+        .fetch_all(pool)
+        .await?;
+        let total: i64 = rows.iter().map(|r| r.1).sum();
+        if let Some((cat, n)) = rows.first()
+            && *n >= 2
+            && n * 10 >= total * 6
+        {
+            s.category_id = Some(*cat);
+            s.reasons.insert(
+                "category_id".into(),
+                format!("{n} documents classés de ce correspondant sur {total}"),
+            );
         }
     }
     Ok(s)

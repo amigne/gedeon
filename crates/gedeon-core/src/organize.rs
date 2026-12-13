@@ -307,6 +307,25 @@ pub async fn merge(
     .bind(sources)
     .execute(&mut *tx)
     .await?;
+    // Identifiants d'origine (migration) et liens libres des sources : repris par la cible.
+    sqlx::query("UPDATE document_external_refs SET document_id = $1 WHERE document_id = ANY($2)")
+        .bind(target)
+        .bind(sources)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO document_links (a_id, b_id, note)
+         SELECT least(o, $1), greatest(o, $1), note FROM (
+             SELECT CASE WHEN a_id = ANY($2) THEN b_id ELSE a_id END AS o, note
+             FROM document_links WHERE a_id = ANY($2) OR b_id = ANY($2)
+         ) l
+         WHERE o <> $1 AND NOT (o = ANY($2))
+         ON CONFLICT (a_id, b_id) DO NOTHING",
+    )
+    .bind(target)
+    .bind(sources)
+    .execute(&mut *tx)
+    .await?;
     let extra: Vec<String> = docs
         .iter()
         .filter(|d| !d.notes.trim().is_empty())
@@ -377,6 +396,7 @@ pub async fn bulk_update(pool: &PgPool, storage: &Storage, req: &BulkUpdate) -> 
         )));
     }
     let mut out = BulkResult::default();
+    let mut updated = Vec::with_capacity(req.ids.len());
     for id in &req.ids {
         let doc = match documents::get(pool, *id).await {
             Ok(d) => d,
@@ -408,7 +428,10 @@ pub async fn bulk_update(pool: &PgPool, storage: &Storage, req: &BulkUpdate) -> 
             ..Default::default()
         };
         match documents::update(pool, storage, *id, upd).await {
-            Ok(_) => out.updated += 1,
+            Ok(_) => {
+                out.updated += 1;
+                updated.push(*id);
+            }
             Err(Error::Validation(message)) => out.errors.push(BulkError {
                 id: *id,
                 title: doc.summary.title.clone(),
@@ -418,7 +441,8 @@ pub async fn bulk_update(pool: &PgPool, storage: &Storage, req: &BulkUpdate) -> 
         }
     }
     if let Some(folder) = req.folder_id {
-        folders::add_documents(pool, storage, folder, &req.ids).await?;
+        // Seuls les documents effectivement modifiés rejoignent le dossier.
+        folders::add_documents(pool, storage, folder, &updated).await?;
     }
     Ok(out)
 }

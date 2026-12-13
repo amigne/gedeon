@@ -2,7 +2,7 @@
 
 GED (gestion électronique des documents) **personnelle**, pensée pour un foyer : déposer, classer et retrouver factures, contrats, courriers et autres papiers, sans la complexité des outils d'entreprise.
 
-> Projet en cours de développement (V1). Voir le [cahier des charges](docs/perimetre.md) et le [plan de développement](docs/plan-v1.md).
+> Version 0.0.1 : première version publiée. Voir le [journal des modifications](CHANGELOG.md), le [cahier des charges](docs/perimetre.md) et le [plan de développement](docs/plan-v1.md).
 
 ## Points clés
 
@@ -12,19 +12,30 @@ GED (gestion électronique des documents) **personnelle**, pensée pour un foyer
 - Fichiers lisibles sur disque, sauvegardes chiffrées.
 - Auto-hébergé, léger (2 vCPU / 3 Go de RAM), sécurité au premier plan.
 
-## Démarrage rapide (Docker)
+## Installation
+
+Le guide [d'installation](docs/installation.md) couvre une VM Debian avec Docker Compose et
+HTTPS par Caddy. En bref :
 
 ```sh
 ./scripts/init-secrets.sh                 # mot de passe de la base, clé maîtresse
-docker compose up -d --build
+docker compose up -d --build              # écoute sur 127.0.0.1:8080
 docker compose run --rm app user create --role admin <identifiant>
 ```
 
-L'interface est alors disponible sur `http://<hôte>:8080`. Gedeon doit être servi en **HTTPS** (reverse proxy) : le cookie de session est réservé à HTTPS par défaut.
+Gedeon doit être servi en **HTTPS** derrière un reverse proxy : le cookie de session est
+réservé à HTTPS.
 
-> Sauvegardez `secrets/secret_key` : sans elle, les secrets chiffrés en base (double authentification…) sont perdus.
+> Sauvegardez `secrets/secret_key` : sans elle, les secrets chiffrés en base (double
+> authentification, mots de passe IMAP) sont perdus.
 
-Voir aussi : [sauvegarde et restauration](docs/sauvegarde.md), [migration depuis Mayan EDMS](docs/migration-mayan.md).
+Documentation :
+
+- [installation](docs/installation.md) ;
+- [exploitation](docs/exploitation.md) (mises à jour, surveillance, dépannage) ;
+- [sauvegarde et restauration](docs/sauvegarde.md) ;
+- [migration depuis Mayan EDMS](docs/migration-mayan.md) ;
+- [sécurité](SECURITY.md) (modèle de menace, signalement des vulnérabilités).
 
 ## Développement
 
@@ -49,6 +60,9 @@ cd frontend && pnpm install && pnpm dev
 
 # Tests (les tests d'intégration créent des bases temporaires)
 DATABASE_URL=postgres://gedeon:dev@localhost:55432/gedeon cargo test
+
+# Tests de bout en bout : pile éphémère sur 127.0.0.1:8099, détruite à la fin
+./scripts/e2e.sh
 ```
 
 ## Licence

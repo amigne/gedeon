@@ -30,11 +30,11 @@ uuid = "1.26.1"
 workspace = true
 
 [dev-dependencies]
-age = { version = "0.12.1", default-features = false }
+age = { version = "0.13.0", default-features = false, features = ["legacy"] }
 http-body-util = "0.1.5"
 tempfile = "3.27.0"
 totp-rs = "5.7.2"
-zip = { version = "7.3.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 tower = { version = "0.5.3", features = ["util"] }
 
 [[bin]]

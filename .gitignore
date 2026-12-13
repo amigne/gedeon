@@ -29,3 +29,8 @@ node_modules/
 # Secrets de déploiement
 /secrets/
 /inbox/
+
+# Personnalisation locale du déploiement (docs/installation.md)
+/compose.override.yaml
+/Caddyfile
+/restore/

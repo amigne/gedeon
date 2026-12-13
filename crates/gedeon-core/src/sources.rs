@@ -708,6 +708,15 @@ impl Runner {
             .collect();
         uids.sort_unstable();
         uids.truncate(MAX_PER_RUN);
+        // UID EXPUNGE (UIDPLUS) n'efface que les messages traités ; sans lui, les
+        // messages sont seulement marqués supprimés (un EXPUNGE général effacerait
+        // aussi ceux marqués par un autre logiciel de messagerie).
+        let uidplus = !uids.is_empty()
+            && session
+                .capabilities()
+                .await
+                .map_err(imap)?
+                .has_str("UIDPLUS");
         if s.after == AfterImport::Move && !uids.is_empty() {
             // Création du dossier de destination s'il n'existe pas (erreur ignorée s'il existe).
             let _ = session.create(&s.move_to).await;
@@ -750,6 +759,17 @@ impl Runner {
             drop(fetched);
             let mail = parse_mail(&raw);
             let sender = mail.from.clone().unwrap_or_default();
+            if let Some(why) = &mail.spoofed {
+                // L'adresse « From » se falsifie : le verdict du serveur de réception prime.
+                report.ignored += 1;
+                report.event(format!(
+                    "message de « {} » ignoré (authentification de l'expéditeur en échec : {why}) : {}",
+                    if sender.is_empty() { "?" } else { &sender },
+                    mail.subject
+                ));
+                mark_seen(&mut session, &set).await?;
+                continue;
+            }
             if !sender_allowed(&sender, &s.allowed_senders) {
                 report.ignored += 1;
                 report.event(format!(
@@ -814,28 +834,15 @@ impl Runner {
             match s.after {
                 AfterImport::MarkRead => mark_seen(&mut session, &set).await?,
                 AfterImport::Delete => {
-                    drain(
-                        session
-                            .uid_store(&set, "+FLAGS.SILENT (\\Seen \\Deleted)")
-                            .await
-                            .map_err(imap)?,
-                    )
-                    .await?;
-                    drain(session.expunge().await.map_err(imap)?).await?;
+                    mark_seen(&mut session, &set).await?;
+                    remove_message(&mut session, &set, uidplus).await?;
                 }
                 AfterImport::Move => {
                     mark_seen(&mut session, &set).await?;
                     if session.uid_mv(&set, &s.move_to).await.is_err() {
                         // Serveur sans MOVE : copie puis suppression.
                         session.uid_copy(&set, &s.move_to).await.map_err(imap)?;
-                        drain(
-                            session
-                                .uid_store(&set, "+FLAGS.SILENT (\\Deleted)")
-                                .await
-                                .map_err(imap)?,
-                        )
-                        .await?;
-                        drain(session.expunge().await.map_err(imap)?).await?;
+                        remove_message(&mut session, &set, uidplus).await?;
                     }
                 }
             }
@@ -926,6 +933,28 @@ where
     .await
 }
 
+/// Supprime un message (par son UID) sans toucher aux autres messages marqués supprimés.
+async fn remove_message<T>(
+    session: &mut async_imap::Session<T>,
+    set: &str,
+    uidplus: bool,
+) -> Result<()>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    drain(
+        session
+            .uid_store(set, "+FLAGS.SILENT (\\Deleted)")
+            .await
+            .map_err(imap)?,
+    )
+    .await?;
+    if uidplus {
+        drain(session.uid_expunge(set).await.map_err(imap)?).await?;
+    }
+    Ok(())
+}
+
 fn ignored_name(name: &str) -> bool {
     let lower = name.to_lowercase();
     name.starts_with('.')
@@ -1002,6 +1031,8 @@ fn safe_name(name: &str, fallback: &str) -> String {
 /// Message analysé : expéditeur, objet, date, texte et pièces jointes retenues.
 struct Mail {
     from: Option<String>,
+    /// Échec d'authentification signalé par le serveur de réception (DMARC, SPF).
+    spoofed: Option<String>,
     subject: String,
     date: Option<String>,
     body: String,
@@ -1014,6 +1045,7 @@ fn parse_mail(raw: &[u8]) -> Mail {
     let Some(msg) = MessageParser::default().parse(raw) else {
         return Mail {
             from: None,
+            spoofed: None,
             subject: "(message illisible)".into(),
             date: None,
             body: String::new(),
@@ -1025,6 +1057,11 @@ fn parse_mail(raw: &[u8]) -> Mail {
         .and_then(|a| a.first())
         .and_then(|a| a.address())
         .map(str::to_lowercase);
+    let results: Vec<String> = msg
+        .header_values("Authentication-Results")
+        .filter_map(|v| v.as_text().map(str::to_lowercase))
+        .collect();
+    let spoofed = authentication_failure(&results);
     let subject: String = msg
         .subject()
         .unwrap_or("(sans objet)")
@@ -1066,6 +1103,7 @@ fn parse_mail(raw: &[u8]) -> Mail {
     }
     Mail {
         from,
+        spoofed,
         subject,
         date,
         body,
@@ -1073,9 +1111,52 @@ fn parse_mail(raw: &[u8]) -> Mail {
     }
 }
 
+/// Verdict des en-têtes `Authentication-Results` (RFC 8601) ajoutés par le serveur
+/// de réception. Un expéditeur peut en insérer de faux, mais pas effacer ceux du
+/// serveur : seul un échec est donc pris en compte. Sans en-tête, pas de verdict.
+fn authentication_failure(results: &[String]) -> Option<String> {
+    let has = |needle: &str| results.iter().any(|r| r.contains(needle));
+    if has("dmarc=fail") {
+        return Some("DMARC".into());
+    }
+    if (has("spf=fail") || has("spf=softfail")) && !has("dkim=pass") {
+        return Some("SPF, sans signature DKIM valide".into());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authentification_de_l_expediteur() {
+        let r = |v: &[&str]| v.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>();
+        assert_eq!(authentication_failure(&[]), None);
+        assert_eq!(
+            authentication_failure(&r(&[
+                "mx.example.org; dkim=pass header.d=banque.ch; spf=pass; dmarc=pass"
+            ])),
+            None
+        );
+        assert!(authentication_failure(&r(&["mx.example.org; spf=fail; dmarc=fail"])).is_some());
+        // Faux en-tête « pass » ajouté par l'expéditeur : l'échec du serveur l'emporte.
+        assert!(
+            authentication_failure(&r(&["mx.example.org; spf=softfail", "faux; dmarc=pass"]))
+                .is_some()
+        );
+        // SPF en échec (transfert) mais signature DKIM valide : accepté.
+        assert_eq!(
+            authentication_failure(&r(&["mx.example.org; spf=fail; dkim=pass"])),
+            None
+        );
+        let raw = concat!(
+            "Authentication-Results: mx.example.org; spf=fail smtp.mailfrom=banque.ch; dmarc=fail\r\n",
+            "From: Banque <releve@banque.ch>\r\n",
+            "Subject: Relevé\r\n\r\nCorps\r\n"
+        );
+        assert_eq!(parse_mail(raw.as_bytes()).spoofed.as_deref(), Some("DMARC"));
+    }
 
     #[test]
     fn validation_des_parametres() {

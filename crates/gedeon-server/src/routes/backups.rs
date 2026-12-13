@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::app::AppState;
-use crate::auth::Auth;
+use crate::auth::Admin;
 use crate::error::ApiResult;
 
 pub fn router() -> Router<AppState> {
@@ -37,8 +37,7 @@ struct Overview {
     archives_unavailable: bool,
 }
 
-async fn overview(State(s): State<AppState>, auth: Auth) -> ApiResult<Json<Overview>> {
-    auth.require_admin()?;
+async fn overview(State(s): State<AppState>, _: Admin) -> ApiResult<Json<Overview>> {
     let cfg = &s.backup;
     let (archives, unavailable) = match backup::list(&cfg.dir).await {
         Ok(a) => (a, false),
@@ -61,8 +60,7 @@ async fn overview(State(s): State<AppState>, auth: Auth) -> ApiResult<Json<Overv
     }))
 }
 
-async fn run(State(s): State<AppState>, auth: Auth) -> ApiResult<StatusCode> {
-    auth.require_admin()?;
+async fn run(State(s): State<AppState>, Admin(auth): Admin) -> ApiResult<StatusCode> {
     if s.backup.recipients.is_empty() {
         return Err(gedeon_core::Error::Validation(
             "aucune clé publique age configurée (backup.recipients)".into(),

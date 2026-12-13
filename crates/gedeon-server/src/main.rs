@@ -57,7 +57,7 @@ enum Command {
     Restore {
         /// Archive `gedeon-….tar.zst.age`.
         archive: PathBuf,
-        /// Fichier d'identité age contenant la clé privée (AGE-SECRET-KEY-1…).
+        /// Fichier d'identité age contenant la clé privée (AGE-SECRET-KEY-PQ-1… ou AGE-SECRET-KEY-1…).
         #[arg(short, long)]
         identity: PathBuf,
         /// Écrit ici la clé maîtresse de la sauvegarde si elle diffère de la clé configurée.

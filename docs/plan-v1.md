@@ -90,6 +90,8 @@ gedeon/
 - Import du texte OCR de Mayan, ré-OCR en tâche de fond.
 
 ### M10 — Release V1
-- Revue de sécurité complète, tests de bout en bout.
+- Revue complète du code (justesse, cohérence, lisibilité) et corrections.
+- Tests étendus : couverture des cas limites et des erreurs, tests de bout en bout dans le navigateur.
+- Revue de sécurité complète, audit des dépendances.
 - Documentation d'installation et d'exploitation (VM Debian, docker compose).
 - Fusion de `dev` dans `master`, étiquette `v0.0.1` (première version publiée), images publiées.

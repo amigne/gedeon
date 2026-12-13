@@ -1,0 +1,119 @@
+# Sécurité
+
+## Signaler une vulnérabilité
+
+Ne publiez pas de ticket public. Utilisez le **signalement privé** de GitHub : onglet
+**Security** du dépôt, puis **Report a vulnerability**. Décrivez la version concernée, les
+étapes pour reproduire et l'impact. Vous recevrez une réponse sous quatorze jours.
+
+Seule la dernière version publiée reçoit des correctifs.
+
+## Modèle de menace
+
+Gedeon est conçu pour un foyer, sur un réseau local, derrière HTTPS. Il protège contre :
+
+- un appareil du réseau local, ou un visiteur du Wi-Fi, qui tente de se connecter ou
+  d'exploiter l'interface ;
+- un membre du foyer qui dépasse son rôle : un lecteur qui modifie, un éditeur qui
+  administre ;
+- un document piégé : HTML, script ou exécutable déguisé, nom de fichier hostile ;
+- un courriel falsifié envoyé à une boîte surveillée ;
+- le vol d'une sauvegarde ou du disque de sauvegarde.
+
+Il ne protège pas contre :
+
+- un administrateur de la machine hôte, ou toute personne ayant accès à Docker ;
+- la compromission de la VM : les documents sont stockés en clair sur le disque, pour
+  rester lisibles sans Gedeon. Chiffrez le disque de la VM au niveau de l'hyperviseur si
+  nécessaire.
+
+## Mesures en place
+
+**Authentification et sessions**
+
+- Mots de passe hachés avec Argon2id. 12 caractères au minimum, identifiant interdit dans
+  le mot de passe.
+- Double authentification TOTP facultative. La désactiver demande le mot de passe et un
+  code valide. En cas de perte du téléphone, un administrateur de la machine la désactive
+  en ligne de commande. Un code ne sert qu'une fois.
+- Limitation des tentatives par adresse IP et verrouillage temporaire du compte. La
+  limitation couvre aussi la vérification du mot de passe actuel (changement de mot de
+  passe, double authentification).
+- Cookie de session `HttpOnly`, `Secure`, `SameSite=Strict`. Expiration après inactivité
+  et durée maximale. Sessions révocables depuis **Mon compte**.
+- Jeton anti-CSRF exigé sur toute requête qui modifie des données.
+
+**Autorisations**
+
+- Rôles lecteur, éditeur et administrateur, vérifiés côté serveur avant toute lecture de
+  la requête.
+- Un test automatique vérifie chaque route qui modifie des données.
+
+**Documents**
+
+- Type de chaque fichier détecté par son contenu. Les exécutables et le HTML sont refusés.
+- Noms de fichiers assainis.
+- Téléchargements servis avec `Content-Disposition`, `X-Content-Type-Options: nosniff` et
+  une CSP `sandbox`.
+
+**Interface**
+
+- CSP stricte, sans script en ligne ni `unsafe-*`.
+- `frame-ancestors 'none'`, `X-Frame-Options: DENY` et `Referrer-Policy: no-referrer`.
+
+**Sources automatiques**
+
+- IMAP en TLS uniquement, liste d'expéditeurs autorisés.
+- Messages ignorés lorsque le serveur de réception signale un échec DMARC ou SPF, sans
+  signature DKIM valide.
+
+**Secrets**
+
+- Secrets TOTP et mots de passe IMAP chiffrés en base (ChaCha20-Poly1305) par une clé
+  maîtresse hors de la base.
+
+**Sauvegardes**
+
+- Chiffrées avec age par clé publique, post-quantique recommandée. La clé privée ne
+  réside jamais sur le serveur.
+
+**Conteneurs**
+
+- Utilisateur non privilégié, système de fichiers en lecture seule.
+- Toutes les capacités retirées, `no-new-privileges`.
+- Base de données sur un réseau interne, sans accès extérieur.
+- Écoute par défaut sur `127.0.0.1` seulement.
+
+**Traçabilité**
+
+- Journal d'audit : connexions, échecs, comptes, droits, suppressions, sauvegardes et
+  restaurations.
+
+**Développement**
+
+- `unsafe` interdit dans le code Rust.
+- Dépendances auditées à chaque modification (`cargo audit`, `pnpm audit`).
+- Tests de bout en bout dans un navigateur.
+
+## Limites connues
+
+- **Analyse des fichiers déposés.** Gedeon ne fait pas d'antivirus. Les PDF sont analysés
+  par des outils externes : `ocrmypdf`, Tesseract, Poppler. Ils s'exécutent dans le
+  conteneur du worker, sans droits particuliers, avec un délai maximal et une taille de
+  fichier plafonnée.
+- **Aperçu des PDF.** L'aperçu passe par le lecteur PDF intégré du navigateur. Il est
+  autorisé dans les pages de Gedeon uniquement (`frame-ancestors 'self'`).
+- **Authentification des courriels.** Le contrôle de l'expéditeur dépend des en-têtes
+  `Authentication-Results` du serveur de réception. Sans ces en-têtes, seule l'adresse
+  `From`, falsifiable, est vérifiée. Réservez la boîte surveillée à Gedeon et gardez sa
+  liste d'expéditeurs courte.
+
+## Recommandations de déploiement
+
+Voir [docs/installation.md](docs/installation.md) :
+
+- HTTPS obligatoire ;
+- pas d'exposition sur Internet, utilisez un VPN ;
+- double authentification pour les administrateurs ;
+- sauvegardes copiées hors du serveur ;
+- mises à jour régulières de Gedeon, de l'image et de la VM.

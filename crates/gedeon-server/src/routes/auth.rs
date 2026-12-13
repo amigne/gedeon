@@ -49,13 +49,7 @@ async fn login(
     client: ClientInfo,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
-    if !state.login_limiter.check(client.ip) {
-        return Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "trop de tentatives, réessayez dans quelques minutes",
-        ));
-    }
+    rate_limit(&state, &client)?;
     let attempted: String = req.username.trim().chars().take(64).collect();
     let outcome = accounts::authenticate(
         &state.pool,
@@ -123,6 +117,34 @@ async fn login(
     }
 }
 
+/// Limite les tentatives par adresse : connexion et toute vérification du mot de
+/// passe actuel (une session volée ne doit pas permettre de le deviner).
+fn rate_limit(state: &AppState, client: &ClientInfo) -> ApiResult<()> {
+    if state.login_limiter.check(client.ip) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "trop de tentatives, réessayez dans quelques minutes",
+        ))
+    }
+}
+
+/// Vérifie le mot de passe actuel du compte connecté, avec limitation des essais.
+async fn confirm_password(state: &AppState, auth: &Auth, password: &str) -> ApiResult<()> {
+    rate_limit(state, &auth.client)?;
+    if accounts::check_password(&auth.user, password).await? {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "wrong_password",
+            "mot de passe incorrect",
+        ))
+    }
+}
+
 async fn logout(State(state): State<AppState>, auth: Auth) -> ApiResult<Response> {
     sessions::delete(&state.pool, auth.session.id).await?;
     audit::record(&state.pool, &auth.actor(), "auth.logout", None, json!({})).await?;
@@ -149,13 +171,7 @@ async fn change_password(
     auth: Auth,
     Json(req): Json<PasswordChange>,
 ) -> ApiResult<StatusCode> {
-    if !accounts::check_password(&auth.user, &req.current_password).await? {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "wrong_password",
-            "mot de passe actuel incorrect",
-        ));
-    }
+    confirm_password(&state, &auth, &req.current_password).await?;
     accounts::set_password(&state.pool, auth.user.id, req.new_password).await?;
     // Les autres appareils doivent se reconnecter.
     sessions::delete_for_user(&state.pool, auth.user.id, Some(auth.session.id)).await?;
@@ -181,7 +197,7 @@ async fn list_sessions(
     State(state): State<AppState>,
     auth: Auth,
 ) -> ApiResult<Json<Vec<SessionView>>> {
-    let list = sessions::list_for_user(&state.pool, auth.user.id).await?;
+    let list = sessions::list_for_user(&state.pool, auth.user.id, state.session_policy).await?;
     Ok(Json(
         list.into_iter()
             .map(|s| SessionView {
@@ -216,6 +232,15 @@ struct PasswordConfirm {
     password: String,
 }
 
+#[derive(Deserialize)]
+struct TotpDisable {
+    password: String,
+    /// Code actuel de l'application : une session et un mot de passe volés ne
+    /// suffisent pas. Téléphone perdu : `gedeon user reset-totp`.
+    #[serde(default)]
+    code: String,
+}
+
 #[derive(Serialize)]
 struct TotpSetupResponse {
     uri: String,
@@ -236,13 +261,7 @@ async fn totp_setup(
             "la double authentification est déjà active",
         ));
     }
-    if !accounts::check_password(&auth.user, &req.password).await? {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "wrong_password",
-            "mot de passe incorrect",
-        ));
-    }
+    confirm_password(&state, &auth, &req.password).await?;
     let setup = accounts::begin_totp(
         &state.pool,
         &state.secrets,
@@ -294,13 +313,14 @@ async fn totp_confirm(
 async fn totp_disable(
     State(state): State<AppState>,
     auth: Auth,
-    Json(req): Json<PasswordConfirm>,
+    Json(req): Json<TotpDisable>,
 ) -> ApiResult<StatusCode> {
-    if !accounts::check_password(&auth.user, &req.password).await? {
+    confirm_password(&state, &auth, &req.password).await?;
+    if !accounts::check_totp(&state.pool, &state.secrets, &auth.user, &req.code).await? {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "wrong_password",
-            "mot de passe incorrect",
+            "invalid_totp",
+            "code de double authentification incorrect",
         ));
     }
     accounts::disable_totp(&state.pool, auth.user.id).await?;

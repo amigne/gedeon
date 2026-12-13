@@ -5,11 +5,13 @@
 #
 # Variables facultatives (fichier .env) :
 #   GEDEON_IMAGE     image à utiliser (par défaut : construite localement)
-#   GEDEON_PORT      port d'écoute sur l'hôte (par défaut : 8080)
+#   GEDEON_PORT      adresse et port d'écoute sur l'hôte (par défaut : 127.0.0.1:8080,
+#                    accessible seulement par un reverse proxy local qui fournit HTTPS ;
+#                    voir docs/installation.md avant d'exposer directement le port)
 #   GEDEON_DATA_DIR  dossier des documents sur l'hôte (par défaut : ./data)
 #   GEDEON_INBOX_DIR dossiers surveillés (scanner…) sur l'hôte (par défaut : ./inbox)
 #   GEDEON_BACKUP_DIR archives de sauvegarde sur l'hôte (par défaut : ./backups)
-#   GEDEON_BACKUP_RECIPIENTS clés publiques age (age1…, séparées par des virgules) ;
+#   GEDEON_BACKUP_RECIPIENTS clés publiques age (age1pq1… ou age1…, séparées par des virgules) ;
 #                    sans clé, aucune sauvegarde (voir docs/sauvegarde.md)
 #   GEDEON_BACKUP_TIME heure de la sauvegarde quotidienne (par défaut : 03:00)
 #   TZ               fuseau horaire (par défaut : UTC, ex. Europe/Zurich)
@@ -41,6 +43,9 @@ x-gedeon: &gedeon
     db:
       condition: service_healthy
   restart: unless-stopped
+  logging: &logging
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
   read_only: true
   tmpfs: [/tmp]
   cap_drop: [ALL]
@@ -62,6 +67,7 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
+    logging: *logging
     networks: [backend]
 
   app:
@@ -73,7 +79,7 @@ services:
       # Lecture seule : le serveur web affiche les archives, le worker les crée.
       - ${GEDEON_BACKUP_DIR:-./backups}:/backups:ro
     ports:
-      - "${GEDEON_PORT:-8080}:8080"
+      - "${GEDEON_PORT:-127.0.0.1:8080}:8080"
     networks: [backend, frontend]
 
   worker:

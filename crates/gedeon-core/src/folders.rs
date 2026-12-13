@@ -92,6 +92,18 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<FolderDetail> {
     })
 }
 
+/// Documents actifs (hors corbeille) d'un dossier, dans l'ordre de la fiche.
+pub async fn document_ids(pool: &PgPool, id: Uuid) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT d.id FROM folder_documents fd JOIN documents d ON d.id = fd.document_id
+         WHERE fd.folder_id = $1 AND d.deleted_at IS NULL
+         ORDER BY d.document_date DESC NULLS LAST, d.created_at DESC",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?)
+}
+
 pub async fn create(pool: &PgPool, input: FolderInput) -> Result<FolderDetail> {
     let id = Uuid::now_v7();
     sqlx::query("INSERT INTO folders (id, title, folder_date, notes) VALUES ($1, $2, $3, $4)")

@@ -7,7 +7,7 @@ use gedeon_core::audit::{self, Entry};
 use serde::Deserialize;
 
 use crate::app::AppState;
-use crate::auth::Auth;
+use crate::auth::Admin;
 use crate::error::ApiResult;
 
 pub fn router() -> Router<AppState> {
@@ -22,10 +22,9 @@ struct Page {
 
 async fn list(
     State(state): State<AppState>,
-    auth: Auth,
+    _: Admin,
     Query(page): Query<Page>,
 ) -> ApiResult<Json<Vec<Entry>>> {
-    auth.require_admin()?;
     Ok(Json(
         audit::list(&state.pool, page.limit.unwrap_or(100), page.before).await?,
     ))

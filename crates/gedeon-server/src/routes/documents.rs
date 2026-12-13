@@ -15,7 +15,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::auth::Auth;
+use crate::auth::{Admin, Auth, Writer};
 use crate::error::{ApiError, ApiResult};
 
 pub fn router(max_request_bytes: usize) -> Router<AppState> {
@@ -137,10 +137,9 @@ impl UploadResult {
 /// Dépôt : un document par fichier (par défaut) ou un seul document (`mode=single`).
 async fn upload(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     mp: Multipart,
 ) -> ApiResult<(StatusCode, Json<UploadResult>)> {
-    auth.require_writer()?;
     let form = read_form(&s, mp).await?;
     let groups: Vec<Vec<Incoming>> = if form.single {
         vec![form.files]
@@ -184,11 +183,10 @@ async fn upload(
 
 async fn add_files(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Path(id): Path<Uuid>,
     mp: Multipart,
 ) -> ApiResult<Json<UploadResult>> {
-    auth.require_writer()?;
     let form = read_form(&s, mp).await?;
     let ingested =
         documents::add_files(&s.pool, &s.storage, id, form.files, form.allow_duplicates).await?;
@@ -199,20 +197,18 @@ async fn add_files(
 
 async fn update(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Path(id): Path<Uuid>,
     Json(upd): Json<Update>,
 ) -> ApiResult<Json<Detail>> {
-    auth.require_writer()?;
     Ok(Json(documents::update(&s.pool, &s.storage, id, upd).await?))
 }
 
 async fn trash(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    auth.require_writer()?;
     let d = documents::get(&s.pool, id).await?;
     documents::trash(&s.pool, &s.storage, id).await?;
     audit::record(
@@ -228,10 +224,9 @@ async fn trash(
 
 async fn restore(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    auth.require_writer()?;
     let d = documents::get(&s.pool, id).await?;
     documents::restore(&s.pool, &s.storage, id).await?;
     audit::record(
@@ -248,10 +243,9 @@ async fn restore(
 /// Suppression définitive (administrateurs uniquement, depuis la corbeille).
 async fn purge(
     State(s): State<AppState>,
-    auth: Auth,
+    Admin(auth): Admin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    auth.require_admin()?;
     let d = documents::get(&s.pool, id).await?;
     documents::purge(&s.pool, &s.storage, id).await?;
     audit::record(
@@ -267,10 +261,9 @@ async fn purge(
 
 async fn remove_file(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     Path((id, file_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    auth.require_writer()?;
     documents::remove_file(&s.pool, &s.storage, id, file_id).await?;
     audit::record(
         &s.pool,
@@ -457,10 +450,9 @@ async fn page_thumbnail(
 
 async fn detach(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     Path((id, file_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<Detail>> {
-    auth.require_writer()?;
     let new_id =
         organize::detach_file(&s.pool, &s.storage, id, file_id, Some(auth.user.id)).await?;
     audit::record(
@@ -476,11 +468,10 @@ async fn detach(
 
 async fn split(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     Path(id): Path<Uuid>,
     Json(req): Json<organize::SplitRequest>,
 ) -> ApiResult<Json<organize::SplitResult>> {
-    auth.require_writer()?;
     let out = organize::split(&s.pool, &s.storage, &s.tools, id, &req, Some(auth.user.id)).await?;
     audit::record(
         &s.pool,
@@ -500,11 +491,10 @@ struct MergeRequest {
 
 async fn merge(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     Path(id): Path<Uuid>,
     Json(req): Json<MergeRequest>,
 ) -> ApiResult<Json<Detail>> {
-    auth.require_writer()?;
     let d = organize::merge(&s.pool, &s.storage, id, &req.source_ids).await?;
     audit::record(
         &s.pool,
@@ -519,10 +509,9 @@ async fn merge(
 
 async fn bulk(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     Json(req): Json<organize::BulkUpdate>,
 ) -> ApiResult<Json<organize::BulkResult>> {
-    auth.require_writer()?;
     let out = organize::bulk_update(&s.pool, &s.storage, &req).await?;
     audit::record(
         &s.pool,
@@ -538,10 +527,9 @@ async fn bulk(
 /// Relance le traitement complet (OCR, extraction, suggestions).
 async fn reprocess(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    auth.require_writer()?;
     gedeon_core::processing::reprocess(&s.pool, id).await?;
     Ok(StatusCode::ACCEPTED)
 }
@@ -555,21 +543,19 @@ struct LinkRequest {
 
 async fn link(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Path(id): Path<Uuid>,
     Json(req): Json<LinkRequest>,
 ) -> ApiResult<StatusCode> {
-    auth.require_writer()?;
     documents::link(&s.pool, &s.storage, id, req.document_id, &req.note).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn unlink(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Path((id, other)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    auth.require_writer()?;
     documents::unlink(&s.pool, &s.storage, id, other).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -585,6 +571,14 @@ mod tests {
         assert!(s.starts_with("inline; filename=\"01-_t_ _x_.pdf\""), "{s}");
         assert!(
             s.contains("filename*=UTF-8''01-%C3%89t%C3%A9%20%22x%22.pdf"),
+            "{s}"
+        );
+        // Retours à la ligne et points-virgules : neutralisés (pas d'injection d'en-tête).
+        let h = disposition("attachment", "a\r\nSet-Cookie: x=1; b.pdf");
+        let s = h.to_str().unwrap();
+        assert!(!s.contains('\r') && !s.contains('\n'), "{s}");
+        assert!(
+            s.starts_with("attachment; filename=\"a__Set-Cookie_ x_1_ b.pdf\""),
             "{s}"
         );
     }

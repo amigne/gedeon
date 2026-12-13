@@ -216,7 +216,10 @@ impl Storage {
                 "le fichier {stored_name} existe déjà"
             )));
         }
+        let mut staged = staged;
         fs::rename(&staged.path, &dest).await?;
+        // Placé : rien à supprimer à la destruction.
+        staged.path = PathBuf::new();
         Ok(())
     }
 
@@ -316,8 +319,18 @@ pub struct StagedFile {
 
 impl StagedFile {
     /// Abandonne le fichier (doublon, type refusé…).
-    pub async fn discard(self) {
-        let _ = fs::remove_file(&self.path).await;
+    pub async fn discard(mut self) {
+        let _ = fs::remove_file(std::mem::take(&mut self.path)).await;
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        // Fichier ni placé ni abandonné explicitement (erreur en cours de dépôt) :
+        // il ne doit pas rester dans la zone temporaire.
+        if !self.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -458,6 +471,27 @@ mod tests {
         );
         s.remove_document_dir("2026/12/abc").await.unwrap();
         assert!(!dir.path().join("documents/2026/12/abc").exists());
+    }
+
+    #[tokio::test]
+    async fn fichier_en_attente_supprime_s_il_est_abandonne() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::new(dir.path());
+        s.init().await.unwrap();
+        let staged = s.stage_bytes(b"%PDF-1.4 x", 1024).await.unwrap();
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("tmp")).unwrap().count(),
+            1
+        );
+        drop(staged);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("tmp")).unwrap().count(),
+            0
+        );
+        // Un fichier placé n'est pas supprimé par la destruction.
+        let staged = s.stage_bytes(b"%PDF-1.4 y", 1024).await.unwrap();
+        s.commit(staged, "2026/12/abc", "01-a.pdf").await.unwrap();
+        assert!(dir.path().join("documents/2026/12/abc/01-a.pdf").exists());
     }
 
     #[tokio::test]

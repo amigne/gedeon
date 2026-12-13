@@ -130,12 +130,21 @@ pub async fn delete_for_user(pool: &PgPool, user_id: Uuid, except: Option<Uuid>)
     )
 }
 
-pub async fn list_for_user(pool: &PgPool, user_id: Uuid) -> Result<Vec<Session>> {
+/// Sessions encore utilisables (ni expirées, ni inactives trop longtemps).
+pub async fn list_for_user(
+    pool: &PgPool,
+    user_id: Uuid,
+    policy: SessionPolicy,
+) -> Result<Vec<Session>> {
+    let now = Utc::now();
     Ok(sqlx::query_as::<_, Session>(
         "SELECT id, user_id, csrf_token, ip, user_agent, created_at, last_seen_at, expires_at
-         FROM sessions WHERE user_id = $1 AND expires_at > now() ORDER BY last_seen_at DESC",
+         FROM sessions WHERE user_id = $1 AND expires_at > $2 AND last_seen_at > $3
+         ORDER BY last_seen_at DESC",
     )
     .bind(user_id)
+    .bind(now)
+    .bind(now - policy.idle)
     .fetch_all(pool)
     .await?)
 }

@@ -37,6 +37,7 @@
 
 	// --- Double authentification ---
 	let totpPassword = $state('');
+	let totpDisableCode = $state('');
 	let setup = $state<TotpSetup | null>(null);
 	let totpCode = $state('');
 	let totpMsg = $state<{ ok: boolean; text: string } | null>(null);
@@ -69,8 +70,9 @@
 	async function disableTotp(event: SubmitEvent) {
 		event.preventDefault();
 		try {
-			await api.post('/auth/totp/disable', { password: totpPassword });
+			await api.post('/auth/totp/disable', { password: totpPassword, code: totpDisableCode });
 			totpPassword = '';
+			totpDisableCode = '';
 			await session.load();
 			totpMsg = { ok: true, text: 'Double authentification désactivée.' };
 		} catch (e) {
@@ -138,6 +140,14 @@
 					bind:value={totpPassword}
 					placeholder="Mot de passe"
 					autocomplete="current-password"
+					required
+				/>
+				<input
+					bind:value={totpDisableCode}
+					inputmode="numeric"
+					autocomplete="one-time-code"
+					placeholder="Code à 6 chiffres"
+					aria-label="Code de double authentification"
 					required
 				/>
 				<button class="danger" type="submit">Désactiver</button>

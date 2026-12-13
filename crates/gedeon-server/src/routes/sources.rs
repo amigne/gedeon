@@ -10,7 +10,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::auth::Auth;
+use crate::auth::Admin;
 use crate::error::ApiResult;
 
 pub fn router() -> Router<AppState> {
@@ -20,17 +20,15 @@ pub fn router() -> Router<AppState> {
         .route("/sources/{id}/run", post(run))
 }
 
-async fn list(State(s): State<AppState>, auth: Auth) -> ApiResult<Json<Vec<Source>>> {
-    auth.require_admin()?;
+async fn list(State(s): State<AppState>, _: Admin) -> ApiResult<Json<Vec<Source>>> {
     Ok(Json(sources::list(&s.pool).await?))
 }
 
 async fn create(
     State(s): State<AppState>,
-    auth: Auth,
+    Admin(auth): Admin,
     Json(input): Json<SourceInput>,
 ) -> ApiResult<(StatusCode, Json<Source>)> {
-    auth.require_admin()?;
     let src = sources::create(&s.pool, &s.secrets, &input).await?;
     audit::record(
         &s.pool,
@@ -45,11 +43,10 @@ async fn create(
 
 async fn update(
     State(s): State<AppState>,
-    auth: Auth,
+    Admin(auth): Admin,
     Path(id): Path<Uuid>,
     Json(input): Json<SourceInput>,
 ) -> ApiResult<Json<Source>> {
-    auth.require_admin()?;
     let src = sources::update(&s.pool, &s.secrets, id, &input).await?;
     audit::record(
         &s.pool,
@@ -64,10 +61,9 @@ async fn update(
 
 async fn delete(
     State(s): State<AppState>,
-    auth: Auth,
+    Admin(auth): Admin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    auth.require_admin()?;
     let src = sources::get(&s.pool, id).await?;
     sources::delete(&s.pool, id).await?;
     audit::record(
@@ -81,8 +77,7 @@ async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn run(State(s): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> ApiResult<StatusCode> {
-    auth.require_admin()?;
+async fn run(State(s): State<AppState>, _: Admin, Path(id): Path<Uuid>) -> ApiResult<StatusCode> {
     sources::request_run(&s.pool, id).await?;
     Ok(StatusCode::ACCEPTED)
 }

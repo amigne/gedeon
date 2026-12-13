@@ -69,7 +69,7 @@ watch_root = "/inbox"
 # Dossier des archives (gedeon-AAAAMMJJ-HHMMSS.tar.zst.age). Un outil tiers
 # (rclone…) peut les copier ailleurs : elles sont chiffrées.
 dir = "/backups"
-# Clés publiques age des destinataires (créées avec age-keygen sur un poste
+# Clés publiques age des destinataires (créées avec « age-keygen -pq » sur un poste
 # personnel). La clé privée ne doit jamais se trouver sur le serveur.
 # Sans clé, aucune sauvegarde n'est faite.
 recipients = []

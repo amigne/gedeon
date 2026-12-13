@@ -397,7 +397,9 @@ fn push_filters(qb: &mut QueryBuilder<'_, Postgres>, f: &ListFilter, search: Opt
                     FieldOp::Lt => " < ",
                     _ => " <= ",
                 };
-                qb.push(" AND (x.value #>> '{}') ~ '^-?[0-9]+(\\.[0-9]+)?$' AND (x.value #>> '{}')::numeric")
+                // CASE : PostgreSQL ne garantit pas l'ordre d'évaluation d'un AND,
+                // la conversion ne doit porter que sur des valeurs numériques.
+                qb.push(" AND CASE WHEN (x.value #>> '{}') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (x.value #>> '{}')::numeric END")
                     .push(sql)
                     .push_bind(numeric)
                     .push("::numeric");
@@ -589,6 +591,10 @@ async fn screen(
                 continue;
             }
             if seen.contains(&f.staged.sha256) {
+                out.rejected.push(Rejected {
+                    name: f.original_name,
+                    reason: "fichier identique à un autre fichier du même envoi".into(),
+                });
                 f.staged.discard().await;
                 continue;
             }
@@ -774,19 +780,37 @@ pub async fn remove_file(pool: &PgPool, storage: &Storage, id: Uuid, file_id: Uu
         .iter()
         .find(|f| f.id == file_id)
         .ok_or(Error::NotFound)?;
-    if doc.files.len() == 1 {
-        return Err(Error::Validation(
+    let last_file = || {
+        Error::Validation(
             "un document doit garder au moins un fichier ; supprimez plutôt le document".into(),
-        ));
+        )
+    };
+    if doc.files.len() == 1 {
+        return Err(last_file());
     }
-    sqlx::query("DELETE FROM document_files WHERE id = $1")
-        .bind(file_id)
-        .execute(pool)
+    // Verrou sur le document : deux retraits simultanés ne doivent pas le vider.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM documents WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
         .await?;
+    let deleted = sqlx::query(
+        "DELETE FROM document_files WHERE id = $1 AND document_id = $2
+           AND EXISTS (SELECT 1 FROM document_files o WHERE o.document_id = $2 AND o.id <> $1)",
+    )
+    .bind(file_id)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if deleted == 0 {
+        return Err(last_file());
+    }
     sqlx::query("UPDATE documents SET updated_at = now() WHERE id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     storage
         .remove_file(&doc.storage_path, &file.stored_name)
         .await?;

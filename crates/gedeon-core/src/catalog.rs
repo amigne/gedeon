@@ -373,14 +373,27 @@ pub async fn update_category(pool: &PgPool, id: Uuid, input: CategoryInput) -> R
     get_category(pool, id).await
 }
 
-/// Supprime une catégorie ; ses documents deviennent « sans catégorie ».
+/// Supprime une catégorie ; ses documents deviennent « sans catégorie » et, s'ils
+/// étaient classés, repassent « à classer » (un document classé a une catégorie).
 pub async fn delete_category(pool: &PgPool, id: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE documents SET status = 'inbox', updated_at = now()
+         WHERE category_id = $1 AND status = 'filed'",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     let n = sqlx::query("DELETE FROM categories WHERE id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
-    if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+    if n == 0 {
+        return Err(Error::NotFound);
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 // --- Correspondants ---------------------------------------------------------------

@@ -66,10 +66,13 @@ impl Tools {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            // Groupe de processus propre : ocrmypdf lance Tesseract, Ghostscript…
+            .process_group(0)
             .kill_on_drop(true);
         let child = cmd.spawn().map_err(|e| {
             Error::Processing(format!("{program} introuvable ou non exécutable : {e}"))
         })?;
+        let mut group = ProcessGroup(child.id());
         let out = tokio::time::timeout(self.timeout, child.wait_with_output())
             .await
             .map_err(|_| {
@@ -78,6 +81,8 @@ impl Tools {
                     self.timeout.as_secs()
                 ))
             })??;
+        // Terminé normalement : son numéro de groupe peut déjà être réutilisé.
+        group.0 = None;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let last: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -384,13 +389,18 @@ fn xml_to_text(xml: &str, paragraph: &str) -> String {
             break;
         };
         let tag = &rest[start..start + end + 1];
-        if tag == close
-            || tag.starts_with("<w:br")
-            || tag.starts_with("<text:line-break")
-            || tag.starts_with("<w:tab")
-            || tag.starts_with("<text:tab")
-        {
-            out.push(if tag.contains("tab") { '\t' } else { '\n' });
+        // Nom de l'élément, sans attributs.
+        let element = tag[1..]
+            .trim_end_matches('>')
+            .trim_end_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if tag == close || matches!(element, "w:br" | "w:cr" | "text:line-break") {
+            out.push('\n');
+        } else if element == "text:tab" || matches!(tag, "<w:tab/>" | "<w:tab>") {
+            // `<w:tab w:pos=…/>` (avec attributs) définit un taquet, pas une tabulation.
+            out.push('\t');
         }
         rest = &rest[start + end + 1..];
     }
@@ -404,13 +414,53 @@ fn xml_to_text(xml: &str, paragraph: &str) -> String {
     decoded.chars().take(MAX_TEXT_BYTES).collect()
 }
 
+/// Tue tout le groupe d'un outil externe, sous-processus compris, s'il est
+/// abandonné (délai dépassé, tâche annulée).
+struct ProcessGroup(Option<u32>);
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        let Some(pid) = self.0.and_then(|p| i32::try_from(p).ok()) else {
+            return;
+        };
+        // ESRCH : le groupe est déjà vide.
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn delai_depasse_tue_les_sous_processus() {
+        let work = tempfile::tempdir().unwrap();
+        let tools = Tools {
+            languages: "fra".into(),
+            timeout: Duration::from_millis(500),
+            min_chars_per_page: 0,
+        };
+        // Le shell lance un sous-processus qui écrirait un témoin après 2 s.
+        let marker = work.path().join("temoin");
+        let script = format!("(sleep 2; touch '{}') & sleep 30", marker.display());
+        let err = tools
+            .run(work.path(), "sh", &["-c".as_ref(), script.as_ref()])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("délai"), "{err}");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !marker.exists(),
+            "sous-processus encore en vie après le délai"
+        );
+    }
+
     #[test]
     fn texte_bureautique() {
-        let xml = r#"<w:document><w:body><w:p><w:r><w:t>Facture n° 12</w:t></w:r></w:p><w:p><w:r><w:t>Total &amp; TVA</w:t><w:tab/><w:t>12.50</w:t></w:r></w:p></w:body></w:document>"#;
+        let xml = r#"<w:document><w:body><w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr><w:r><w:t>Facture n° 12</w:t></w:r></w:p><w:p><w:r><w:t>Total &amp; TVA</w:t><w:tab/><w:t>12.50</w:t></w:r></w:p></w:body></w:document>"#;
         assert_eq!(
             xml_to_text(xml, "w:p"),
             "Facture n° 12\nTotal & TVA\t12.50\n"

@@ -126,10 +126,8 @@ impl Client {
         if let Some(c) = &self.cookie {
             req = req.header(header::COOKIE, c);
         }
-        if with_csrf {
-            if let Some(t) = &self.csrf {
-                req = req.header("x-csrf-token", t);
-            }
+        if with_csrf && let Some(t) = &self.csrf {
+            req = req.header("x-csrf-token", t);
         }
         let req = match body {
             Some(b) => req
@@ -363,6 +361,35 @@ async fn double_authentification(pool: PgPool) {
         third.login("carol", PASSWORD, Some(&code)).await.status,
         StatusCode::UNAUTHORIZED
     );
+
+    // Désactivation : mot de passe et code actuel exigés.
+    let r = c
+        .post("/auth/totp/disable", json!({ "password": PASSWORD }))
+        .await;
+    assert_eq!(r.body["error"], "invalid_totp");
+    let r = c
+        .post(
+            "/auth/totp/disable",
+            json!({ "password": PASSWORD, "code": code }),
+        )
+        .await;
+    assert_eq!(r.body["error"], "invalid_totp", "code déjà consommé");
+    let next = totp_code(&secret, 1);
+    let r = c
+        .post(
+            "/auth/totp/disable",
+            json!({ "password": "faux", "code": next }),
+        )
+        .await;
+    assert_eq!(r.body["error"], "wrong_password");
+    let r = c
+        .post(
+            "/auth/totp/disable",
+            json!({ "password": PASSWORD, "code": next }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(c.get("/auth/me").await.body["user"]["totp_enabled"], false);
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -1695,7 +1722,7 @@ async fn zip_names(res: axum::response::Response) -> Vec<(String, Vec<u8>)> {
             let mut f = zip.by_index(i).unwrap();
             let mut data = Vec::new();
             f.read_to_end(&mut data).unwrap();
-            (f.name().to_owned(), data)
+            (f.name().unwrap().into_owned(), data)
         })
         .collect()
 }
@@ -1996,8 +2023,10 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
     assert_eq!(c.get("/backups").await.body["configured"], false);
 
     // Sauvegarde.
-    let identity = age::x25519::Identity::generate();
+    // Clé post-quantique (recommandée) ; les clés X25519 sont testées dans gedeon-core.
+    let identity = age::pq::Identity::generate();
     let recipient = identity.to_public().to_string();
+    assert!(recipient.starts_with("age1pq1"), "{recipient}");
     let key = gedeon_core::crypto::SecretBox::generate_base64();
     let config = backup_config(&data, &backups, &recipient, &key);
     let storage = Storage::new(&data);
@@ -2041,9 +2070,7 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
         &wrong_file,
         format!(
             "{}\n",
-            age::x25519::Identity::generate()
-                .to_string()
-                .expose_secret()
+            age::pq::Identity::generate().to_string().expose_secret()
         ),
     )
     .unwrap();
@@ -2223,4 +2250,485 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
     // Une seconde reconstruction est refusée.
     assert!(rebuild::rebuild(&fresh, &storage, &data).await.is_err());
     drop_db(&pool, fresh, &fresh_name).await;
+}
+
+/// Fichiers temporaires restants (dépôts inachevés).
+fn tmp_files(dir: &std::path::Path) -> Vec<String> {
+    files_on_disk(dir)
+        .into_iter()
+        .filter(|f| f.starts_with("tmp/"))
+        .collect()
+}
+
+/// Corrections issues de la revue de code (M10).
+#[sqlx::test(migrations = "../../migrations")]
+async fn revue_de_code_regressions(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Admin).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    // Même fichier deux fois dans un document : signalé, pas ignoré en silence.
+    let r = c
+        .upload(
+            "/documents",
+            &[("a.pdf", PDF), ("b.pdf", PDF)],
+            &[("mode", "single")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    assert_eq!(r.body["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(r.body["rejected"][0]["name"], "b.pdf");
+
+    // Envoi refusé en cours de route (second fichier trop gros) : aucun fichier
+    // ne reste dans la zone temporaire.
+    let big = vec![b'x'; 1024 * 1024 + 1];
+    let r = c
+        .upload(
+            "/documents",
+            &[("ok.txt", b"premier fichier"), ("gros.txt", &big)],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.body);
+    assert!(
+        tmp_files(dir.path()).is_empty(),
+        "{:?}",
+        tmp_files(dir.path())
+    );
+
+    // Suppression d'une catégorie : ses documents classés repassent « à classer ».
+    let cat = c
+        .post("/categories", json!({ "name": "Catégorie éphémère" }))
+        .await
+        .body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let doc = c
+        .upload("/documents", &[("c.txt", b"Contenu C")], &[])
+        .await
+        .body["documents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{doc}"),
+            Some(json!({ "category_id": cat, "status": "filed" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = c
+        .send("DELETE", &format!("/categories/{cat}"), None, true)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let d = c.get(&format!("/documents/{doc}")).await.body;
+    assert_eq!(d["status"], "inbox");
+    assert_eq!(d["category_id"], Value::Null);
+    // Le document reste modifiable.
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{doc}"),
+            Some(json!({ "title": "Renommé" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Filtre numérique sur un champ texte contenant des valeurs non numériques.
+    let field = c
+        .post("/fields", json!({ "name": "Code libre", "kind": "text" }))
+        .await
+        .body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (i, v) in ["N/A", "150", "50"].iter().enumerate() {
+        let id = c
+            .upload(
+                "/documents",
+                &[(&format!("f{i}.txt"), format!("valeur {i}").as_bytes())],
+                &[],
+            )
+            .await
+            .body["documents"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let r = c
+            .send(
+                "PATCH",
+                &format!("/documents/{id}"),
+                Some(json!({ "fields": { field.clone(): v } })),
+                true,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    let r = c
+        .get(&format!(
+            "/documents?field_id={field}&field_op=gt&field_value=100"
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["total"], 1);
+
+    // Fusion : les identifiants d'origine et les liens des sources passent à la cible.
+    let ids: Vec<String> = c
+        .upload(
+            "/documents",
+            &[("t.txt", b"cible"), ("s.txt", b"source"), ("l.txt", b"lie")],
+            &[],
+        )
+        .await
+        .body["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap().to_owned())
+        .collect();
+    let (target, source, linked) = (&ids[0], &ids[1], &ids[2]);
+    sqlx::query(
+        "INSERT INTO document_external_refs (system, external_id, document_id) VALUES ('mayan', '42', $1::uuid)",
+    )
+    .bind(source)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = c
+        .post(
+            &format!("/documents/{source}/links"),
+            json!({ "document_id": linked, "note": "voir aussi" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let m = c
+        .post(
+            &format!("/documents/{target}/merge"),
+            json!({ "source_ids": [source] }),
+        )
+        .await;
+    assert_eq!(m.status, StatusCode::OK, "{}", m.body);
+    assert_eq!(m.body["external_refs"][0]["external_id"], "42");
+    assert_eq!(m.body["links"][0]["document_id"], linked.as_str());
+    assert_eq!(m.body["links"][0]["note"], "voir aussi");
+
+    // Retraits simultanés des deux fichiers d'un document : un seul aboutit.
+    let two = c
+        .upload(
+            "/documents",
+            &[("p1.txt", b"page un"), ("p2.txt", b"page deux")],
+            &[("mode", "single")],
+        )
+        .await
+        .body["documents"][0]
+        .clone();
+    let id = two["id"].as_str().unwrap().to_owned();
+    let f1 = two["files"][0]["id"].as_str().unwrap().to_owned();
+    let f2 = two["files"][1]["id"].as_str().unwrap().to_owned();
+    let mut c2 = Client {
+        app: c.app.clone(),
+        cookie: c.cookie.clone(),
+        csrf: c.csrf.clone(),
+    };
+    let p1 = format!("/documents/{id}/files/{f1}");
+    let p2 = format!("/documents/{id}/files/{f2}");
+    let (a, b) = tokio::join!(
+        c.send("DELETE", &p1, None, true),
+        c2.send("DELETE", &p2, None, true)
+    );
+    let ok = [a.status, b.status]
+        .iter()
+        .filter(|s| **s == StatusCode::NO_CONTENT)
+        .count();
+    assert_eq!(ok, 1, "{:?} {:?}", a.status, b.status);
+    let d = c.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(d["files"].as_array().unwrap().len(), 1);
+
+    // Modification en lot avec ajout à un dossier : un identifiant inconnu n'empêche
+    // pas les autres et n'est pas ajouté.
+    let folder = c.post("/folders", json!({ "title": "Lot" })).await.body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let unknown = uuid::Uuid::now_v7().to_string();
+    let r = c
+        .post(
+            "/documents/bulk",
+            json!({ "ids": [target, unknown], "folder_id": folder }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["updated"], 1);
+    let f = c.get(&format!("/folders/{folder}")).await.body;
+    assert_eq!(f["document_count"], 1);
+
+    // Archive d'un dossier : tous ses documents, sans la limite d'affichage.
+    let res = c.raw_get(&format!("/folders/{folder}/archive")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    assert!(
+        tmp_files(dir.path()).is_empty(),
+        "{:?}",
+        tmp_files(dir.path())
+    );
+}
+
+/// Routes modifiant l'état : (méthode, chemin, réservée aux éditeurs/administrateurs).
+/// Les identifiants n'existent pas : le contrôle d'accès doit précéder toute recherche.
+fn mutating_routes() -> Vec<(&'static str, String, bool)> {
+    let id = uuid::Uuid::now_v7();
+    let other = uuid::Uuid::now_v7();
+    vec![
+        ("POST", "/auth/logout".into(), false),
+        ("POST", "/auth/password".into(), false),
+        ("DELETE", format!("/auth/sessions/{id}"), false),
+        ("POST", "/auth/totp/setup".into(), false),
+        ("POST", "/auth/totp/confirm".into(), false),
+        ("POST", "/auth/totp/disable".into(), false),
+        ("POST", "/users".into(), true),
+        ("PATCH", format!("/users/{id}"), true),
+        ("POST", format!("/users/{id}/password"), true),
+        ("POST", format!("/users/{id}/unlock"), true),
+        ("DELETE", format!("/users/{id}/totp"), true),
+        ("POST", "/categories".into(), true),
+        ("PUT", format!("/categories/{id}"), true),
+        ("DELETE", format!("/categories/{id}"), true),
+        ("POST", "/fields".into(), true),
+        ("PUT", format!("/fields/{id}"), true),
+        ("DELETE", format!("/fields/{id}"), true),
+        ("POST", "/correspondents".into(), true),
+        ("PUT", format!("/correspondents/{id}"), true),
+        ("DELETE", format!("/correspondents/{id}"), true),
+        ("POST", format!("/correspondents/{id}/merge"), true),
+        ("POST", "/tags".into(), true),
+        ("PUT", format!("/tags/{id}"), true),
+        ("DELETE", format!("/tags/{id}"), true),
+        ("POST", format!("/tags/{id}/merge"), true),
+        ("POST", "/documents".into(), true),
+        ("PATCH", format!("/documents/{id}"), true),
+        ("DELETE", format!("/documents/{id}"), true),
+        ("POST", format!("/documents/{id}/restore"), true),
+        ("DELETE", format!("/documents/{id}/purge"), true),
+        ("POST", format!("/documents/{id}/files"), true),
+        ("DELETE", format!("/documents/{id}/files/{other}"), true),
+        ("POST", format!("/documents/{id}/reprocess"), true),
+        (
+            "POST",
+            format!("/documents/{id}/files/{other}/detach"),
+            true,
+        ),
+        ("POST", format!("/documents/{id}/split"), true),
+        ("POST", format!("/documents/{id}/merge"), true),
+        ("POST", "/documents/bulk".into(), true),
+        ("POST", format!("/documents/{id}/links"), true),
+        ("DELETE", format!("/documents/{id}/links/{other}"), true),
+        ("POST", "/folders".into(), true),
+        ("PUT", format!("/folders/{id}"), true),
+        ("DELETE", format!("/folders/{id}"), true),
+        ("POST", format!("/folders/{id}/documents"), true),
+        ("DELETE", format!("/folders/{id}/documents/{other}"), true),
+        ("POST", "/rules".into(), true),
+        ("PUT", format!("/rules/{id}"), true),
+        ("DELETE", format!("/rules/{id}"), true),
+        ("POST", "/jobs/1/retry".into(), true),
+        ("POST", "/saved-searches".into(), false),
+        ("PUT", format!("/saved-searches/{id}"), false),
+        ("DELETE", format!("/saved-searches/{id}"), false),
+        ("POST", "/sources".into(), true),
+        ("PUT", format!("/sources/{id}"), true),
+        ("DELETE", format!("/sources/{id}"), true),
+        ("POST", format!("/sources/{id}/run"), true),
+        ("POST", "/backups/run".into(), true),
+    ]
+}
+
+/// Contrôle d'accès systématique : sans session (401), sans jeton CSRF (403) et,
+/// pour les routes d'écriture, avec un compte lecteur (403).
+#[sqlx::test(migrations = "../../migrations")]
+async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
+    user(&pool, "lea", Role::Reader).await;
+    let body = || Some(json!({}));
+
+    let mut anon = Client::new(&pool);
+    for (method, path, _) in mutating_routes() {
+        let r = anon.send(method, &path, body(), false).await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {path} sans session"
+        );
+    }
+    for path in [
+        "/documents",
+        "/users",
+        "/audit",
+        "/backups",
+        "/sources",
+        "/rules",
+        "/jobs/stats",
+        "/tags",
+        "/folders",
+        "/saved-searches",
+        "/documents/archive?ids=",
+    ] {
+        let r = anon.get(path).await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNAUTHORIZED,
+            "GET {path} sans session"
+        );
+    }
+
+    let mut reader = Client::new(&pool);
+    assert_eq!(
+        reader.login("lea", PASSWORD, None).await.status,
+        StatusCode::OK
+    );
+    for (method, path, _) in mutating_routes() {
+        let r = reader.send(method, &path, body(), false).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{method} {path} sans CSRF");
+        assert_eq!(r.body["error"], "csrf", "{method} {path}");
+    }
+    for (method, path, restricted) in mutating_routes() {
+        if !restricted {
+            continue;
+        }
+        let r = reader.send(method, &path, body(), true).await;
+        // Le dépôt multipart est refusé avant même la lecture du corps.
+        assert!(
+            r.status == StatusCode::FORBIDDEN,
+            "{method} {path} par un lecteur : {}",
+            r.status
+        );
+    }
+    for path in ["/users", "/audit", "/backups", "/sources"] {
+        assert_eq!(
+            reader.get(path).await.status,
+            StatusCode::FORBIDDEN,
+            "GET {path} par un lecteur"
+        );
+    }
+}
+
+/// Cas limites des dépôts et de la consultation.
+#[sqlx::test(migrations = "../../migrations")]
+async fn cas_limites_depot_et_consultation(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    // Fichier vide, exécutable déguisé, HTML : refusés.
+    let r = c
+        .upload(
+            "/documents",
+            &[
+                ("vide.txt", b""),
+                ("facture.pdf", b"MZ\x90\x00\x03\x00\x00\x00\x04\x00"),
+                ("page.html", b"<html><script>alert(1)</script></html>"),
+            ],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["documents"].as_array().unwrap().len(), 0);
+    assert_eq!(r.body["rejected"].as_array().unwrap().len(), 3);
+    assert!(tmp_files(dir.path()).is_empty());
+
+    // Envoi sans fichier.
+    let r = c.upload("/documents", &[], &[("title", "x")]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Nom de fichier hostile : pas de traversée, en-tête Content-Disposition sûr.
+    let r = c
+        .upload(
+            "/documents",
+            &[("../../etc/passwd x;.txt", b"contenu texte")],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let doc = r.body["documents"][0].clone();
+    let id = doc["id"].as_str().unwrap();
+    let fid = doc["files"][0]["id"].as_str().unwrap();
+    let stored = doc["files"][0]["stored_name"].as_str().unwrap();
+    assert!(!stored.contains('/') && !stored.contains(".."), "{stored}");
+    let res = c
+        .raw_get(&format!("/documents/{id}/files/{fid}/content"))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let cd = res.headers()[header::CONTENT_DISPOSITION].to_str().unwrap();
+    assert!(!cd.contains('\r') && !cd.contains('\n'), "{cd}");
+    assert_eq!(
+        res.headers()[header::CONTENT_TYPE],
+        "text/plain; charset=utf-8"
+    );
+    assert!(
+        res.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("sandbox")
+    );
+
+    // Fichier d'un autre document : introuvable, même avec un identifiant valide.
+    let other = c
+        .upload("/documents", &[("autre.txt", b"autre contenu")], &[])
+        .await
+        .body["documents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let res = c
+        .raw_get(&format!("/documents/{other}/files/{fid}/content"))
+        .await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // Identifiants mal formés et pages hors limites.
+    assert_eq!(
+        c.get("/documents/pas-un-uuid").await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let res = c
+        .raw_get(&format!("/documents/{id}/files/{fid}/pages/0"))
+        .await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // Sélections trop grandes pour une archive.
+    let many: Vec<String> = (0..201).map(|_| uuid::Uuid::now_v7().to_string()).collect();
+    let r = c
+        .get(&format!("/documents/archive?ids={}", many.join(",")))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let r = c.post("/documents/bulk", json!({ "ids": many })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Pagination et tri : bornes respectées.
+    let r = c.get("/documents?limit=100000&offset=-5&sort=title").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = c.get("/documents?sort=inconnu").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Recherche avec caractères spéciaux : jamais d'erreur SQL.
+    for q in ["'", "\"", "a & b | !c", "%_\\", "-", "OR", "(((", "é*"] {
+        let r = c.get(&format!("/documents?q={}", urlencoding(q))).await;
+        assert_eq!(r.status, StatusCode::OK, "q={q} : {}", r.body);
+    }
+
+    // Dépôt dans un document de la corbeille : refusé.
+    c.send("DELETE", &format!("/documents/{other}"), None, true)
+        .await;
+    let r = c
+        .upload(
+            &format!("/documents/{other}/files"),
+            &[("ajout.txt", b"ajout")],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(tmp_files(dir.path()).is_empty());
 }

@@ -335,24 +335,7 @@ pub async fn authenticate(
         let Some(code) = totp_code.filter(|c| !c.trim().is_empty()) else {
             return Ok(Login::TotpRequired);
         };
-        let secret = secrets.open(sealed)?;
-        let unix = u64::try_from(now.timestamp()).unwrap_or(0);
-        let accepted = match totp::verify(&secret, code, unix, user.totp_last_step) {
-            // La mise à jour conditionnelle empêche deux connexions simultanées avec le même code.
-            Some(step) => {
-                sqlx::query(
-                    "UPDATE users SET totp_last_step = $2
-                     WHERE id = $1 AND (totp_last_step IS NULL OR totp_last_step < $2)",
-                )
-                .bind(user.id)
-                .bind(step)
-                .execute(pool)
-                .await?
-                .rows_affected()
-                    == 1
-            }
-            None => false,
-        };
+        let accepted = consume_totp(pool, secrets, &user, sealed, code, now).await?;
         if !accepted {
             register_failure(pool, user.id).await?;
             return Ok(Login::Failed);
@@ -364,6 +347,47 @@ pub async fn authenticate(
         .execute(pool)
         .await?;
     Ok(Login::Success(Box::new(user)))
+}
+
+/// Vérifie un code TOTP et le consomme : un même code ne sert qu'une fois, même
+/// pour deux requêtes simultanées.
+async fn consume_totp(
+    pool: &PgPool,
+    secrets: &SecretBox,
+    user: &User,
+    sealed: &[u8],
+    code: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let secret = secrets.open(sealed)?;
+    let unix = u64::try_from(now.timestamp()).unwrap_or(0);
+    let Some(step) = totp::verify(&secret, code, unix, user.totp_last_step) else {
+        return Ok(false);
+    };
+    let updated = sqlx::query(
+        "UPDATE users SET totp_last_step = $2
+         WHERE id = $1 AND (totp_last_step IS NULL OR totp_last_step < $2)",
+    )
+    .bind(user.id)
+    .bind(step)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
+}
+
+/// Vérifie un code TOTP du compte connecté (désactivation de la double
+/// authentification). Vrai si le compte n'a pas de double authentification.
+pub async fn check_totp(
+    pool: &PgPool,
+    secrets: &SecretBox,
+    user: &User,
+    code: &str,
+) -> Result<bool> {
+    match &user.totp_secret {
+        None => Ok(true),
+        Some(sealed) => consume_totp(pool, secrets, user, sealed, code.trim(), Utc::now()).await,
+    }
 }
 
 /// Compte un échec ; au-delà du seuil, verrouille pour une durée croissante

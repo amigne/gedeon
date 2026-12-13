@@ -12,7 +12,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::auth::Auth;
+use crate::auth::Admin;
 use crate::error::ApiResult;
 
 pub fn router() -> Router<AppState> {
@@ -24,27 +24,24 @@ pub fn router() -> Router<AppState> {
         .route("/{id}/totp", delete(reset_totp))
 }
 
-async fn list(State(state): State<AppState>, auth: Auth) -> ApiResult<Json<Vec<UserView>>> {
-    auth.require_admin()?;
+async fn list(State(state): State<AppState>, _: Admin) -> ApiResult<Json<Vec<UserView>>> {
     let users = accounts::list(&state.pool).await?;
     Ok(Json(users.iter().map(UserView::from).collect()))
 }
 
 async fn read(
     State(state): State<AppState>,
-    auth: Auth,
+    _: Admin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<UserView>> {
-    auth.require_admin()?;
     Ok(Json(UserView::from(&accounts::get(&state.pool, id).await?)))
 }
 
 async fn create(
     State(state): State<AppState>,
-    auth: Auth,
+    Admin(auth): Admin,
     Json(new): Json<NewUser>,
 ) -> ApiResult<(StatusCode, Json<UserView>)> {
-    auth.require_admin()?;
     let user = accounts::create(&state.pool, new).await?;
     audit::record(
         &state.pool,
@@ -59,11 +56,10 @@ async fn create(
 
 async fn update(
     State(state): State<AppState>,
-    auth: Auth,
+    Admin(auth): Admin,
     Path(id): Path<Uuid>,
     Json(upd): Json<UserUpdate>,
 ) -> ApiResult<Json<UserView>> {
-    auth.require_admin()?;
     let changes = json!({
         "display_name": upd.display_name.is_some(),
         "email": upd.email.is_some(),
@@ -92,11 +88,10 @@ struct NewPassword {
 
 async fn reset_password(
     State(state): State<AppState>,
-    auth: Auth,
+    Admin(auth): Admin,
     Path(id): Path<Uuid>,
     Json(req): Json<NewPassword>,
 ) -> ApiResult<StatusCode> {
-    auth.require_admin()?;
     let user = accounts::get(&state.pool, id).await?;
     accounts::set_password(&state.pool, id, req.new_password).await?;
     // Garde la session de l'administrateur s'il modifie son propre compte.
@@ -114,10 +109,9 @@ async fn reset_password(
 
 async fn unlock(
     State(state): State<AppState>,
-    auth: Auth,
+    Admin(auth): Admin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    auth.require_admin()?;
     let user = accounts::get(&state.pool, id).await?;
     accounts::unlock(&state.pool, id).await?;
     audit::record(
@@ -133,10 +127,9 @@ async fn unlock(
 
 async fn reset_totp(
     State(state): State<AppState>,
-    auth: Auth,
+    Admin(auth): Admin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    auth.require_admin()?;
     let user = accounts::get(&state.pool, id).await?;
     accounts::disable_totp(&state.pool, id).await?;
     audit::record(

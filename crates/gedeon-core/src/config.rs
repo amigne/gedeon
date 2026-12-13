@@ -110,16 +110,41 @@ impl BackupConfig {
                 "backup.keep_daily doit valoir au moins 1".into(),
             ));
         }
+        let mut kinds = std::collections::BTreeSet::new();
         for r in &self.recipients {
-            r.trim().parse::<age::x25519::Recipient>().map_err(|_| {
+            let (_, pq) = parse_age_recipient(r).ok_or_else(|| {
                 Error::Config(format!(
-                    "backup.recipients : « {} » n'est pas une clé publique age (age1…)",
+                    "backup.recipients : « {} » n'est pas une clé publique age (age1pq1… ou age1…)",
                     r.trim()
                 ))
             })?;
+            kinds.insert(pq);
+        }
+        if kinds.len() > 1 {
+            return Err(Error::Config(
+                "backup.recipients : les clés post-quantiques (age1pq1…) et classiques (age1…) \
+                 ne peuvent pas être mélangées"
+                    .into(),
+            ));
         }
         Ok(())
     }
+}
+
+/// Clé publique age d'un destinataire des sauvegardes : post-quantique
+/// (`age1pq1…`, recommandée, `age-keygen -pq`) ou classique X25519 (`age1…`).
+/// Le booléen indique une clé post-quantique.
+pub fn parse_age_recipient(s: &str) -> Option<(Box<dyn age::Recipient + Send>, bool)> {
+    let s = s.trim();
+    if let Ok(r) = s.parse::<age::pq::Recipient>() {
+        return Some((Box::new(r), true));
+    }
+    // Clés classiques : toujours acceptées pour les installations existantes.
+    #[allow(deprecated)]
+    let classic = s.parse::<age::x25519::Recipient>();
+    classic
+        .ok()
+        .map(|r| (Box::new(r) as Box<dyn age::Recipient + Send>, false))
 }
 
 /// Sources automatiques (dossiers surveillés, boîtes IMAP).
@@ -411,6 +436,30 @@ mod tests {
     }
 
     #[test]
+    fn cles_age_classiques_et_post_quantiques() {
+        let pq = age::pq::Identity::generate().to_public().to_string();
+        #[allow(deprecated)]
+        let classic = {
+            let id = age::x25519::Identity::generate();
+            id.to_public().to_string()
+        };
+        assert_eq!(parse_age_recipient(&pq).map(|r| r.1), Some(true));
+        assert_eq!(
+            parse_age_recipient(&format!(" {classic} ")).map(|r| r.1),
+            Some(false)
+        );
+        assert!(parse_age_recipient("age1pasunecle").is_none());
+        let cfg = |r: Vec<String>| BackupConfig {
+            recipients: r,
+            ..Default::default()
+        };
+        assert!(cfg(vec![pq.clone()]).validate().is_ok());
+        assert!(cfg(vec![classic.clone()]).validate().is_ok());
+        assert!(cfg(vec![pq, classic]).validate().is_err(), "mélange refusé");
+    }
+
+    #[test]
+    #[allow(deprecated)] // clés X25519 : toujours acceptées
     fn sauvegarde() {
         let base = "[database]\nurl = \"postgres://u:p@h/db\"\n[backup]\n";
         let c = parse(base).unwrap();

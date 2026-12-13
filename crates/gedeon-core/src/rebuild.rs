@@ -132,7 +132,7 @@ async fn named(
 }
 
 fn hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() != 64 {
+    if s.len() != 64 || !s.is_ascii() {
         return None;
     }
     (0..32)

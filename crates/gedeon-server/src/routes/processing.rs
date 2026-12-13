@@ -10,7 +10,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::auth::Auth;
+use crate::auth::{Auth, Writer};
 use crate::error::ApiResult;
 
 pub fn router() -> Router<AppState> {
@@ -28,10 +28,9 @@ async fn list_rules(State(s): State<AppState>, _auth: Auth) -> ApiResult<Json<Ve
 
 async fn create_rule(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Json(input): Json<RuleInput>,
 ) -> ApiResult<(StatusCode, Json<Rule>)> {
-    auth.require_writer()?;
     Ok((
         StatusCode::CREATED,
         Json(suggest::create_rule(&s.pool, input).await?),
@@ -40,20 +39,18 @@ async fn create_rule(
 
 async fn update_rule(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Path(id): Path<Uuid>,
     Json(input): Json<RuleInput>,
 ) -> ApiResult<Json<Rule>> {
-    auth.require_writer()?;
     Ok(Json(suggest::update_rule(&s.pool, id, input).await?))
 }
 
 async fn delete_rule(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    auth.require_writer()?;
     suggest::delete_rule(&s.pool, id).await?;
     audit::record(
         &s.pool,
@@ -70,17 +67,11 @@ async fn stats(State(s): State<AppState>, _auth: Auth) -> ApiResult<Json<jobs::S
     Ok(Json(jobs::stats(&s.pool).await?))
 }
 
-async fn failed(State(s): State<AppState>, auth: Auth) -> ApiResult<Json<Vec<jobs::FailedJob>>> {
-    auth.require_writer()?;
+async fn failed(State(s): State<AppState>, _: Writer) -> ApiResult<Json<Vec<jobs::FailedJob>>> {
     Ok(Json(jobs::list_failed(&s.pool).await?))
 }
 
-async fn retry(
-    State(s): State<AppState>,
-    auth: Auth,
-    Path(id): Path<i64>,
-) -> ApiResult<StatusCode> {
-    auth.require_writer()?;
+async fn retry(State(s): State<AppState>, _: Writer, Path(id): Path<i64>) -> ApiResult<StatusCode> {
     jobs::retry(&s.pool, id).await?;
     Ok(StatusCode::ACCEPTED)
 }

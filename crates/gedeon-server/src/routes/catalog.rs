@@ -15,7 +15,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::auth::Auth;
+use crate::auth::{Auth, Writer};
 use crate::error::ApiResult;
 
 pub fn router() -> Router<AppState> {
@@ -74,10 +74,9 @@ async fn list_categories(State(s): State<AppState>, _auth: Auth) -> ApiResult<Js
 
 async fn create_category(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Json(input): Json<CategoryInput>,
 ) -> ApiResult<(StatusCode, Json<Category>)> {
-    auth.require_writer()?;
     Ok((
         StatusCode::CREATED,
         Json(catalog::create_category(&s.pool, input).await?),
@@ -86,11 +85,10 @@ async fn create_category(
 
 async fn update_category(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Path(id): Path<Uuid>,
     Json(input): Json<CategoryInput>,
 ) -> ApiResult<Json<Category>> {
-    auth.require_writer()?;
     let c = catalog::update_category(&s.pool, id, input).await?;
     resync(&s, DOCS_OF_CATEGORY, id).await?;
     Ok(Json(c))
@@ -98,10 +96,9 @@ async fn update_category(
 
 async fn delete_category(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    auth.require_writer()?;
     let c = catalog::get_category(&s.pool, id).await?;
     let ids = ids_for(&s, DOCS_OF_CATEGORY, id).await?;
     catalog::delete_category(&s.pool, id).await?;
@@ -125,10 +122,9 @@ async fn list_fields(State(s): State<AppState>, _auth: Auth) -> ApiResult<Json<V
 
 async fn create_field(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Json(input): Json<FieldInput>,
 ) -> ApiResult<(StatusCode, Json<Field>)> {
-    auth.require_writer()?;
     Ok((
         StatusCode::CREATED,
         Json(catalog::create_field(&s.pool, input).await?),
@@ -137,11 +133,10 @@ async fn create_field(
 
 async fn update_field(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Path(id): Path<Uuid>,
     Json(input): Json<FieldInput>,
 ) -> ApiResult<Json<Field>> {
-    auth.require_writer()?;
     let f = catalog::update_field(&s.pool, id, input).await?;
     resync(&s, DOCS_OF_FIELD, id).await?;
     Ok(Json(f))
@@ -149,10 +144,9 @@ async fn update_field(
 
 async fn delete_field(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    auth.require_writer()?;
     let f = catalog::get_field(&s.pool, id).await?;
     let ids = ids_for(&s, DOCS_OF_FIELD, id).await?;
     catalog::delete_field(&s.pool, id).await?;
@@ -179,10 +173,9 @@ async fn list_correspondents(
 
 async fn create_correspondent(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Json(input): Json<CorrespondentInput>,
 ) -> ApiResult<(StatusCode, Json<Correspondent>)> {
-    auth.require_writer()?;
     Ok((
         StatusCode::CREATED,
         Json(catalog::create_correspondent(&s.pool, input).await?),
@@ -191,11 +184,10 @@ async fn create_correspondent(
 
 async fn update_correspondent(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Path(id): Path<Uuid>,
     Json(input): Json<CorrespondentInput>,
 ) -> ApiResult<Json<Correspondent>> {
-    auth.require_writer()?;
     let c = catalog::update_correspondent(&s.pool, id, input).await?;
     resync(&s, DOCS_OF_CORRESPONDENT, id).await?;
     Ok(Json(c))
@@ -203,10 +195,9 @@ async fn update_correspondent(
 
 async fn delete_correspondent(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    auth.require_writer()?;
     let c = catalog::get_correspondent(&s.pool, id).await?;
     let ids = ids_for(&s, DOCS_OF_CORRESPONDENT, id).await?;
     catalog::delete_correspondent(&s.pool, id).await?;
@@ -224,11 +215,10 @@ async fn delete_correspondent(
 
 async fn merge_correspondent(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     Path(id): Path<Uuid>,
     Json(m): Json<MergeInto>,
 ) -> ApiResult<Json<Correspondent>> {
-    auth.require_writer()?;
     let src = catalog::get_correspondent(&s.pool, id).await?;
     let merged = catalog::merge_correspondents(&s.pool, id, m.target_id).await?;
     resync(&s, DOCS_OF_CORRESPONDENT, m.target_id).await?;
@@ -251,10 +241,9 @@ async fn list_tags(State(s): State<AppState>, _auth: Auth) -> ApiResult<Json<Vec
 
 async fn create_tag(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Json(input): Json<TagInput>,
 ) -> ApiResult<(StatusCode, Json<Tag>)> {
-    auth.require_writer()?;
     Ok((
         StatusCode::CREATED,
         Json(catalog::create_tag(&s.pool, input).await?),
@@ -263,11 +252,10 @@ async fn create_tag(
 
 async fn update_tag(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Path(id): Path<Uuid>,
     Json(input): Json<TagInput>,
 ) -> ApiResult<Json<Tag>> {
-    auth.require_writer()?;
     let t = catalog::update_tag(&s.pool, id, input).await?;
     resync(&s, DOCS_OF_TAG, id).await?;
     Ok(Json(t))
@@ -275,10 +263,9 @@ async fn update_tag(
 
 async fn delete_tag(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    auth.require_writer()?;
     let t = catalog::get_tag(&s.pool, id).await?;
     let ids = ids_for(&s, DOCS_OF_TAG, id).await?;
     catalog::delete_tag(&s.pool, id).await?;
@@ -298,11 +285,10 @@ async fn delete_tag(
 
 async fn merge_tag(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     Path(id): Path<Uuid>,
     Json(m): Json<MergeInto>,
 ) -> ApiResult<Json<Tag>> {
-    auth.require_writer()?;
     let src = catalog::get_tag(&s.pool, id).await?;
     let merged = catalog::merge_tags(&s.pool, id, m.target_id).await?;
     gedeon_core::suggest::forget_tag(&s.pool, id, Some(m.target_id)).await?;

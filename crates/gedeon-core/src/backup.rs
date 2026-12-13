@@ -74,18 +74,20 @@ pub struct ArchiveInfo {
 }
 
 /// Clés publiques age configurées.
-pub fn recipients(cfg: &BackupConfig) -> Result<Vec<age::x25519::Recipient>> {
+pub fn recipients(cfg: &BackupConfig) -> Result<Vec<Box<dyn age::Recipient + Send>>> {
     if cfg.recipients.is_empty() {
         return Err(Error::Config(
-            "backup.recipients : indiquez au moins une clé publique age (age1…)".into(),
+            "backup.recipients : indiquez au moins une clé publique age (age1pq1… ou age1…)".into(),
         ));
     }
     cfg.recipients
         .iter()
         .map(|r| {
-            r.trim().parse::<age::x25519::Recipient>().map_err(|_| {
-                Error::Config(format!("backup.recipients : clé invalide « {} »", r.trim()))
-            })
+            crate::config::parse_age_recipient(r)
+                .map(|(r, _)| r)
+                .ok_or_else(|| {
+                    Error::Config(format!("backup.recipients : clé invalide « {} »", r.trim()))
+                })
         })
         .collect()
 }
@@ -259,7 +261,7 @@ async fn dump_database(pool: &PgPool, dir: &Path, version: &str) -> Result<Manif
 
 struct ArchiveInput {
     target: PathBuf,
-    recipients: Vec<age::x25519::Recipient>,
+    recipients: Vec<Box<dyn age::Recipient + Send>>,
     manifest: Vec<u8>,
     secret_key: String,
     config_file: Option<PathBuf>,
@@ -295,7 +297,18 @@ pub async fn create(
         return Err(Error::Conflict("une sauvegarde est déjà en cours".into()));
     }
 
-    let work = storage.work_dir().await?;
+    // Le verrou est lié à la connexion, qui retourne ensuite dans le pool : il doit
+    // être libéré dans tous les cas, y compris si le dossier de travail est inaccessible.
+    let work = match storage.work_dir().await {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(LOCK_KEY)
+                .execute(&mut *lock)
+                .await;
+            return Err(e);
+        }
+    };
     let result = async {
         let db_dir = work.join("db");
         let manifest = dump_database(pool, &db_dir, version).await?;
@@ -355,7 +368,10 @@ fn write_archive(input: &ArchiveInput) -> Result<(u64, u64)> {
         .open(&part)?;
     let result = (|| -> Result<(u64, u64)> {
         let encryptor = age::Encryptor::with_recipients(
-            input.recipients.iter().map(|r| r as &dyn age::Recipient),
+            input
+                .recipients
+                .iter()
+                .map(|r| r.as_ref() as &dyn age::Recipient),
         )
         .map_err(|e| Error::Crypto(e.to_string()))?;
         let encrypted = encryptor.wrap_output(BufWriter::with_capacity(1 << 20, file))?;

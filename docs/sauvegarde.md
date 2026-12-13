@@ -31,17 +31,20 @@ age -d -i cle-privee.txt gedeon-20261212-030000.tar.zst.age | zstd -d | tar -t
 1. **Sur un poste personnel** (jamais sur le serveur), créez la paire de clés :
 
    ```bash
-   age-keygen -o gedeon-sauvegarde.key
+   age-keygen -pq -o gedeon-sauvegarde.key
    ```
 
-   La commande affiche la clé publique (`age1…`). Conservez `gedeon-sauvegarde.key` en lieu
+   La commande (age 1.3 ou plus récent) affiche la clé publique (`age1pq1…`). Ces clés
+   post-quantiques protègent aussi les archives contre un futur ordinateur quantique ; les
+   clés classiques (`age-keygen` sans `-pq`, clé publique `age1…`) restent acceptées, mais
+   les deux types ne peuvent pas être mélangés. Conservez `gedeon-sauvegarde.key` en lieu
    sûr, idéalement en deux exemplaires (gestionnaire de mots de passe, clé USB au coffre).
    **Sans elle, aucune sauvegarde n'est restaurable.**
 
 2. **Sur le serveur**, dans le fichier `.env` à côté de `compose.yaml` :
 
    ```bash
-   GEDEON_BACKUP_RECIPIENTS=age1…        # plusieurs clés : séparées par des virgules
+   GEDEON_BACKUP_RECIPIENTS=age1pq1…     # plusieurs clés : séparées par des virgules
    GEDEON_BACKUP_TIME=03:00              # heure locale ; vide : pas de planification
    TZ=Europe/Zurich
    GEDEON_BACKUP_DIR=/srv/gedeon/backups # par défaut : ./backups

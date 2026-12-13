@@ -12,7 +12,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::auth::Auth;
+use crate::auth::{Auth, Writer};
 use crate::error::ApiResult;
 
 pub fn router() -> Router<AppState> {
@@ -47,10 +47,9 @@ async fn read(
 
 async fn create(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Json(input): Json<FolderInput>,
 ) -> ApiResult<(StatusCode, Json<FolderDetail>)> {
-    auth.require_writer()?;
     Ok((
         StatusCode::CREATED,
         Json(folders::create(&s.pool, input).await?),
@@ -59,20 +58,18 @@ async fn create(
 
 async fn update(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Path(id): Path<Uuid>,
     Json(input): Json<FolderInput>,
 ) -> ApiResult<Json<FolderDetail>> {
-    auth.require_writer()?;
     Ok(Json(folders::update(&s.pool, &s.storage, id, input).await?))
 }
 
 async fn remove(
     State(s): State<AppState>,
-    auth: Auth,
+    Writer(auth): Writer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    auth.require_writer()?;
     let f = folders::get(&s.pool, id).await?;
     folders::delete(&s.pool, &s.storage, id).await?;
     audit::record(
@@ -93,21 +90,19 @@ struct DocumentIds {
 
 async fn add_documents(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Path(id): Path<Uuid>,
     Json(req): Json<DocumentIds>,
 ) -> ApiResult<StatusCode> {
-    auth.require_writer()?;
     folders::add_documents(&s.pool, &s.storage, id, &req.document_ids).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn remove_document(
     State(s): State<AppState>,
-    auth: Auth,
+    _: Writer,
     Path((id, document_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    auth.require_writer()?;
     folders::remove_document(&s.pool, &s.storage, id, document_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -121,9 +116,11 @@ async fn archive(
 ) -> ApiResult<Response> {
     let version = q.version()?;
     let folder = folders::get(&s.pool, id).await?;
-    if folder.documents.is_empty() {
+    // Tous les documents du dossier (la fiche n'en affiche qu'une partie) ; au-delà
+    // de la limite d'une archive, `archive::build` refuse explicitement.
+    let ids = folders::document_ids(&s.pool, id).await?;
+    if ids.is_empty() {
         return Err(gedeon_core::Error::Validation("le dossier est vide".into()).into());
     }
-    let ids: Vec<Uuid> = folder.documents.iter().map(|d| d.id).collect();
     super::documents::serve_archive(&s, &auth, &ids, version, &folder.folder.title, Some(id)).await
 }
