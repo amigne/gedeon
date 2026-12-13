@@ -1,0 +1,87 @@
+# Exemple de configuration de Gedeon.
+#
+# Copier vers /etc/gedeon/gedeon.toml (ou indiquer le chemin avec --config /
+# GEDEON_CONFIG). Toute clé peut être surchargée par une variable
+# d'environnement : GEDEON_<SECTION>__<CLÉ>, ex. GEDEON_SERVER__BIND.
+#
+# Ne versionnez jamais votre configuration réelle.
+
+[server]
+# Adresse d'écoute de l'interface web et de l'API.
+bind = "0.0.0.0:8080"
+# Dossier du frontend compilé (déjà renseigné dans l'image Docker).
+# frontend_dir = "/usr/share/gedeon/frontend"
+# Taille maximale d'une requête (Mo).
+max_request_mb = 200
+# Nom affiché dans les applications d'authentification (2FA).
+instance_name = "Gedeon"
+# true uniquement derrière un reverse proxy de confiance (Traefik, Caddy, nginx) :
+# l'adresse du client est alors lue dans X-Forwarded-For.
+trust_forwarded_for = false
+
+[database]
+# Soit l'URL directement…
+# url = "postgres://gedeon:motdepasse@localhost:5432/gedeon"
+# …soit un fichier la contenant (recommandé : secret Docker).
+url_file = "/run/secrets/database_url"
+max_connections = 10
+
+[security]
+# Clé maîtresse (32 octets en base64) chiffrant les secrets stockés en base.
+# Générée par scripts/init-secrets.sh ou « gedeon generate-secret-key ».
+# À SAUVEGARDER : sa perte rend ces secrets illisibles.
+secret_key_file = "/run/secrets/secret_key"
+
+[session]
+# Reconnexion requise après cette inactivité (heures).
+idle_hours = 168
+# Durée maximale d'une session (jours).
+max_days = 30
+# Cookie de session réservé à HTTPS. Ne mettre false qu'en développement
+# ou si Gedeon est servi en HTTP sur un réseau de confiance.
+cookie_secure = true
+
+[storage]
+# Racine des documents et des données de travail.
+data_dir = "/data"
+# Taille maximale d'un fichier déposé (Mo). server.max_request_mb limite l'envoi complet.
+max_file_mb = 100
+# Jours avant la suppression définitive des documents mis à la corbeille.
+trash_days = 30
+
+[processing]
+# Langues de l'OCR (paquets tesseract-ocr-* installés dans l'image : fra, eng).
+ocr_languages = "fra+eng"
+# Durée maximale d'un outil (OCR…) sur un fichier, en secondes.
+timeout_secs = 900
+
+[sources]
+# Racine des dossiers surveillés : une source « dossier » ne peut relever qu'un
+# sous-dossier de cette racine (ex. « scanner » → /inbox/scanner). Dans Docker,
+# monter ici le dossier alimenté par le scanner (FTP, SMB…) ; Gedeon doit pouvoir
+# y supprimer les fichiers importés.
+watch_root = "/inbox"
+# Autorité de certification supplémentaire (PEM) pour un serveur IMAP à certificat
+# interne. Les autorités publiques sont toujours reconnues ; TLS est obligatoire.
+# imap_ca_file = "/etc/gedeon/ca.pem"
+
+[backup]
+# Dossier des archives (gedeon-AAAAMMJJ-HHMMSS.tar.zst.age). Un outil tiers
+# (rclone…) peut les copier ailleurs : elles sont chiffrées.
+dir = "/backups"
+# Clés publiques age des destinataires (créées avec « age-keygen -pq » sur un poste
+# personnel). La clé privée ne doit jamais se trouver sur le serveur.
+# Sans clé, aucune sauvegarde n'est faite.
+recipients = []
+# Heure de la sauvegarde quotidienne (heure locale, variable TZ). "" : aucune.
+time = "03:00"
+# Rétention : sauvegardes quotidiennes, hebdomadaires et mensuelles conservées.
+keep_daily = 7
+keep_weekly = 4
+keep_monthly = 12
+
+[log]
+# "text" ou "json".
+format = "text"
+# Filtre des journaux (syntaxe tracing), surchargeable par RUST_LOG.
+filter = "info"

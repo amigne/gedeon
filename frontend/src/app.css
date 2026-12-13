@@ -1,0 +1,273 @@
+:root {
+	--bg: #f6f7f9;
+	--surface: #ffffff;
+	--text: #1c2430;
+	--muted: #5d6b7c;
+	--border: #d9dee5;
+	--accent: #2f5d8a;
+	--accent-text: #ffffff;
+	--danger: #b3261e;
+	--ok: #2e7d32;
+	--radius: 8px;
+	color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--bg: #14181d;
+		--surface: #1d232a;
+		--text: #e6ebf0;
+		--muted: #9aa7b4;
+		--border: #33404c;
+		--accent: #6fa3d6;
+		--accent-text: #0d1318;
+		--danger: #ef7d74;
+		--ok: #7cc47f;
+		color-scheme: dark;
+	}
+}
+
+* {
+	box-sizing: border-box;
+}
+
+body {
+	margin: 0;
+	background: var(--bg);
+	color: var(--text);
+	font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+	font-size: 15px;
+	line-height: 1.5;
+}
+
+a {
+	color: var(--accent);
+}
+
+h1 {
+	font-size: 1.5rem;
+	margin: 0 0 1rem;
+}
+
+h2 {
+	font-size: 1.15rem;
+	margin: 0 0 0.75rem;
+}
+
+.card {
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	padding: 1.25rem;
+	margin-bottom: 1rem;
+}
+
+label {
+	display: block;
+	margin-bottom: 0.75rem;
+	font-weight: 500;
+}
+
+input,
+select {
+	display: block;
+	width: 100%;
+	margin-top: 0.25rem;
+	padding: 0.5rem 0.6rem;
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	background: var(--bg);
+	color: var(--text);
+	font: inherit;
+}
+
+input:focus,
+select:focus,
+button:focus-visible,
+a.button:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 1px;
+}
+
+button,
+a.button {
+	display: inline-block;
+	padding: 0.5rem 1rem;
+	border: 1px solid var(--accent);
+	border-radius: 6px;
+	background: var(--accent);
+	color: var(--accent-text);
+	font: inherit;
+	font-weight: 500;
+	cursor: pointer;
+	text-decoration: none;
+	line-height: normal;
+}
+
+button.secondary,
+a.button.secondary {
+	background: transparent;
+	color: var(--accent);
+}
+
+button.danger {
+	background: transparent;
+	border-color: var(--danger);
+	color: var(--danger);
+}
+
+button.small,
+a.button.small {
+	padding: 0.2rem 0.6rem;
+	font-size: 0.85rem;
+}
+
+button:disabled {
+	opacity: 0.5;
+	cursor: default;
+}
+
+.error {
+	color: var(--danger);
+}
+
+.success {
+	color: var(--ok);
+}
+
+.muted {
+	color: var(--muted);
+}
+
+.row {
+	display: flex;
+	gap: 0.5rem;
+	flex-wrap: wrap;
+	align-items: center;
+}
+
+table {
+	width: 100%;
+	border-collapse: collapse;
+}
+
+th,
+td {
+	text-align: left;
+	padding: 0.5rem;
+	border-bottom: 1px solid var(--border);
+	vertical-align: top;
+}
+
+th {
+	color: var(--muted);
+	font-weight: 500;
+	font-size: 0.85rem;
+}
+
+.badge {
+	display: inline-block;
+	padding: 0 0.4rem;
+	border-radius: 4px;
+	border: 1px solid var(--border);
+	font-size: 0.8rem;
+	color: var(--muted);
+}
+
+.table-wrap {
+	overflow-x: auto;
+}
+
+textarea {
+	display: block;
+	width: 100%;
+	margin-top: 0.25rem;
+	padding: 0.5rem 0.6rem;
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	background: var(--bg);
+	color: var(--text);
+	font: inherit;
+	resize: vertical;
+}
+
+textarea:focus {
+	outline: 2px solid var(--accent);
+	outline-offset: 1px;
+}
+
+input[type='checkbox'] {
+	display: inline-block;
+	width: auto;
+	margin: 0 0.35rem 0 0;
+}
+
+.tag {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.25rem;
+	padding: 0 0.45rem;
+	border-radius: 999px;
+	font-size: 0.8rem;
+	background: color-mix(in srgb, var(--tag, var(--accent)) 15%, transparent);
+	border: 1px solid color-mix(in srgb, var(--tag, var(--accent)) 45%, transparent);
+	color: var(--text);
+	white-space: nowrap;
+}
+
+.tag button {
+	border: none;
+	background: none;
+	color: inherit;
+	padding: 0 0.1rem;
+	line-height: 1;
+}
+
+.tabs {
+	display: flex;
+	gap: 0.25rem;
+	flex-wrap: wrap;
+	border-bottom: 1px solid var(--border);
+	margin-bottom: 1rem;
+}
+
+.tabs button {
+	background: none;
+	border: none;
+	border-bottom: 2px solid transparent;
+	border-radius: 0;
+	color: var(--muted);
+	padding: 0.4rem 0.75rem;
+}
+
+.tabs button.active {
+	color: var(--text);
+	border-bottom-color: var(--accent);
+}
+
+.grid2 {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+	gap: 0 1rem;
+}
+
+.toolbar {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 0.75rem;
+	flex-wrap: wrap;
+	margin-bottom: 1rem;
+}
+
+.toolbar h1 {
+	margin: 0;
+}
+
+td a {
+	text-decoration: none;
+}
+
+td a:hover {
+	text-decoration: underline;
+}

@@ -1,0 +1,110 @@
+# Déploiement de Gedeon.
+#
+# Préparation (une seule fois) :  ./scripts/init-secrets.sh
+# Démarrage :                      docker compose up -d
+#
+# Variables facultatives (fichier .env) :
+#   GEDEON_IMAGE     image à utiliser (par défaut : construite localement)
+#   GEDEON_PORT      adresse et port d'écoute sur l'hôte (par défaut : 127.0.0.1:8080,
+#                    accessible seulement par un reverse proxy local qui fournit HTTPS ;
+#                    voir docs/installation.md avant d'exposer directement le port)
+#   GEDEON_DATA_DIR  dossier des documents sur l'hôte (par défaut : ./data)
+#   GEDEON_INBOX_DIR dossiers surveillés (scanner…) sur l'hôte (par défaut : ./inbox)
+#   GEDEON_BACKUP_DIR archives de sauvegarde sur l'hôte (par défaut : ./backups)
+#   GEDEON_BACKUP_RECIPIENTS clés publiques age (age1pq1… ou age1…, séparées par des virgules) ;
+#                    sans clé, aucune sauvegarde (voir docs/sauvegarde.md)
+#   GEDEON_BACKUP_TIME heure de la sauvegarde quotidienne (par défaut : 03:00)
+#   TZ               fuseau horaire (par défaut : UTC, ex. Europe/Zurich)
+#   GEDEON_UID/GID   propriétaire des fichiers sur l'hôte (par défaut : 1000)
+#
+# Premier administrateur :
+#   docker compose run --rm app user create --role admin <identifiant>
+
+name: gedeon
+
+x-gedeon: &gedeon
+  image: ${GEDEON_IMAGE:-gedeon:local}
+  # Les fichiers créés dans GEDEON_DATA_DIR appartiennent à cet utilisateur de l'hôte.
+  user: "${GEDEON_UID:-1000}:${GEDEON_GID:-1000}"
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+  environment:
+    GEDEON_DATABASE__URL_FILE: /run/secrets/database_url
+    GEDEON_SECURITY__SECRET_KEY_FILE: /run/secrets/secret_key
+    GEDEON_BACKUP__RECIPIENTS: ${GEDEON_BACKUP_RECIPIENTS:-}
+    GEDEON_BACKUP__TIME: ${GEDEON_BACKUP_TIME:-03:00}
+    TZ: ${TZ:-UTC}
+  secrets: [database_url, secret_key]
+  volumes:
+    - ${GEDEON_DATA_DIR:-./data}:/data
+    - ${GEDEON_INBOX_DIR:-./inbox}:/inbox
+  depends_on:
+    db:
+      condition: service_healthy
+  restart: unless-stopped
+  logging: &logging
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: gedeon
+      POSTGRES_USER: gedeon
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes:
+      - db:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "gedeon", "-d", "gedeon"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    logging: *logging
+    networks: [backend]
+
+  app:
+    <<: *gedeon
+    command: ["serve"]
+    volumes:
+      - ${GEDEON_DATA_DIR:-./data}:/data
+      - ${GEDEON_INBOX_DIR:-./inbox}:/inbox
+      # Lecture seule : le serveur web affiche les archives, le worker les crée.
+      - ${GEDEON_BACKUP_DIR:-./backups}:/backups:ro
+    ports:
+      - "${GEDEON_PORT:-127.0.0.1:8080}:8080"
+    networks: [backend, frontend]
+
+  worker:
+    <<: *gedeon
+    command: ["worker"]
+    volumes:
+      - ${GEDEON_DATA_DIR:-./data}:/data
+      - ${GEDEON_INBOX_DIR:-./inbox}:/inbox
+      - ${GEDEON_BACKUP_DIR:-./backups}:/backups
+    networks: [backend, frontend]
+
+secrets:
+  db_password:
+    file: ./secrets/db_password
+  database_url:
+    file: ./secrets/database_url
+  secret_key:
+    file: ./secrets/secret_key
+
+volumes:
+  db:
+
+networks:
+  # La base n'a aucun accès extérieur.
+  backend:
+    internal: true
+  # Accès sortant (e-mail, API) et exposition de l'interface web.
+  frontend:

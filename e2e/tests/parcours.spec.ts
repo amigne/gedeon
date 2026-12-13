@@ -1,0 +1,168 @@
+// Parcours principaux dans un vrai navigateur, contre une instance complète
+// (serveur, worker avec OCR, PostgreSQL). Données entièrement fictives.
+
+import { expect, test, type Page } from '@playwright/test';
+import { textPdf, unique } from './fixtures';
+
+const ADMIN = process.env.GEDEON_E2E_USER ?? 'e2e';
+const PASSWORD = process.env.GEDEON_E2E_PASSWORD ?? '';
+
+test.beforeAll(() => {
+	if (!PASSWORD) throw new Error('GEDEON_E2E_PASSWORD manquant (lancer via scripts/e2e.sh)');
+});
+
+async function login(page: Page, username: string, password: string) {
+	await page.goto('/connexion');
+	await page.getByLabel('Identifiant').fill(username);
+	await page.getByLabel('Mot de passe').fill(password);
+	await page.getByRole('button', { name: 'Se connecter' }).click();
+	await expect(page.getByRole('button', { name: 'Déconnexion' })).toBeVisible();
+}
+
+test('connexion : refus, puis accès et déconnexion', async ({ page }) => {
+	// Sans session, l'application renvoie vers la page de connexion.
+	await page.goto('/documents');
+	await expect(page).toHaveURL(/\/connexion$/);
+
+	await page.getByLabel('Identifiant').fill(ADMIN);
+	await page.getByLabel('Mot de passe').fill('mauvais mot de passe');
+	await page.getByRole('button', { name: 'Se connecter' }).click();
+	await expect(page.getByRole('alert')).toContainText('identifiants invalides');
+
+	await login(page, ADMIN, PASSWORD);
+	await expect(page.getByRole('heading', { level: 1 })).toContainText('Bonjour');
+
+	await page.getByRole('button', { name: 'Déconnexion' }).click();
+	await expect(page).toHaveURL(/\/connexion$/);
+	// La session est bien fermée côté serveur.
+	const me = await page.request.get('/api/v1/auth/me');
+	expect(me.status()).toBe(401);
+});
+
+test('dépôt, traitement, classement, recherche, téléchargement et corbeille', async ({ page }) => {
+	const word = unique('Zorglub');
+	const title = `facture ${word}`;
+	await login(page, ADMIN, PASSWORD);
+
+	// Dépôt depuis l'accueil.
+	await page.goto('/');
+	await page.locator('input[type="file"]').setInputFiles({
+		name: `${title}.pdf`,
+		mimeType: 'application/pdf',
+		buffer: textPdf([
+			'Garage Fictif SA, Rue des Essais 1, 1000 Lausanne',
+			`Facture ${word}`,
+			'Date : 14.03.2025',
+			'Total CHF 123.45'
+		])
+	});
+	await expect(page.getByText('1 document ajouté')).toBeVisible();
+	await page.getByRole('link', { name: 'Classer maintenant' }).click();
+
+	// Fin du traitement : texte extrait affiché et date proposée.
+	await expect(page.getByText(/Texte extrait \(/)).toBeVisible({ timeout: 90_000 });
+	await page.getByText(/Texte extrait \(/).click();
+	await expect(page.locator('pre')).toContainText(word);
+	await expect(page.getByLabel(/Date du document/)).toHaveValue('2025-03-14');
+
+	// Classement.
+	await page.getByLabel('Titre').fill(`Facture garage ${word}`);
+	await page.getByLabel(/^Catégorie/).selectOption({ label: 'Facture' });
+	await page.locator('select').filter({ hasText: 'À classer' }).selectOption('filed');
+	const saved = page.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().includes('/api/v1/documents/'));
+	await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
+	expect((await saved).status()).toBe(200);
+
+	// Recherche plein texte depuis la liste.
+	await page.goto('/documents');
+	await page.getByPlaceholder(/^Rechercher/).fill(word);
+	await page.getByRole('button', { name: 'Rechercher' }).click();
+	const link = page.getByRole('link', { name: `Facture garage ${word}` });
+	await expect(link).toBeVisible();
+	await link.click();
+	await page.waitForURL(/\/documents\/[0-9a-f-]{36}/);
+
+	// Téléchargement de l'original : contenu identique, servi en pièce jointe.
+	const docId = page.url().split('/documents/')[1].split('?')[0];
+	const detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(detail.status).toBe('filed');
+	expect(detail.document_date).toBe('2025-03-14');
+	const fileId = detail.files[0].id;
+	const res = await page.request.get(`/api/v1/documents/${docId}/files/${fileId}/content?download=true`);
+	expect(res.status()).toBe(200);
+	expect(res.headers()['content-disposition']).toMatch(/^attachment;/);
+	expect(res.headers()['x-content-type-options']).toBe('nosniff');
+	expect((await res.body()).subarray(0, 5).toString()).toBe('%PDF-');
+
+	// Corbeille puis restauration.
+	await page.getByRole('button', { name: 'Mettre à la corbeille' }).click();
+	await page.getByRole('dialog').getByRole('button', { name: 'Mettre à la corbeille' }).click();
+	await expect(page.getByRole('button', { name: 'Restaurer' })).toBeVisible();
+	await page.getByRole('button', { name: 'Restaurer' }).click();
+	await expect(page.getByRole('button', { name: 'Mettre à la corbeille' })).toBeVisible();
+});
+
+test('compte lecteur : consultation seule', async ({ page, browser }) => {
+	const username = unique('lecteur');
+	const password = 'une phrase de passe e2e assez longue';
+	await login(page, ADMIN, PASSWORD);
+
+	// Un document à consulter.
+	const word = unique('Lecture');
+	await page.goto('/');
+	await page.locator('input[type="file"]').setInputFiles({
+		name: `note ${word}.txt`,
+		mimeType: 'text/plain',
+		buffer: Buffer.from(`Note fictive ${word}`)
+	});
+	await expect(page.getByText('1 document ajouté')).toBeVisible();
+
+	// Création du compte par l'administrateur.
+	await page.goto('/admin/utilisateurs');
+	await page.getByRole('button', { name: 'Nouveau compte' }).click();
+	const form = page.locator('form').filter({ has: page.getByRole('button', { name: 'Créer' }) });
+	await form.getByLabel('Identifiant').fill(username);
+	await form.getByLabel('Nom affiché').fill('Lecteur de test');
+	await form.getByLabel('Rôle').selectOption('reader');
+	await form.getByLabel('Mot de passe initial').fill(password);
+	await form.getByRole('button', { name: 'Créer' }).click();
+	await expect(page.getByRole('cell', { name: username })).toBeVisible();
+
+	// Le lecteur voit les documents mais ne peut rien modifier.
+	const ctx = await browser.newContext();
+	const reader = await ctx.newPage();
+	await login(reader, username, password);
+	await expect(reader.getByRole('link', { name: 'Utilisateurs' })).toHaveCount(0);
+	await reader.goto('/documents');
+	await reader.getByPlaceholder(/^Rechercher/).fill(word);
+	await reader.getByRole('button', { name: 'Rechercher' }).click();
+	await reader.getByRole('link', { name: `note ${word}` }).click();
+	await expect(reader.getByLabel('Titre')).toBeDisabled();
+	await expect(reader.getByRole('button', { name: 'Mettre à la corbeille' })).toHaveCount(0);
+
+	// L'API refuse aussi : rôle insuffisant, et requête sans jeton CSRF.
+	const users = await reader.request.get('/api/v1/users');
+	expect(users.status()).toBe(403);
+	const noCsrf = await reader.request.post('/api/v1/tags', { data: { name: 'x' } });
+	expect(noCsrf.status()).toBe(403);
+	await ctx.close();
+});
+
+test('en-têtes de sécurité et API protégée', async ({ request }) => {
+	const res = await request.get('/connexion');
+	expect(res.status()).toBe(200);
+	const h = res.headers();
+	expect(h['content-security-policy']).toContain("frame-ancestors 'none'");
+	// Aucun script en ligne autorisé hors empreintes connues.
+	const scriptSrc = h['content-security-policy'].split(';').find((d) => d.trim().startsWith('script-src')) ?? '';
+	expect(scriptSrc).not.toContain('unsafe');
+	expect(h['x-frame-options']).toBe('DENY');
+	expect(h['referrer-policy']).toBe('no-referrer');
+
+	for (const path of ['/api/v1/documents', '/api/v1/users', '/api/v1/backups', '/api/v1/audit']) {
+		const r = await request.get(path);
+		expect(r.status(), path).toBe(401);
+	}
+	const health = await request.get('/health');
+	expect(health.status()).toBe(200);
+});

@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/gedeon-core", "crates/gedeon-server", "crates/gedeon-migrate-mayan"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/amigne/gedeon"
+rust-version = "1.90"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

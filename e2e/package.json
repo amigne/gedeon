@@ -1,0 +1,13 @@
+{
+	"name": "gedeon-e2e",
+	"version": "0.0.1",
+	"private": true,
+	"type": "module",
+	"description": "Tests de bout en bout de Gedeon (navigateur), lancés par scripts/e2e.sh",
+	"scripts": {
+		"test": "playwright test"
+	},
+	"devDependencies": {
+		"@playwright/test": "1.66.0"
+	}
+}

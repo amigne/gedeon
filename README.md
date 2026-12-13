@@ -1,0 +1,70 @@
+# Gedeon
+
+GED (gestion électronique des documents) **personnelle**, pensée pour un foyer : déposer, classer et retrouver factures, contrats, courriers et autres papiers, sans la complexité des outils d'entreprise.
+
+> Version 0.0.1 : première version publiée. Voir le [journal des modifications](CHANGELOG.md), le [cahier des charges](docs/perimetre.md) et le [plan de développement](docs/plan-v1.md).
+
+## Points clés
+
+- Arrivée des documents par glisser-déposer, dossier surveillé (scanner) et boîte e-mail.
+- OCR automatique et recherche plein texte performante.
+- Classement simple : catégories, correspondants, étiquettes, dossiers, champs personnalisés.
+- Fichiers lisibles sur disque, sauvegardes chiffrées.
+- Auto-hébergé, léger (2 vCPU / 3 Go de RAM), sécurité au premier plan.
+
+## Installation
+
+Le guide [d'installation](docs/installation.md) couvre une VM Debian avec Docker Compose et
+HTTPS par Caddy. En bref :
+
+```sh
+./scripts/init-secrets.sh                 # mot de passe de la base, clé maîtresse
+docker compose up -d --build              # écoute sur 127.0.0.1:8080
+docker compose run --rm app user create --role admin <identifiant>
+```
+
+Gedeon doit être servi en **HTTPS** derrière un reverse proxy : le cookie de session est
+réservé à HTTPS.
+
+> Sauvegardez `secrets/secret_key` : sans elle, les secrets chiffrés en base (double
+> authentification, mots de passe IMAP) sont perdus.
+
+Documentation :
+
+- [installation](docs/installation.md) ;
+- [exploitation](docs/exploitation.md) (mises à jour, surveillance, dépannage) ;
+- [sauvegarde et restauration](docs/sauvegarde.md) ;
+- [migration depuis Mayan EDMS](docs/migration-mayan.md) ;
+- [sécurité](SECURITY.md) (modèle de menace, signalement des vulnérabilités).
+
+## Développement
+
+Prérequis : Rust (stable), Node.js 22 et pnpm, Docker.
+
+```sh
+# Base de données de développement (écoute uniquement en local)
+docker run -d --name gedeon-dev-db -p 127.0.0.1:55432:5432 \
+  -e POSTGRES_DB=gedeon -e POSTGRES_USER=gedeon -e POSTGRES_PASSWORD=dev postgres:18-alpine
+
+# Variables de développement
+export GEDEON_DATABASE__URL=postgres://gedeon:dev@localhost:55432/gedeon
+export GEDEON_SECURITY__SECRET_KEY=$(cargo run -q -p gedeon-server -- generate-secret-key)
+export GEDEON_SESSION__COOKIE_SECURE=false
+
+# Premier compte, puis backend
+cargo run -p gedeon-server -- user create --role admin admin
+cargo run -p gedeon-server -- serve
+
+# Frontend (rechargement à chaud, l'API est relayée vers le port 8080)
+cd frontend && pnpm install && pnpm dev
+
+# Tests (les tests d'intégration créent des bases temporaires)
+DATABASE_URL=postgres://gedeon:dev@localhost:55432/gedeon cargo test
+
+# Tests de bout en bout : pile éphémère sur 127.0.0.1:8099, détruite à la fin
+./scripts/e2e.sh
+```
+
+## Licence
+
+[GNU AGPL-3.0](LICENSE).

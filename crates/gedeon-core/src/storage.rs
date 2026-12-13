@@ -1,0 +1,510 @@
+//! Stockage des fichiers sur disque, dans une arborescence lisible :
+//!
+//! ```text
+//! <data_dir>/documents/AAAA/MM/<id>/01-facture.pdf
+//!                                  /metadata.json
+//! <data_dir>/tmp/                  (téléversements en cours)
+//! ```
+//!
+//! Les fichiers sont d'abord écrits dans `tmp/` (empreinte et taille calculées
+//! au fil de l'eau), puis déplacés atomiquement à leur place définitive.
+
+use std::path::{Component, Path, PathBuf};
+
+use chrono::{DateTime, Datelike, Utc};
+use sha2::{Digest, Sha256};
+use tokio::fs;
+use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
+
+use crate::{Error, Result};
+
+/// Nombre d'octets conservés pour identifier le type réel du fichier.
+const SNIFF_LEN: usize = 8192;
+
+#[derive(Debug, Clone)]
+pub struct Storage {
+    root: PathBuf,
+}
+
+impl Storage {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            root: data_dir.into(),
+        }
+    }
+
+    fn documents_dir(&self) -> PathBuf {
+        self.root.join("documents")
+    }
+
+    fn tmp_dir(&self) -> PathBuf {
+        self.root.join("tmp")
+    }
+
+    /// Données régénérables (vignettes) : exclues des sauvegardes.
+    fn thumbnails_dir(&self) -> PathBuf {
+        self.root.join("cache").join("thumbnails")
+    }
+
+    pub fn thumbnail_path(&self, file_id: Uuid) -> PathBuf {
+        self.thumbnails_dir().join(format!("{file_id}.jpg"))
+    }
+
+    /// Range une vignette produite dans un dossier de travail.
+    pub async fn put_thumbnail(&self, file_id: Uuid, src: &Path) -> Result<()> {
+        fs::create_dir_all(self.thumbnails_dir()).await?;
+        fs::rename(src, self.thumbnail_path(file_id)).await?;
+        Ok(())
+    }
+
+    pub async fn remove_thumbnail(&self, file_id: Uuid) {
+        let _ = fs::remove_file(self.thumbnail_path(file_id)).await;
+        let _ = fs::remove_dir_all(self.page_thumbnails_dir(file_id)).await;
+    }
+
+    fn page_thumbnails_dir(&self, file_id: Uuid) -> PathBuf {
+        self.root
+            .join("cache")
+            .join("pages")
+            .join(file_id.to_string())
+    }
+
+    /// Miniature d'une page (outil de découpage), en cache.
+    pub fn page_thumbnail_path(&self, file_id: Uuid, page: u32) -> PathBuf {
+        self.page_thumbnails_dir(file_id)
+            .join(format!("{page}.jpg"))
+    }
+
+    pub async fn put_page_thumbnail(&self, file_id: Uuid, page: u32, src: &Path) -> Result<()> {
+        fs::create_dir_all(self.page_thumbnails_dir(file_id)).await?;
+        fs::rename(src, self.page_thumbnail_path(file_id, page)).await?;
+        Ok(())
+    }
+
+    /// Dossier de travail temporaire (sur le même disque que les documents,
+    /// pour des déplacements atomiques). À supprimer avec `remove_work_dir`.
+    pub async fn work_dir(&self) -> Result<PathBuf> {
+        let dir = self.tmp_dir().join(format!("work-{}", Uuid::now_v7()));
+        fs::create_dir_all(&dir).await?;
+        Ok(dir)
+    }
+
+    /// Supprime les dossiers de travail abandonnés (au démarrage du worker uniquement :
+    /// le serveur peut redémarrer pendant qu'un traitement est en cours).
+    pub async fn clean_work_dirs(&self) -> Result<()> {
+        let tmp = self.tmp_dir();
+        fs::create_dir_all(&tmp).await?;
+        let mut entries = fs::read_dir(&tmp).await?;
+        while let Some(e) = entries.next_entry().await? {
+            if e.file_name().to_string_lossy().starts_with("work-") {
+                let _ = fs::remove_dir_all(e.path()).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn remove_work_dir(&self, dir: &Path) {
+        if dir.starts_with(self.tmp_dir()) {
+            let _ = fs::remove_dir_all(dir).await;
+        }
+    }
+
+    /// Place un fichier dérivé (version OCR) dans le dossier du document, en
+    /// remplaçant une version précédente.
+    pub async fn put_derived(&self, src: &Path, rel_dir: &str, name: &str) -> Result<()> {
+        let dest = self.file_path(rel_dir, name)?;
+        fs::rename(src, dest).await?;
+        Ok(())
+    }
+
+    /// Crée les dossiers de travail et vide les téléversements abandonnés.
+    pub async fn init(&self) -> Result<()> {
+        fs::create_dir_all(self.documents_dir()).await?;
+        let tmp = self.tmp_dir();
+        fs::create_dir_all(&tmp).await?;
+        let mut entries = fs::read_dir(&tmp).await?;
+        while let Some(e) = entries.next_entry().await? {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".part") {
+                let _ = fs::remove_file(e.path()).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Dossier relatif d'un document : `AAAA/MM/<id>`.
+    pub fn document_rel_dir(id: Uuid, at: DateTime<Utc>) -> String {
+        format!("{:04}/{:02}/{id}", at.year(), at.month())
+    }
+
+    /// Chemin absolu d'un dossier de document. Refuse tout chemin sortant de la racine.
+    pub fn document_dir(&self, rel: &str) -> Result<PathBuf> {
+        let rel_path = Path::new(rel);
+        if rel.is_empty()
+            || !rel_path
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(Error::Validation(format!(
+                "chemin de stockage invalide : {rel}"
+            )));
+        }
+        Ok(self.documents_dir().join(rel_path))
+    }
+
+    pub fn file_path(&self, rel_dir: &str, stored_name: &str) -> Result<PathBuf> {
+        if stored_name.is_empty()
+            || stored_name.contains(['/', '\\'])
+            || stored_name.starts_with('.')
+        {
+            return Err(Error::Validation("nom de fichier invalide".into()));
+        }
+        Ok(self.document_dir(rel_dir)?.join(stored_name))
+    }
+
+    /// Ouvre un téléversement limité à `max_size` octets.
+    pub async fn begin_upload(&self, max_size: u64) -> Result<Upload> {
+        let tmp = self.tmp_dir();
+        fs::create_dir_all(&tmp).await?;
+        let path = tmp.join(format!("{}.part", Uuid::now_v7()));
+        let file = fs::File::create(&path).await?;
+        Ok(Upload {
+            path,
+            file: Some(file),
+            hasher: Sha256::new(),
+            size: 0,
+            max_size,
+            head: Vec::with_capacity(SNIFF_LEN),
+        })
+    }
+
+    /// Place des octets en mémoire (pièce jointe d'un courriel) dans la zone de dépôt.
+    pub async fn stage_bytes(&self, data: &[u8], limit: u64) -> Result<StagedFile> {
+        let mut up = self.begin_upload(limit).await?;
+        for chunk in data.chunks(64 * 1024) {
+            up.write(chunk).await?;
+        }
+        up.finish().await
+    }
+
+    /// Copie un fichier existant dans la zone de dépôt (découpage, fusion, détachement).
+    pub async fn stage_copy(&self, src: &Path) -> Result<StagedFile> {
+        use tokio::io::AsyncReadExt;
+        let mut input = fs::File::open(src).await?;
+        let mut up = self.begin_upload(u64::MAX).await?;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = input.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            up.write(&buf[..n]).await?;
+        }
+        up.finish().await
+    }
+
+    /// Place un fichier téléversé dans le dossier du document.
+    pub async fn commit(&self, staged: StagedFile, rel_dir: &str, stored_name: &str) -> Result<()> {
+        let dest = self.file_path(rel_dir, stored_name)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        if fs::try_exists(&dest).await? {
+            staged.discard().await;
+            return Err(Error::Conflict(format!(
+                "le fichier {stored_name} existe déjà"
+            )));
+        }
+        let mut staged = staged;
+        fs::rename(&staged.path, &dest).await?;
+        // Placé : rien à supprimer à la destruction.
+        staged.path = PathBuf::new();
+        Ok(())
+    }
+
+    /// Écrit `metadata.json` de façon atomique (fichier temporaire puis renommage).
+    pub async fn write_metadata(&self, rel_dir: &str, metadata: &serde_json::Value) -> Result<()> {
+        let dir = self.document_dir(rel_dir)?;
+        fs::create_dir_all(&dir).await?;
+        let tmp = dir.join(".metadata.json.tmp");
+        let mut f = fs::File::create(&tmp).await?;
+        let bytes = serde_json::to_vec_pretty(metadata)
+            .map_err(|e| Error::Validation(format!("métadonnées : {e}")))?;
+        f.write_all(&bytes).await?;
+        f.sync_all().await?;
+        drop(f);
+        fs::rename(&tmp, dir.join("metadata.json")).await?;
+        Ok(())
+    }
+
+    pub async fn remove_file(&self, rel_dir: &str, stored_name: &str) -> Result<()> {
+        match fs::remove_file(self.file_path(rel_dir, stored_name)?).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Supprime définitivement le dossier d'un document.
+    pub async fn remove_document_dir(&self, rel_dir: &str) -> Result<()> {
+        match fs::remove_dir_all(self.document_dir(rel_dir)?).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Téléversement en cours d'écriture.
+pub struct Upload {
+    path: PathBuf,
+    file: Option<fs::File>,
+    hasher: Sha256,
+    size: u64,
+    max_size: u64,
+    head: Vec<u8>,
+}
+
+impl Upload {
+    pub async fn write(&mut self, chunk: &[u8]) -> Result<()> {
+        self.size += chunk.len() as u64;
+        if self.size > self.max_size {
+            return Err(Error::Validation(format!(
+                "fichier trop volumineux (maximum {} Mo)",
+                self.max_size / 1024 / 1024
+            )));
+        }
+        if self.head.len() < SNIFF_LEN {
+            let n = (SNIFF_LEN - self.head.len()).min(chunk.len());
+            self.head.extend_from_slice(&chunk[..n]);
+        }
+        self.hasher.update(chunk);
+        self.file
+            .as_mut()
+            .expect("téléversement ouvert")
+            .write_all(chunk)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn finish(mut self) -> Result<StagedFile> {
+        let file = self.file.take().expect("téléversement ouvert");
+        file.sync_all().await?;
+        drop(file);
+        Ok(StagedFile {
+            path: std::mem::take(&mut self.path),
+            sha256: std::mem::take(&mut self.hasher).finalize().into(),
+            size: self.size,
+            head: std::mem::take(&mut self.head),
+        })
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        // Téléversement interrompu : le fichier partiel est supprimé.
+        if !self.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Fichier téléversé, en attente de placement.
+#[derive(Debug)]
+pub struct StagedFile {
+    path: PathBuf,
+    pub sha256: [u8; 32],
+    pub size: u64,
+    pub head: Vec<u8>,
+}
+
+impl StagedFile {
+    /// Abandonne le fichier (doublon, type refusé…).
+    pub async fn discard(mut self) {
+        let _ = fs::remove_file(std::mem::take(&mut self.path)).await;
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        // Fichier ni placé ni abandonné explicitement (erreur en cours de dépôt) :
+        // il ne doit pas rester dans la zone temporaire.
+        if !self.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Types de fichiers acceptés, identifiés par leur contenu (et non leur extension).
+/// Retourne le type MIME et l'extension normalisée.
+pub fn detect_mime(head: &[u8], original_name: &str) -> Option<(&'static str, &'static str)> {
+    const ALLOWED: &[(&str, &str)] = &[
+        ("application/pdf", "pdf"),
+        ("image/jpeg", "jpg"),
+        ("image/png", "png"),
+        ("image/tiff", "tif"),
+        ("image/heif", "heic"),
+        ("image/webp", "webp"),
+        (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "docx",
+        ),
+        ("application/vnd.oasis.opendocument.text", "odt"),
+    ];
+    if let Some(kind) = infer::get(head) {
+        return ALLOWED
+            .iter()
+            .copied()
+            .find(|(m, _)| *m == kind.mime_type());
+    }
+    let lower = original_name.to_lowercase();
+    let is_text = (lower.ends_with(".txt") || lower.ends_with(".md"))
+        && !head.contains(&0)
+        && utf8_prefix_ok(head);
+    is_text.then_some(("text/plain", "txt"))
+}
+
+/// Vrai si `head` est de l'UTF-8 valide, en tolérant un caractère coupé en fin de tampon.
+fn utf8_prefix_ok(head: &[u8]) -> bool {
+    match std::str::from_utf8(head) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none() && head.len() - e.valid_up_to() < 4,
+    }
+}
+
+/// Nom de fichier lisible et sûr : `NN-nom-original.ext`.
+pub fn stored_name(position: usize, original_name: &str, ext: &str) -> String {
+    let base = Path::new(original_name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while clean.contains("--") {
+        clean = clean.replace("--", "-");
+    }
+    let clean: String = clean.trim_matches(['-', '.']).chars().take(100).collect();
+    let clean = if clean.is_empty() {
+        "fichier".to_owned()
+    } else {
+        clean
+    };
+    format!("{:02}-{clean}.{ext}", position + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noms_de_fichiers_surs() {
+        assert_eq!(
+            stored_name(0, "Facture EDF (mars).PDF", "pdf"),
+            "01-Facture-EDF-mars.pdf"
+        );
+        assert_eq!(stored_name(1, "../../etc/passwd", "txt"), "02-passwd.txt");
+        assert_eq!(stored_name(2, "", "pdf"), "03-fichier.pdf");
+        assert_eq!(stored_name(0, "Été_2025.jpg", "jpg"), "01-Été_2025.jpg");
+    }
+
+    #[test]
+    fn chemins_contenus_dans_la_racine() {
+        let s = Storage::new("/data");
+        assert!(s.document_dir("2026/12/abc").is_ok());
+        assert!(s.document_dir("../etc").is_err());
+        assert!(s.document_dir("/etc").is_err());
+        assert!(s.file_path("2026/12/abc", "../x").is_err());
+        assert!(s.file_path("2026/12/abc", ".metadata.json.tmp").is_err());
+    }
+
+    #[test]
+    fn detection_du_type_par_le_contenu() {
+        assert_eq!(
+            detect_mime(b"%PDF-1.7\n...", "x.bin"),
+            Some(("application/pdf", "pdf"))
+        );
+        assert_eq!(
+            detect_mime(b"\x89PNG\r\n\x1a\n....", "x.pdf").map(|m| m.0),
+            Some("image/png")
+        );
+        assert_eq!(
+            detect_mime("Bonjour, été".as_bytes(), "note.txt").map(|m| m.0),
+            Some("text/plain")
+        );
+        // Exécutable renommé : refusé.
+        assert_eq!(
+            detect_mime(b"MZ\x90\x00\x03\x00\x00\x00", "facture.pdf"),
+            None
+        );
+        assert_eq!(detect_mime(b"<html><script>", "page.html"), None);
+    }
+
+    #[tokio::test]
+    async fn televersement_puis_placement() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::new(dir.path());
+        s.init().await.unwrap();
+        let mut up = s.begin_upload(1024).await.unwrap();
+        up.write(b"%PDF-1.4 contenu").await.unwrap();
+        let staged = up.finish().await.unwrap();
+        assert_eq!(staged.size, 16);
+        assert_eq!(
+            staged.sha256,
+            <[u8; 32]>::from(Sha256::digest(b"%PDF-1.4 contenu"))
+        );
+        s.commit(staged, "2026/12/abc", "01-a.pdf").await.unwrap();
+        assert!(dir.path().join("documents/2026/12/abc/01-a.pdf").exists());
+        s.write_metadata("2026/12/abc", &serde_json::json!({"titre": "x"}))
+            .await
+            .unwrap();
+        assert!(
+            dir.path()
+                .join("documents/2026/12/abc/metadata.json")
+                .exists()
+        );
+        s.remove_document_dir("2026/12/abc").await.unwrap();
+        assert!(!dir.path().join("documents/2026/12/abc").exists());
+    }
+
+    #[tokio::test]
+    async fn fichier_en_attente_supprime_s_il_est_abandonne() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::new(dir.path());
+        s.init().await.unwrap();
+        let staged = s.stage_bytes(b"%PDF-1.4 x", 1024).await.unwrap();
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("tmp")).unwrap().count(),
+            1
+        );
+        drop(staged);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("tmp")).unwrap().count(),
+            0
+        );
+        // Un fichier placé n'est pas supprimé par la destruction.
+        let staged = s.stage_bytes(b"%PDF-1.4 y", 1024).await.unwrap();
+        s.commit(staged, "2026/12/abc", "01-a.pdf").await.unwrap();
+        assert!(dir.path().join("documents/2026/12/abc/01-a.pdf").exists());
+    }
+
+    #[tokio::test]
+    async fn limite_de_taille_et_nettoyage() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::new(dir.path());
+        s.init().await.unwrap();
+        let mut up = s.begin_upload(4).await.unwrap();
+        assert!(up.write(b"12345").await.is_err());
+        drop(up);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("tmp")).unwrap().count(),
+            0
+        );
+    }
+}

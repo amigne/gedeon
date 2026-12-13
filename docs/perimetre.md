@@ -180,7 +180,10 @@ Outil **séparé** (`gedeon-migrate-mayan`), livré dans le même dépôt, **ent
   - l'étiquette `from:mayan` ;
   - le statut `classé` si tout concorde, `à vérifier` sinon, avec le détail des écarts (traité dans l'écran de revue F-26).
 - Les documents non classés dans Mayan arrivent avec le statut `à classer`.
-- **Réutilisation du texte OCR de Mayan** pour éviter de ré-océriser l'ensemble sur une petite machine ; ré-OCR optionnelle en tâche de fond.
+- **Texte OCR** : les fichiers stockés par Mayan sont généralement les PDF d'origine, souvent de simples images sans couche texte (l'OCR de Mayan est conservé dans sa base, pas dans le fichier). En conséquence :
+  - le texte OCR de Mayan est importé pour que la recherche fonctionne **dès la fin de la migration** ;
+  - les PDF sans couche texte sont ensuite océrisés par Gedeon **en tâche de fond, à basse priorité** (de l'ordre de quelques heures pour 10 000 pages sur 2 vCPU), afin d'obtenir des PDF cherchables et pérennes ; le texte de Gedeon remplace alors celui de Mayan ;
+  - les PDF disposant déjà d'une couche texte (PDF natifs) ne sont pas ré-océrisés.
 - Conservation de l'identifiant Mayan d'origine (traçabilité).
 
 ### 8.4 Exécution

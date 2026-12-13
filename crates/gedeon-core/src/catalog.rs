@@ -1,0 +1,797 @@
+//! Catalogue de classement : catégories, champs personnalisés, correspondants, étiquettes.
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{FromRow, PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::{Error, Result};
+
+fn unique_violation(e: sqlx::Error, what: &str, name: &str) -> Error {
+    match &e {
+        sqlx::Error::Database(d) if d.is_unique_violation() => {
+            Error::Conflict(format!("{what} « {name} » existe déjà"))
+        }
+        _ => e.into(),
+    }
+}
+
+fn clean_name(raw: &str, max: usize, what: &str) -> Result<String> {
+    let n = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if n.is_empty() || n.chars().count() > max {
+        return Err(Error::Validation(format!("{what} : 1 à {max} caractères")));
+    }
+    Ok(n)
+}
+
+// --- Champs personnalisés ---------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize)]
+#[sqlx(type_name = "field_kind", rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
+pub enum FieldKind {
+    Text,
+    Number,
+    Monetary,
+    Date,
+    Select,
+    Boolean,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct Field {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: FieldKind,
+    pub options: Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FieldInput {
+    pub name: String,
+    pub kind: FieldKind,
+    #[serde(default)]
+    pub options: Value,
+}
+
+/// Normalise les options selon le type de champ.
+fn normalize_options(kind: FieldKind, options: &Value) -> Result<Value> {
+    match kind {
+        FieldKind::Select => {
+            let choices: Vec<String> = options
+                .get("choices")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let unique: std::collections::HashSet<&String> = choices.iter().collect();
+            if unique.is_empty() || unique.len() != choices.len() {
+                return Err(Error::Validation(
+                    "liste de choix : au moins un choix, sans doublon".into(),
+                ));
+            }
+            Ok(json!({ "choices": choices }))
+        }
+        FieldKind::Monetary => {
+            let currency = options
+                .get("currency")
+                .and_then(Value::as_str)
+                .unwrap_or("CHF")
+                .trim()
+                .to_uppercase();
+            if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_uppercase()) {
+                return Err(Error::Validation(
+                    "devise : code à 3 lettres (ex. CHF, EUR)".into(),
+                ));
+            }
+            Ok(json!({ "currency": currency }))
+        }
+        _ => Ok(json!({})),
+    }
+}
+
+/// Valide et normalise la valeur d'un champ. `Null` signifie « vide ».
+pub fn validate_value(field: &Field, value: &Value) -> Result<Value> {
+    let err = |m: &str| Error::Validation(format!("{} : {m}", field.name));
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    match field.kind {
+        FieldKind::Text => {
+            let s = value.as_str().ok_or_else(|| err("texte attendu"))?.trim();
+            if s.chars().count() > 1000 {
+                return Err(err("1000 caractères au maximum"));
+            }
+            Ok(if s.is_empty() { Value::Null } else { json!(s) })
+        }
+        FieldKind::Number => {
+            let n = match value {
+                Value::Number(n) => n.as_f64(),
+                Value::String(s) if s.trim().is_empty() => return Ok(Value::Null),
+                Value::String(s) => s.trim().replace(',', ".").parse::<f64>().ok(),
+                _ => None,
+            }
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| err("nombre attendu"))?;
+            Ok(json!(n))
+        }
+        FieldKind::Monetary => {
+            // Stocké sous forme de chaîne décimale à 2 chiffres pour éviter les arrondis.
+            let raw = match value {
+                Value::Number(n) => n.to_string(),
+                Value::String(s) => s
+                    .trim()
+                    .replace(['\'', ' ', '\u{a0}'], "")
+                    .replace(',', "."),
+                _ => return Err(err("montant attendu")),
+            };
+            if raw.is_empty() {
+                return Ok(Value::Null);
+            }
+            let (neg, digits) = raw
+                .strip_prefix('-')
+                .map_or((false, raw.as_str()), |d| (true, d));
+            let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+            let ok = !int.is_empty()
+                && int.len() <= 12
+                && int.bytes().all(|b| b.is_ascii_digit())
+                && frac.len() <= 2
+                && frac.bytes().all(|b| b.is_ascii_digit());
+            if !ok {
+                return Err(err("montant invalide (ex. 123.45)"));
+            }
+            let int = int.trim_start_matches('0');
+            let int = if int.is_empty() { "0" } else { int };
+            Ok(json!(format!(
+                "{}{int}.{frac:0<2}",
+                if neg { "-" } else { "" }
+            )))
+        }
+        FieldKind::Date => {
+            let s = value.as_str().ok_or_else(|| err("date attendue"))?.trim();
+            if s.is_empty() {
+                return Ok(Value::Null);
+            }
+            NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .map_err(|_| err("date invalide (AAAA-MM-JJ)"))?;
+            Ok(json!(s))
+        }
+        FieldKind::Select => {
+            let s = value.as_str().ok_or_else(|| err("choix attendu"))?;
+            if s.is_empty() {
+                return Ok(Value::Null);
+            }
+            let allowed = field.options["choices"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|v| v == s));
+            if !allowed {
+                return Err(err("choix inconnu"));
+            }
+            Ok(json!(s))
+        }
+        FieldKind::Boolean => value
+            .as_bool()
+            .map(Value::Bool)
+            .ok_or_else(|| err("oui/non attendu")),
+    }
+}
+
+pub async fn list_fields(pool: &PgPool) -> Result<Vec<Field>> {
+    Ok(sqlx::query_as::<_, Field>(
+        "SELECT id, name, kind, options FROM custom_fields ORDER BY lower(name)",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn get_field(pool: &PgPool, id: Uuid) -> Result<Field> {
+    sqlx::query_as::<_, Field>("SELECT id, name, kind, options FROM custom_fields WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(Error::NotFound)
+}
+
+pub async fn create_field(pool: &PgPool, input: FieldInput) -> Result<Field> {
+    let name = clean_name(&input.name, 100, "nom du champ")?;
+    let options = normalize_options(input.kind, &input.options)?;
+    sqlx::query_as::<_, Field>(
+        "INSERT INTO custom_fields (id, name, kind, options) VALUES ($1, $2, $3, $4)
+         RETURNING id, name, kind, options",
+    )
+    .bind(Uuid::now_v7())
+    .bind(&name)
+    .bind(input.kind)
+    .bind(options)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| unique_violation(e, "le champ", &name))
+}
+
+/// Renomme un champ ou modifie ses options. Le type n'est pas modifiable
+/// (les valeurs existantes deviendraient incohérentes).
+pub async fn update_field(pool: &PgPool, id: Uuid, input: FieldInput) -> Result<Field> {
+    let current = get_field(pool, id).await?;
+    if current.kind != input.kind {
+        return Err(Error::Validation(
+            "le type d'un champ ne peut pas être modifié ; créez un nouveau champ".into(),
+        ));
+    }
+    let name = clean_name(&input.name, 100, "nom du champ")?;
+    let options = normalize_options(input.kind, &input.options)?;
+    sqlx::query_as::<_, Field>(
+        "UPDATE custom_fields SET name = $2, options = $3 WHERE id = $1
+         RETURNING id, name, kind, options",
+    )
+    .bind(id)
+    .bind(&name)
+    .bind(options)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| unique_violation(e, "le champ", &name))
+}
+
+pub async fn delete_field(pool: &PgPool, id: Uuid) -> Result<()> {
+    let n = sqlx::query("DELETE FROM custom_fields WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+}
+
+// --- Catégories -------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct CategoryField {
+    pub field_id: Uuid,
+    #[serde(default)]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Category {
+    pub id: Uuid,
+    pub name: String,
+    /// Champs proposés, dans l'ordre d'affichage.
+    pub fields: Vec<CategoryField>,
+    pub document_count: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CategoryInput {
+    pub name: String,
+    #[serde(default)]
+    pub fields: Vec<CategoryField>,
+}
+
+pub async fn list_categories(pool: &PgPool) -> Result<Vec<Category>> {
+    let rows: Vec<(Uuid, String, i64)> = sqlx::query_as(
+        "SELECT c.id, c.name,
+                (SELECT count(*) FROM documents d WHERE d.category_id = c.id AND d.deleted_at IS NULL)
+         FROM categories c ORDER BY lower(c.name)",
+    )
+    .fetch_all(pool)
+    .await?;
+    let links: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
+        "SELECT category_id, field_id, required FROM category_fields ORDER BY position",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name, document_count)| Category {
+            fields: links
+                .iter()
+                .filter(|(c, _, _)| *c == id)
+                .map(|(_, field_id, required)| CategoryField {
+                    field_id: *field_id,
+                    required: *required,
+                })
+                .collect(),
+            id,
+            name,
+            document_count,
+        })
+        .collect())
+}
+
+pub async fn get_category(pool: &PgPool, id: Uuid) -> Result<Category> {
+    list_categories(pool)
+        .await?
+        .into_iter()
+        .find(|c| c.id == id)
+        .ok_or(Error::NotFound)
+}
+
+async fn set_category_fields(
+    tx: &mut Transaction<'_, Postgres>,
+    category: Uuid,
+    fields: &[CategoryField],
+) -> Result<()> {
+    sqlx::query("DELETE FROM category_fields WHERE category_id = $1")
+        .bind(category)
+        .execute(&mut **tx)
+        .await?;
+    for (pos, f) in fields.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO category_fields (category_id, field_id, required, position)
+             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        )
+        .bind(category)
+        .bind(f.field_id)
+        .bind(f.required)
+        .bind(i32::try_from(pos).unwrap_or(i32::MAX))
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| match &e {
+            sqlx::Error::Database(d) if d.is_foreign_key_violation() => {
+                Error::Validation("champ inconnu".into())
+            }
+            _ => e.into(),
+        })?;
+    }
+    Ok(())
+}
+
+pub async fn create_category(pool: &PgPool, input: CategoryInput) -> Result<Category> {
+    let name = clean_name(&input.name, 100, "nom de catégorie")?;
+    let id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO categories (id, name) VALUES ($1, $2)")
+        .bind(id)
+        .bind(&name)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| unique_violation(e, "la catégorie", &name))?;
+    set_category_fields(&mut tx, id, &input.fields).await?;
+    tx.commit().await?;
+    get_category(pool, id).await
+}
+
+pub async fn update_category(pool: &PgPool, id: Uuid, input: CategoryInput) -> Result<Category> {
+    let name = clean_name(&input.name, 100, "nom de catégorie")?;
+    let mut tx = pool.begin().await?;
+    let n = sqlx::query("UPDATE categories SET name = $2 WHERE id = $1")
+        .bind(id)
+        .bind(&name)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| unique_violation(e, "la catégorie", &name))?
+        .rows_affected();
+    if n == 0 {
+        return Err(Error::NotFound);
+    }
+    set_category_fields(&mut tx, id, &input.fields).await?;
+    tx.commit().await?;
+    get_category(pool, id).await
+}
+
+/// Supprime une catégorie ; ses documents deviennent « sans catégorie » et, s'ils
+/// étaient classés, repassent « à classer » (un document classé a une catégorie).
+pub async fn delete_category(pool: &PgPool, id: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE documents SET status = 'inbox', updated_at = now()
+         WHERE category_id = $1 AND status = 'filed'",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    let n = sqlx::query("DELETE FROM categories WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(Error::NotFound);
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+// --- Correspondants ---------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Correspondent {
+    pub id: Uuid,
+    pub name: String,
+    pub notes: String,
+    pub aliases: Vec<String>,
+    pub document_count: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CorrespondentInput {
+    pub name: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+pub async fn list_correspondents(pool: &PgPool) -> Result<Vec<Correspondent>> {
+    let rows: Vec<(Uuid, String, String, i64)> = sqlx::query_as(
+        "SELECT c.id, c.name, c.notes,
+                (SELECT count(*) FROM documents d WHERE d.correspondent_id = c.id AND d.deleted_at IS NULL)
+         FROM correspondents c ORDER BY lower(c.name)",
+    )
+    .fetch_all(pool)
+    .await?;
+    let aliases: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT correspondent_id, alias FROM correspondent_aliases ORDER BY lower(alias)",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name, notes, document_count)| Correspondent {
+            aliases: aliases
+                .iter()
+                .filter(|(c, _)| *c == id)
+                .map(|(_, a)| a.clone())
+                .collect(),
+            id,
+            name,
+            notes,
+            document_count,
+        })
+        .collect())
+}
+
+pub async fn get_correspondent(pool: &PgPool, id: Uuid) -> Result<Correspondent> {
+    list_correspondents(pool)
+        .await?
+        .into_iter()
+        .find(|c| c.id == id)
+        .ok_or(Error::NotFound)
+}
+
+async fn set_aliases(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    aliases: &[String],
+) -> Result<()> {
+    sqlx::query("DELETE FROM correspondent_aliases WHERE correspondent_id = $1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    for raw in aliases {
+        let alias = clean_name(raw, 200, "alias")?;
+        sqlx::query(
+            "INSERT INTO correspondent_aliases (id, correspondent_id, alias) VALUES ($1, $2, $3)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(id)
+        .bind(&alias)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| unique_violation(e, "l'alias", &alias))?;
+    }
+    Ok(())
+}
+
+pub async fn create_correspondent(
+    pool: &PgPool,
+    input: CorrespondentInput,
+) -> Result<Correspondent> {
+    let name = clean_name(&input.name, 200, "nom du correspondant")?;
+    let id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO correspondents (id, name, notes) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(&name)
+        .bind(input.notes.trim())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| unique_violation(e, "le correspondant", &name))?;
+    set_aliases(&mut tx, id, &input.aliases).await?;
+    tx.commit().await?;
+    get_correspondent(pool, id).await
+}
+
+pub async fn update_correspondent(
+    pool: &PgPool,
+    id: Uuid,
+    input: CorrespondentInput,
+) -> Result<Correspondent> {
+    let name = clean_name(&input.name, 200, "nom du correspondant")?;
+    let mut tx = pool.begin().await?;
+    let n = sqlx::query("UPDATE correspondents SET name = $2, notes = $3 WHERE id = $1")
+        .bind(id)
+        .bind(&name)
+        .bind(input.notes.trim())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| unique_violation(e, "le correspondant", &name))?
+        .rows_affected();
+    if n == 0 {
+        return Err(Error::NotFound);
+    }
+    set_aliases(&mut tx, id, &input.aliases).await?;
+    tx.commit().await?;
+    get_correspondent(pool, id).await
+}
+
+pub async fn delete_correspondent(pool: &PgPool, id: Uuid) -> Result<()> {
+    let n = sqlx::query("DELETE FROM correspondents WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+}
+
+/// Fusionne `source` dans `target` : les documents sont réattribués, le nom
+/// et les alias de `source` deviennent des alias de `target`.
+pub async fn merge_correspondents(
+    pool: &PgPool,
+    source: Uuid,
+    target: Uuid,
+) -> Result<Correspondent> {
+    if source == target {
+        return Err(Error::Validation(
+            "impossible de fusionner un correspondant avec lui-même".into(),
+        ));
+    }
+    let src = get_correspondent(pool, source).await?;
+    get_correspondent(pool, target).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE documents SET correspondent_id = $2, updated_at = now() WHERE correspondent_id = $1")
+        .bind(source)
+        .bind(target)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE correspondent_aliases SET correspondent_id = $2 WHERE correspondent_id = $1",
+    )
+    .bind(source)
+    .bind(target)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM correspondents WHERE id = $1")
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO correspondent_aliases (id, correspondent_id, alias) VALUES ($1, $2, $3)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(Uuid::now_v7())
+    .bind(target)
+    .bind(&src.name)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    get_correspondent(pool, target).await
+}
+
+// --- Étiquettes -------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Tag {
+    pub id: Uuid,
+    pub name: String,
+    pub color: Option<String>,
+    /// Famille déduite du nom (partie avant « : »).
+    pub family: Option<String>,
+    pub document_count: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TagInput {
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+pub fn tag_family(name: &str) -> Option<String> {
+    name.split_once(':')
+        .map(|(f, _)| f.trim())
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
+}
+
+fn clean_tag(input: &TagInput) -> Result<(String, Option<String>)> {
+    // Pas d'espaces autour du séparateur de famille : « Impôts : 2025 » → « Impôts:2025 ».
+    let name = clean_name(&input.name, 100, "nom d'étiquette")?;
+    let name = match name.split_once(':') {
+        Some((f, rest)) => format!("{}:{}", f.trim(), rest.trim()),
+        None => name,
+    };
+    let color = match input
+        .color
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        None => None,
+        Some(c)
+            if c.len() == 7
+                && c.starts_with('#')
+                && c[1..].bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            Some(c.to_lowercase())
+        }
+        Some(_) => return Err(Error::Validation("couleur : format #rrggbb".into())),
+    };
+    Ok((name, color))
+}
+
+pub async fn list_tags(pool: &PgPool) -> Result<Vec<Tag>> {
+    let rows: Vec<(Uuid, String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT t.id, t.name, t.color,
+                (SELECT count(*) FROM document_tags dt JOIN documents d ON d.id = dt.document_id
+                 WHERE dt.tag_id = t.id AND d.deleted_at IS NULL)
+         FROM tags t ORDER BY lower(t.name)",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name, color, document_count)| Tag {
+            family: tag_family(&name),
+            id,
+            name,
+            color,
+            document_count,
+        })
+        .collect())
+}
+
+pub async fn get_tag(pool: &PgPool, id: Uuid) -> Result<Tag> {
+    list_tags(pool)
+        .await?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or(Error::NotFound)
+}
+
+pub async fn create_tag(pool: &PgPool, input: TagInput) -> Result<Tag> {
+    let (name, color) = clean_tag(&input)?;
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO tags (id, name, color) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(&name)
+        .bind(color)
+        .execute(pool)
+        .await
+        .map_err(|e| unique_violation(e, "l'étiquette", &name))?;
+    get_tag(pool, id).await
+}
+
+pub async fn update_tag(pool: &PgPool, id: Uuid, input: TagInput) -> Result<Tag> {
+    let (name, color) = clean_tag(&input)?;
+    let n = sqlx::query("UPDATE tags SET name = $2, color = $3 WHERE id = $1")
+        .bind(id)
+        .bind(&name)
+        .bind(color)
+        .execute(pool)
+        .await
+        .map_err(|e| unique_violation(e, "l'étiquette", &name))?
+        .rows_affected();
+    if n == 0 {
+        return Err(Error::NotFound);
+    }
+    get_tag(pool, id).await
+}
+
+pub async fn delete_tag(pool: &PgPool, id: Uuid) -> Result<()> {
+    let n = sqlx::query("DELETE FROM tags WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    if n == 0 { Err(Error::NotFound) } else { Ok(()) }
+}
+
+/// Fusionne l'étiquette `source` dans `target` (les documents reçoivent `target`).
+pub async fn merge_tags(pool: &PgPool, source: Uuid, target: Uuid) -> Result<Tag> {
+    if source == target {
+        return Err(Error::Validation(
+            "impossible de fusionner une étiquette avec elle-même".into(),
+        ));
+    }
+    get_tag(pool, source).await?;
+    get_tag(pool, target).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO document_tags (document_id, tag_id)
+         SELECT document_id, $2 FROM document_tags WHERE tag_id = $1 ON CONFLICT DO NOTHING",
+    )
+    .bind(source)
+    .bind(target)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM tags WHERE id = $1")
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    get_tag(pool, target).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(kind: FieldKind, options: Value) -> Field {
+        Field {
+            id: Uuid::nil(),
+            name: "Champ".into(),
+            kind,
+            options,
+        }
+    }
+
+    #[test]
+    fn montants() {
+        let f = field(FieldKind::Monetary, json!({"currency": "CHF"}));
+        assert_eq!(
+            validate_value(&f, &json!("1'234,5")).unwrap(),
+            json!("1234.50")
+        );
+        assert_eq!(validate_value(&f, &json!(12)).unwrap(), json!("12.00"));
+        assert_eq!(validate_value(&f, &json!("-0.05")).unwrap(), json!("-0.05"));
+        assert_eq!(validate_value(&f, &json!("007.1")).unwrap(), json!("7.10"));
+        assert!(validate_value(&f, &json!("12.345")).is_err());
+        assert!(validate_value(&f, &json!("abc")).is_err());
+        assert_eq!(validate_value(&f, &json!("")).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn dates_choix_textes() {
+        let d = field(FieldKind::Date, json!({}));
+        assert!(validate_value(&d, &json!("2025-02-30")).is_err());
+        assert_eq!(
+            validate_value(&d, &json!("2025-02-28")).unwrap(),
+            json!("2025-02-28")
+        );
+        let s = field(FieldKind::Select, json!({"choices": ["A", "B"]}));
+        assert!(validate_value(&s, &json!("C")).is_err());
+        assert_eq!(validate_value(&s, &json!("A")).unwrap(), json!("A"));
+        let t = field(FieldKind::Text, json!({}));
+        assert_eq!(validate_value(&t, &json!("  x ")).unwrap(), json!("x"));
+        assert_eq!(validate_value(&t, &json!("   ")).unwrap(), Value::Null);
+        assert!(validate_value(&t, &json!(3)).is_err());
+    }
+
+    #[test]
+    fn options_des_champs() {
+        assert!(normalize_options(FieldKind::Select, &json!({"choices": []})).is_err());
+        assert!(normalize_options(FieldKind::Select, &json!({"choices": ["a", "a"]})).is_err());
+        assert!(
+            normalize_options(FieldKind::Select, &json!({"choices": ["a", "b", "a"]})).is_err()
+        );
+        assert_eq!(
+            normalize_options(FieldKind::Monetary, &json!({})).unwrap(),
+            json!({"currency": "CHF"})
+        );
+        assert!(normalize_options(FieldKind::Monetary, &json!({"currency": "euro"})).is_err());
+    }
+
+    #[test]
+    fn familles_d_etiquettes() {
+        assert_eq!(tag_family("Impôts:2025").as_deref(), Some("Impôts"));
+        assert_eq!(tag_family("Vacances"), None);
+        let (n, _) = clean_tag(&TagInput {
+            name: " Impôts : 2025 ".into(),
+            color: None,
+        })
+        .unwrap();
+        assert_eq!(n, "Impôts:2025");
+        assert!(
+            clean_tag(&TagInput {
+                name: "x".into(),
+                color: Some("red".into())
+            })
+            .is_err()
+        );
+    }
+}

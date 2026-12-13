@@ -1,0 +1,145 @@
+# Sauvegarde, restauration et reconstruction
+
+Gedeon produit **une archive par sauvegarde**, chiffrée avec [age](https://age-encryption.org/)
+par clé publique. Le serveur ne détient que la clé publique : une archive volée ou copiée
+sur un stockage externe est illisible sans la clé privée, conservée ailleurs.
+
+## Contenu d'une archive
+
+`gedeon-AAAAMMJJ-HHMMSS.tar.zst.age` (heure UTC) est une archive `tar`, compressée avec
+zstd puis chiffrée avec age. Elle contient :
+
+| Entrée | Contenu |
+|---|---|
+| `manifest.json` | format, date, version de Gedeon, migrations, nombre de lignes par table |
+| `secret_key` | clé maîtresse (déchiffre les secrets TOTP et les mots de passe IMAP stockés en base) |
+| `config/gedeon.toml` | fichier de configuration, s'il existe |
+| `db/<table>.copy` | export de chaque table (format texte de `COPY`), instantané cohérent |
+| `data/documents/…` | fichiers originaux, versions OCR, `metadata.json` |
+| `data/cache/thumbnails/…` | miniatures |
+
+Les sessions ouvertes ne sont pas sauvegardées : après une restauration, chacun se reconnecte.
+
+Une archive peut être ouverte sans Gedeon :
+
+```bash
+age -d -i cle-privee.txt gedeon-20261212-030000.tar.zst.age | zstd -d | tar -t
+```
+
+## Mise en place
+
+1. **Sur un poste personnel** (jamais sur le serveur), créez la paire de clés :
+
+   ```bash
+   age-keygen -pq -o gedeon-sauvegarde.key
+   ```
+
+   La commande (age 1.3 ou plus récent) affiche la clé publique (`age1pq1…`). Ces clés
+   post-quantiques protègent aussi les archives contre un futur ordinateur quantique ; les
+   clés classiques (`age-keygen` sans `-pq`, clé publique `age1…`) restent acceptées, mais
+   les deux types ne peuvent pas être mélangés. Conservez `gedeon-sauvegarde.key` en lieu
+   sûr, idéalement en deux exemplaires (gestionnaire de mots de passe, clé USB au coffre).
+   **Sans elle, aucune sauvegarde n'est restaurable.**
+
+2. **Sur le serveur**, dans le fichier `.env` à côté de `compose.yaml` :
+
+   ```bash
+   GEDEON_BACKUP_RECIPIENTS=age1pq1…     # plusieurs clés : séparées par des virgules
+   GEDEON_BACKUP_TIME=03:00              # heure locale ; vide : pas de planification
+   TZ=Europe/Zurich
+   GEDEON_BACKUP_DIR=/srv/gedeon/backups # par défaut : ./backups
+   ```
+
+   Le dossier doit appartenir à `GEDEON_UID:GEDEON_GID`. Puis `docker compose up -d`.
+
+3. Vérifiez dans **Paramètres › Sauvegardes** (administrateurs), ou lancez une sauvegarde
+   immédiate :
+
+   ```bash
+   docker compose run --rm worker backup
+   ```
+
+La rétention (par défaut 7 quotidiennes, 4 hebdomadaires, 12 mensuelles) s'applique après
+chaque sauvegarde réussie ; elle se règle dans la section `[backup]` du fichier de
+configuration (`keep_daily`, `keep_weekly`, `keep_monthly`).
+
+En cas d'échec, l'erreur est affichée dans Paramètres › Sauvegardes, signalée sur l'accueil
+des administrateurs et écrite dans les journaux du worker. La notification par e-mail
+viendra avec la configuration SMTP.
+
+## Copie hors du serveur
+
+Une sauvegarde qui reste sur le serveur ne protège pas contre la perte du serveur.
+Copiez le dossier des archives ailleurs, par exemple avec [rclone](https://rclone.org/)
+planifié par cron sur l'hôte :
+
+```bash
+rclone sync /srv/gedeon/backups distant:gedeon-backups
+```
+
+Les archives étant chiffrées, le stockage distant n'a pas besoin d'être de confiance.
+rclone n'a jamais besoin de la clé privée.
+
+## Restauration
+
+La restauration se fait **dans une installation neuve** : base sans compte ni document,
+dossier de données sans documents. Elle n'écrase jamais de données existantes.
+
+1. Installez Gedeon (même version que la sauvegarde ou plus récente) et générez les secrets
+   (`./scripts/init-secrets.sh`). **Ne démarrez que la base** :
+
+   ```bash
+   docker compose up -d db
+   ```
+
+2. Copiez l'archive et la clé privée dans un dossier temporaire, par exemple `./restore/`,
+   lisible par l'utilisateur des conteneurs.
+
+3. Restaurez :
+
+   ```bash
+   docker compose run --rm -v ./restore:/restore worker \
+     restore --identity /restore/gedeon-sauvegarde.key \
+             --key-out /restore/secret_key \
+             /restore/gedeon-20261212-030000.tar.zst.age
+   ```
+
+   La commande déchiffre l'archive, vérifie son intégrité, recrée le schéma au niveau de la
+   sauvegarde, importe les tables, applique les migrations plus récentes puis contrôle
+   l'empreinte SHA-256 de chaque fichier.
+
+4. La clé maîtresse de la nouvelle installation diffère de celle de la sauvegarde :
+   `--key-out` l'a écrite dans `./restore/secret_key`. Remplacez `secrets/secret_key` par ce
+   fichier (sinon la double authentification et les sources IMAP ne fonctionnent plus) :
+
+   ```bash
+   cp restore/secret_key secrets/secret_key && chmod 644 secrets/secret_key
+   ```
+
+5. Démarrez Gedeon (`docker compose up -d`), vérifiez, puis **supprimez `./restore/`**
+   (la clé privée n'a rien à faire sur le serveur).
+
+Si la base a déjà été initialisée par un premier démarrage, la restauration la réinitialise
+tant qu'elle ne contient ni compte ni document.
+
+La restauration est testée automatiquement à chaque modification (CI) : sauvegarde, refus
+d'une mauvaise clé et d'une archive altérée, restauration dans une base neuve, comparaison
+table par table, connexion et consultation sur l'instance restaurée.
+
+## Reconstruction sans sauvegarde
+
+Si la base est perdue et qu'aucune sauvegarde n'est exploitable, `gedeon rebuild` la
+reconstruit à partir des `metadata.json` écrits à côté de chaque document :
+
+```bash
+docker compose up -d db
+docker compose run --rm worker rebuild
+docker compose run --rm app user create --role admin <identifiant>
+docker compose up -d
+```
+
+Sont reconstruits : documents et fichiers (mêmes identifiants), catégories,
+correspondants, étiquettes, champs et leurs valeurs, dossiers, liens, corbeille. Sont
+perdus : comptes, alias de correspondants, règles, sources, couleurs d'étiquettes, champs
+requis par catégorie, dates et notes des dossiers, journal. Le texte des documents est
+réextrait par le worker.

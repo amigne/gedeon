@@ -1,0 +1,2734 @@
+//! Tests d'intégration de l'API sur une vraie base PostgreSQL.
+//!
+//! Chaque test reçoit une base neuve créée par `sqlx::test` à partir de
+//! `DATABASE_URL` (ex. `postgres://gedeon:dev@localhost:55432/gedeon`).
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use gedeon_core::accounts::{self, NewUser, Role};
+use gedeon_core::config::ServerConfig;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tower::ServiceExt;
+
+use crate::app::{router, tests::test_state, tests::test_state_with_storage};
+
+const PASSWORD: &str = "une phrase de passe solide";
+
+struct Client {
+    app: Router,
+    cookie: Option<String>,
+    csrf: Option<String>,
+}
+
+struct Reply {
+    status: StatusCode,
+    body: Value,
+    set_cookie: Option<String>,
+}
+
+impl Client {
+    fn new(pool: &PgPool) -> Self {
+        Self {
+            app: router(test_state(pool.clone()), None, &ServerConfig::default()),
+            cookie: None,
+            csrf: None,
+        }
+    }
+
+    fn with_storage(pool: &PgPool, dir: &std::path::Path) -> Self {
+        Self {
+            app: router(
+                test_state_with_storage(pool.clone(), dir),
+                None,
+                &ServerConfig::default(),
+            ),
+            cookie: None,
+            csrf: None,
+        }
+    }
+
+    /// Envoi multipart : `files` = (nom, contenu), `fields` = (nom, valeur).
+    async fn upload(
+        &mut self,
+        path: &str,
+        files: &[(&str, &[u8])],
+        fields: &[(&str, &str)],
+    ) -> Reply {
+        let boundary = "----gedeon-test-boundary";
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes(),
+            );
+        }
+        for (name, content) in files {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(content);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let mut req = Request::post(format!("/api/v1{path}")).header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        );
+        if let Some(c) = &self.cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        if let Some(t) = &self.csrf {
+            req = req.header("x-csrf-token", t);
+        }
+        let res = self
+            .app
+            .clone()
+            .oneshot(req.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        Reply {
+            status,
+            body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            set_cookie: None,
+        }
+    }
+
+    /// Requête brute (pour lire le contenu d'un fichier et ses en-têtes).
+    async fn raw_get(&mut self, path: &str) -> axum::response::Response {
+        let mut req = Request::get(format!("/api/v1{path}"));
+        if let Some(c) = &self.cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        self.app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn send(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        with_csrf: bool,
+    ) -> Reply {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1{path}"));
+        if let Some(c) = &self.cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        if with_csrf && let Some(t) = &self.csrf {
+            req = req.header("x-csrf-token", t);
+        }
+        let req = match body {
+            Some(b) => req
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(b.to_string())),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let set_cookie = res
+            .headers()
+            .get(header::SET_COOKIE)
+            .map(|v| v.to_str().unwrap().to_owned());
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Reply {
+            status,
+            body,
+            set_cookie,
+        }
+    }
+
+    async fn get(&mut self, path: &str) -> Reply {
+        self.send("GET", path, None, true).await
+    }
+
+    async fn post(&mut self, path: &str, body: Value) -> Reply {
+        self.send("POST", path, Some(body), true).await
+    }
+
+    async fn login(&mut self, username: &str, password: &str, totp: Option<&str>) -> Reply {
+        let r = self
+            .post(
+                "/auth/login",
+                json!({ "username": username, "password": password, "totp": totp }),
+            )
+            .await;
+        if r.status == StatusCode::OK {
+            let cookie = r.set_cookie.as_deref().expect("cookie de session");
+            self.cookie = Some(cookie.split(';').next().unwrap().to_owned());
+            self.csrf = Some(r.body["csrf_token"].as_str().unwrap().to_owned());
+        }
+        r
+    }
+}
+
+async fn user(pool: &PgPool, username: &str, role: Role) -> accounts::User {
+    accounts::create(
+        pool,
+        NewUser {
+            username: username.into(),
+            display_name: username.into(),
+            email: None,
+            role,
+            password: PASSWORD.into(),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn connexion_session_et_deconnexion(pool: PgPool) {
+    user(&pool, "alice", Role::Admin).await;
+    let mut c = Client::new(&pool);
+
+    assert_eq!(c.get("/auth/me").await.status, StatusCode::UNAUTHORIZED);
+    let r = c.login("alice", "mauvais mot de passe", None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.body["error"], "invalid_credentials");
+    // Identifiant inconnu : même réponse.
+    let r = c.login("inconnu", PASSWORD, None).await;
+    assert_eq!(r.body["error"], "invalid_credentials");
+
+    let r = c.login("Alice", PASSWORD, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let cookie = r.set_cookie.unwrap();
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+    assert_eq!(r.body["user"]["username"], "alice");
+    assert!(r.body["user"].get("password_hash").is_none());
+
+    let me = c.get("/auth/me").await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert_eq!(me.body["user"]["role"], "admin");
+
+    // Sans jeton CSRF, une requête modifiant l'état est refusée.
+    let r = c.send("POST", "/auth/logout", None, false).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.body["error"], "csrf");
+
+    let r = c.send("POST", "/auth/logout", None, true).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(c.get("/auth/me").await.status, StatusCode::UNAUTHORIZED);
+
+    let log = sqlx::query_scalar::<_, String>("SELECT action FROM audit_log ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        log,
+        [
+            "auth.login_failed",
+            "auth.login_failed",
+            "auth.login",
+            "auth.logout"
+        ]
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn droits_par_role(pool: PgPool) {
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "lecteur", Role::Reader).await;
+
+    let mut reader = Client::new(&pool);
+    reader.login("lecteur", PASSWORD, None).await;
+    assert_eq!(reader.get("/users").await.status, StatusCode::FORBIDDEN);
+    assert_eq!(reader.get("/audit").await.status, StatusCode::FORBIDDEN);
+
+    let mut admin = Client::new(&pool);
+    admin.login("admin", PASSWORD, None).await;
+    let r = admin.get("/users").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body.as_array().unwrap().len(), 2);
+
+    let r = admin
+        .post(
+            "/users",
+            json!({ "username": "editeur", "display_name": "Éditeur", "role": "editor",
+                    "password": "un autre mot de passe" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let r = admin
+        .post(
+            "/users",
+            json!({ "username": "editeur", "display_name": "x", "role": "editor",
+                    "password": "un autre mot de passe" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    let r = admin
+        .post(
+            "/users",
+            json!({ "username": "court", "display_name": "x", "role": "reader", "password": "court" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn verrouillage_apres_echecs(pool: PgPool) {
+    user(&pool, "bob", Role::Reader).await;
+    let mut c = Client::new(&pool);
+    for _ in 0..accounts::MAX_FAILED_LOGINS {
+        c.login("bob", "mauvais mot de passe", None).await;
+    }
+    // Même le bon mot de passe est refusé pendant le verrouillage.
+    let r = c.login("bob", PASSWORD, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    let bob = accounts::find_by_username(&pool, "bob")
+        .await
+        .unwrap()
+        .unwrap();
+    accounts::unlock(&pool, bob.id).await.unwrap();
+    assert_eq!(c.login("bob", PASSWORD, None).await.status, StatusCode::OK);
+}
+
+fn totp_code(secret_b32: &str, offset_steps: i64) -> String {
+    let secret = totp_rs::Secret::Encoded(secret_b32.into())
+        .to_bytes()
+        .unwrap();
+    let totp = totp_rs::TOTP::new(
+        totp_rs::Algorithm::SHA1,
+        6,
+        1,
+        30,
+        secret,
+        None,
+        "test".into(),
+    )
+    .unwrap();
+    let now = chrono::Utc::now().timestamp() + offset_steps * 30;
+    totp.generate(u64::try_from(now).unwrap())
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn double_authentification(pool: PgPool) {
+    user(&pool, "carol", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("carol", PASSWORD, None).await;
+
+    let r = c
+        .post("/auth/totp/setup", json!({ "password": "faux" }))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = c
+        .post("/auth/totp/setup", json!({ "password": PASSWORD }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body["qr_svg"].as_str().unwrap().contains("<svg"));
+    let secret = r.body["secret"].as_str().unwrap().to_owned();
+
+    let r = c
+        .post("/auth/totp/confirm", json!({ "code": "000000" }))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // Code du pas précédent : laisse le code courant disponible pour la connexion.
+    let r = c
+        .post(
+            "/auth/totp/confirm",
+            json!({ "code": totp_code(&secret, -1) }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(c.get("/auth/me").await.body["user"]["totp_enabled"], true);
+
+    let mut other = Client::new(&pool);
+    let r = other.login("carol", PASSWORD, None).await;
+    assert_eq!(r.body["error"], "totp_required");
+    let code = totp_code(&secret, 0);
+    assert_eq!(
+        other.login("carol", PASSWORD, Some(&code)).await.status,
+        StatusCode::OK
+    );
+    // Un code déjà utilisé ne peut pas resservir.
+    let mut third = Client::new(&pool);
+    assert_eq!(
+        third.login("carol", PASSWORD, Some(&code)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Désactivation : mot de passe et code actuel exigés.
+    let r = c
+        .post("/auth/totp/disable", json!({ "password": PASSWORD }))
+        .await;
+    assert_eq!(r.body["error"], "invalid_totp");
+    let r = c
+        .post(
+            "/auth/totp/disable",
+            json!({ "password": PASSWORD, "code": code }),
+        )
+        .await;
+    assert_eq!(r.body["error"], "invalid_totp", "code déjà consommé");
+    let next = totp_code(&secret, 1);
+    let r = c
+        .post(
+            "/auth/totp/disable",
+            json!({ "password": "faux", "code": next }),
+        )
+        .await;
+    assert_eq!(r.body["error"], "wrong_password");
+    let r = c
+        .post(
+            "/auth/totp/disable",
+            json!({ "password": PASSWORD, "code": next }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(c.get("/auth/me").await.body["user"]["totp_enabled"], false);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn dernier_administrateur_protege(pool: PgPool) {
+    let admin = user(&pool, "admin", Role::Admin).await;
+    let mut c = Client::new(&pool);
+    c.login("admin", PASSWORD, None).await;
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/users/{}", admin.id),
+            Some(json!({ "role": "reader" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/users/{}", admin.id),
+            Some(json!({ "disabled": true })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn changement_de_mot_de_passe_ferme_les_autres_sessions(pool: PgPool) {
+    user(&pool, "dave", Role::Reader).await;
+    let mut a = Client::new(&pool);
+    let mut b = Client::new(&pool);
+    a.login("dave", PASSWORD, None).await;
+    b.login("dave", PASSWORD, None).await;
+
+    let r = a
+        .post(
+            "/auth/password",
+            json!({ "current_password": PASSWORD, "new_password": "nouvelle phrase de passe" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(a.get("/auth/me").await.status, StatusCode::OK);
+    assert_eq!(b.get("/auth/me").await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn compte_desactive(pool: PgPool) {
+    user(&pool, "admin", Role::Admin).await;
+    let eve = user(&pool, "eve", Role::Reader).await;
+    let mut e = Client::new(&pool);
+    e.login("eve", PASSWORD, None).await;
+
+    let mut admin = Client::new(&pool);
+    admin.login("admin", PASSWORD, None).await;
+    let r = admin
+        .send(
+            "PATCH",
+            &format!("/users/{}", eve.id),
+            Some(json!({ "disabled": true })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(e.get("/auth/me").await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        e.login("eve", PASSWORD, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+// --- Documents (M2) ---------------------------------------------------------------
+
+const PDF: &[u8] = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n";
+const PNG: &[u8] =
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00";
+
+fn files_on_disk(dir: &std::path::Path) -> Vec<String> {
+    fn walk(d: &std::path::Path, out: &mut Vec<String>, root: &std::path::Path) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out, root);
+            } else {
+                out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, &mut out, dir);
+    out.sort();
+    out
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn depot_doublons_et_types_refuses(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    let r = c
+        .upload(
+            "/documents",
+            &[
+                ("Facture EDF.pdf", PDF),
+                ("photo.png", PNG),
+                ("virus.pdf", b"MZ\x90\x00\x03"),
+            ],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    assert_eq!(r.body["documents"].as_array().unwrap().len(), 2);
+    assert_eq!(r.body["rejected"][0]["name"], "virus.pdf");
+    let doc = &r.body["documents"][0];
+    assert_eq!(doc["title"], "Facture EDF");
+    assert_eq!(doc["status"], "inbox");
+    assert_eq!(doc["files"][0]["mime_type"], "application/pdf");
+    assert_eq!(doc["files"][0]["stored_name"], "01-Facture-EDF.pdf");
+    let id = doc["id"].as_str().unwrap().to_owned();
+    let file_id = doc["files"][0]["id"].as_str().unwrap().to_owned();
+
+    // Fichiers et metadata.json sur disque, rien dans tmp/.
+    let disk = files_on_disk(dir.path());
+    assert!(
+        disk.iter()
+            .any(|p| p.ends_with(&format!("{id}/01-Facture-EDF.pdf"))),
+        "{disk:?}"
+    );
+    assert!(
+        disk.iter()
+            .any(|p| p.ends_with(&format!("{id}/metadata.json")))
+    );
+    assert!(!disk.iter().any(|p| p.starts_with("tmp/")), "{disk:?}");
+
+    // Même fichier redéposé : signalé comme doublon, non importé.
+    let r = c.upload("/documents", &[("copie.pdf", PDF)], &[]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["duplicates"][0]["document_id"], id.as_str());
+    assert_eq!(r.body["documents"].as_array().unwrap().len(), 0);
+
+    // Téléchargement : contenu exact et en-têtes d'aperçu sûrs.
+    let res = c
+        .raw_get(&format!("/documents/{id}/files/{file_id}/content"))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "application/pdf");
+    assert_eq!(res.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+    assert!(
+        res.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with("inline")
+    );
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&bytes[..], PDF);
+
+    // Plusieurs fichiers dans un seul document.
+    let r = c
+        .upload(
+            "/documents",
+            &[
+                ("p1.pdf", b"%PDF-1.4 page 1"),
+                ("p2.pdf", b"%PDF-1.4 page 2"),
+            ],
+            &[("mode", "single"), ("title", "Envoi groupé")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert_eq!(r.body["documents"][0]["title"], "Envoi groupé");
+    assert_eq!(r.body["documents"][0]["files"].as_array().unwrap().len(), 2);
+
+    // Liste.
+    let r = c.get("/documents?status=inbox").await;
+    assert_eq!(r.body["total"], 3);
+    let r = c.get("/documents?q=edf").await;
+    assert_eq!(r.body["total"], 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn classement_champs_obligatoires_et_metadata(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    let r = c.upload("/documents", &[("scan.pdf", PDF)], &[]).await;
+    let id = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+
+    // Catalogue : catégorie avec un champ obligatoire, correspondant, étiquette.
+    let amount = c
+        .post(
+            "/fields",
+            json!({ "name": "Total", "kind": "monetary", "options": { "currency": "CHF" } }),
+        )
+        .await;
+    assert_eq!(amount.status, StatusCode::CREATED, "{}", amount.body);
+    let amount_id = amount.body["id"].as_str().unwrap().to_owned();
+    let cat = c
+        .post("/categories", json!({ "name": "Note de frais", "fields": [{ "field_id": amount_id, "required": true }] }))
+        .await;
+    assert_eq!(cat.status, StatusCode::CREATED, "{}", cat.body);
+    let cat_id = cat.body["id"].as_str().unwrap().to_owned();
+    let corr = c
+        .post(
+            "/correspondents",
+            json!({ "name": "Garage du Centre", "aliases": ["GDC SA"] }),
+        )
+        .await;
+    let corr_id = corr.body["id"].as_str().unwrap().to_owned();
+    let tag = c.post("/tags", json!({ "name": "Impôts : 2025" })).await;
+    assert_eq!(tag.body["name"], "Impôts:2025");
+    assert_eq!(tag.body["family"], "Impôts");
+    let tag_id = tag.body["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        c.post("/tags", json!({ "name": "impôts:2025" }))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+
+    // Classement refusé sans le champ obligatoire.
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({ "status": "filed", "category_id": cat_id })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(
+        r.body["message"].as_str().unwrap().contains("Total"),
+        "{}",
+        r.body
+    );
+
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({
+                "title": "Révision voiture",
+                "status": "filed",
+                "category_id": cat_id,
+                "correspondent_id": corr_id,
+                "document_date": "2025-03-14",
+                "fields": { amount_id.clone(): "1'250,5" },
+                "tag_ids": [tag_id],
+            })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["status"], "filed");
+    assert_eq!(r.body["fields"][0]["value"], "1250.50");
+
+    // metadata.json lisible sans Gedeon.
+    let meta_path = files_on_disk(dir.path())
+        .into_iter()
+        .find(|p| p.ends_with("metadata.json"))
+        .unwrap();
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join(meta_path)).unwrap()).unwrap();
+    assert_eq!(meta["title"], "Révision voiture");
+    assert_eq!(meta["category"], "Note de frais");
+    assert_eq!(meta["correspondent"], "Garage du Centre");
+    assert_eq!(meta["tags"][0], "Impôts:2025");
+    assert_eq!(meta["fields"][0]["value"], "1250.50");
+
+    // Renommer l'étiquette met à jour metadata.json.
+    let r = c
+        .send(
+            "PUT",
+            &format!("/tags/{tag_id}"),
+            Some(json!({ "name": "Impôts:2025-bis" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let meta_path = files_on_disk(dir.path())
+        .into_iter()
+        .find(|p| p.ends_with("metadata.json"))
+        .unwrap();
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join(meta_path)).unwrap()).unwrap();
+    assert_eq!(meta["tags"][0], "Impôts:2025-bis");
+
+    // Filtres.
+    assert_eq!(
+        c.get(&format!("/documents?tag_id={tag_id}")).await.body["total"],
+        1
+    );
+    assert_eq!(
+        c.get(&format!("/documents?category_id={cat_id}"))
+            .await
+            .body["total"],
+        1
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn corbeille_purge_et_droits_lecteur(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "bob", Role::Reader).await;
+    let mut a = Client::with_storage(&pool, dir.path());
+    a.login("admin", PASSWORD, None).await;
+    let mut b = Client::with_storage(&pool, dir.path());
+    b.login("bob", PASSWORD, None).await;
+
+    let r = a.upload("/documents", &[("contrat.pdf", PDF)], &[]).await;
+    let id = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+
+    // Le lecteur consulte mais ne modifie rien.
+    assert_eq!(
+        b.get(&format!("/documents/{id}")).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        b.upload("/documents", &[("x.pdf", b"%PDF-1.4 x")], &[])
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        b.send("DELETE", &format!("/documents/{id}"), None, true)
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        b.post("/tags", json!({ "name": "x" })).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        b.post("/folders", json!({ "title": "x" })).await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    // Corbeille : invisible dans la liste, visible dans la corbeille, restaurable.
+    assert_eq!(
+        a.send("DELETE", &format!("/documents/{id}"), None, true)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(a.get("/documents").await.body["total"], 0);
+    assert_eq!(a.get("/documents?trash=true").await.body["total"], 1);
+    // Un doublon d'un document en corbeille est signalé comme tel.
+    let r = a.upload("/documents", &[("re.pdf", PDF)], &[]).await;
+    assert_eq!(r.body["duplicates"][0]["in_trash"], true);
+    assert_eq!(
+        a.post(&format!("/documents/{id}/restore"), json!({}))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(a.get("/documents").await.body["total"], 1);
+
+    // Purge : uniquement depuis la corbeille, fichiers effacés.
+    assert_eq!(
+        a.send("DELETE", &format!("/documents/{id}/purge"), None, true)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    a.send("DELETE", &format!("/documents/{id}"), None, true)
+        .await;
+    assert_eq!(
+        a.send("DELETE", &format!("/documents/{id}/purge"), None, true)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert!(files_on_disk(dir.path()).iter().all(|p| !p.contains(&id)));
+    assert_eq!(
+        a.get(&format!("/documents/{id}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    let actions: Vec<String> = sqlx::query_scalar("SELECT action FROM audit_log ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    for expected in [
+        "document.created",
+        "document.trashed",
+        "document.restored",
+        "document.purged",
+    ] {
+        assert!(
+            actions.iter().any(|a| a == expected),
+            "{expected} absent de {actions:?}"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn dossiers_liens_et_fichiers(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    let r = c
+        .upload(
+            "/documents",
+            &[("lettre.pdf", PDF), ("annexe.png", PNG)],
+            &[],
+        )
+        .await;
+    let d1 = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let d2 = r.body["documents"][1]["id"].as_str().unwrap().to_owned();
+
+    // Dossier regroupant les deux documents.
+    let f = c
+        .post(
+            "/folders",
+            json!({ "title": "Sinistre dégât des eaux", "folder_date": "2025-06-01" }),
+        )
+        .await;
+    assert_eq!(f.status, StatusCode::CREATED, "{}", f.body);
+    let fid = f.body["id"].as_str().unwrap().to_owned();
+    let r = c
+        .post(
+            &format!("/folders/{fid}/documents"),
+            json!({ "document_ids": [d1, d2] }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = c.get(&format!("/folders/{fid}")).await;
+    assert_eq!(r.body["document_count"], 2);
+    assert_eq!(r.body["documents"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        c.get(&format!("/documents/{d1}")).await.body["folders"][0]["title"],
+        "Sinistre dégât des eaux"
+    );
+    assert_eq!(
+        c.get(&format!("/documents?folder_id={fid}")).await.body["total"],
+        2
+    );
+
+    // Lien libre, visible des deux côtés.
+    let r = c
+        .post(
+            &format!("/documents/{d1}/links"),
+            json!({ "document_id": d2, "note": "réponse" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        c.get(&format!("/documents/{d2}")).await.body["links"][0]["document_id"],
+        d1.as_str()
+    );
+    assert_eq!(
+        c.post(
+            &format!("/documents/{d1}/links"),
+            json!({ "document_id": d1 })
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        c.send("DELETE", &format!("/documents/{d2}/links/{d1}"), None, true)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+
+    // Ajout puis retrait d'un fichier ; le dernier fichier ne peut pas être retiré.
+    let r = c
+        .upload(
+            &format!("/documents/{d1}/files"),
+            &[("verso.pdf", b"%PDF-1.4 verso")],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let files = r.body["documents"][0]["files"].as_array().unwrap().clone();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[1]["stored_name"], "02-verso.pdf");
+    let f0 = files[0]["id"].as_str().unwrap();
+    let f1 = files[1]["id"].as_str().unwrap();
+    assert_eq!(
+        c.send("DELETE", &format!("/documents/{d1}/files/{f1}"), None, true)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        c.send("DELETE", &format!("/documents/{d1}/files/{f0}"), None, true)
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Suppression du dossier : les documents restent.
+    assert_eq!(
+        c.send("DELETE", &format!("/folders/{fid}"), None, true)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(c.get("/documents").await.body["total"], 2);
+}
+
+// --- Traitement (M3) --------------------------------------------------------------
+
+async fn run_worker_once(pool: &PgPool, dir: &std::path::Path) -> usize {
+    use gedeon_core::{jobs, processing::Processor, storage::Storage};
+    let p = Processor::new(pool.clone(), Storage::new(dir), &Default::default()).unwrap();
+    let mut n = 0;
+    while let Some(job) = jobs::claim(pool).await.unwrap() {
+        match p.run(&job).await {
+            Ok(()) => jobs::complete(pool, job.id).await.unwrap(),
+            Err(e) => jobs::fail(pool, &job, &e.to_string()).await.unwrap(),
+        }
+        n += 1;
+    }
+    n
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn traitement_texte_date_et_suggestions(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    // Catalogue : un correspondant avec alias, une règle par mot-clé.
+    let corr = c
+        .post(
+            "/correspondents",
+            json!({ "name": "Services Industriels", "aliases": ["SIL"] }),
+        )
+        .await;
+    let corr_id = corr.body["id"].as_str().unwrap().to_owned();
+    let cats = c.get("/categories").await;
+    let facture = cats
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Facture")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tag = c.post("/tags", json!({ "name": "Énergie" })).await;
+    let tag_id = tag.body["id"].as_str().unwrap().to_owned();
+    let r = c
+        .post("/rules", json!({ "name": "Électricité", "kind": "keyword", "pattern": "kWh", "category_id": facture, "tag_ids": [tag_id] }))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    assert_eq!(
+        c.post(
+            "/rules",
+            json!({ "name": "x", "kind": "regex", "pattern": "(", "category_id": facture })
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+
+    let text = "SIL - Services industriels\nLausanne, le 14 mars 2025\nConsommation : 1'234 kWh\nÉchéance : 15.04.2025\n";
+    let up = c
+        .upload("/documents", &[("releve.txt", text.as_bytes())], &[])
+        .await;
+    let id = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(up.body["documents"][0]["processing"], "pending");
+    assert_eq!(
+        c.get("/documents").await.body["items"][0]["processing_pending"],
+        true
+    );
+    assert_eq!(c.get("/jobs/stats").await.body["queued"], 1);
+
+    assert_eq!(run_worker_once(&pool, dir.path()).await, 1);
+
+    let d = c.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(d["processing"], "idle");
+    assert!(d["content"].as_str().unwrap().contains("kWh"));
+    assert!(d["files"][0]["processed_at"].is_string());
+    assert_eq!(d["files"][0]["has_thumbnail"], false);
+    let s = &d["suggestions"];
+    assert_eq!(s["document_date"], "2025-03-14", "{s}");
+    assert_eq!(s["category_id"], facture.as_str());
+    assert_eq!(s["correspondent_id"], corr_id.as_str());
+    assert_eq!(s["tag_ids"][0], tag_id.as_str());
+    assert_eq!(s["reasons"]["category_id"], "règle « Électricité »");
+    // Les suggestions ne modifient pas le document.
+    assert!(d["category_id"].is_null());
+    assert_eq!(d["status"], "inbox");
+
+    // Pas de vignette pour un fichier texte.
+    let fid = d["files"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        c.raw_get(&format!("/documents/{id}/files/{fid}/thumbnail"))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        c.raw_get(&format!("/documents/{id}/files/{fid}/content?version=ocr"))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Similarité : deux documents classés de ce correspondant dans « Contrat »
+    // suffisent à proposer cette catégorie, sans règle.
+    let contrat = cats
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Contrat")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for i in 0..2 {
+        let r = c
+            .upload(
+                "/documents",
+                &[(&format!("c{i}.txt"), format!("contrat {i}").as_bytes())],
+                &[],
+            )
+            .await;
+        let did = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+        let r = c
+            .send("PATCH", &format!("/documents/{did}"), Some(json!({ "category_id": contrat, "correspondent_id": corr_id, "status": "filed" })), true)
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    let r = c
+        .upload(
+            "/documents",
+            &[("lettre.txt", "Courrier des Services Industriels".as_bytes())],
+            &[],
+        )
+        .await;
+    let lettre = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    run_worker_once(&pool, dir.path()).await;
+    let s = &c.get(&format!("/documents/{lettre}")).await.body["suggestions"];
+    assert_eq!(s["correspondent_id"], corr_id.as_str());
+    assert_eq!(s["category_id"], contrat.as_str(), "{s}");
+
+    // Relance : remet le document en file.
+    let r = c
+        .post(&format!("/documents/{id}/reprocess"), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    assert_eq!(
+        c.get(&format!("/documents/{id}")).await.body["processing"],
+        "pending"
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn file_de_taches_echecs_et_relance(pool: PgPool) {
+    use gedeon_core::jobs;
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("admin", PASSWORD, None).await;
+    let up = c.upload("/documents", &[("a.txt", b"bonjour")], &[]).await;
+    let id: uuid::Uuid = up.body["documents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Un second dépôt sur le même document ne crée pas de deuxième tâche en attente.
+    jobs::enqueue(&pool, jobs::PROCESS_DOCUMENT, id, 50)
+        .await
+        .unwrap();
+    assert_eq!(jobs::stats(&pool).await.unwrap().queued, 1);
+
+    // Trois échecs : abandon, visible dans la liste des échecs.
+    for _ in 0..3 {
+        sqlx::query("UPDATE jobs SET run_after = now() - interval '1 second'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let job = jobs::claim(&pool).await.unwrap().expect("tâche prête");
+        jobs::fail(&pool, &job, "outil absent").await.unwrap();
+    }
+    assert!(jobs::claim(&pool).await.unwrap().is_none());
+    let failed = c.get("/jobs/failed").await;
+    assert_eq!(failed.body[0]["last_error"], "outil absent");
+    assert_eq!(
+        c.get(&format!("/documents/{id}")).await.body["processing"],
+        "failed"
+    );
+    let job_id = failed.body[0]["id"].as_i64().unwrap();
+    assert_eq!(
+        c.post(&format!("/jobs/{job_id}/retry"), json!({}))
+            .await
+            .status,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        c.get("/jobs/failed").await.body.as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(run_worker_once(&pool, dir.path()).await, 1);
+    assert_eq!(
+        c.get(&format!("/documents/{id}")).await.body["processing"],
+        "idle"
+    );
+
+    // Rattrapage : un fichier jamais traité (document antérieur au worker) est remis en file.
+    sqlx::query("UPDATE document_files SET processed_at = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs::enqueue_unprocessed(&pool).await.unwrap(), 1);
+    assert_eq!(jobs::enqueue_unprocessed(&pool).await.unwrap(), 0);
+    assert_eq!(run_worker_once(&pool, dir.path()).await, 1);
+
+    // Tâche « en cours » abandonnée (worker arrêté) : remise en file.
+    jobs::enqueue(&pool, jobs::PROCESS_DOCUMENT, id, 50)
+        .await
+        .unwrap();
+    let job = jobs::claim(&pool).await.unwrap().unwrap();
+    assert_eq!(
+        jobs::requeue_stale(&pool, chrono::Duration::zero())
+            .await
+            .unwrap(),
+        1
+    );
+    sqlx::query("UPDATE jobs SET run_after = now() WHERE id = $1")
+        .bind(job.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(jobs::claim(&pool).await.unwrap().is_some());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn fusion_detachement_lot_et_revue(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    user(&pool, "bob", Role::Reader).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    let r = c
+        .upload(
+            "/documents",
+            &[
+                ("recto.pdf", PDF),
+                ("verso.png", PNG),
+                ("note.txt", b"Note de frais"),
+            ],
+            &[],
+        )
+        .await;
+    let ids: Vec<String> = (0..3)
+        .map(|i| r.body["documents"][i]["id"].as_str().unwrap().to_owned())
+        .collect();
+    let tag = c.post("/tags", json!({ "name": "Voiture" })).await.body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.send(
+        "PATCH",
+        &format!("/documents/{}", ids[1]),
+        Some(json!({ "tag_ids": [tag], "notes": "Au dos" })),
+        true,
+    )
+    .await;
+
+    // Fusion : la cible reçoit les fichiers, étiquettes et notes ; la source disparaît.
+    let bad = c
+        .post(
+            &format!("/documents/{}/merge", ids[0]),
+            json!({ "source_ids": [ids[0]] }),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let m = c
+        .post(
+            &format!("/documents/{}/merge", ids[0]),
+            json!({ "source_ids": [ids[1]] }),
+        )
+        .await;
+    assert_eq!(m.status, StatusCode::OK, "{}", m.body);
+    assert_eq!(m.body["files"].as_array().unwrap().len(), 2);
+    assert_eq!(m.body["tag_ids"], json!([tag]));
+    assert!(m.body["notes"].as_str().unwrap().contains("Au dos"));
+    assert_eq!(
+        c.get(&format!("/documents/{}", ids[1])).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let on_disk = files_on_disk(dir.path());
+    assert_eq!(
+        on_disk.iter().filter(|f| f.ends_with("verso.png")).count(),
+        1,
+        "{on_disk:?}"
+    );
+
+    // Détachement : le second fichier redevient un document.
+    let fid = m.body["files"][1]["id"].as_str().unwrap().to_owned();
+    let d = c
+        .post(
+            &format!("/documents/{}/files/{fid}/detach", ids[0]),
+            json!({}),
+        )
+        .await;
+    assert_eq!(d.status, StatusCode::OK, "{}", d.body);
+    assert_eq!(d.body["files"][0]["original_name"], "verso.png");
+    let back = c.get(&format!("/documents/{}", ids[0])).await;
+    assert_eq!(back.body["files"].as_array().unwrap().len(), 1);
+    let fid0 = back.body["files"][0]["id"].as_str().unwrap().to_owned();
+    let last = c
+        .post(
+            &format!("/documents/{}/files/{fid0}/detach", ids[0]),
+            json!({}),
+        )
+        .await;
+    assert_eq!(last.status, StatusCode::BAD_REQUEST);
+
+    // Découpage : réservé aux PDF d'un seul fichier.
+    let s = c
+        .post(
+            &format!("/documents/{}/split", ids[2]),
+            json!({ "after_pages": [1] }),
+        )
+        .await;
+    assert_eq!(s.status, StatusCode::BAD_REQUEST);
+
+    // Modification en lot : un refus (champ obligatoire) n'empêche pas les autres.
+    let cats = c.get("/categories").await;
+    let facture = cats
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Facture")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let new_id = d.body["id"].as_str().unwrap().to_owned();
+    let all = [ids[0].clone(), ids[2].clone(), new_id.clone()];
+    let b = c
+        .post(
+            "/documents/bulk",
+            json!({ "ids": all, "category_id": facture, "add_tag_ids": [tag] }),
+        )
+        .await;
+    assert_eq!(b.status, StatusCode::OK, "{}", b.body);
+    assert_eq!(b.body["updated"], 3);
+    let one = c.get(&format!("/documents/{}", ids[2])).await;
+    assert_eq!(one.body["category_id"], facture.as_str());
+    assert_eq!(one.body["tag_ids"], json!([tag]));
+    let b = c
+        .post(
+            "/documents/bulk",
+            json!({ "ids": all, "status": "filed", "category_id": null, "remove_tag_ids": [tag] }),
+        )
+        .await;
+    assert_eq!(b.body["updated"], 0, "{}", b.body);
+    assert_eq!(b.body["errors"].as_array().unwrap().len(), 3);
+    let b = c
+        .post(
+            "/documents/bulk",
+            json!({ "ids": all, "category_id": null }),
+        )
+        .await;
+    assert_eq!(b.body["updated"], 3);
+    assert!(c.get(&format!("/documents/{}", ids[2])).await.body["category_id"].is_null());
+    assert_eq!(
+        c.post("/documents/bulk", json!({ "ids": [] })).await.status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Revue : les écarts disparaissent quand le document quitte « à vérifier ».
+    sqlx::query("UPDATE documents SET status = 'review', review_notes = $2 WHERE id = $1::uuid")
+        .bind(&ids[2])
+        .bind(json!([{ "field": "title", "current": "note", "proposed": "Note de frais", "message": "titre Mayan" }]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r = c.get("/documents?status=review").await;
+    assert_eq!(r.body["total"], 1);
+    assert_eq!(
+        c.get(&format!("/documents/{}", ids[2])).await.body["review_notes"][0]["field"],
+        "title"
+    );
+    c.send(
+        "PATCH",
+        &format!("/documents/{}", ids[2]),
+        Some(json!({ "status": "inbox" })),
+        true,
+    )
+    .await;
+    assert_eq!(
+        c.get(&format!("/documents/{}", ids[2])).await.body["review_notes"],
+        json!([])
+    );
+
+    // Lecteur : aucune réorganisation.
+    let mut r = Client::with_storage(&pool, dir.path());
+    r.login("bob", PASSWORD, None).await;
+    assert_eq!(
+        r.post(
+            "/documents/bulk",
+            json!({ "ids": all, "category_id": null })
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        r.post(
+            &format!("/documents/{}/merge", ids[0]),
+            json!({ "source_ids": [ids[2]] })
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn recherche_plein_texte_filtres_et_recherches_enregistrees(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    user(&pool, "bob", Role::Reader).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    let r = c
+        .upload(
+            "/documents",
+            &[
+                (
+                    "assurance.txt",
+                    "Avis de prime d'assurance ménage pour l'année 2025.".as_bytes(),
+                ),
+                (
+                    "impots.txt",
+                    "Déclaration des impôts : les factures médicales sont déductibles.".as_bytes(),
+                ),
+                (
+                    "garage.txt",
+                    "Le garage a remplacé les pneus. Assurance non concernée.".as_bytes(),
+                ),
+            ],
+            &[],
+        )
+        .await;
+    let ids: Vec<String> = (0..3)
+        .map(|i| r.body["documents"][i]["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(run_worker_once(&pool, dir.path()).await, 3);
+    let titles = |r: &Reply| -> Vec<String> {
+        r.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["title"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let search = |q: &str| format!("/documents?q={}", urlencoding(q));
+
+    // Accents, casse et racinisation.
+    let r = c.get(&search("IMPOTS facture")).await;
+    assert_eq!(titles(&r), ["impots"], "{}", r.body);
+    let snippet = r.body["items"][0]["snippet"].as_str().unwrap();
+    assert!(
+        snippet.contains('\u{2063}') && snippet.contains('\u{2064}'),
+        "{snippet}"
+    );
+    // Expression exacte et exclusion.
+    assert_eq!(
+        titles(&c.get(&search("\"prime d'assurance\"")).await),
+        ["assurance"]
+    );
+    assert_eq!(
+        titles(&c.get(&search("assurance -garage")).await),
+        ["assurance"]
+    );
+    // Pertinence : le titre compte plus que le contenu.
+    let r = c.get(&search("assurance")).await;
+    assert_eq!(r.body["total"], 2);
+    assert_eq!(titles(&r)[0], "assurance");
+    // Faute de frappe ou d'OCR (trigrammes).
+    assert_eq!(titles(&c.get(&search("declarasion")).await), ["impots"]);
+    assert_eq!(c.get(&search("zzzzqqq")).await.body["total"], 0);
+
+    // Le correspondant, les étiquettes et les champs sont indexés.
+    let corr = c
+        .post("/correspondents", json!({ "name": "Mobilière Zurich" }))
+        .await
+        .body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tag = c.post("/tags", json!({ "name": "Ménage" })).await.body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tag2 = c.post("/tags", json!({ "name": "Annuel" })).await.body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cats = c.get("/categories").await;
+    let facture = cats
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Facture")
+        .unwrap()
+        .clone();
+    let fields = c.get("/fields").await;
+    let amount = fields
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["kind"] == "monetary")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{}", ids[0]),
+            Some(json!({ "correspondent_id": corr, "tag_ids": [tag, tag2], "document_date": "2025-01-15",
+                         "category_id": facture["id"], "fields": { amount.clone(): "412.50" } })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    c.send(
+        "PATCH",
+        &format!("/documents/{}", ids[2]),
+        Some(json!({ "document_date": "2024-06-01", "tag_ids": [tag], "category_id": facture["id"], "fields": { amount.clone(): "89" } })),
+        true,
+    )
+    .await;
+    assert_eq!(titles(&c.get(&search("mobiliere")).await), ["assurance"]);
+    let r = c
+        .send(
+            "PUT",
+            &format!("/correspondents/{corr}"),
+            Some(json!({ "name": "Helvetia" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(titles(&c.get(&search("helvetia")).await), ["assurance"]);
+
+    // Filtres combinables.
+    let list = |q: String| format!("/documents?{q}&sort=title");
+    assert_eq!(
+        titles(&c.get(&list(format!("tags={tag},{tag2}"))).await),
+        ["assurance"]
+    );
+    assert_eq!(
+        titles(&c.get(&list(format!("tags={tag}"))).await),
+        ["assurance", "garage"]
+    );
+    assert_eq!(
+        titles(
+            &c.get(&list("date_from=2025-01-01&date_to=2025-12-31".into()))
+                .await
+        ),
+        ["assurance"]
+    );
+    assert_eq!(
+        titles(
+            &c.get(&list(format!(
+                "field_id={amount}&field_op=gt&field_value=100"
+            )))
+            .await
+        ),
+        ["assurance"]
+    );
+    assert_eq!(
+        titles(
+            &c.get(&list(format!(
+                "field_id={amount}&field_op=lte&field_value=412,50"
+            )))
+            .await
+        ),
+        ["assurance", "garage"]
+    );
+    let today = chrono::Utc::now().date_naive();
+    assert_eq!(
+        c.get(&list(format!("added_from={today}&added_to={today}")))
+            .await
+            .body["total"],
+        3
+    );
+    assert_eq!(
+        c.get(&list("added_to=2000-01-01".into())).await.body["total"],
+        0
+    );
+
+    // Recherches enregistrées : propres à chaque utilisateur.
+    let s = c
+        .post("/saved-searches", json!({ "name": "Ménage 2025", "query": format!("tags={tag}&date_from=2025-01-01"), "pinned": true }))
+        .await;
+    assert_eq!(s.status, StatusCode::CREATED, "{}", s.body);
+    let sid = s.body["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        c.post(
+            "/saved-searches",
+            json!({ "name": "ménage 2025", "query": "" })
+        )
+        .await
+        .status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        c.post("/saved-searches", json!({ "name": "x", "query": "q=a b" }))
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        c.get("/saved-searches")
+            .await
+            .body
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut b = Client::with_storage(&pool, dir.path());
+    b.login("bob", PASSWORD, None).await;
+    assert_eq!(
+        b.get("/saved-searches")
+            .await
+            .body
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        b.send("DELETE", &format!("/saved-searches/{sid}"), None, true)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        c.send("DELETE", &format!("/saved-searches/{sid}"), None, true)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+}
+
+/// Encodage minimal d'une valeur de requête pour les tests.
+fn urlencoding(v: &str) -> String {
+    v.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn sources_dossier_surveille_et_imap(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("admin", PASSWORD, None).await;
+    let tag = c.post("/tags", json!({ "name": "Scanner" })).await.body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Paramétrage : réservé aux administrateurs, chemins contrôlés, mot de passe jamais renvoyé.
+    let mut e = Client::with_storage(&pool, dir.path());
+    e.login("alice", PASSWORD, None).await;
+    assert_eq!(e.get("/sources").await.status, StatusCode::FORBIDDEN);
+    let bad = c
+        .post(
+            "/sources",
+            json!({ "kind": "folder", "name": "x", "settings": { "path": "../data" } }),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let f = c
+        .post("/sources", json!({ "kind": "folder", "name": "Scanner", "settings": { "path": "scan" }, "tag_ids": [tag] }))
+        .await;
+    assert_eq!(f.status, StatusCode::CREATED, "{}", f.body);
+    assert_eq!(f.body["interval_secs"], 60);
+    let no_pwd = c
+        .post("/sources", json!({ "kind": "imap", "name": "Courriel", "settings": { "host": "imap.example.org", "username": "ged", "allowed_senders": ["@example.org"] } }))
+        .await;
+    assert_eq!(no_pwd.status, StatusCode::BAD_REQUEST);
+    let m = c
+        .post("/sources", json!({ "kind": "imap", "name": "Courriel", "password": "s3cret-app", "enabled": false,
+               "settings": { "host": "imap.example.org", "username": "ged", "allowed_senders": ["@example.org"] } }))
+        .await;
+    assert_eq!(m.status, StatusCode::CREATED, "{}", m.body);
+    assert_eq!(m.body["has_password"], true);
+    assert!(!m.body.to_string().contains("s3cret"));
+    let raw: Vec<u8> = sqlx::query_scalar("SELECT secret FROM sources WHERE name = 'Courriel'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&raw).contains("s3cret"));
+    // Modification sans mot de passe : l'ancien est conservé.
+    let mid = m.body["id"].as_str().unwrap();
+    let u = c
+        .send("PUT", &format!("/sources/{mid}"), Some(json!({ "kind": "imap", "name": "Courriel", "enabled": false,
+               "settings": { "host": "imap.example.org", "username": "ged2", "allowed_senders": ["@example.org"] } })), true)
+        .await;
+    assert_eq!(u.status, StatusCode::OK, "{}", u.body);
+    assert_eq!(u.body["has_password"], true);
+
+    // Relève du dossier : fichier complet importé et retiré, doublon et type refusé mis de côté.
+    let scan = inbox.path().join("scan");
+    std::fs::create_dir_all(&scan).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let put = |name: &str, data: &[u8]| {
+        let p = scan.join(name);
+        std::fs::write(&p, data).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+    put("courrier.txt", b"Lettre de la commune.");
+    put("copie.txt", b"Lettre de la commune.");
+    put("page.html", b"<html><script>alert(1)</script></html>");
+    put(".cache", b"ignored");
+    std::fs::write(scan.join("en-cours.pdf"), b"%PDF-1.4 en cours").unwrap(); // trop récent
+    let runner = gedeon_core::sources::Runner::new(
+        pool.clone(),
+        gedeon_core::storage::Storage::new(dir.path()),
+        gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        gedeon_core::config::SourcesConfig {
+            watch_root: inbox.path().to_path_buf(),
+            imap_ca_file: None,
+        },
+        1024 * 1024,
+    );
+    assert_eq!(
+        runner.run_due().await.unwrap(),
+        1,
+        "la source IMAP désactivée n'est pas relevée"
+    );
+    let src = c.get("/sources").await;
+    let folder = src
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Scanner")
+        .unwrap()
+        .clone();
+    assert!(folder["last_error"].is_null(), "{folder}");
+    assert_eq!(folder["last_report"]["imported"], 1, "{folder}");
+    assert_eq!(folder["last_report"]["duplicates"], 1);
+    assert_eq!(folder["last_report"]["rejected"], 1);
+    let mut left: Vec<String> = std::fs::read_dir(&scan)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, [".cache", "doublons", "en-cours.pdf", "erreurs"]);
+    assert!(scan.join("erreurs/page.html.erreur.txt").exists());
+    let docs = c.get("/documents?status=inbox").await;
+    assert_eq!(docs.body["total"], 1);
+    assert_eq!(docs.body["items"][0]["tag_ids"], json!([tag]));
+    // Pas de relève avant l'échéance, sauf demande explicite.
+    assert_eq!(runner.run_due().await.unwrap(), 0);
+    let fid = folder["id"].as_str().unwrap();
+    assert_eq!(
+        c.post(&format!("/sources/{fid}/run"), json!({}))
+            .await
+            .status,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(runner.run_due().await.unwrap(), 1);
+
+    // Dossier absent : l'erreur est consignée sur la source.
+    std::fs::remove_dir_all(&scan).unwrap();
+    c.post(&format!("/sources/{fid}/run"), json!({})).await;
+    runner.run_due().await.unwrap();
+    let src = c.get("/sources").await;
+    let folder = src
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Scanner")
+        .unwrap()
+        .clone();
+    assert!(
+        folder["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("introuvable")
+    );
+
+    // Étiquette supprimée : retirée des sources.
+    c.send("DELETE", &format!("/tags/{tag}"), None, true).await;
+    assert_eq!(c.get("/sources").await.body[1]["tag_ids"], json!([]));
+}
+
+// --- Consultation (M7) ------------------------------------------------------------
+
+async fn zip_names(res: axum::response::Response) -> Vec<(String, Vec<u8>)> {
+    use http_body_util::BodyExt;
+    use std::io::Read;
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).unwrap();
+    (0..zip.len())
+        .map(|i| {
+            let mut f = zip.by_index(i).unwrap();
+            let mut data = Vec::new();
+            f.read_to_end(&mut data).unwrap();
+            (f.name().unwrap().into_owned(), data)
+        })
+        .collect()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn telechargement_groupe_zip(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    user(&pool, "bob", Role::Reader).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    let r = c
+        .upload(
+            "/documents",
+            &[("lettre.pdf", PDF), ("annexe.png", PNG)],
+            &[],
+        )
+        .await;
+    let d1 = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let d2 = r.body["documents"][1]["id"].as_str().unwrap().to_owned();
+    // Titre hostile : ni chemin ni séparateur dans l'archive.
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{d1}"),
+            Some(json!({ "title": "../Courrier/assurance", "document_date": "2025-03-14" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = c
+        .upload(
+            &format!("/documents/{d1}/files"),
+            &[("verso.pdf", b"%PDF-1.4 verso")],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Sélection : ordre conservé, fichiers numérotés, noms sûrs.
+    let res = c
+        .raw_get(&format!("/documents/archive?ids={d1},{d2}"))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "application/zip");
+    let disp = res.headers()[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        disp.starts_with("attachment;") && disp.contains(".zip"),
+        "{disp}"
+    );
+    let entries = zip_names(res).await;
+    let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "2025-03-14 .._Courrier_assurance (1).pdf",
+            "2025-03-14 .._Courrier_assurance (2).pdf",
+            "annexe.png",
+        ]
+    );
+    assert_eq!(entries[0].1, PDF);
+    assert_eq!(entries[2].1, PNG);
+
+    // Version OCR absente : l'original est repris.
+    let res = c
+        .raw_get(&format!("/documents/archive?ids={d2}&version=ocr"))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("annexe.zip")
+    );
+    assert_eq!(zip_names(res).await[0].0, "annexe.png");
+
+    // Erreurs : version inconnue, identifiant invalide ou inconnu, sélection vide ou trop grande.
+    let unknown = uuid::Uuid::now_v7();
+    for (path, status) in [
+        (
+            format!("/documents/archive?ids={d1}&version=autre"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/documents/archive?ids=pas-un-uuid".to_owned(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            format!("/documents/archive?ids={d1},{unknown}"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/documents/archive?ids=".to_owned(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            format!(
+                "/documents/archive?ids={}",
+                (0..201)
+                    .map(|_| uuid::Uuid::now_v7().to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(c.raw_get(&path).await.status(), status, "{path}");
+    }
+
+    // Dossier : vide refusé, puis archive de ses documents.
+    let f = c
+        .post("/folders", json!({ "title": "Sinistre / 2025" }))
+        .await;
+    let fid = f.body["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        c.raw_get(&format!("/folders/{fid}/archive")).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    c.post(
+        &format!("/folders/{fid}/documents"),
+        json!({ "document_ids": [d2] }),
+    )
+    .await;
+
+    // Lecteur : peut télécharger.
+    let mut reader = Client::with_storage(&pool, dir.path());
+    reader.login("bob", PASSWORD, None).await;
+    let res = reader.raw_get(&format!("/folders/{fid}/archive")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("Sinistre _ 2025.zip")
+    );
+    assert_eq!(zip_names(res).await.len(), 1);
+
+    // Sans session : refusé.
+    let mut anon = Client::with_storage(&pool, dir.path());
+    assert_eq!(
+        anon.raw_get(&format!("/documents/archive?ids={d1}"))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Audit, et aucun fichier temporaire laissé.
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = 'documents.archive'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 3);
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("tmp"))
+        .map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+// --- Sauvegarde et pérennité (M8) -------------------------------------------------
+
+/// Base vide supplémentaire sur le même serveur (supprimée par `drop_db`).
+async fn extra_db(pool: &PgPool) -> (PgPool, String) {
+    let name = format!("gedeon_restore_{}", uuid::Uuid::now_v7().simple());
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    let opts = (*pool.connect_options()).clone().database(&name);
+    let other = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    (other, name)
+}
+
+async fn drop_db(pool: &PgPool, other: PgPool, name: &str) {
+    other.close().await;
+    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn table_count(pool: &PgPool, table: &str) -> i64 {
+    sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn backup_config(
+    data: &std::path::Path,
+    backups: &std::path::Path,
+    recipient: &str,
+    key: &str,
+) -> gedeon_core::config::Config {
+    let toml = data
+        .parent()
+        .unwrap()
+        .join(format!("cfg-{}.toml", uuid::Uuid::now_v7()));
+    std::fs::write(
+        &toml,
+        format!(
+            "[database]\nurl = \"postgres://inutilise\"\n[security]\nsecret_key = \"{key}\"\n\
+             [storage]\ndata_dir = \"{}\"\n[backup]\ndir = \"{}\"\nrecipients = [\"{recipient}\"]\ntime = \"\"\n",
+            data.display(),
+            backups.display()
+        ),
+    )
+    .unwrap();
+    gedeon_core::config::Config::load(&toml).unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
+    use age::secrecy::ExposeSecret;
+    use gedeon_core::{backup, rebuild, restore, storage::Storage};
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let backups = root.path().join("backups");
+    std::fs::create_dir_all(&data).unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut c = Client::with_storage(&pool, &data);
+    c.login("admin", PASSWORD, None).await;
+
+    // Données : deux documents classés, un fichier ajouté, catalogue, dossier, lien.
+    let r = c
+        .upload(
+            "/documents",
+            &[("lettre.pdf", PDF), ("annexe.png", PNG)],
+            &[],
+        )
+        .await;
+    let d1 = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let d2 = r.body["documents"][1]["id"].as_str().unwrap().to_owned();
+    c.upload(
+        &format!("/documents/{d1}/files"),
+        &[("verso.pdf", b"%PDF-1.4 verso")],
+        &[],
+    )
+    .await;
+    let cat = c
+        .post("/categories", json!({ "name": "Assurance" }))
+        .await
+        .body["id"]
+        .clone();
+    let tag = c.post("/tags", json!({ "name": "Impôts:2025" })).await.body["id"].clone();
+    let field = c
+        .post("/fields", json!({ "name": "Formule", "kind": "select", "options": { "choices": ["Base", "Confort"] } }))
+        .await
+        .body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{d1}"),
+            Some(
+                json!({ "title": "Police ménage", "document_date": "2025-02-01", "category_id": cat,
+                         "tag_ids": [tag], "notes": "renouvellement tacite",
+                         "fields": { field.clone(): "Confort" } }),
+            ),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let fid = c
+        .post("/folders", json!({ "title": "Assurances" }))
+        .await
+        .body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.post(
+        &format!("/folders/{fid}/documents"),
+        json!({ "document_ids": [d1, d2] }),
+    )
+    .await;
+    c.post(
+        &format!("/documents/{d1}/links"),
+        json!({ "document_id": d2, "note": "annexe" }),
+    )
+    .await;
+
+    // Sans clé publique configurée : refus explicite.
+    assert_eq!(
+        c.post("/backups/run", json!({})).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(c.get("/backups").await.body["configured"], false);
+
+    // Sauvegarde.
+    // Clé post-quantique (recommandée) ; les clés X25519 sont testées dans gedeon-core.
+    let identity = age::pq::Identity::generate();
+    let recipient = identity.to_public().to_string();
+    assert!(recipient.starts_with("age1pq1"), "{recipient}");
+    let key = gedeon_core::crypto::SecretBox::generate_base64();
+    let config = backup_config(&data, &backups, &recipient, &key);
+    let storage = Storage::new(&data);
+    backup::request_run(&pool).await.unwrap();
+    let report = backup::run_if_due(&pool, &storage, &config, None, "test")
+        .await
+        .unwrap()
+        .expect("sauvegarde demandée");
+    assert_eq!(report.documents, 2);
+    assert_eq!(report.files_archived, 3 + 2); // 3 fichiers + 2 metadata.json
+    let st = backup::state(&pool).await.unwrap();
+    assert!(st.last_ok_at.is_some() && st.last_error.is_none() && !st.run_requested);
+    // Rien à faire ensuite (pas d'horaire, pas de demande).
+    assert!(
+        backup::run_if_due(&pool, &storage, &config, None, "test")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(&report.archive).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let bytes = std::fs::read(&report.archive).unwrap();
+        assert!(bytes.starts_with(b"age-encryption.org/v1"));
+        assert!(
+            !bytes.windows(8).any(|w| w == b"%PDF-1.4"),
+            "contenu en clair dans l'archive"
+        );
+    }
+    assert_eq!(backup::list(&backups).await.unwrap().len(), 1);
+
+    let id_file = root.path().join("identity.txt");
+    std::fs::write(
+        &id_file,
+        format!("{}\n", identity.to_string().expose_secret()),
+    )
+    .unwrap();
+    let wrong_file = root.path().join("autre.txt");
+    std::fs::write(
+        &wrong_file,
+        format!(
+            "{}\n",
+            age::pq::Identity::generate().to_string().expose_secret()
+        ),
+    )
+    .unwrap();
+
+    // Restauration dans une base et un dossier neufs.
+    let (target, target_name) = extra_db(&pool).await;
+    let data2 = root.path().join("data2");
+    std::fs::create_dir_all(&data2).unwrap();
+    let storage2 = Storage::new(&data2);
+    let other_key = gedeon_core::crypto::SecretBox::generate_base64();
+    let opts = |identity: &std::path::Path,
+                archive: &std::path::Path,
+                key_out: Option<std::path::PathBuf>| restore::Options {
+        archive: archive.to_path_buf(),
+        identity: identity.to_path_buf(),
+        key_out,
+        config_out: None,
+    };
+    // Mauvaise clé privée.
+    let e = restore::restore(
+        &target,
+        &storage2,
+        &data2,
+        &key,
+        &opts(&wrong_file, &report.archive, None),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("déchiffrement"), "{e}");
+    // Clé maîtresse différente sans --key-out.
+    let e = restore::restore(
+        &target,
+        &storage2,
+        &data2,
+        &other_key,
+        &opts(&id_file, &report.archive, None),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("clé maîtresse"), "{e}");
+    // Archive altérée : refus, rien ne reste.
+    let tampered = root.path().join("altere.tar.zst.age");
+    let mut bytes = std::fs::read(&report.archive).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x55;
+    std::fs::write(&tampered, bytes).unwrap();
+    assert!(
+        restore::restore(
+            &target,
+            &storage2,
+            &data2,
+            &key,
+            &opts(&id_file, &tampered, None)
+        )
+        .await
+        .is_err()
+    );
+    assert!(!data2.join("documents").exists());
+
+    // Restauration réelle, avec extraction de la clé maîtresse.
+    let key_out = root.path().join("cle-restauree");
+    let r = restore::restore(
+        &target,
+        &storage2,
+        &data2,
+        &other_key,
+        &opts(&id_file, &report.archive, Some(key_out.clone())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.documents, 2);
+    assert!(r.damaged.is_empty(), "{:?}", r.damaged);
+    assert_eq!(std::fs::read_to_string(&key_out).unwrap().trim(), key);
+    for t in [
+        "users",
+        "documents",
+        "document_files",
+        "document_tags",
+        "document_field_values",
+        "document_links",
+        "folders",
+        "folder_documents",
+        "categories",
+        "tags",
+        "custom_fields",
+        "audit_log",
+        "jobs",
+    ] {
+        assert_eq!(
+            table_count(&target, t).await,
+            table_count(&pool, t).await,
+            "table {t}"
+        );
+    }
+    assert_eq!(table_count(&target, "sessions").await, 0);
+    // Nouvelle restauration refusée : la cible n'est plus vide.
+    assert!(
+        restore::restore(
+            &target,
+            &storage2,
+            &data2,
+            &key,
+            &opts(&id_file, &report.archive, None)
+        )
+        .await
+        .is_err()
+    );
+
+    // L'instance restaurée fonctionne : connexion (séquence du journal recalée),
+    // recherche, contenu des fichiers.
+    let mut c2 = Client::with_storage(&target, &data2);
+    assert_eq!(
+        c2.login("admin", PASSWORD, None).await.status,
+        StatusCode::OK
+    );
+    let d = c2.get(&format!("/documents/{d1}")).await;
+    assert_eq!(d.body["title"], "Police ménage");
+    assert_eq!(d.body["files"].as_array().unwrap().len(), 2);
+    assert_eq!(c2.get("/documents?q=renouvellement").await.body["total"], 1);
+    let f0 = d.body["files"][0]["id"].as_str().unwrap();
+    let res = c2
+        .raw_get(&format!("/documents/{d1}/files/{f0}/content"))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.into_body().collect().await.unwrap().to_bytes().as_ref(),
+        PDF
+    );
+    drop(c2);
+    drop_db(&pool, target, &target_name).await;
+
+    // Reconstruction depuis les metadata.json seuls (base perdue, aucune sauvegarde).
+    let (fresh, fresh_name) = extra_db(&pool).await;
+    gedeon_core::db::migrate(&fresh).await.unwrap();
+    let r = rebuild::rebuild(&fresh, &storage, &data).await.unwrap();
+    assert_eq!(
+        (r.documents, r.files, r.tags, r.folders, r.links),
+        (2, 3, 1, 1, 1),
+        "{:?}",
+        r.warnings
+    );
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let (title, cat_name): (String, Option<String>) = sqlx::query_as(
+        "SELECT d.title, c.name FROM documents d LEFT JOIN categories c ON c.id = d.category_id WHERE d.id = $1::uuid",
+    )
+    .bind(&d1)
+    .fetch_one(&fresh)
+    .await
+    .unwrap();
+    assert_eq!(
+        (title.as_str(), cat_name.as_deref()),
+        ("Police ménage", Some("Assurance"))
+    );
+    let value: Value = sqlx::query_scalar("SELECT value FROM document_field_values")
+        .fetch_one(&fresh)
+        .await
+        .unwrap();
+    assert_eq!(value, json!("Confort"));
+    // Mêmes identifiants de fichiers qu'avant : les miniatures restent valables.
+    let same: i64 = sqlx::query_scalar("SELECT count(*) FROM document_files")
+        .fetch_one(&fresh)
+        .await
+        .unwrap();
+    assert_eq!(same, 3);
+    let ids_before: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM document_files ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let ids_after: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM document_files ORDER BY id")
+            .fetch_all(&fresh)
+            .await
+            .unwrap();
+    assert_eq!(ids_before, ids_after);
+    assert_eq!(table_count(&fresh, "jobs").await, 2);
+    // Une seconde reconstruction est refusée.
+    assert!(rebuild::rebuild(&fresh, &storage, &data).await.is_err());
+    drop_db(&pool, fresh, &fresh_name).await;
+}
+
+/// Fichiers temporaires restants (dépôts inachevés).
+fn tmp_files(dir: &std::path::Path) -> Vec<String> {
+    files_on_disk(dir)
+        .into_iter()
+        .filter(|f| f.starts_with("tmp/"))
+        .collect()
+}
+
+/// Corrections issues de la revue de code (M10).
+#[sqlx::test(migrations = "../../migrations")]
+async fn revue_de_code_regressions(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Admin).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    // Même fichier deux fois dans un document : signalé, pas ignoré en silence.
+    let r = c
+        .upload(
+            "/documents",
+            &[("a.pdf", PDF), ("b.pdf", PDF)],
+            &[("mode", "single")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    assert_eq!(r.body["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(r.body["rejected"][0]["name"], "b.pdf");
+
+    // Envoi refusé en cours de route (second fichier trop gros) : aucun fichier
+    // ne reste dans la zone temporaire.
+    let big = vec![b'x'; 1024 * 1024 + 1];
+    let r = c
+        .upload(
+            "/documents",
+            &[("ok.txt", b"premier fichier"), ("gros.txt", &big)],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.body);
+    assert!(
+        tmp_files(dir.path()).is_empty(),
+        "{:?}",
+        tmp_files(dir.path())
+    );
+
+    // Suppression d'une catégorie : ses documents classés repassent « à classer ».
+    let cat = c
+        .post("/categories", json!({ "name": "Catégorie éphémère" }))
+        .await
+        .body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let doc = c
+        .upload("/documents", &[("c.txt", b"Contenu C")], &[])
+        .await
+        .body["documents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{doc}"),
+            Some(json!({ "category_id": cat, "status": "filed" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = c
+        .send("DELETE", &format!("/categories/{cat}"), None, true)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let d = c.get(&format!("/documents/{doc}")).await.body;
+    assert_eq!(d["status"], "inbox");
+    assert_eq!(d["category_id"], Value::Null);
+    // Le document reste modifiable.
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{doc}"),
+            Some(json!({ "title": "Renommé" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Filtre numérique sur un champ texte contenant des valeurs non numériques.
+    let field = c
+        .post("/fields", json!({ "name": "Code libre", "kind": "text" }))
+        .await
+        .body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (i, v) in ["N/A", "150", "50"].iter().enumerate() {
+        let id = c
+            .upload(
+                "/documents",
+                &[(&format!("f{i}.txt"), format!("valeur {i}").as_bytes())],
+                &[],
+            )
+            .await
+            .body["documents"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let r = c
+            .send(
+                "PATCH",
+                &format!("/documents/{id}"),
+                Some(json!({ "fields": { field.clone(): v } })),
+                true,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    let r = c
+        .get(&format!(
+            "/documents?field_id={field}&field_op=gt&field_value=100"
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["total"], 1);
+
+    // Fusion : les identifiants d'origine et les liens des sources passent à la cible.
+    let ids: Vec<String> = c
+        .upload(
+            "/documents",
+            &[("t.txt", b"cible"), ("s.txt", b"source"), ("l.txt", b"lie")],
+            &[],
+        )
+        .await
+        .body["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap().to_owned())
+        .collect();
+    let (target, source, linked) = (&ids[0], &ids[1], &ids[2]);
+    sqlx::query(
+        "INSERT INTO document_external_refs (system, external_id, document_id) VALUES ('mayan', '42', $1::uuid)",
+    )
+    .bind(source)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = c
+        .post(
+            &format!("/documents/{source}/links"),
+            json!({ "document_id": linked, "note": "voir aussi" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let m = c
+        .post(
+            &format!("/documents/{target}/merge"),
+            json!({ "source_ids": [source] }),
+        )
+        .await;
+    assert_eq!(m.status, StatusCode::OK, "{}", m.body);
+    assert_eq!(m.body["external_refs"][0]["external_id"], "42");
+    assert_eq!(m.body["links"][0]["document_id"], linked.as_str());
+    assert_eq!(m.body["links"][0]["note"], "voir aussi");
+
+    // Retraits simultanés des deux fichiers d'un document : un seul aboutit.
+    let two = c
+        .upload(
+            "/documents",
+            &[("p1.txt", b"page un"), ("p2.txt", b"page deux")],
+            &[("mode", "single")],
+        )
+        .await
+        .body["documents"][0]
+        .clone();
+    let id = two["id"].as_str().unwrap().to_owned();
+    let f1 = two["files"][0]["id"].as_str().unwrap().to_owned();
+    let f2 = two["files"][1]["id"].as_str().unwrap().to_owned();
+    let mut c2 = Client {
+        app: c.app.clone(),
+        cookie: c.cookie.clone(),
+        csrf: c.csrf.clone(),
+    };
+    let p1 = format!("/documents/{id}/files/{f1}");
+    let p2 = format!("/documents/{id}/files/{f2}");
+    let (a, b) = tokio::join!(
+        c.send("DELETE", &p1, None, true),
+        c2.send("DELETE", &p2, None, true)
+    );
+    let ok = [a.status, b.status]
+        .iter()
+        .filter(|s| **s == StatusCode::NO_CONTENT)
+        .count();
+    assert_eq!(ok, 1, "{:?} {:?}", a.status, b.status);
+    let d = c.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(d["files"].as_array().unwrap().len(), 1);
+
+    // Modification en lot avec ajout à un dossier : un identifiant inconnu n'empêche
+    // pas les autres et n'est pas ajouté.
+    let folder = c.post("/folders", json!({ "title": "Lot" })).await.body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let unknown = uuid::Uuid::now_v7().to_string();
+    let r = c
+        .post(
+            "/documents/bulk",
+            json!({ "ids": [target, unknown], "folder_id": folder }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["updated"], 1);
+    let f = c.get(&format!("/folders/{folder}")).await.body;
+    assert_eq!(f["document_count"], 1);
+
+    // Archive d'un dossier : tous ses documents, sans la limite d'affichage.
+    let res = c.raw_get(&format!("/folders/{folder}/archive")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    assert!(
+        tmp_files(dir.path()).is_empty(),
+        "{:?}",
+        tmp_files(dir.path())
+    );
+}
+
+/// Routes modifiant l'état : (méthode, chemin, réservée aux éditeurs/administrateurs).
+/// Les identifiants n'existent pas : le contrôle d'accès doit précéder toute recherche.
+fn mutating_routes() -> Vec<(&'static str, String, bool)> {
+    let id = uuid::Uuid::now_v7();
+    let other = uuid::Uuid::now_v7();
+    vec![
+        ("POST", "/auth/logout".into(), false),
+        ("POST", "/auth/password".into(), false),
+        ("DELETE", format!("/auth/sessions/{id}"), false),
+        ("POST", "/auth/totp/setup".into(), false),
+        ("POST", "/auth/totp/confirm".into(), false),
+        ("POST", "/auth/totp/disable".into(), false),
+        ("POST", "/users".into(), true),
+        ("PATCH", format!("/users/{id}"), true),
+        ("POST", format!("/users/{id}/password"), true),
+        ("POST", format!("/users/{id}/unlock"), true),
+        ("DELETE", format!("/users/{id}/totp"), true),
+        ("POST", "/categories".into(), true),
+        ("PUT", format!("/categories/{id}"), true),
+        ("DELETE", format!("/categories/{id}"), true),
+        ("POST", "/fields".into(), true),
+        ("PUT", format!("/fields/{id}"), true),
+        ("DELETE", format!("/fields/{id}"), true),
+        ("POST", "/correspondents".into(), true),
+        ("PUT", format!("/correspondents/{id}"), true),
+        ("DELETE", format!("/correspondents/{id}"), true),
+        ("POST", format!("/correspondents/{id}/merge"), true),
+        ("POST", "/tags".into(), true),
+        ("PUT", format!("/tags/{id}"), true),
+        ("DELETE", format!("/tags/{id}"), true),
+        ("POST", format!("/tags/{id}/merge"), true),
+        ("POST", "/documents".into(), true),
+        ("PATCH", format!("/documents/{id}"), true),
+        ("DELETE", format!("/documents/{id}"), true),
+        ("POST", format!("/documents/{id}/restore"), true),
+        ("DELETE", format!("/documents/{id}/purge"), true),
+        ("POST", format!("/documents/{id}/files"), true),
+        ("DELETE", format!("/documents/{id}/files/{other}"), true),
+        ("POST", format!("/documents/{id}/reprocess"), true),
+        (
+            "POST",
+            format!("/documents/{id}/files/{other}/detach"),
+            true,
+        ),
+        ("POST", format!("/documents/{id}/split"), true),
+        ("POST", format!("/documents/{id}/merge"), true),
+        ("POST", "/documents/bulk".into(), true),
+        ("POST", format!("/documents/{id}/links"), true),
+        ("DELETE", format!("/documents/{id}/links/{other}"), true),
+        ("POST", "/folders".into(), true),
+        ("PUT", format!("/folders/{id}"), true),
+        ("DELETE", format!("/folders/{id}"), true),
+        ("POST", format!("/folders/{id}/documents"), true),
+        ("DELETE", format!("/folders/{id}/documents/{other}"), true),
+        ("POST", "/rules".into(), true),
+        ("PUT", format!("/rules/{id}"), true),
+        ("DELETE", format!("/rules/{id}"), true),
+        ("POST", "/jobs/1/retry".into(), true),
+        ("POST", "/saved-searches".into(), false),
+        ("PUT", format!("/saved-searches/{id}"), false),
+        ("DELETE", format!("/saved-searches/{id}"), false),
+        ("POST", "/sources".into(), true),
+        ("PUT", format!("/sources/{id}"), true),
+        ("DELETE", format!("/sources/{id}"), true),
+        ("POST", format!("/sources/{id}/run"), true),
+        ("POST", "/backups/run".into(), true),
+    ]
+}
+
+/// Contrôle d'accès systématique : sans session (401), sans jeton CSRF (403) et,
+/// pour les routes d'écriture, avec un compte lecteur (403).
+#[sqlx::test(migrations = "../../migrations")]
+async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
+    user(&pool, "lea", Role::Reader).await;
+    let body = || Some(json!({}));
+
+    let mut anon = Client::new(&pool);
+    for (method, path, _) in mutating_routes() {
+        let r = anon.send(method, &path, body(), false).await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {path} sans session"
+        );
+    }
+    for path in [
+        "/documents",
+        "/users",
+        "/audit",
+        "/backups",
+        "/sources",
+        "/rules",
+        "/jobs/stats",
+        "/tags",
+        "/folders",
+        "/saved-searches",
+        "/documents/archive?ids=",
+    ] {
+        let r = anon.get(path).await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNAUTHORIZED,
+            "GET {path} sans session"
+        );
+    }
+
+    let mut reader = Client::new(&pool);
+    assert_eq!(
+        reader.login("lea", PASSWORD, None).await.status,
+        StatusCode::OK
+    );
+    for (method, path, _) in mutating_routes() {
+        let r = reader.send(method, &path, body(), false).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{method} {path} sans CSRF");
+        assert_eq!(r.body["error"], "csrf", "{method} {path}");
+    }
+    for (method, path, restricted) in mutating_routes() {
+        if !restricted {
+            continue;
+        }
+        let r = reader.send(method, &path, body(), true).await;
+        // Le dépôt multipart est refusé avant même la lecture du corps.
+        assert!(
+            r.status == StatusCode::FORBIDDEN,
+            "{method} {path} par un lecteur : {}",
+            r.status
+        );
+    }
+    for path in ["/users", "/audit", "/backups", "/sources"] {
+        assert_eq!(
+            reader.get(path).await.status,
+            StatusCode::FORBIDDEN,
+            "GET {path} par un lecteur"
+        );
+    }
+}
+
+/// Cas limites des dépôts et de la consultation.
+#[sqlx::test(migrations = "../../migrations")]
+async fn cas_limites_depot_et_consultation(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+
+    // Fichier vide, exécutable déguisé, HTML : refusés.
+    let r = c
+        .upload(
+            "/documents",
+            &[
+                ("vide.txt", b""),
+                ("facture.pdf", b"MZ\x90\x00\x03\x00\x00\x00\x04\x00"),
+                ("page.html", b"<html><script>alert(1)</script></html>"),
+            ],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["documents"].as_array().unwrap().len(), 0);
+    assert_eq!(r.body["rejected"].as_array().unwrap().len(), 3);
+    assert!(tmp_files(dir.path()).is_empty());
+
+    // Envoi sans fichier.
+    let r = c.upload("/documents", &[], &[("title", "x")]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Nom de fichier hostile : pas de traversée, en-tête Content-Disposition sûr.
+    let r = c
+        .upload(
+            "/documents",
+            &[("../../etc/passwd x;.txt", b"contenu texte")],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let doc = r.body["documents"][0].clone();
+    let id = doc["id"].as_str().unwrap();
+    let fid = doc["files"][0]["id"].as_str().unwrap();
+    let stored = doc["files"][0]["stored_name"].as_str().unwrap();
+    assert!(!stored.contains('/') && !stored.contains(".."), "{stored}");
+    let res = c
+        .raw_get(&format!("/documents/{id}/files/{fid}/content"))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let cd = res.headers()[header::CONTENT_DISPOSITION].to_str().unwrap();
+    assert!(!cd.contains('\r') && !cd.contains('\n'), "{cd}");
+    assert_eq!(
+        res.headers()[header::CONTENT_TYPE],
+        "text/plain; charset=utf-8"
+    );
+    assert!(
+        res.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("sandbox")
+    );
+
+    // Fichier d'un autre document : introuvable, même avec un identifiant valide.
+    let other = c
+        .upload("/documents", &[("autre.txt", b"autre contenu")], &[])
+        .await
+        .body["documents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let res = c
+        .raw_get(&format!("/documents/{other}/files/{fid}/content"))
+        .await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // Identifiants mal formés et pages hors limites.
+    assert_eq!(
+        c.get("/documents/pas-un-uuid").await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let res = c
+        .raw_get(&format!("/documents/{id}/files/{fid}/pages/0"))
+        .await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // Sélections trop grandes pour une archive.
+    let many: Vec<String> = (0..201).map(|_| uuid::Uuid::now_v7().to_string()).collect();
+    let r = c
+        .get(&format!("/documents/archive?ids={}", many.join(",")))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let r = c.post("/documents/bulk", json!({ "ids": many })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Pagination et tri : bornes respectées.
+    let r = c.get("/documents?limit=100000&offset=-5&sort=title").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = c.get("/documents?sort=inconnu").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Recherche avec caractères spéciaux : jamais d'erreur SQL.
+    for q in ["'", "\"", "a & b | !c", "%_\\", "-", "OR", "(((", "é*"] {
+        let r = c.get(&format!("/documents?q={}", urlencoding(q))).await;
+        assert_eq!(r.status, StatusCode::OK, "q={q} : {}", r.body);
+    }
+
+    // Dépôt dans un document de la corbeille : refusé.
+    c.send("DELETE", &format!("/documents/{other}"), None, true)
+        .await;
+    let r = c
+        .upload(
+            &format!("/documents/{other}/files"),
+            &[("ajout.txt", b"ajout")],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(tmp_files(dir.path()).is_empty());
+}

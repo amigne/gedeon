@@ -1,0 +1,695 @@
+//! Documents : liste, dépôt, consultation, classement, fichiers, corbeille, liens.
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use gedeon_core::documents::{
+    self, Detail, Incoming, IngestOptions, Ingested, ListFilter, Page, Update,
+};
+use gedeon_core::{archive, audit, organize};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::app::AppState;
+use crate::auth::{Admin, Auth, Writer};
+use crate::error::{ApiError, ApiResult};
+
+pub fn router(max_request_bytes: usize) -> Router<AppState> {
+    Router::new()
+        .route("/", get(list).post(upload))
+        .route("/{id}", get(read).patch(update).delete(trash))
+        .route("/{id}/restore", post(restore))
+        .route("/{id}/purge", delete(purge))
+        .route("/{id}/files", post(add_files))
+        .route("/{id}/files/{file_id}", delete(remove_file))
+        .route("/{id}/files/{file_id}/content", get(content))
+        .route("/{id}/files/{file_id}/thumbnail", get(thumbnail))
+        .route("/{id}/reprocess", post(reprocess))
+        .route("/{id}/files/{file_id}/pages/{page}", get(page_thumbnail))
+        .route("/{id}/files/{file_id}/detach", post(detach))
+        .route("/{id}/split", post(split))
+        .route("/{id}/merge", post(merge))
+        .route("/bulk", post(bulk))
+        .route("/archive", get(archive_selection))
+        .route("/{id}/links", post(link))
+        .route("/{id}/links/{other}", delete(unlink))
+        .layer(DefaultBodyLimit::max(max_request_bytes))
+}
+
+async fn list(
+    State(s): State<AppState>,
+    _auth: Auth,
+    Query(f): Query<ListFilter>,
+) -> ApiResult<Json<Page>> {
+    Ok(Json(documents::list(&s.pool, &f).await?))
+}
+
+async fn read(
+    State(s): State<AppState>,
+    _auth: Auth,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Detail>> {
+    Ok(Json(documents::get(&s.pool, id).await?))
+}
+
+/// Contenu d'un formulaire de dépôt.
+struct UploadForm {
+    files: Vec<Incoming>,
+    title: Option<String>,
+    single: bool,
+    allow_duplicates: bool,
+}
+
+const MAX_FILES_PER_UPLOAD: usize = 200;
+
+/// Lit le formulaire multipart en écrivant chaque fichier dans la zone temporaire.
+async fn read_form(s: &AppState, mut mp: Multipart) -> ApiResult<UploadForm> {
+    let mut form = UploadForm {
+        files: Vec::new(),
+        title: None,
+        single: false,
+        allow_duplicates: false,
+    };
+    let bad = |e: axum::extract::multipart::MultipartError| {
+        ApiError::bad_request(format!("formulaire invalide : {}", e.body_text()))
+    };
+    while let Some(mut field) = mp.next_field().await.map_err(bad)? {
+        match field.name() {
+            Some("files") => {
+                if form.files.len() >= MAX_FILES_PER_UPLOAD {
+                    return Err(ApiError::bad_request("200 fichiers au maximum par envoi"));
+                }
+                let name: String = field
+                    .file_name()
+                    .unwrap_or("fichier")
+                    .chars()
+                    .take(255)
+                    .collect();
+                let mut up = s.storage.begin_upload(s.max_file_bytes).await?;
+                while let Some(chunk) = field.chunk().await.map_err(bad)? {
+                    up.write(&chunk).await.map_err(|e| match e {
+                        gedeon_core::Error::Validation(m) => ApiError::new(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "too_large",
+                            format!("{name} : {m}"),
+                        ),
+                        other => other.into(),
+                    })?;
+                }
+                form.files.push(Incoming {
+                    original_name: name,
+                    staged: up.finish().await?,
+                });
+            }
+            Some("title") => form.title = Some(field.text().await.map_err(bad)?),
+            Some("mode") => form.single = field.text().await.map_err(bad)? == "single",
+            Some("allow_duplicates") => {
+                form.allow_duplicates = field.text().await.map_err(bad)? == "true"
+            }
+            _ => {}
+        }
+    }
+    if form.files.is_empty() {
+        return Err(ApiError::bad_request("aucun fichier reçu"));
+    }
+    Ok(form)
+}
+
+#[derive(Serialize, Default)]
+struct UploadResult {
+    documents: Vec<Detail>,
+    duplicates: Vec<documents::Duplicate>,
+    rejected: Vec<documents::Rejected>,
+}
+
+impl UploadResult {
+    fn absorb(&mut self, i: Ingested) {
+        self.documents.extend(i.document);
+        self.duplicates.extend(i.duplicates);
+        self.rejected.extend(i.rejected);
+    }
+}
+
+/// Dépôt : un document par fichier (par défaut) ou un seul document (`mode=single`).
+async fn upload(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    mp: Multipart,
+) -> ApiResult<(StatusCode, Json<UploadResult>)> {
+    let form = read_form(&s, mp).await?;
+    let groups: Vec<Vec<Incoming>> = if form.single {
+        vec![form.files]
+    } else {
+        form.files.into_iter().map(|f| vec![f]).collect()
+    };
+    let mut result = UploadResult::default();
+    for group in groups {
+        let ingested = documents::ingest(
+            &s.pool,
+            &s.storage,
+            group,
+            IngestOptions {
+                title: form.title.as_deref().filter(|_| form.single),
+                source: "upload",
+                created_by: Some(auth.user.id),
+                allow_duplicates: form.allow_duplicates,
+                priority: gedeon_core::jobs::PRIORITY_INTERACTIVE,
+            },
+        )
+        .await?;
+        if let Some(d) = &ingested.document {
+            audit::record(
+                &s.pool,
+                &auth.actor(),
+                "document.created",
+                Some(&d.summary.id.to_string()),
+                json!({ "title": d.summary.title, "files": d.files.len() }),
+            )
+            .await?;
+        }
+        result.absorb(ingested);
+    }
+    let status = if result.documents.is_empty() {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(result)))
+}
+
+async fn add_files(
+    State(s): State<AppState>,
+    _: Writer,
+    Path(id): Path<Uuid>,
+    mp: Multipart,
+) -> ApiResult<Json<UploadResult>> {
+    let form = read_form(&s, mp).await?;
+    let ingested =
+        documents::add_files(&s.pool, &s.storage, id, form.files, form.allow_duplicates).await?;
+    let mut result = UploadResult::default();
+    result.absorb(ingested);
+    Ok(Json(result))
+}
+
+async fn update(
+    State(s): State<AppState>,
+    _: Writer,
+    Path(id): Path<Uuid>,
+    Json(upd): Json<Update>,
+) -> ApiResult<Json<Detail>> {
+    Ok(Json(documents::update(&s.pool, &s.storage, id, upd).await?))
+}
+
+async fn trash(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let d = documents::get(&s.pool, id).await?;
+    documents::trash(&s.pool, &s.storage, id).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "document.trashed",
+        Some(&id.to_string()),
+        json!({ "title": d.summary.title }),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn restore(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let d = documents::get(&s.pool, id).await?;
+    documents::restore(&s.pool, &s.storage, id).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "document.restored",
+        Some(&id.to_string()),
+        json!({ "title": d.summary.title }),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Suppression définitive (administrateurs uniquement, depuis la corbeille).
+async fn purge(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let d = documents::get(&s.pool, id).await?;
+    documents::purge(&s.pool, &s.storage, id).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "document.purged",
+        Some(&id.to_string()),
+        json!({ "title": d.summary.title }),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_file(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Path((id, file_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<StatusCode> {
+    documents::remove_file(&s.pool, &s.storage, id, file_id).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "document.file_removed",
+        Some(&id.to_string()),
+        json!({ "file": file_id }),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ContentQuery {
+    #[serde(default)]
+    download: bool,
+    version: Option<String>,
+}
+
+/// `Content-Disposition` avec un nom de fichier encodé (RFC 6266 / 5987).
+pub(crate) fn disposition(kind: &str, name: &str) -> HeaderValue {
+    let ascii: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-_. ".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded: String = name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    HeaderValue::from_str(&format!(
+        "{kind}; filename=\"{ascii}\"; filename*=UTF-8''{encoded}"
+    ))
+    .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
+
+async fn content(
+    State(s): State<AppState>,
+    _auth: Auth,
+    Path((id, file_id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<ContentQuery>,
+) -> ApiResult<Response> {
+    let (file, original) = documents::file(&s.pool, &s.storage, id, file_id).await?;
+    // `version=ocr` : PDF avec couche texte produit par l'OCR.
+    let (path, mime, name) = if q.version.as_deref() == Some("ocr") {
+        let ocr = file.ocr_name.clone().ok_or(gedeon_core::Error::NotFound)?;
+        let path = original.with_file_name(&ocr);
+        (path, "application/pdf".to_owned(), ocr)
+    } else {
+        (original, file.mime_type.clone(), file.stored_name.clone())
+    };
+    let handle = tokio::fs::File::open(&path).await.map_err(|e| {
+        tracing::error!(chemin = %path.display(), erreur = %e, "fichier introuvable sur disque");
+        gedeon_core::Error::NotFound
+    })?;
+    let size = handle
+        .metadata()
+        .await
+        .map_err(gedeon_core::Error::from)?
+        .len();
+    let previewable =
+        mime == "application/pdf" || mime.starts_with("image/") || mime == "text/plain";
+    let inline = previewable && !q.download;
+    let content_type = if mime == "text/plain" {
+        "text/plain; charset=utf-8"
+    } else {
+        mime.as_str()
+    };
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(handle));
+    let mut res = body.into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(content_type)
+            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        disposition(if inline { "inline" } else { "attachment" }, &name),
+    );
+    file_security_headers(h, mime == "application/pdf");
+    Ok(res)
+}
+
+/// En-têtes d'un fichier servi : affichable uniquement dans l'application elle-même.
+fn file_security_headers(h: &mut axum::http::HeaderMap, pdf: bool) {
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    let csp = if pdf {
+        // Le lecteur PDF de Chrome s'appuie sur un <embed> : default-src/object-src
+        // le bloqueraient. Le type est fixé et `nosniff` empêche toute réinterprétation.
+        "frame-ancestors 'self'"
+    } else {
+        "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'self'; sandbox"
+    };
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(csp),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+}
+
+/// Vignette JPEG de la première page (produite par le worker).
+async fn thumbnail(
+    State(s): State<AppState>,
+    _auth: Auth,
+    Path((id, file_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Response> {
+    let (file, _) = documents::file(&s.pool, &s.storage, id, file_id).await?;
+    if !file.has_thumbnail {
+        return Err(gedeon_core::Error::NotFound.into());
+    }
+    let bytes = tokio::fs::read(s.storage.thumbnail_path(file.id))
+        .await
+        .map_err(|_| gedeon_core::Error::NotFound)?;
+    let mut res = bytes.into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    file_security_headers(h, false);
+    Ok(res)
+}
+
+/// Miniature d'une page d'un PDF (outil de découpage), produite à la demande.
+async fn page_thumbnail(
+    State(s): State<AppState>,
+    _auth: Auth,
+    Path((id, file_id, page)): Path<(Uuid, Uuid, u32)>,
+) -> ApiResult<Response> {
+    let (file, path) = documents::file(&s.pool, &s.storage, id, file_id).await?;
+    let pages = file
+        .page_count
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    if file.mime_type != "application/pdf" || page == 0 || page > pages {
+        return Err(gedeon_core::Error::NotFound.into());
+    }
+    let cached = s.storage.page_thumbnail_path(file.id, page);
+    if !tokio::fs::try_exists(&cached).await.unwrap_or(false) {
+        let _slot = s
+            .render_slots
+            .acquire()
+            .await
+            .map_err(|_| gedeon_core::Error::NotFound)?;
+        if !tokio::fs::try_exists(&cached).await.unwrap_or(false) {
+            let work = s.storage.work_dir().await?;
+            let made = s
+                .tools
+                .page_thumbnail(&work, &path, page as usize, 300)
+                .await;
+            let stored = match made {
+                Ok(jpg) => s.storage.put_page_thumbnail(file.id, page, &jpg).await,
+                Err(e) => Err(e),
+            };
+            s.storage.remove_work_dir(&work).await;
+            stored?;
+        }
+    }
+    let bytes = tokio::fs::read(&cached)
+        .await
+        .map_err(|_| gedeon_core::Error::NotFound)?;
+    let mut res = bytes.into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    file_security_headers(h, false);
+    Ok(res)
+}
+
+async fn detach(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Path((id, file_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<Detail>> {
+    let new_id =
+        organize::detach_file(&s.pool, &s.storage, id, file_id, Some(auth.user.id)).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "document.file_detached",
+        Some(&id.to_string()),
+        json!({ "file_id": file_id, "new_document": new_id }),
+    )
+    .await?;
+    Ok(Json(documents::get(&s.pool, new_id).await?))
+}
+
+async fn split(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Path(id): Path<Uuid>,
+    Json(req): Json<organize::SplitRequest>,
+) -> ApiResult<Json<organize::SplitResult>> {
+    let out = organize::split(&s.pool, &s.storage, &s.tools, id, &req, Some(auth.user.id)).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "document.split",
+        Some(&id.to_string()),
+        json!({ "documents": out.documents, "folder_id": out.folder_id }),
+    )
+    .await?;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct MergeRequest {
+    source_ids: Vec<Uuid>,
+}
+
+async fn merge(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Path(id): Path<Uuid>,
+    Json(req): Json<MergeRequest>,
+) -> ApiResult<Json<Detail>> {
+    let d = organize::merge(&s.pool, &s.storage, id, &req.source_ids).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "document.merged",
+        Some(&id.to_string()),
+        json!({ "sources": req.source_ids }),
+    )
+    .await?;
+    Ok(Json(d))
+}
+
+async fn bulk(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Json(req): Json<organize::BulkUpdate>,
+) -> ApiResult<Json<organize::BulkResult>> {
+    let out = organize::bulk_update(&s.pool, &s.storage, &req).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "document.bulk_updated",
+        None,
+        json!({ "count": out.updated, "errors": out.errors.len() }),
+    )
+    .await?;
+    Ok(Json(out))
+}
+
+/// Relance le traitement complet (OCR, extraction, suggestions).
+async fn reprocess(
+    State(s): State<AppState>,
+    _: Writer,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    gedeon_core::processing::reprocess(&s.pool, id).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize)]
+struct LinkRequest {
+    document_id: Uuid,
+    #[serde(default)]
+    note: String,
+}
+
+async fn link(
+    State(s): State<AppState>,
+    _: Writer,
+    Path(id): Path<Uuid>,
+    Json(req): Json<LinkRequest>,
+) -> ApiResult<StatusCode> {
+    documents::link(&s.pool, &s.storage, id, req.document_id, &req.note).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn unlink(
+    State(s): State<AppState>,
+    _: Writer,
+    Path((id, other)): Path<(Uuid, Uuid)>,
+) -> ApiResult<StatusCode> {
+    documents::unlink(&s.pool, &s.storage, id, other).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nom_de_fichier_encode() {
+        let h = disposition("inline", "01-Été \"x\".pdf");
+        let s = h.to_str().unwrap();
+        assert!(s.starts_with("inline; filename=\"01-_t_ _x_.pdf\""), "{s}");
+        assert!(
+            s.contains("filename*=UTF-8''01-%C3%89t%C3%A9%20%22x%22.pdf"),
+            "{s}"
+        );
+        // Retours à la ligne et points-virgules : neutralisés (pas d'injection d'en-tête).
+        let h = disposition("attachment", "a\r\nSet-Cookie: x=1; b.pdf");
+        let s = h.to_str().unwrap();
+        assert!(!s.contains('\r') && !s.contains('\n'), "{s}");
+        assert!(
+            s.starts_with("attachment; filename=\"a__Set-Cookie_ x_1_ b.pdf\""),
+            "{s}"
+        );
+    }
+}
+
+// --- Téléchargement groupé ----------------------------------------------------
+
+/// Nombre maximal de documents dans une sélection passée par l'URL.
+const MAX_SELECTION: usize = 200;
+
+#[derive(Deserialize)]
+pub(crate) struct ArchiveQuery {
+    #[serde(default)]
+    ids: String,
+    version: Option<String>,
+}
+
+impl ArchiveQuery {
+    pub(crate) fn version(&self) -> ApiResult<archive::Version> {
+        match self.version.as_deref() {
+            None | Some("original") => Ok(archive::Version::Original),
+            Some("ocr") => Ok(archive::Version::Ocr),
+            Some(_) => {
+                Err(gedeon_core::Error::Validation("version : original ou ocr".into()).into())
+            }
+        }
+    }
+}
+
+/// `GET /documents/archive?ids=a,b,c&version=original|ocr` : ZIP d'une sélection.
+async fn archive_selection(
+    State(s): State<AppState>,
+    auth: Auth,
+    Query(q): Query<ArchiveQuery>,
+) -> ApiResult<Response> {
+    let version = q.version()?;
+    let ids = q
+        .ids
+        .split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(|x| {
+            Uuid::parse_str(x).map_err(|_| {
+                gedeon_core::Error::Validation("identifiant de document invalide".into())
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if ids.len() > MAX_SELECTION {
+        return Err(gedeon_core::Error::Validation(format!(
+            "{MAX_SELECTION} documents au plus par téléchargement"
+        ))
+        .into());
+    }
+    let name = if ids.len() == 1 {
+        documents::get(&s.pool, ids[0]).await?.summary.title
+    } else {
+        format!("Gedeon {}", chrono::Utc::now().format("%Y-%m-%d"))
+    };
+    serve_archive(&s, &auth, &ids, version, &name, None).await
+}
+
+/// Construit l'archive, l'audite et la sert ; le fichier temporaire est supprimé
+/// dès son ouverture (le flux reste lisible jusqu'à la fin).
+pub(crate) async fn serve_archive(
+    s: &AppState,
+    auth: &Auth,
+    ids: &[Uuid],
+    version: archive::Version,
+    name: &str,
+    folder: Option<Uuid>,
+) -> ApiResult<Response> {
+    let built = {
+        let _slot = s
+            .render_slots
+            .acquire()
+            .await
+            .map_err(|_| gedeon_core::Error::NotFound)?;
+        archive::build(&s.pool, &s.storage, ids, version).await?
+    };
+    let opened = tokio::fs::File::open(&built.path).await;
+    let size = match &opened {
+        Ok(f) => f.metadata().await.map(|m| m.len()),
+        Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+    };
+    s.storage.remove_work_dir(&built.work_dir).await;
+    let handle = opened.map_err(gedeon_core::Error::from)?;
+    let size = size.map_err(gedeon_core::Error::from)?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "documents.archive",
+        folder.map(|f| f.to_string()).as_deref(),
+        json!({
+            "documents": built.documents,
+            "files": built.entries,
+            "version": if version == archive::Version::Ocr { "ocr" } else { "original" },
+        }),
+    )
+    .await?;
+    let file_name = format!("{}.zip", archive::safe_component(name, "Gedeon"));
+    let mut res = Body::from_stream(tokio_util::io::ReaderStream::new(handle)).into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        disposition("attachment", &file_name),
+    );
+    file_security_headers(h, false);
+    Ok(res)
+}

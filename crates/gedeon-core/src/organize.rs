@@ -1,0 +1,462 @@
+//! Réorganisation des documents : découpage (F-21), détachement d'un fichier,
+//! fusion (F-22) et modification en lot (F-25).
+//!
+//! Les fichiers sont toujours copiés vers leur nouveau document avant toute
+//! suppression : une erreur en cours de route ne fait jamais perdre de fichier.
+
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::documents::{self, Incoming, IngestOptions, Status, Update};
+use crate::extract::Tools;
+use crate::folders::{self, FolderInput};
+use crate::jobs;
+use crate::storage::Storage;
+use crate::{Error, Result};
+
+fn deserialize_some<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+fn stem(name: &str) -> &str {
+    name.rsplit_once('.').map_or(name, |(s, _)| s)
+}
+
+/// Crée un document à partir d'un fichier existant (copié).
+async fn new_document_from(
+    pool: &PgPool,
+    storage: &Storage,
+    path: &std::path::Path,
+    original_name: String,
+    title: String,
+    source: &str,
+    created_by: Option<Uuid>,
+) -> Result<Uuid> {
+    let staged = storage.stage_copy(path).await?;
+    let ingested = documents::ingest(
+        pool,
+        storage,
+        vec![Incoming {
+            original_name,
+            staged,
+        }],
+        IngestOptions {
+            title: Some(&title),
+            source,
+            created_by,
+            allow_duplicates: true,
+            priority: jobs::PRIORITY_INTERACTIVE,
+        },
+    )
+    .await?;
+    match (ingested.document, ingested.rejected.first()) {
+        (Some(d), _) => Ok(d.summary.id),
+        (None, Some(r)) => Err(Error::Validation(format!("{} : {}", r.name, r.reason))),
+        (None, None) => Err(Error::Validation("aucun document créé".into())),
+    }
+}
+
+// --- Découpage --------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SplitRequest {
+    /// Le document est coupé après chacune de ces pages (base 1).
+    pub after_pages: Vec<usize>,
+    /// Si présent, les morceaux sont regroupés dans un nouveau dossier de ce nom.
+    #[serde(default)]
+    pub folder_title: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SplitResult {
+    pub documents: Vec<Uuid>,
+    pub folder_id: Option<Uuid>,
+}
+
+/// Bornes des morceaux à partir des coupures (`after_pages`) et du nombre de pages.
+pub fn ranges(after_pages: &[usize], page_count: usize) -> Result<Vec<(usize, usize)>> {
+    let mut cuts: Vec<usize> = after_pages.to_vec();
+    cuts.sort_unstable();
+    cuts.dedup();
+    if cuts.is_empty() {
+        return Err(Error::Validation("indiquez au moins une coupure".into()));
+    }
+    if cuts.iter().any(|&c| c == 0 || c >= page_count) {
+        return Err(Error::Validation("coupure hors du document".into()));
+    }
+    let mut out = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 1;
+    for c in cuts {
+        out.push((start, c));
+        start = c + 1;
+    }
+    out.push((start, page_count));
+    Ok(out)
+}
+
+/// Découpe un document PDF d'un seul fichier en plusieurs documents. L'original
+/// part à la corbeille (restaurable).
+pub async fn split(
+    pool: &PgPool,
+    storage: &Storage,
+    tools: &Tools,
+    id: Uuid,
+    req: &SplitRequest,
+    created_by: Option<Uuid>,
+) -> Result<SplitResult> {
+    let doc = documents::get(pool, id).await?;
+    if doc.summary.deleted_at.is_some() {
+        return Err(Error::Validation(
+            "le document est dans la corbeille".into(),
+        ));
+    }
+    let [file] = doc.files.as_slice() else {
+        return Err(Error::Validation(
+            "le découpage porte sur un document d'un seul fichier : détachez d'abord les autres fichiers".into(),
+        ));
+    };
+    if file.mime_type != "application/pdf" {
+        return Err(Error::Validation(
+            "seuls les PDF peuvent être découpés".into(),
+        ));
+    }
+    let source = storage.file_path(&doc.storage_path, &file.stored_name)?;
+    let work = storage.work_dir().await?;
+    let result = async {
+        let pages = match file.page_count {
+            Some(n) => usize::try_from(n).unwrap_or(0),
+            None => tools
+                .pdf_pages(&work, &source)
+                .await
+                .map_or(0, |n| usize::try_from(n).unwrap_or(0)),
+        };
+        let ranges = ranges(&req.after_pages, pages)?;
+        let parts = tools.split_pdf(&work, &source, &ranges).await?;
+        let n = parts.len();
+        let mut created = Vec::with_capacity(n);
+        for (i, (part, (a, b))) in parts.iter().zip(&ranges).enumerate() {
+            let pages = if a == b {
+                format!("page-{a}")
+            } else {
+                format!("pages-{a}-{b}")
+            };
+            let name = format!("{}-{pages}.pdf", stem(&file.original_name));
+            let title: String = format!("{} ({}/{n})", doc.summary.title, i + 1)
+                .chars()
+                .take(300)
+                .collect();
+            created.push(
+                new_document_from(pool, storage, part, name, title, "split", created_by).await?,
+            );
+        }
+        Ok::<_, Error>(created)
+    }
+    .await;
+    storage.remove_work_dir(&work).await;
+    let created = result?;
+
+    let folder_id = match req
+        .folder_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        Some(title) => {
+            let f = folders::create(
+                pool,
+                FolderInput {
+                    title: title.to_owned(),
+                    folder_date: doc.summary.document_date,
+                    notes: String::new(),
+                },
+            )
+            .await?;
+            folders::add_documents(pool, storage, f.folder.id, &created).await?;
+            Some(f.folder.id)
+        }
+        None => None,
+    };
+    documents::trash(pool, storage, id).await?;
+    Ok(SplitResult {
+        documents: created,
+        folder_id,
+    })
+}
+
+// --- Détachement d'un fichier --------------------------------------------------------
+
+/// Fait d'un fichier d'un document multi-fichiers un document à part.
+pub async fn detach_file(
+    pool: &PgPool,
+    storage: &Storage,
+    id: Uuid,
+    file_id: Uuid,
+    created_by: Option<Uuid>,
+) -> Result<Uuid> {
+    let doc = documents::get(pool, id).await?;
+    if doc.summary.deleted_at.is_some() {
+        return Err(Error::Validation(
+            "le document est dans la corbeille".into(),
+        ));
+    }
+    let file = doc
+        .files
+        .iter()
+        .find(|f| f.id == file_id)
+        .ok_or(Error::NotFound)?;
+    if doc.files.len() < 2 {
+        return Err(Error::Validation("le document n'a qu'un fichier".into()));
+    }
+    let path = storage.file_path(&doc.storage_path, &file.stored_name)?;
+    let title = stem(&file.original_name).replace(['_', '-'], " ");
+    let title = if title.trim().is_empty() {
+        doc.summary.title.clone()
+    } else {
+        title
+    };
+    let new_id = new_document_from(
+        pool,
+        storage,
+        &path,
+        file.original_name.clone(),
+        title,
+        "detach",
+        created_by,
+    )
+    .await?;
+    documents::remove_file(pool, storage, id, file_id).await?;
+    Ok(new_id)
+}
+
+// --- Fusion -----------------------------------------------------------------------
+
+/// Réunit les fichiers de `sources` dans `target` ; étiquettes, dossiers et notes
+/// sont repris, puis les documents sources sont supprimés.
+pub async fn merge(
+    pool: &PgPool,
+    storage: &Storage,
+    target: Uuid,
+    sources: &[Uuid],
+) -> Result<documents::Detail> {
+    let mut seen = Vec::new();
+    for s in sources {
+        if *s == target || seen.contains(s) {
+            return Err(Error::Validation(
+                "liste de documents à fusionner invalide".into(),
+            ));
+        }
+        seen.push(*s);
+    }
+    if sources.is_empty() {
+        return Err(Error::Validation(
+            "choisissez au moins un document à fusionner".into(),
+        ));
+    }
+    let target_doc = documents::get(pool, target).await?;
+    if target_doc.summary.deleted_at.is_some() {
+        return Err(Error::Validation(
+            "le document cible est dans la corbeille".into(),
+        ));
+    }
+    let mut docs = Vec::new();
+    for s in sources {
+        let d = documents::get(pool, *s).await?;
+        if d.summary.deleted_at.is_some() {
+            return Err(Error::Validation(format!(
+                "« {} » est dans la corbeille",
+                d.summary.title
+            )));
+        }
+        docs.push(d);
+    }
+
+    // 1. Copie des fichiers dans la cible.
+    let mut incoming = Vec::new();
+    for d in &docs {
+        for f in &d.files {
+            let path = storage.file_path(&d.storage_path, &f.stored_name)?;
+            incoming.push(Incoming {
+                original_name: f.original_name.clone(),
+                staged: storage.stage_copy(&path).await?,
+            });
+        }
+    }
+    documents::add_files(pool, storage, target, incoming, true).await?;
+
+    // 2. Étiquettes, dossiers et notes.
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO document_tags (document_id, tag_id)
+         SELECT $1, tag_id FROM document_tags WHERE document_id = ANY($2) ON CONFLICT DO NOTHING",
+    )
+    .bind(target)
+    .bind(sources)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO folder_documents (folder_id, document_id, position)
+         SELECT folder_id, $1, position FROM folder_documents WHERE document_id = ANY($2)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(target)
+    .bind(sources)
+    .execute(&mut *tx)
+    .await?;
+    // Identifiants d'origine (migration) et liens libres des sources : repris par la cible.
+    sqlx::query("UPDATE document_external_refs SET document_id = $1 WHERE document_id = ANY($2)")
+        .bind(target)
+        .bind(sources)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO document_links (a_id, b_id, note)
+         SELECT least(o, $1), greatest(o, $1), note FROM (
+             SELECT CASE WHEN a_id = ANY($2) THEN b_id ELSE a_id END AS o, note
+             FROM document_links WHERE a_id = ANY($2) OR b_id = ANY($2)
+         ) l
+         WHERE o <> $1 AND NOT (o = ANY($2))
+         ON CONFLICT (a_id, b_id) DO NOTHING",
+    )
+    .bind(target)
+    .bind(sources)
+    .execute(&mut *tx)
+    .await?;
+    let extra: Vec<String> = docs
+        .iter()
+        .filter(|d| !d.notes.trim().is_empty())
+        .map(|d| format!("[{}] {}", d.summary.title, d.notes.trim()))
+        .collect();
+    if !extra.is_empty() {
+        let notes = [target_doc.notes.trim().to_owned()]
+            .into_iter()
+            .chain(extra)
+            .filter(|n| !n.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        sqlx::query("UPDATE documents SET notes = $2 WHERE id = $1")
+            .bind(target)
+            .bind(notes)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+
+    // 3. Suppression des sources (leurs fichiers sont désormais dans la cible).
+    for s in sources {
+        documents::delete_now(pool, storage, *s).await?;
+    }
+    documents::sync_metadata(pool, storage, target).await?;
+    documents::get(pool, target).await
+}
+
+// --- Modification en lot -------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BulkUpdate {
+    pub ids: Vec<Uuid>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub category_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub correspondent_id: Option<Option<Uuid>>,
+    #[serde(default)]
+    pub add_tag_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub remove_tag_ids: Vec<Uuid>,
+    pub status: Option<Status>,
+    /// Ajoute les documents à ce dossier.
+    pub folder_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BulkError {
+    pub id: Uuid,
+    pub title: String,
+    pub message: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct BulkResult {
+    pub updated: usize,
+    pub errors: Vec<BulkError>,
+}
+
+pub const MAX_BULK: usize = 500;
+
+/// Applique les mêmes modifications à chaque document ; un document refusé
+/// (champ obligatoire manquant…) n'empêche pas les autres.
+pub async fn bulk_update(pool: &PgPool, storage: &Storage, req: &BulkUpdate) -> Result<BulkResult> {
+    if req.ids.is_empty() || req.ids.len() > MAX_BULK {
+        return Err(Error::Validation(format!(
+            "sélection : 1 à {MAX_BULK} documents"
+        )));
+    }
+    let mut out = BulkResult::default();
+    let mut updated = Vec::with_capacity(req.ids.len());
+    for id in &req.ids {
+        let doc = match documents::get(pool, *id).await {
+            Ok(d) => d,
+            Err(Error::NotFound) => continue,
+            Err(e) => return Err(e),
+        };
+        let tag_ids = if req.add_tag_ids.is_empty() && req.remove_tag_ids.is_empty() {
+            None
+        } else {
+            let mut tags: Vec<Uuid> = doc
+                .summary
+                .tag_ids
+                .iter()
+                .copied()
+                .filter(|t| !req.remove_tag_ids.contains(t))
+                .collect();
+            for t in &req.add_tag_ids {
+                if !tags.contains(t) {
+                    tags.push(*t);
+                }
+            }
+            Some(tags)
+        };
+        let upd = Update {
+            category_id: req.category_id,
+            correspondent_id: req.correspondent_id,
+            status: req.status,
+            tag_ids,
+            ..Default::default()
+        };
+        match documents::update(pool, storage, *id, upd).await {
+            Ok(_) => {
+                out.updated += 1;
+                updated.push(*id);
+            }
+            Err(Error::Validation(message)) => out.errors.push(BulkError {
+                id: *id,
+                title: doc.summary.title.clone(),
+                message,
+            }),
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(folder) = req.folder_id {
+        // Seuls les documents effectivement modifiés rejoignent le dossier.
+        folders::add_documents(pool, storage, folder, &updated).await?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bornes_des_morceaux() {
+        assert_eq!(ranges(&[2], 5).unwrap(), vec![(1, 2), (3, 5)]);
+        assert_eq!(ranges(&[4, 1, 4], 5).unwrap(), vec![(1, 1), (2, 4), (5, 5)]);
+        assert!(ranges(&[], 5).is_err());
+        assert!(ranges(&[5], 5).is_err());
+        assert!(ranges(&[0], 5).is_err());
+    }
+}
