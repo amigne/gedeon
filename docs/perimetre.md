@@ -123,7 +123,7 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
   - Seul le texte OCR est envoyé, tronqué ; jamais le fichier. Seule exception : F-63.
   - Utilisation exclusive d'API dont les conditions excluent l'entraînement sur les données transmises.
   - Les suggestions ne sont jamais appliquées sans validation, sauf règle explicite.
-- **F-61 Embeddings locaux** (modèle multilingue léger, exécution CPU) pour la recherche sémantique et la similarité.
+- **F-61 Embeddings locaux** (modèle multilingue léger, exécution CPU) pour la recherche sémantique et la similarité. **Modèle retenu : voyage-4-nano** (Apache 2.0), ONNX quantifié en 4 bits, vecteurs de 512 dimensions ; second choix : snowflake-arctic-embed-m-v2.0 en int8. Banc d'essai et justification : [embeddings.md](embeddings.md).
 - **F-62 Re-classification** des documents migrés (étiquette `from:mayan`) : les écarts alimentent l'écran de revue (F-26). Traitement en masse par l'**API Batch** d'Anthropic (asynchrone, coût réduit de moitié).
 - **F-63 Relecture par IA des pages mal reconnues** (tickets thermiques, photos de travers, petites polices ; issue #3) :
   - détection sans IA des lectures douteuses (confiance des mots Tesseract), signalées dans la liste et sur la fiche ;
@@ -237,7 +237,7 @@ Outil **séparé** (`gedeon-migrate-mayan`), livré dans le même dépôt, **ent
 | Base de données | PostgreSQL + extensions `pg_trgm`, `unaccent`, `pgvector` (V2) |
 | OCR | Tesseract via OCRmyPDF |
 | Frontend | SvelteKit (génération statique, servie par le backend) |
-| Embeddings (V2) | Modèle multilingue léger, exécution locale (ONNX) |
+| Embeddings (V2) | voyage-4-nano (Apache 2.0), ONNX quantifié 4 bits, 512 dimensions, exécution locale sur CPU (ONNX Runtime) — voir [embeddings.md](embeddings.md) |
 | Chiffrement des sauvegardes | age |
 | Déploiement | Docker, docker compose ; CI GitHub Actions |
 | Mobile (V3) | Application native multiplateforme (Flutter envisagé) |
@@ -257,6 +257,5 @@ Workflows et circuits de validation, signature électronique, droits par documen
 ## 13. Questions ouvertes
 
 - Conditions de confidentialité du fournisseur LLM par défaut (Anthropic) : non-entraînement sur les données transmises et durée de conservation, à vérifier avant la V2.
-- Choix du modèle d'embeddings local (taille, qualité en français).
 - Technologie exacte de l'application mobile et option WireGuard (V3).
 - Corps d'un e-mail à plusieurs pièces jointes (donc plusieurs documents) : à quel document le joindre.

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/gedeon-core", "crates/gedeon-server", "crates/gedeon-migrate-mayan"]
+exclude = ["tools/embed-bench"]
 
 [workspace.package]
 version = "0.0.1"

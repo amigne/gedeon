@@ -6,11 +6,29 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ## [Non publié]
 
+### Remarques de mise à jour
+
+- **Image de la base** : `postgres:18-alpine` est remplacée par
+  `pgvector/pgvector:pg18-trixie` (même PostgreSQL 18, extension `vector` en plus). Le
+  volume de données est repris tel quel. Les migrations installent l'extension et
+  reconstruisent les index, car l'ordre de tri des textes diffère entre Alpine et Debian.
+  Procédure et détails : [exploitation](docs/exploitation.md#mise-à-jour-depuis-la-001--passage-à-limage-pgvector).
+  Avec l'ancienne image, Gedeon refuse de démarrer sans rien modifier.
+
+### Ajouté
+
+- Extension PostgreSQL `vector` (pgvector), socle de la recherche par le sens.
+- Test de mise à jour d'une base 0.0.1 (`scripts/test-upgrade-db.sh`), lancé en CI.
+- Banc d'essai des modèles d'embeddings (`tools/embed-bench`, outil de développement) et
+  [résultats](docs/embeddings.md).
+
 ### Modifié
 
 - OCR : l'allemand s'ajoute au français et à l'anglais (paquet `tesseract-ocr-deu` dans
   l'image, `processing.ocr_languages = "fra+deu+eng"` par défaut). L'OCR est un peu plus
   lent ; une installation qui n'en a pas besoin peut revenir à `"fra+eng"`.
+- Les listes triées par nom (catégories, étiquettes, correspondants…) suivent l'ordre
+  alphabétique usuel, sans distinction de casse ni d'accents au premier niveau.
 
 ## [0.0.1] - 2026-12-13
 

@@ -30,20 +30,17 @@ Les principes de travail de la V1 restent valables : voir [plan-v1.md](plan-v1.m
   - Appels directs à l'API Messages par HTTP (`reqwest`), faute de SDK Rust officiel. Réponse structurée par `output_config.format`, avec un schéma JSON validé à la réception.
   - **API Batch** pour les traitements en masse (F-62) : asynchrone, coût réduit de moitié.
   - Autres fournisseurs possibles derrière une interface commune : Mistral, OpenAI, API compatible OpenAI (Ollama…).
-- **Embeddings** : modèle local exécuté sur CPU, choisi au jalon V2.0 parmi :
-  - multilingual-e5-small : 118M paramètres, MIT ;
-  - voyage-4-nano : ~340M paramètres, Apache 2.0, 32K tokens de contexte ;
-  - snowflake-arctic-embed-m-v2.0 : 305M paramètres, Apache 2.0.
+- **Embeddings** : modèle local exécuté sur CPU. Choix fait au jalon V2.0 parmi multilingual-e5-small, voyage-4-nano et snowflake-arctic-embed-m-v2.0 : **voyage-4-nano**, ONNX quantifié en 4 bits, 512 dimensions (voir [embeddings.md](embeddings.md)).
 
-  Moteur : ONNX Runtime (crate `ort`), ou candle si l'export ONNX bloque. Les poids ne sont pas dans l'image : ils sont téléchargés une fois et leur empreinte est vérifiée.
-- **Base** : extension `pgvector`. L'image officielle `postgres:18` ne la contient pas : passage à `pgvector/pgvector:pg18` (même PostgreSQL, extension en plus).
+  Moteur : ONNX Runtime (crate `ort`). Les poids ne sont pas dans l'image : ils sont téléchargés une fois et leur empreinte est vérifiée.
+- **Base** : extension `pgvector`. L'image officielle `postgres:18` ne la contient pas : passage à `pgvector/pgvector:pg18-trixie` (même PostgreSQL, extension en plus).
 - **E-mail sortant** : SMTP avec TLS obligatoire (`lettre`). Identifiants chiffrés par la clé maîtresse, comme ceux des boîtes IMAP.
 
 ## Jalons
 
 ### V2.0 — Socle et prototype des embeddings
 
-- Image de base `pgvector/pgvector:pg18`.
+- Image de base `pgvector/pgvector:pg18-trixie`.
   - Procédure de mise à jour depuis la 0.0.1, en place sans restauration (même version majeure de PostgreSQL).
   - Test en CI : mise à jour d'une base 0.0.1 existante.
 - Banc d'essai des trois modèles d'embeddings sur un corpus **fictif** en français : factures, contrats, courriers, tickets, avec des fautes d'OCR réalistes.
