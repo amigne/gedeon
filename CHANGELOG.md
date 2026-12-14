@@ -4,6 +4,105 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
+## [0.0.2] - 2026-12-14
+
+Première version de la V2.
+
+### Remarques de mise à jour
+
+Procédure complète : [mise à jour de la 0.0.1 vers la 0.0.2](docs/exploitation.md#mise-à-jour-de-la-001-vers-la-002).
+
+- **Sauvegardez avant** (`docker compose run --rm worker backup`), et copiez la
+  sauvegarde hors du serveur : un retour à la 0.0.1 passe par sa restauration.
+- **Image de la base** : `postgres:18-alpine` est remplacée par
+  `pgvector/pgvector:pg18-trixie` (même PostgreSQL 18, extension `vector` en plus).
+  Récupérez le nouveau `compose.yaml` (`git checkout v0.0.2`) ou changez l'image de `db`
+  dans votre propre fichier. Le volume de données est repris tel quel. Les migrations
+  installent l'extension et reconstruisent tous les index, car l'ordre de tri des textes
+  diffère entre Alpine et Debian. Avec l'ancienne image, Gedeon refuse de démarrer sans
+  rien modifier.
+- Neuf migrations s'appliquent au démarrage, en quelques secondes pour une base
+  personnelle.
+- Nouvelles options facultatives (`smtp.ca_file`, `[semantic]`, `[ai]`) ; une
+  configuration 0.0.1 reste valide. Les nouvelles fonctions (recherche par le sens,
+  classification par l'IA, relecture, reprise du fonds) sont désactivées par défaut.
+- Mémoire : inchangée sans la recherche par le sens ; activée, environ 360 Mo de plus
+  pour le worker et 250 Mo pour le serveur web pendant les recherches.
+- L'OCR allemand est actif par défaut (`fra+deu+eng`) : un peu plus lent.
+
+### Ajouté
+
+- **Classification assistée par l'IA** (F-60), désactivée par défaut, réglée dans
+  **Paramètres › Classification par l'IA** (administrateurs).
+  - Après l'OCR, propositions de catégorie, correspondant (existant, ou nouveau avec ses
+    alias), date, champs de la catégorie, étiquettes et points de découpage. Les règles
+    priment ; l'IA complète. Rien n'est appliqué sans validation sur la fiche.
+  - Seul le texte lu, tronqué, est envoyé, avec le catalogue ; jamais le fichier.
+  - Fournisseur Anthropic, modèle par défaut Claude Haiku 5.5 ; réponse structurée et
+    validée strictement, catalogue mis en cache, nouveaux essais sur 429 et 529.
+    Mistral, OpenAI et les services compatibles OpenAI sont prévus.
+  - Clé d'API chiffrée, jamais réaffichée ; test de connexion sans frais.
+  - Plafond de dépense mensuel jamais dépassé, avec arrêt jusqu'au mois suivant et alerte
+    aux administrateurs ; plafond de texte par document.
+  - Suivi par mois : appels, tokens (entrée, cache, sortie) et coût estimé. Chaque envoi
+    est journalisé, sans le texte.
+  - Bouton « Proposer un classement par l'IA » sur la fiche (éditeurs).
+- **Relecture des pages par l'IA** (F-63, issue #3), désactivée par défaut.
+  - Qualité de lecture estimée par page, sans IA : badge « lecture douteuse » et filtre
+    de la liste.
+  - Sur la fiche, un éditeur choisit des pages (20 au plus), voit ce qui part (pages,
+    taille, coût, avertissement : les images quittent l'instance) et confirme.
+  - Texte relu comparé à celui de Tesseract, appliqué page par page après validation,
+    réversible ; recherche et vecteurs recalculés ; couche texte du PDF inchangée.
+- **Reprise du fonds migré par l'IA** (F-62), désactivée par défaut (administrateurs).
+  - API Message Batches d'Anthropic, moitié prix : aperçu et filtres, lots de 100
+    enchaînés, suivi, annulation, reprise après redémarrage du worker.
+  - Coût maximal de chaque lot réservé sur le plafond mensuel ; pause sinon.
+  - Aucun document migré modifié : marque « écart avec l'IA », filtre de la liste,
+    différences appliquées ou ignorées champ par champ sur la fiche.
+- **Recherche par le sens** (F-34, F-61), désactivée par défaut (`[semantic] enabled`).
+  - Modèle local voyage-4-nano (ONNX 4 bits, 512 dimensions), téléchargé une fois et
+    vérifié par son empreinte SHA-256. Aucun texte ne sort de la machine.
+  - Le worker vectorise titre et texte par morceaux quand il n'a rien de plus urgent,
+    reprend le fonds existant (le plus récent d'abord) et recalcule un document dont le
+    texte ou le titre change. Avancement dans **Paramètres › Recherche par le sens**.
+  - Recherche hybride : classements plein texte et par le sens fusionnés (RRF), extraits
+    du plein texte ; case « Par le sens » pour revenir au plein texte seul.
+  - Suggestions de classement d'après les documents classés les plus semblables.
+- **Échéances** (F-50) : un champ de type date peut être marqué « échéance », avec un
+  délai de rappel réglable par champ et par catégorie. Le champ « Échéance » d'origine
+  l'est d'office (7 jours). Sur la fiche, une échéance se marque traitée ou se reporte.
+- **Échéances à venir** (F-51) sur l'accueil, filtre « échéance avant le… » dans la
+  liste et les recherches enregistrées, récapitulatif par e-mail quotidien ou
+  hebdomadaire au choix de chaque compte (**Mon compte**). Une échéance n'est rappelée
+  qu'une fois par compte ; celles dépassées depuis plus de 7 jours ne le sont jamais.
+- **Envoi de documents par e-mail** (F-42) depuis la liste, la fiche ou un dossier :
+  destinataires, objet, message, originaux ou PDF avec texte. Ouvert aux lecteurs.
+  Plafonds : 10 destinataires, 50 documents, taille totale réglable, 20 envois par heure
+  et par compte. Chaque envoi est journalisé.
+- Réglages SMTP dans **Paramètres › E-mail** (administrateurs) : TLS implicite ou
+  STARTTLS obligatoire, jamais en clair ; mot de passe chiffré ; e-mail de test. Nouvelle
+  option `smtp.ca_file` pour un serveur à certificat interne.
+- Alertes par e-mail aux administrateurs : échec de sauvegarde, sauvegarde sans réussite
+  depuis deux jours, source en défaut. Un message à l'ouverture de l'incident, un à sa
+  résolution.
+- Extension PostgreSQL `vector` (pgvector), socle de la recherche par le sens.
+- Test de mise à jour d'une base 0.0.1 (`scripts/test-upgrade-db.sh`), lancé en CI.
+- Banc d'essai des modèles d'embeddings (`tools/embed-bench`, outil de développement) et
+  [résultats](docs/embeddings.md).
+
+### Modifié
+
+- E-mails reçus (F-03) : avec l'option « Conserver aussi le texte du message », le texte
+  devient un fichier `message.txt` de chaque document issu des pièces jointes, au lieu
+  d'un document séparé. Sans pièce jointe, ou si la pièce jointe est refusée, il reste un
+  document à part.
+- OCR : l'allemand s'ajoute au français et à l'anglais (paquet `tesseract-ocr-deu` dans
+  l'image, `processing.ocr_languages = "fra+deu+eng"` par défaut). L'OCR est un peu plus
+  lent ; une installation qui n'en a pas besoin peut revenir à `"fra+eng"`.
+- Les listes triées par nom (catégories, étiquettes, correspondants…) suivent l'ordre
+  alphabétique usuel, sans distinction de casse ni d'accents au premier niveau.
+
 ## [0.0.1] - 2026-12-13
 
 Première version publiée.

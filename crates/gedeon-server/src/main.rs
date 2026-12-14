@@ -4,6 +4,7 @@
 mod api_tests;
 mod app;
 mod auth;
+mod busy;
 mod cli;
 mod error;
 mod frontend;
@@ -19,7 +20,7 @@ use gedeon_core::config::{Config, LogFormat};
 use gedeon_core::crypto::SecretBox;
 use gedeon_core::processing::Processor;
 use gedeon_core::storage::Storage;
-use gedeon_core::{backup, db, documents, jobs, sessions};
+use gedeon_core::{backup, db, documents, jobs, semantic, sessions};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -247,6 +248,15 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
         );
     }
     let state = app::AppState::new(pool, &config)?;
+    if let Some(enc) = state.semantic.clone() {
+        // Le modèle des questions est libéré après un temps d'inactivité.
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                enc.unload_idle().await;
+            }
+        });
+    }
     state
         .storage
         .init()
@@ -271,8 +281,11 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
     let storage = Storage::new(&config.storage.data_dir);
     storage.init().await?;
     storage.clean_work_dirs().await?;
+    let ai = gedeon_core::ai::Ai::new(config.security.secret_box()?, &config.ai)
+        .context("client de l'IA")?;
     let processor = Processor::new(pool.clone(), storage.clone(), &config.processing)
-        .context("configuration du traitement")?;
+        .context("configuration du traitement")?
+        .with_ai(ai.clone());
     // Un seul worker par instance : les tâches « en cours » au démarrage ont été interrompues.
     let n = jobs::requeue_stale(&pool, chrono::Duration::zero()).await?;
     if n > 0 {
@@ -326,6 +339,91 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
             }
         })
     };
+    // Reprise du fonds migré par l'IA (F-62) : suivi des lots et envoi du suivant.
+    let backfill_task = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            loop {
+                match ai.backfill_tick(&pool).await {
+                    Ok(t) if t.submitted + t.collected > 0 => tracing::info!(
+                        envoyes = t.submitted,
+                        releves = t.collected,
+                        "reprise du fonds migré par l'IA"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::error!(erreur = %e, "reprise du fonds migré par l'IA"),
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        })
+    };
+    // Alertes aux administrateurs (sauvegardes, sources) et rappels d'échéances :
+    // toutes les 5 minutes.
+    let alerts_task = {
+        let pool = pool.clone();
+        let mailer = gedeon_core::mail::Mailer::new(
+            config.security.secret_box()?,
+            config.smtp.ca_file.clone(),
+        );
+        let instance = config.server.instance_name.clone();
+        let backup_enabled =
+            !config.backup.recipients.is_empty() && config.backup.schedule()?.is_some();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            loop {
+                match gedeon_core::alerts::check(&pool, &mailer, &instance, backup_enabled).await {
+                    Ok(c) if c.opened + c.resolved > 0 => tracing::info!(
+                        ouvertes = c.opened,
+                        resolues = c.resolved,
+                        "alertes envoyées aux administrateurs"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::error!(erreur = %e, "vérification des alertes"),
+                }
+                // Récapitulatifs des échéances (heure locale, variable TZ).
+                match gedeon_core::deadlines::send_digests(
+                    &pool,
+                    &mailer,
+                    &instance,
+                    chrono::Local::now().naive_local(),
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(messages = n, "rappels d'échéances envoyés"),
+                    Err(e) => tracing::error!(erreur = %e, "rappels d'échéances"),
+                }
+                tokio::time::sleep(Duration::from_secs(300)).await;
+            }
+        })
+    };
+    // Recherche par le sens : modèle préparé en parallèle (téléchargement unique),
+    // vectorisation quand la file de tâches est vide.
+    let (engine_tx, engine_rx) = tokio::sync::watch::channel(None::<semantic::Engine>);
+    let semantic_task = config.semantic.enabled.then(|| {
+        let (pool, cfg) = (pool.clone(), config.semantic.clone());
+        let base = cfg.model_dir(&config.storage);
+        tokio::spawn(async move {
+            loop {
+                match semantic::prepare(&pool, &cfg, &base).await {
+                    Ok(engine) => {
+                        tracing::info!(
+                            modele = semantic::model::MODEL_ID,
+                            memoire_mo = semantic::rss_mb(),
+                            "recherche par le sens : modèle prêt"
+                        );
+                        let _ = engine_tx.send(Some(engine));
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::error!(erreur = %e, "recherche par le sens : modèle indisponible (nouvel essai dans une heure)");
+                        let _ = semantic::set_state(&pool, semantic::ModelState::Error, Some(&e.to_string())).await;
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
+                }
+            }
+        })
+    });
     tracing::info!("worker démarré");
 
     let policy = config.session.policy();
@@ -369,10 +467,32 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
                     }
                 }
             }
-            Ok(None) => tokio::select! {
-                () = tokio::time::sleep(Duration::from_secs(3)) => {}
-                () = &mut shutdown => break,
-            },
+            Ok(None) => {
+                let engine = engine_rx.borrow().clone();
+                let idle = match engine {
+                    // Rien d'urgent : vectorisation, interrompue dès qu'une tâche arrive.
+                    Some(engine) => tokio::select! {
+                        r = semantic::step(&pool, &engine, &config.semantic, || async {
+                            jobs::ready(&pool).await.unwrap_or(true)
+                        }) => match r {
+                            Ok(semantic::Step::Idle) => true,
+                            Ok(_) => false,
+                            Err(e) => {
+                                tracing::error!(erreur = %e, "vectorisation");
+                                true
+                            }
+                        },
+                        () = &mut shutdown => break,
+                    },
+                    None => true,
+                };
+                if idle {
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(3)) => {}
+                        () = &mut shutdown => break,
+                    }
+                }
+            }
             Err(e) => {
                 tracing::error!(erreur = %e, "lecture de la file de tâches");
                 tokio::select! {
@@ -384,6 +504,11 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
     }
     sources_task.abort();
     backup_task.abort();
+    alerts_task.abort();
+    backfill_task.abort();
+    if let Some(t) = semantic_task {
+        t.abort();
+    }
     tracing::info!("worker arrêté");
     Ok(())
 }

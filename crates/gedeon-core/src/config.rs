@@ -37,6 +37,140 @@ pub struct Config {
     pub sources: SourcesConfig,
     #[serde(default)]
     pub backup: BackupConfig,
+    #[serde(default)]
+    pub smtp: SmtpConfig,
+    #[serde(default)]
+    pub semantic: SemanticConfig,
+    #[serde(default)]
+    pub ai: AiConfig,
+}
+
+/// Classification assistée par IA (F-60). L'activation, le fournisseur, le modèle,
+/// la clé et les plafonds se règlent dans **Paramètres** (administrateurs) ; ce
+/// fichier ne fixe que le raccordement réseau.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AiConfig {
+    /// Adresse de l'API Anthropic (relais d'entreprise possible). HTTPS obligatoire,
+    /// sauf vers la machine locale (essais).
+    pub anthropic_url: String,
+    /// Délai maximal d'une requête, en secondes.
+    pub timeout_secs: u64,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            anthropic_url: "https://api.anthropic.com".into(),
+            timeout_secs: 120,
+        }
+    }
+}
+
+/// Adresse HTTP vers la machine locale (relais, miroir ou tests), seule exception
+/// à HTTPS.
+fn local_http(u: &str) -> bool {
+    ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
+        .iter()
+        .any(|p| u.starts_with(p))
+}
+
+impl AiConfig {
+    pub fn validate(&self) -> Result<()> {
+        let u = self.anthropic_url.as_str();
+        let local = local_http(u);
+        if !(u.starts_with("https://") || local) || u.chars().any(char::is_whitespace) {
+            return Err(Error::Config(
+                "ai.anthropic_url : adresse https:// (http:// seulement vers la machine locale)"
+                    .into(),
+            ));
+        }
+        if !(10..=600).contains(&self.timeout_secs) {
+            return Err(Error::Config("ai.timeout_secs : de 10 à 600".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Recherche par le sens (F-34, F-61) : modèle d'embeddings local.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SemanticConfig {
+    /// Désactivée par défaut : le modèle (≈ 250 Mo) n'est téléchargé qu'une fois activée.
+    pub enabled: bool,
+    /// Dossier du modèle. Par défaut : `models/` sous le dossier des données.
+    pub model_dir: Option<PathBuf>,
+    /// Adresse de téléchargement des fichiers du modèle (miroir possible). Les fichiers
+    /// sont toujours vérifiés par leur empreinte SHA-256, quelle que soit leur origine.
+    pub download_url: String,
+    /// Fils de calcul du worker (2 sur la VM cible). Le calcul tourne en basse priorité.
+    pub threads: usize,
+    /// Fils de calcul du serveur web pour encoder les questions.
+    pub server_threads: usize,
+    /// Le serveur web libère le modèle après ce nombre de minutes sans recherche.
+    pub idle_minutes: u64,
+    /// Taille d'un morceau de texte, en tokens.
+    pub chunk_tokens: usize,
+    /// Nombre maximal de morceaux par document (au-delà, la fin n'est pas vectorisée).
+    pub max_chunks: usize,
+    /// Similarité cosinus minimale d'un document trouvé seulement par le sens.
+    pub min_similarity: f32,
+}
+
+impl Default for SemanticConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model_dir: None,
+            download_url: crate::semantic::model::DEFAULT_URL.into(),
+            threads: 2,
+            server_threads: 1,
+            idle_minutes: 10,
+            chunk_tokens: 512,
+            max_chunks: 16,
+            min_similarity: 0.45,
+        }
+    }
+}
+
+impl SemanticConfig {
+    pub fn model_dir(&self, storage: &StorageConfig) -> PathBuf {
+        self.model_dir
+            .clone()
+            .unwrap_or_else(|| storage.data_dir.join("models"))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=16).contains(&self.threads) || !(1..=16).contains(&self.server_threads) {
+            return Err(Error::Config("semantic.threads : de 1 à 16".into()));
+        }
+        if !(64..=8192).contains(&self.chunk_tokens) {
+            return Err(Error::Config("semantic.chunk_tokens : de 64 à 8192".into()));
+        }
+        if !(1..=1000).contains(&self.max_chunks) {
+            return Err(Error::Config("semantic.max_chunks : de 1 à 1000".into()));
+        }
+        if !(-1.0..=1.0).contains(&self.min_similarity) {
+            return Err(Error::Config("semantic.min_similarity : de -1 à 1".into()));
+        }
+        if !(self.download_url.starts_with("https://") || local_http(&self.download_url)) {
+            return Err(Error::Config(
+                "semantic.download_url : adresse https:// (http:// seulement vers la machine locale)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Envoi d'e-mails : les réglages du serveur sont saisis dans l'interface
+/// (Paramètres) ; seul le certificat d'une autorité interne se configure ici.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmtpConfig {
+    /// Autorité de certification supplémentaire (PEM) pour un serveur SMTP à
+    /// certificat interne. Les autorités publiques sont toujours reconnues.
+    pub ca_file: Option<PathBuf>,
 }
 
 /// Sauvegardes : archives `tar.zst` chiffrées avec age (clé publique uniquement).
@@ -351,7 +485,7 @@ pub struct ProcessingConfig {
 impl Default for ProcessingConfig {
     fn default() -> Self {
         Self {
-            ocr_languages: "fra+eng".into(),
+            ocr_languages: "fra+deu+eng".into(),
             timeout_secs: 900,
             min_chars_per_page: 50,
         }
@@ -415,6 +549,8 @@ impl Config {
         config.database.resolve_url()?;
         config.security.secret_box()?;
         config.backup.validate()?;
+        config.semantic.validate()?;
+        config.ai.validate()?;
         Ok(config)
     }
 }

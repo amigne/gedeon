@@ -5,6 +5,8 @@ use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
+use std::time::Duration;
+
 use axum::{Json, Router};
 use gedeon_core::documents::{
     self, Detail, Incoming, IngestOptions, Ingested, ListFilter, Page, Update,
@@ -45,7 +47,35 @@ async fn list(
     _auth: Auth,
     Query(f): Query<ListFilter>,
 ) -> ApiResult<Json<Page>> {
-    Ok(Json(documents::list(&s.pool, &f).await?))
+    let q = f.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let (Some(q), Some(enc)) = (q, s.semantic.as_ref().filter(|e| e.available())) else {
+        return Ok(Json(documents::list(&s.pool, &f).await?));
+    };
+    if f.semantic == Some(false) {
+        let mut page = documents::list(&s.pool, &f).await?;
+        page.semantic = Some(false);
+        return Ok(Json(page));
+    }
+    // Question limitée (comme le plein texte) ; en cas de souci, plein texte seul.
+    let q: String = q.chars().take(500).collect();
+    let vector = match tokio::time::timeout(Duration::from_secs(20), enc.encode(&q)).await {
+        Ok(Ok(Some(v))) => Some(documents::QueryVector {
+            literal: gedeon_core::semantic::literal(&v),
+            min_similarity: enc.min_similarity,
+        }),
+        Ok(Ok(None)) => None,
+        Ok(Err(e)) => {
+            tracing::warn!(erreur = %e, "recherche par le sens indisponible");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("recherche par le sens : délai dépassé");
+            None
+        }
+    };
+    let mut page = documents::list_with(&s.pool, &f, vector.as_ref()).await?;
+    page.semantic = vector.is_some().then_some(true);
+    Ok(Json(page))
 }
 
 async fn read(

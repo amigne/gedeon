@@ -72,7 +72,7 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
 - **F-02 Dossier surveillé** : relève périodique d'un dossier (alimenté par exemple par le FTP d'un scanner réseau). Un fichier n'est pris qu'une fois complètement écrit (taille stable). Les fichiers traités sont retirés du dossier ; les fichiers en erreur sont déplacés dans un sous-dossier d'erreurs.
 - **F-03 Boîte e-mail** : relève IMAP (TLS) d'une boîte dédiée.
   - Liste d'expéditeurs autorisés ; les autres messages sont ignorés (et signalés).
-  - Chaque pièce jointe exploitable devient un document ; le corps du message peut être conservé en option.
+  - Chaque pièce jointe exploitable devient un document ; le corps du message peut être conservé en option, comme **fichier du même document** (texte), jamais comme document distinct. Message à plusieurs pièces jointes : le texte est joint à chacun des documents qui en sont issus. Message sans pièce jointe : le texte devient le document.
   - Les messages traités sont déplacés ou supprimés selon la configuration.
   - Les identifiants sont stockés chiffrés ; compatibilité avec les mots de passe d'application.
 - **F-04 Formats** : PDF, images (JPEG, PNG, TIFF, HEIC), texte. Bureautique (DOCX, ODT) : stockée et indexée si possible, convertie en PDF pour l'aperçu en option.
@@ -104,6 +104,9 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
 - **F-32 Résultats** classés par pertinence avec extraits surlignés ; tri par date possible.
 - **F-33 Recherches enregistrées** (voir §4).
 - **F-34 (V2) Recherche par le sens** : embeddings calculés localement, combinés à la recherche plein texte (recherche hybride).
+  - Fusion des classements par Reciprocal Rank Fusion ; extraits surlignés du plein texte ; case « Par le sens » pour revenir au plein texte seul.
+  - Un document trouvé seulement par le sens doit dépasser une similarité réglable (0,45 par défaut).
+  - La similarité entre documents complète les suggestions de classement (F-13).
 
 ### 5.5 Consultation et partage (V1, e-mail en V2)
 
@@ -114,17 +117,37 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
 ### 5.6 Échéances et rappels (V2)
 
 - **F-50** Champ d'échéance (fin de garantie, résiliation de contrat, durée de conservation).
+  - Tout champ de type date peut être marqué « échéance », avec un délai de rappel (7 jours par défaut), précisable par catégorie.
+  - Une échéance se marque « traitée » ou « reportée » (nouvelle date). Si la date du champ change, c'est une nouvelle échéance.
 - **F-51** Rappel par e-mail et liste « échéances à venir » sur l'accueil.
+  - Décision : récapitulatif hebdomadaire (lundi matin) activé par défaut pour tous les comptes actifs ayant une adresse e-mail, lecteurs compris ; chaque compte le règle dans Mon compte (quotidien, hebdomadaire ou désactivé).
+  - Une échéance n'est rappelée qu'une fois par compte, sauf si sa date change (modification ou report).
+  - Décision : aucun rappel pour une échéance dépassée de plus de 7 jours (fonds importé) ; elle reste visible « en retard » sur l'accueil (retards des 30 derniers jours ; le filtre « échéance avant le… » les retrouve toutes).
 
 ### 5.7 Intelligence artificielle (V2)
 
 - **F-60 Classification assistée par LLM** : catégorie, correspondant, date, champs, étiquettes et points de découpage proposés à partir du texte OCR.
-  - Fournisseur configurable (Anthropic, Mistral, OpenAI, compatible OpenAI…), désactivable.
-  - Seul le texte OCR est envoyé, tronqué ; jamais le fichier.
+  - Fournisseur configurable (Anthropic, Mistral, OpenAI, compatible OpenAI…), désactivable. **Par défaut : Anthropic, Claude Haiku 5.5.**
+  - Seul le texte OCR est envoyé, tronqué ; jamais le fichier. Seule exception : F-63.
   - Utilisation exclusive d'API dont les conditions excluent l'entraînement sur les données transmises.
   - Les suggestions ne sont jamais appliquées sans validation, sauf règle explicite.
-- **F-61 Embeddings locaux** (modèle multilingue léger, exécution CPU) pour la recherche sémantique et la similarité.
-- **F-62 Re-classification** des documents migrés (étiquette `from:mayan`) : les écarts alimentent l'écran de revue (F-26).
+  - Décision (déclenchement) : proposition automatique seulement pour les documents arrivés après l'activation, à classer, jamais proposés, hors étiquette `from:mayan` (F-62) et hors retraitement, quand les règles n'ont pas tout trouvé ; tâche du worker distincte de l'OCR. Proposition manuelle sur la fiche (éditeurs).
+  - Décision (plafond) : coût maximal de chaque appel réservé avant l'envoi, plafond mensuel jamais dépassé ; une fois atteint, plus aucun appel jusqu'au mois civil suivant (fuseau de l'instance), alerte aux administrateurs, suspension levée si le plafond est relevé ; pas de rattrapage automatique.
+  - Décision (prompt) : consignes fixes en français dans le code, catalogue trié et mis en cache, consignes supplémentaires facultatives de l'administrateur (500 caractères) ; effort `low`. Choix validés par l'utilisateur. Fournisseurs : Anthropic seul en V2.4, les autres prévus derrière la même interface. Détails : [exploitation](exploitation.md#classification-par-lia).
+- **F-61 Embeddings locaux** (modèle multilingue léger, exécution CPU) pour la recherche sémantique et la similarité. **Modèle retenu : voyage-4-nano** (Apache 2.0), ONNX quantifié en 4 bits, vecteurs de 512 dimensions ; second choix : snowflake-arctic-embed-m-v2.0 en int8. Banc d'essai et justification : [embeddings.md](embeddings.md).
+  - Décision (distribution des poids) : rien n'est publié par le projet. À l'activation, le worker télécharge les fichiers de `onnx-community/voyage-4-nano-ONNX` à une révision figée ; leurs empreintes SHA-256 sont inscrites dans le code. Miroir configurable et dépôt manuel hors ligne possibles, avec la même vérification.
+  - Décision (ressources) : fonction désactivée par défaut. Modèle chargé en permanence dans le worker (environ 360 Mo), chargé à la demande dans le serveur web et libéré après 10 minutes sans recherche. Calcul en basse priorité, 2 fils par défaut (réglable), seulement quand la file de tâches est vide.
+- **F-62 Re-classification** des documents migrés (étiquette `from:mayan`) : les écarts alimentent l'écran de revue (F-26). Traitement en masse par l'**API Batch** d'Anthropic (asynchrone, coût réduit de moitié).
+  - Décision (lancement) : par un administrateur, réglage distinct désactivé par défaut ; aperçu (nombre de documents, lots, coût probable et maximal) ; filtres (sans catégorie, sans correspondant, période, documents déjà proposés) ; documents `from:mayan` hors corbeille et avec du texte.
+  - Décision (lots) : lots de 100 documents enchaînés, un seul à la fois ; coût maximal du lot réservé sur le plafond mensuel commun avec F-60 (tarif des lots), sinon pas d'envoi et campagne en pause ; identifiants des lots en base (reprise après redémarrage du worker) ; annulation ; requête expirée, annulée ou en erreur passagère renvoyée une fois.
+  - Décision (écarts) : les documents migrés ne sont jamais modifiés. La proposition est gardée ; s'il y a une différence avec le classement, le document est marqué « écart avec l'IA » (filtre de la liste) et la fiche présente chaque différence, à appliquer ou ignorer champ par champ. Choix validés par l'utilisateur.
+- **F-63 Relecture par IA des pages mal reconnues** (tickets thermiques, photos de travers, petites polices ; issue #3) :
+  - détection sans IA des lectures douteuses, signalées dans la liste et sur la fiche. Décision : heuristique sur le texte lu (part de mots plausibles, seuil 0,7), sans nouvel OCR ; le prétraitement renforcé d'OCRmyPDF est reporté ;
+  - action « Relire avec l'IA » sur un document ou des pages choisies : **exception à F-60**, l'image des pages est envoyée au fournisseur, **uniquement sur action explicite de l'utilisateur, document par document**, jamais automatiquement ni en masse ; confirmation indiquant ce qui part et vers quel fournisseur ;
+  - texte relu conservé à côté du texte Tesseract et utilisé pour la recherche et la classification ; la couche texte du PDF reste celle de Tesseract ;
+  - propositions de classement soumises à l'écran de revue ; journal d'audit (document, pages, fournisseur, date).
+  - Décision (format) : un seul appel par relecture, qui renvoie le texte des pages et une proposition de classement (même schéma que F-60). Pages regénérées en JPEG (1568 pixels au plus sur le grand côté, qualité 85, sans métadonnées), 20 au plus ; aperçu avant l'envoi (pages, taille, coût probable et maximal, avertissement). Réglage distinct, désactivé par défaut, plafond commun avec F-60.
+  - Décision (texte relu) : gardé par page à côté du texte de Tesseract, effectif après validation page par page (aperçu comparé) ; retour possible au texte de Tesseract ; recherche plein texte et vecteurs recalculés. Choix validés par l'utilisateur.
 
 ### 5.8 Accès mobile (V3)
 
@@ -232,7 +255,7 @@ Outil **séparé** (`gedeon-migrate-mayan`), livré dans le même dépôt, **ent
 | Base de données | PostgreSQL + extensions `pg_trgm`, `unaccent`, `pgvector` (V2) |
 | OCR | Tesseract via OCRmyPDF |
 | Frontend | SvelteKit (génération statique, servie par le backend) |
-| Embeddings (V2) | Modèle multilingue léger, exécution locale (ONNX) |
+| Embeddings (V2) | voyage-4-nano (Apache 2.0), ONNX quantifié 4 bits, 512 dimensions, exécution locale sur CPU (ONNX Runtime) — voir [embeddings.md](embeddings.md) |
 | Chiffrement des sauvegardes | age |
 | Déploiement | Docker, docker compose ; CI GitHub Actions |
 | Mobile (V3) | Application native multiplateforme (Flutter envisagé) |
@@ -242,7 +265,7 @@ Outil **séparé** (`gedeon-migrate-mayan`), livré dans le même dépôt, **ent
 | Version | Contenu |
 |---|---|
 | **V1** | Arrivée (F-01 à F-06), traitement (F-10 à F-14), classement (F-20 à F-26), recherche plein texte (F-30 à F-33), consultation (F-40, F-41), stockage, sauvegarde, migration Mayan |
-| **V2** | IA (F-60 à F-62), recherche sémantique (F-34), échéances (F-50, F-51), envoi par e-mail (F-42) |
+| **V2** | IA (F-60 à F-63), recherche sémantique (F-34), échéances (F-50, F-51), envoi par e-mail (F-42) |
 | **V3** | Relais externe et application mobile (F-70, F-71) |
 
 ## 12. Hors périmètre
@@ -251,8 +274,5 @@ Workflows et circuits de validation, signature électronique, droits par documen
 
 ## 13. Questions ouvertes
 
-- Liste initiale des catégories et de leurs champs proposée par défaut à l'installation.
-- Choix du fournisseur LLM par défaut (V2) et vérification de ses conditions de confidentialité.
-- Choix du modèle d'embeddings local (taille, qualité en français).
+- Conditions de confidentialité du fournisseur LLM par défaut (Anthropic) : non-entraînement sur les données transmises et durée de conservation, à vérifier avant la V2.
 - Technologie exacte de l'application mobile et option WireGuard (V3).
-- Conservation du corps des e-mails : comme document distinct ou comme fichier du document.

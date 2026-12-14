@@ -9,6 +9,26 @@
 		type TotpSetup
 	} from '#lib';
 
+	// --- Rappels d'échéances (F-51) ---
+	type Digest = 'off' | 'daily' | 'weekly';
+	let digest = $state<Digest | null>(null);
+	let digestMsg = $state<{ ok: boolean; text: string } | null>(null);
+	$effect(() => {
+		api
+			.get<{ digest: Digest }>('/account/reminders')
+			.then((r) => (digest = r.digest))
+			.catch((e) => (digestMsg = { ok: false, text: message(e) }));
+	});
+	async function saveDigest(value: Digest) {
+		try {
+			await api.put('/account/reminders', { digest: value });
+			digest = value;
+			digestMsg = { ok: true, text: 'Réglage enregistré.' };
+		} catch (e) {
+			digestMsg = { ok: false, text: message(e) };
+		}
+	}
+
 	function message(e: unknown) {
 		return e instanceof ApiError ? e.message : 'Une erreur est survenue.';
 	}
@@ -108,6 +128,27 @@
 			<span class="muted">({session.user.username})</span>
 			<span class="badge">{roleLabels[session.user.role]}</span>
 		</p>
+	</section>
+
+	<section class="card">
+		<h2>Rappels d’échéances</h2>
+		<p class="muted">
+			Récapitulatif par e-mail des échéances à suivre, envoyé vers 7 h. Chaque échéance n’est rappelée qu’une
+			fois.
+			{#if !session.user.email}<strong>Votre compte n’a pas d’adresse e-mail : aucun rappel ne vous sera envoyé.</strong
+				>{/if}
+		</p>
+		{#if digest}
+			<label
+				>Fréquence
+				<select value={digest} onchange={(e) => saveDigest(e.currentTarget.value as Digest)}>
+					<option value="daily">Chaque jour</option>
+					<option value="weekly">Chaque semaine (lundi, échéances des sept jours suivants)</option>
+					<option value="off">Jamais</option>
+				</select>
+			</label>
+		{/if}
+		{#if digestMsg}<p class={digestMsg.ok ? 'success' : 'error'}>{digestMsg.text}</p>{/if}
 	</section>
 
 	<section class="card">

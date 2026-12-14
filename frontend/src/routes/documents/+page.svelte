@@ -22,7 +22,8 @@
 		type BulkResult,
 		type DocumentDetail,
 		type DocumentPage,
-		type Folder
+		type Folder,
+		EmailDialog
 	} from '#lib';
 
 	const PAGE_SIZE = 50;
@@ -42,16 +43,20 @@
 		date_to: params.get('date_to') ?? '',
 		added_from: params.get('added_from') ?? '',
 		added_to: params.get('added_to') ?? '',
+		deadline_before: params.get('deadline_before') ?? '',
+		doubtful: params.get('doubtful') === 'true',
+		ai_gap: params.get('ai_gap') === 'true',
 		field_id: params.get('field_id') ?? '',
 		field_op: params.get('field_op') ?? '',
 		field_value: params.get('field_value') ?? '',
 		q: params.get('q') ?? '',
 		sort: params.get('sort') ?? '',
+		semantic: params.get('semantic') ?? '',
 		offset: Number(params.get('offset') ?? 0)
 	});
 	let selectedTags = $derived(filters.tags ? filters.tags.split(',').filter(Boolean) : []);
 	let advancedCount = $derived(
-		[filters.folder_id, filters.date_from, filters.date_to, filters.added_from, filters.added_to, filters.field_id].filter(
+		[filters.folder_id, filters.date_from, filters.date_to, filters.added_from, filters.added_to, filters.deadline_before, filters.field_id, filters.doubtful, filters.ai_gap].filter(
 			Boolean
 		).length + (selectedTags.length > 1 ? 1 : 0)
 	);
@@ -168,6 +173,9 @@
 	// Sélection : modification en lot (rédacteurs) et téléchargement ZIP (tous).
 	let selectable = $derived(!filters.trash);
 	const MAX_ZIP = 200;
+	// Envoi par e-mail : 50 documents au plus (limite du serveur).
+	const MAX_EMAIL = 50;
+	let emailIds = $state<string[] | null>(null);
 	let zipUrl = $derived(`/api/v1/documents/archive?ids=${[...selected].join(',')}`);
 	let allSelected = $derived(result.items.length > 0 && result.items.every((d) => selected.has(d.id)));
 	function toggleAll() {
@@ -357,6 +365,17 @@
 		<option value="title">Titre</option>
 		<option value="added_asc">Ajout ancien</option>
 	</select>
+	{#if filters.q && result.semantic !== undefined}
+		<label
+			class="inline semantic"
+			title="Trouve aussi les documents proches par le sens, sans les mots cherchés. Décochée : plein texte seul."
+			><input
+				type="checkbox"
+				checked={filters.semantic !== 'false'}
+				onchange={(e) => setFilter({ semantic: e.currentTarget.checked ? '' : 'false' })}
+			/>Par le sens</label
+		>
+	{/if}
 	<button class="secondary small" aria-expanded={advancedOpen} onclick={() => (advancedOpen = !advancedOpen)}
 		>Plus de filtres{advancedCount ? ` (${advancedCount})` : ''}</button
 	>
@@ -407,6 +426,36 @@
 						onchange={(e) => setFilter({ added_to: e.currentTarget.value })}
 					/>
 				</div>
+			</fieldset>
+			<fieldset>
+				<legend>Échéance</legend>
+				<div class="row nowrap">
+					<span>avant le</span>
+					<input
+						type="date"
+						aria-label="Échéance avant le"
+						title="Échéance non traitée à cette date au plus tard (reports compris)"
+						value={filters.deadline_before}
+						onchange={(e) => setFilter({ deadline_before: e.currentTarget.value })}
+					/>
+				</div>
+			</fieldset>
+			<fieldset>
+				<legend>Lecture et IA</legend>
+				<label class="row nowrap"
+					><input
+						type="checkbox"
+						checked={filters.doubtful}
+						onchange={(e) => setFilter({ doubtful: e.currentTarget.checked })}
+					/> Lecture douteuse</label
+				>
+				<label class="row nowrap"
+					><input
+						type="checkbox"
+						checked={filters.ai_gap}
+						onchange={(e) => setFilter({ ai_gap: e.currentTarget.checked })}
+					/> Écart avec l’IA</label
+				>
 			</fieldset>
 		</div>
 		<form class="row field-filter" onsubmit={applyField}>
@@ -467,6 +516,10 @@
 	</div>
 {/if}
 
+{#if emailIds}
+	<EmailDialog documentIds={emailIds} count={emailIds.length} onclose={() => (emailIds = null)} />
+{/if}
+
 {#if selectable && selected.size}
 	<div class="card bulk">
 		<div class="row">
@@ -479,6 +532,9 @@
 				>
 			{:else}
 				<span class="muted">Téléchargement : {MAX_ZIP} documents au plus.</span>
+			{/if}
+			{#if selected.size <= MAX_EMAIL}
+				<button class="secondary small" onclick={() => (emailIds = [...selected])}>Envoyer par e-mail…</button>
 			{/if}
 			{#if canWrite && selected.size > 1}
 				<button class="secondary small" disabled={bulkBusy} onclick={mergeSelected}>Fusionner…</button>

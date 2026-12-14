@@ -233,7 +233,7 @@
 				{/if}
 			</div>
 			<label class="inline">
-				<input type="checkbox" bind:checked={edit.keep_body} /> Conserver aussi le texte du message comme document
+				<input type="checkbox" bind:checked={edit.keep_body} /> Conserver aussi le texte du message (fichier texte joint au document)
 			</label>
 			<p class="muted small">
 				Seuls les messages non lus sont relevés. Ceux d’expéditeurs non autorisés sont marqués comme lus et

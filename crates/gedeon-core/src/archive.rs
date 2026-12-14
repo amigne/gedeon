@@ -47,6 +47,7 @@ struct Row {
     stored_name: String,
     original_name: String,
     ocr_name: Option<String>,
+    mime_type: String,
     file_count: i64,
     position: i32,
 }
@@ -59,6 +60,36 @@ struct Entry {
     deflate: bool,
 }
 
+/// Fichier retenu pour un envoi : nom présenté, chemin sur disque, taille, type.
+#[derive(Debug, Clone)]
+pub struct Selected {
+    pub name: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub mime: String,
+}
+
+/// Fichiers des documents `ids` (dans cet ordre), nommés comme dans une archive.
+/// Refuse une sélection vide, un document inconnu ou un total au-delà de `max_bytes`.
+pub async fn select(
+    pool: &PgPool,
+    storage: &Storage,
+    ids: &[Uuid],
+    version: Version,
+    max_bytes: u64,
+) -> Result<Vec<Selected>> {
+    Ok(collect(pool, storage, ids, version, max_bytes)
+        .await?
+        .into_iter()
+        .map(|(e, size, mime)| Selected {
+            name: e.name,
+            path: e.source,
+            size,
+            mime,
+        })
+        .collect())
+}
+
 /// Construit l'archive des documents `ids`, dans cet ordre.
 pub async fn build(
     pool: &PgPool,
@@ -66,6 +97,36 @@ pub async fn build(
     ids: &[Uuid],
     version: Version,
 ) -> Result<Archive> {
+    let entries: Vec<Entry> = collect(pool, storage, ids, version, MAX_BYTES)
+        .await?
+        .into_iter()
+        .map(|(e, _, _)| e)
+        .collect();
+    let documents = ids.iter().collect::<HashSet<_>>().len();
+    let work_dir = storage.work_dir().await?;
+    let path = work_dir.join("archive.zip");
+    let target = path.clone();
+    let count = entries.len();
+    let written = tokio::task::spawn_blocking(move || write_zip(&target, &entries)).await?;
+    if let Err(e) = written {
+        storage.remove_work_dir(&work_dir).await;
+        return Err(e);
+    }
+    Ok(Archive {
+        path,
+        work_dir,
+        entries: count,
+        documents,
+    })
+}
+
+async fn collect(
+    pool: &PgPool,
+    storage: &Storage,
+    ids: &[Uuid],
+    version: Version,
+    max_bytes: u64,
+) -> Result<Vec<(Entry, u64, String)>> {
     let mut unique = Vec::with_capacity(ids.len());
     let mut seen = HashSet::new();
     for id in ids {
@@ -74,7 +135,7 @@ pub async fn build(
         }
     }
     if unique.is_empty() {
-        return Err(Error::Validation("aucun document à télécharger".into()));
+        return Err(Error::Validation("aucun document sélectionné".into()));
     }
     if unique.len() > MAX_DOCUMENTS {
         return Err(Error::Validation(format!(
@@ -83,7 +144,7 @@ pub async fn build(
     }
     let rows = sqlx::query_as::<_, Row>(
         "SELECT d.id AS document_id, d.title, d.document_date, d.created_at, d.storage_path,
-                f.stored_name, f.original_name, f.ocr_name, f.position,
+                f.stored_name, f.original_name, f.ocr_name, f.mime_type, f.position,
                 count(*) OVER (PARTITION BY d.id) AS file_count
          FROM documents d JOIN document_files f ON f.document_id = d.id
          WHERE d.id = ANY($1)
@@ -101,11 +162,12 @@ pub async fn build(
     let mut entries = Vec::with_capacity(rows.len());
     let mut total: u64 = 0;
     for r in &rows {
-        let (stored, ext) = match (version, &r.ocr_name) {
-            (Version::Ocr, Some(ocr)) => (ocr.as_str(), "pdf".to_owned()),
+        let (stored, ext, mime) = match (version, &r.ocr_name) {
+            (Version::Ocr, Some(ocr)) => (ocr.as_str(), "pdf".to_owned(), "application/pdf"),
             _ => (
                 r.stored_name.as_str(),
                 extension(&r.stored_name, &r.original_name),
+                r.mime_type.as_str(),
             ),
         };
         let source = storage.file_path(&r.storage_path, stored)?;
@@ -117,11 +179,18 @@ pub async fn build(
             })?
             .len();
         total = total.saturating_add(size);
-        if total > MAX_BYTES {
-            return Err(Error::Validation(format!(
-                "archive trop volumineuse (plus de {} Go) : sélectionne moins de documents",
-                MAX_BYTES / (1024 * 1024 * 1024)
-            )));
+        if total > max_bytes {
+            return Err(Error::Validation(if max_bytes >= 1024 * 1024 * 1024 {
+                format!(
+                    "sélection trop volumineuse (plus de {} Go) : choisissez moins de documents",
+                    max_bytes / (1024 * 1024 * 1024)
+                )
+            } else {
+                format!(
+                    "sélection trop volumineuse (plus de {} Mo) : choisissez moins de documents",
+                    max_bytes / (1024 * 1024)
+                )
+            }));
         }
         let stem = entry_stem(r);
         let name = unique_name(&mut names, &stem, &ext);
@@ -135,33 +204,22 @@ pub async fn build(
                 r.created_at.second(),
             )
         };
-        entries.push(Entry {
-            name,
-            source,
-            date,
-            time,
-            deflate: matches!(
-                ext.as_str(),
-                "txt" | "csv" | "xml" | "json" | "tif" | "tiff" | "bmp" | "eml"
-            ),
-        });
+        entries.push((
+            Entry {
+                name,
+                source,
+                date,
+                time,
+                deflate: matches!(
+                    ext.as_str(),
+                    "txt" | "csv" | "xml" | "json" | "tif" | "tiff" | "bmp" | "eml"
+                ),
+            },
+            size,
+            mime.to_owned(),
+        ));
     }
-
-    let work_dir = storage.work_dir().await?;
-    let path = work_dir.join("archive.zip");
-    let target = path.clone();
-    let count = entries.len();
-    let written = tokio::task::spawn_blocking(move || write_zip(&target, &entries)).await?;
-    if let Err(e) = written {
-        storage.remove_work_dir(&work_dir).await;
-        return Err(e);
-    }
-    Ok(Archive {
-        path,
-        work_dir,
-        entries: count,
-        documents: unique.len(),
-    })
+    Ok(entries)
 }
 
 fn write_zip(path: &Path, entries: &[Entry]) -> Result<()> {

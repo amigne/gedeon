@@ -4,7 +4,7 @@
 //! Les suggestions ne modifient jamais le document : l'interface les propose,
 //! l'utilisateur valide.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use chrono::NaiveDate;
@@ -223,9 +223,26 @@ pub struct Suggestions {
     /// Montant lu sur la QR-facture.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amount: Option<String>,
+    /// Valeurs de champs proposées (IA), par identifiant de champ.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<Uuid, serde_json::Value>,
+    /// Correspondant absent du catalogue, à créer après validation (IA).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_correspondent: Option<NewCorrespondent>,
+    /// Pages après lesquelles découper le document (IA).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_after: Vec<u32>,
     /// Motif de chaque suggestion, pour l'interface (« règle « Électricité » »…).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub reasons: HashMap<String, String>,
+}
+
+/// Correspondant proposé qui n'existe pas encore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewCorrespondent {
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 static IBAN_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {

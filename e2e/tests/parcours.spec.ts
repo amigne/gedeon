@@ -1,6 +1,8 @@
 // Parcours principaux dans un vrai navigateur, contre une instance complète
 // (serveur, worker avec OCR, PostgreSQL). Données entièrement fictives.
 
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { textPdf, unique } from './fixtures';
 
@@ -165,4 +167,346 @@ test('en-têtes de sécurité et API protégée', async ({ request }) => {
 	}
 	const health = await request.get('/health');
 	expect(health.status()).toBe(200);
+});
+
+test('envoi par e-mail : réglages SMTP et boîte d’envoi', async ({ page }) => {
+	await login(page, ADMIN, PASSWORD);
+
+	// Réglages : un port local fermé (aucun accès au réseau pendant les tests).
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'E-mail', exact: true }).click();
+	await page.getByLabel('Serveur', { exact: true }).fill('127.0.0.1');
+	await page.getByLabel('Port', { exact: true }).fill('9');
+	await page.getByLabel('STARTTLS obligatoire (port 587)').check();
+	await expect(page.getByLabel('Port', { exact: true })).toHaveValue('9');
+	await page.getByLabel('Adresse de l’expéditeur').fill('ged@example.org');
+	await page.getByRole('button', { name: 'Enregistrer' }).click();
+	await expect(page.getByText('Réglages enregistrés.')).toBeVisible();
+	const settings = await (await page.request.get('/api/v1/settings/smtp')).json();
+	expect(settings).toMatchObject({ configured: true, tls: 'starttls', port: 9, has_password: false });
+
+	// Un document, puis l'envoi depuis sa fiche : l'erreur du serveur est affichée.
+	const word = unique('Courriel');
+	await page.goto('/');
+	await page.locator('input[type="file"]').setInputFiles({
+		name: `note ${word}.txt`,
+		mimeType: 'text/plain',
+		buffer: Buffer.from(`Note fictive ${word}`)
+	});
+	await expect(page.getByText('1 document ajouté')).toBeVisible();
+	await page.goto('/documents');
+	await page.getByPlaceholder(/^Rechercher/).fill(word);
+	await page.getByRole('button', { name: 'Rechercher' }).click();
+	await page.getByRole('link', { name: `note ${word}` }).click();
+	await page.getByRole('button', { name: 'Envoyer par e-mail…' }).click();
+	const dialog = page.getByRole('dialog');
+	await expect(dialog.getByLabel('Objet')).toHaveValue(`note ${word}`);
+	await dialog.getByLabel(/^Destinataires/).fill('alice@example.org, bob@example.org');
+	const sent = page.waitForResponse((r) => r.url().endsWith('/api/v1/email'));
+	await dialog.getByRole('button', { name: 'Envoyer', exact: true }).click();
+	expect((await sent).status()).toBe(502);
+	await expect(dialog.getByText(/envoi de l’e-mail impossible|envoi de l'e-mail impossible/)).toBeVisible();
+	await dialog.getByRole('button', { name: 'Annuler' }).click();
+	await expect(dialog).toHaveCount(0);
+
+	// L'échec est journalisé avec les destinataires.
+	const audit = await (await page.request.get('/api/v1/audit')).json();
+	const entry = audit.find((e: { action: string }) => e.action === 'documents.email_failed');
+	expect(entry?.details.to).toEqual(['alice@example.org', 'bob@example.org']);
+
+	// Faux serveur SMTP local (e2e/fake-smtp.py) : STARTTLS avec un certificat
+	// de test, authentification, puis envoi réussi.
+	const maildir = process.env.GEDEON_E2E_MAILDIR;
+	test.skip(!maildir, 'GEDEON_E2E_MAILDIR absent (lancer via scripts/e2e.sh)');
+	const before = readdirSync(maildir!).filter((f) => f.endsWith('.json')).length;
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'E-mail', exact: true }).click();
+	await page.getByLabel('Port', { exact: true }).fill('2525');
+	await page.getByLabel('Nom affiché').fill('GED fictive');
+	await page.getByLabel(/^Identifiant/).fill('ged-e2e');
+	await page.getByLabel(/^Mot de passe/).fill('mot-de-passe-fictif');
+	await page.getByRole('button', { name: 'Enregistrer' }).click();
+	await expect(page.getByText('Réglages enregistrés.')).toBeVisible();
+	await page.getByLabel('Destinataire de l’e-mail de test').fill('admin@example.org');
+	await page.getByRole('button', { name: 'Envoyer un e-mail de test' }).click();
+	await expect(page.getByText('E-mail de test envoyé à admin@example.org.')).toBeVisible();
+
+	await page.goto(`/documents?q=${word}`);
+	await page.getByRole('link', { name: `note ${word}` }).click();
+	await page.getByRole('button', { name: 'Envoyer par e-mail…' }).click();
+	await dialog.getByLabel(/^Destinataires/).fill('carol@example.org');
+	await dialog.getByLabel('Message').fill('Bonjour,\nvoici la note fictive.');
+	await dialog.getByRole('button', { name: 'Envoyer', exact: true }).click();
+	await expect(dialog.getByRole('heading', { name: 'E-mail envoyé' })).toBeVisible();
+	await expect(dialog).toContainText('carol@example.org');
+	await dialog.getByRole('button', { name: 'Fermer' }).click();
+
+	const names = readdirSync(maildir!)
+		.filter((f) => f.endsWith('.json'))
+		.sort();
+	expect(names.length).toBe(before + 2);
+	const read = (n: string) => ({
+		env: JSON.parse(readFileSync(join(maildir!, n), 'utf8')),
+		eml: readFileSync(join(maildir!, n.replace('.json', '.eml')), 'utf8')
+	});
+	const testMail = read(names[before]);
+	expect(testMail.env).toMatchObject({ from: 'ged@example.org', to: ['admin@example.org'], user: 'ged-e2e', tls: true });
+	const docMail = read(names[before + 1]);
+	expect(docMail.env).toMatchObject({ from: 'ged@example.org', to: ['carol@example.org'], user: 'ged-e2e', tls: true });
+	expect(docMail.eml).toMatch(/^From: .*GED fictive.*<ged@example\.org>/m);
+	expect(docMail.eml).toMatch(/^To: .*carol@example\.org/m);
+	expect(docMail.eml).toMatch(/^Subject: .*/m);
+	expect(docMail.eml).not.toMatch(/^Bcc:/im);
+	expect(docMail.eml).toContain(`note ${word}`);
+	expect(docMail.eml).toMatch(/Content-Disposition: attachment/i);
+	const ok = (await (await page.request.get('/api/v1/audit')).json()).find(
+		(e: { action: string }) => e.action === 'documents.email'
+	);
+	expect(ok?.details.to).toEqual(['carol@example.org']);
+});
+
+test('échéances : accueil, fiche, filtre et réglage des rappels', async ({ page }) => {
+	await login(page, ADMIN, PASSWORD);
+	const word = unique('Bail');
+	await page.goto('/');
+	await page.locator('input[type="file"]').setInputFiles({
+		name: `bail ${word}.txt`,
+		mimeType: 'text/plain',
+		buffer: Buffer.from(`Contrat de bail fictif ${word}`)
+	});
+	await expect(page.getByText('1 document ajouté')).toBeVisible();
+
+	// Échéance dans 10 jours, posée par l'API (champ « Échéance » d'origine).
+	const list = await (await page.request.get(`/api/v1/documents?q=${word}`)).json();
+	const id = list.items[0].id;
+	const due = new Date(Date.now() + 10 * 86400_000);
+	const iso = `${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, '0')}-${String(due.getDate()).padStart(2, '0')}`;
+	const me = await (await page.request.get('/api/v1/auth/me')).json();
+	const patched = await page.request.patch(`/api/v1/documents/${id}`, {
+		data: { fields: { '00000000-0000-7000-8000-000000000205': iso } },
+		headers: { 'x-csrf-token': me.csrf_token }
+	});
+	expect(patched.status()).toBe(200);
+
+	// Accueil : l'échéance apparaît.
+	await page.goto('/');
+	const card = page.locator('.card').filter({ has: page.getByRole('heading', { name: 'Échéances à venir' }) });
+	await expect(card.getByRole('link', { name: `bail ${word}` })).toBeVisible();
+	await expect(card).toContainText('dans 10 jours');
+
+	// Filtre de la liste.
+	await page.goto(`/documents?deadline_before=${iso}&q=${word}`);
+	await expect(page.getByRole('link', { name: `bail ${word}` })).toBeVisible();
+	await expect(page.getByLabel('Échéance avant le')).toHaveValue(iso);
+
+	// Fiche : marquer traitée, puis rouvrir.
+	await page.goto(`/documents/${id}`);
+	const section = page.locator('section.deadlines');
+	await section.getByRole('button', { name: 'Marquer traitée' }).click();
+	await expect(section).toContainText('traitée le');
+	await page.goto('/');
+	await expect(card.getByRole('link', { name: `bail ${word}` })).toHaveCount(0);
+	await page.goto(`/documents/${id}`);
+	await section.getByRole('button', { name: 'Rouvrir' }).click();
+	await expect(section.getByRole('button', { name: 'Marquer traitée' })).toBeVisible();
+
+	// Mon compte : fréquence du récapitulatif.
+	await page.goto('/compte');
+	await page.getByLabel('Fréquence').selectOption('daily');
+	await expect(page.getByText('Réglage enregistré.')).toBeVisible();
+	const r = await (await page.request.get('/api/v1/account/reminders')).json();
+	expect(r.digest).toBe('daily');
+});
+
+test('recherche par le sens : désactivée par défaut, plein texte inchangé', async ({ page }) => {
+	await login(page, ADMIN, PASSWORD);
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'Recherche par le sens' }).click();
+	await expect(page.getByText('Désactivée.')).toBeVisible();
+	const progress = await (await page.request.get('/api/v1/semantic')).json();
+	expect(progress.enabled).toBe(false);
+	// Sans modèle : recherche plein texte seule, sans la case « Par le sens ».
+	await page.goto('/documents?q=facture');
+	await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+	await expect(page.getByLabel('Par le sens')).toHaveCount(0);
+	const list = await (await page.request.get('/api/v1/documents?q=facture')).json();
+	expect(list.semantic).toBeUndefined();
+});
+
+test('classification par l’IA : réglages, proposition automatique et manuelle (faux fournisseur)', async ({
+	page
+}) => {
+	const word = unique('Quarkon');
+	await login(page, ADMIN, PASSWORD);
+
+	// Réglages : désactivée par défaut ; clé enregistrée, test de connexion.
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'Classification par l’IA' }).click();
+	const enable = page.getByLabel('Proposer un classement par l’IA pour les nouveaux documents');
+	await expect(enable).not.toBeChecked();
+	await page.getByLabel(/^Clé d’API/).fill('sk-ant-e2e-cle-fictive');
+	await enable.check();
+	await page.getByLabel(/^Plafond de dépense mensuel/).fill('2');
+	await page.getByRole('button', { name: 'Enregistrer' }).click();
+	await expect(page.getByText('Réglages enregistrés.')).toBeVisible();
+	await page.getByRole('button', { name: 'Tester la connexion' }).click();
+	await expect(page.getByText(/Connexion réussie/)).toBeVisible();
+	// La clé n'est jamais renvoyée.
+	const settings = await (await page.request.get('/api/v1/settings/ai')).text();
+	expect(settings).not.toContain('sk-ant-e2e');
+	expect(JSON.parse(settings).has_key).toBe(true);
+
+	// Nouveau document : la proposition arrive après l'OCR, sans validation automatique.
+	await page.goto('/');
+	await page.locator('input[type="file"]').setInputFiles({
+		name: `scan ${word}.pdf`,
+		mimeType: 'application/pdf',
+		buffer: textPdf(['Electricite du Lac SA, Rue Fictive 2, 1000 Lausanne', `Facture ${word}`, 'Date 2026-11-03', 'Montant : 84.20'])
+	});
+	await expect(page.getByText('1 document ajouté')).toBeVisible();
+	await page.getByRole('link', { name: 'Classer maintenant' }).click();
+	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText('Facture', { timeout: 90_000 });
+	await expect(page.getByText('suggéré · proposition de l\'IA').first()).toBeVisible();
+	await expect(page.getByLabel(/^Montant/)).toHaveValue('84.20');
+	const docId = page.url().split('/documents/')[1].split('?')[0];
+	let detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(detail.category_id).toBeNull();
+	expect(detail.status).toBe('inbox');
+
+	// Correspondant absent du catalogue : créé seulement à la demande.
+	await expect(page.getByText(/« Électricité du Lac », absent de la liste/)).toBeVisible();
+	await page.getByRole('button', { name: 'Créer et choisir' }).click();
+	await expect(page.getByLabel(/^Correspondant/).locator('option:checked')).toHaveText('Électricité du Lac');
+
+	// Action manuelle : nouvelle proposition, coût affiché.
+	await page.getByRole('button', { name: 'Proposer un classement par l’IA' }).click();
+	await expect(page.getByText(/Proposition de l’IA reçue/)).toBeVisible();
+	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(detail.ai_error).toBeNull();
+	expect(detail.suggestions.correspondent_id).toBeTruthy();
+
+	// Suivi de la consommation.
+	const usage = await (await page.request.get('/api/v1/settings/ai/usage')).json();
+	expect(usage.months[0].calls).toBeGreaterThanOrEqual(2);
+	expect(usage.spent_micros).toBeGreaterThan(0);
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'Classification par l’IA' }).click();
+	await expect(page.getByRole('heading', { name: 'Consommation' })).toBeVisible();
+	await expect(page.getByText(/^Ce mois-ci :/)).toBeVisible();
+
+	// Désactivation : plus d'action manuelle sur la fiche.
+	await page.getByLabel('Proposer un classement par l’IA pour les nouveaux documents').uncheck();
+	await page.getByRole('button', { name: 'Enregistrer' }).click();
+	await expect(page.getByText('Réglages enregistrés.')).toBeVisible();
+	await page.goto(`/documents/${docId}`);
+	await expect(page.getByLabel('Titre')).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Proposer un classement par l’IA' })).toHaveCount(0);
+});
+
+test('IA : relecture des pages choisies et reprise du fonds migré par lots (faux fournisseur)', async ({ page }) => {
+	test.setTimeout(330_000);
+	const word = unique('Vorlix');
+	await login(page, ADMIN, PASSWORD);
+
+	// Réglages : relecture et reprise désactivées par défaut, activées séparément.
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'Classification par l’IA' }).click();
+	const reread = page.getByRole('checkbox', { name: /^Relecture des pages par l’IA/ });
+	const backfill = page.getByRole('checkbox', { name: /^Reprise du fonds migré par lots/ });
+	await expect(reread).not.toBeChecked();
+	await expect(backfill).not.toBeChecked();
+	await page.getByLabel(/^Clé d’API/).fill('sk-ant-e2e-cle-fictive');
+	await reread.check();
+	await backfill.check();
+	await page.getByRole('button', { name: 'Enregistrer' }).click();
+	await expect(page.getByText('Réglages enregistrés.')).toBeVisible();
+
+	// Document de deux pages.
+	await page.goto('/');
+	await page.locator('input[type="file"]').setInputFiles({
+		name: `ticket ${word}.pdf`,
+		mimeType: 'application/pdf',
+		buffer: textPdf([`Ticket de caisse ${word}`, 'Date 2026-10-05', 'Montant : 12.90'])
+	});
+	await expect(page.getByText('1 document ajouté')).toBeVisible();
+	await page.getByRole('link', { name: 'Classer maintenant' }).click();
+	await expect(page.getByText(/Texte extrait \(/)).toBeVisible({ timeout: 90_000 });
+	const docId = page.url().split('/documents/')[1].split('?')[0];
+
+	// Relecture : choix de la page, aperçu de ce qui part, puis envoi confirmé.
+	await page.getByText('Faire relire par l’IA…').click();
+	await page.getByRole('checkbox', { name: /^Page 1\b/ }).check();
+	await page.getByRole('button', { name: /^Faire relire 1 page\(s\) par l’IA/ }).click();
+	await expect(page.getByText(/Les images de 1 page\(s\) vont quitter votre instance/)).toBeVisible();
+	await page.getByRole('button', { name: 'Envoyer pour relecture' }).click();
+	await expect(page.getByRole('heading', { name: 'Texte relu, à valider' })).toBeVisible({ timeout: 60_000 });
+	await expect(page.getByText("Texte relu par l'IA, page 1")).toBeVisible();
+	let detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(detail.content).not.toContain("Texte relu par l'IA");
+	await page.getByRole('button', { name: 'Appliquer le texte relu' }).click();
+	await expect(page.getByText(/Texte relu appliqué/)).toBeVisible();
+	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(detail.content).toContain("Texte relu par l'IA, page 1");
+	// Retour au texte lu par l'OCR.
+	await page.getByRole('button', { name: 'Revenir au texte de Tesseract' }).click();
+	await expect(page.getByText('Texte de Tesseract rétabli.')).toBeVisible();
+	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(detail.content).toContain(word);
+	expect(detail.content).not.toContain("Texte relu par l'IA");
+	// Journal : pages et taille, jamais le contenu.
+	const entries: { action: string; details: unknown }[] = await (await page.request.get('/api/v1/audit')).json();
+	const rereads = entries.filter((e) => e.action === 'ai.reread');
+	expect(rereads.length).toBeGreaterThan(0);
+	for (const e of rereads) expect(JSON.stringify(e.details)).not.toContain(word);
+
+	// Reprise : le document devient « migré ».
+	const me = await (await page.request.get('/api/v1/auth/me')).json();
+	const headers = { 'x-csrf-token': me.csrf_token };
+	const tag = await page.request.post('/api/v1/tags', { data: { name: 'from:mayan' }, headers });
+	expect(tag.status()).toBe(201);
+	const tagId = (await tag.json()).id;
+	const patched = await page.request.patch(`/api/v1/documents/${docId}`, {
+		data: { tag_ids: [tagId] },
+		headers
+	});
+	expect(patched.status()).toBe(200);
+
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'Classification par l’IA' }).click();
+	await expect(page.getByRole('heading', { name: 'Reprise du fonds migré' })).toBeVisible();
+	await page.getByLabel('Reprendre aussi les documents déjà proposés').check();
+	await page.getByRole('button', { name: 'Estimer' }).click();
+	await expect(page.getByText(/^1 document\(s\), 1 lot\(s\)/)).toBeVisible();
+	await page.getByRole('button', { name: 'Lancer la reprise' }).click();
+	await expect(page.getByText(/Dernière reprise : en cours/)).toBeVisible();
+	// Envoi puis relevé par le worker (interrogation toutes les minutes).
+	await expect
+		.poll(async () => (await (await page.request.get('/api/v1/ai/backfill')).json()).status, {
+			timeout: 240_000,
+			intervals: [5_000]
+		})
+		.toBe('done');
+	const done = await (await page.request.get('/api/v1/ai/backfill')).json();
+	expect(done.progress.done).toBe(1);
+	expect(done.gaps).toBe(1);
+
+	// Écart : rien n'a été appliqué ; examen depuis la liste filtrée.
+	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(detail.category_id).toBeNull();
+	expect(detail.ai_gap).toBe(true);
+	await page.goto('/documents?ai_gap=true');
+	await page.getByRole('link', { name: new RegExp(word) }).first().click();
+	await expect(page.getByRole('heading', { name: 'Écart avec la proposition de l’IA' })).toBeVisible();
+	// Document à classer : la proposition pré-remplit déjà la fiche ; on vide la catégorie
+	// pour l'appliquer depuis le tableau des écarts.
+	await page.getByLabel(/^Catégorie/).selectOption('');
+	await page.getByRole('row', { name: /Catégorie/ }).getByRole('button', { name: 'Appliquer' }).click();
+	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText('Facture');
+	await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
+	await expect(page.getByText(/enregistré/i).first()).toBeVisible();
+	await page.getByRole('button', { name: 'Marquer comme examiné' }).click();
+	await expect(page.getByRole('heading', { name: 'Écart avec la proposition de l’IA' })).toHaveCount(0);
+	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(detail.ai_gap).toBe(false);
+	expect(detail.category_id).toBeTruthy();
 });

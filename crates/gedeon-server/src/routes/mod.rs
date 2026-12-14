@@ -1,10 +1,14 @@
+pub mod ai;
 pub mod audit;
 pub mod auth;
 pub mod backups;
 pub mod catalog;
+pub mod deadlines;
 pub mod documents;
 pub mod folders;
+pub mod mail;
 pub mod processing;
 pub mod saved;
+pub mod semantic;
 pub mod sources;
 pub mod users;

@@ -1,6 +1,6 @@
 //! Catalogue de classement : catégories, champs personnalisés, correspondants, étiquettes.
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
@@ -92,8 +92,32 @@ fn normalize_options(kind: FieldKind, options: &Value) -> Result<Value> {
             }
             Ok(json!({ "currency": currency }))
         }
+        FieldKind::Date => {
+            // Échéance (F-50) : rappel `remind_days` jours avant la date.
+            let deadline = options
+                .get("deadline")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !deadline {
+                return Ok(json!({}));
+            }
+            let days = match options.get("remind_days") {
+                None | Some(Value::Null) => DEFAULT_REMIND_DAYS,
+                Some(v) => remind_days(v)?,
+            };
+            Ok(json!({ "deadline": true, "remind_days": days }))
+        }
         _ => Ok(json!({})),
     }
+}
+
+/// Délai de rappel par défaut d'un champ « échéance », en jours.
+pub const DEFAULT_REMIND_DAYS: i64 = 7;
+
+fn remind_days(v: &Value) -> Result<i64> {
+    v.as_i64()
+        .filter(|d| (0..=365).contains(d))
+        .ok_or_else(|| Error::Validation("délai de rappel : de 0 à 365 jours".into()))
 }
 
 /// Valide et normalise la valeur d'un champ. `Null` signifie « vide ».
@@ -158,9 +182,12 @@ pub fn validate_value(field: &Field, value: &Value) -> Result<Value> {
             if s.is_empty() {
                 return Ok(Value::Null);
             }
-            NaiveDate::parse_from_str(s, "%Y-%m-%d")
-                .map_err(|_| err("date invalide (AAAA-MM-JJ)"))?;
-            Ok(json!(s))
+            // Quatre chiffres pour l'année, et pas d'an 0 (refusé par PostgreSQL).
+            let d = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .ok()
+                .filter(|d| (1..=9999).contains(&d.year()) && s.len() == 10)
+                .ok_or_else(|| err("date invalide (AAAA-MM-JJ)"))?;
+            Ok(json!(d.format("%Y-%m-%d").to_string()))
         }
         FieldKind::Select => {
             let s = value.as_str().ok_or_else(|| err("choix attendu"))?;
@@ -253,6 +280,9 @@ pub struct CategoryField {
     pub field_id: Uuid,
     #[serde(default)]
     pub required: bool,
+    /// Délai de rappel propre à la catégorie (champ « échéance ») ; absent : celui du champ.
+    #[serde(default)]
+    pub remind_days: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -279,8 +309,8 @@ pub async fn list_categories(pool: &PgPool) -> Result<Vec<Category>> {
     )
     .fetch_all(pool)
     .await?;
-    let links: Vec<(Uuid, Uuid, bool)> = sqlx::query_as(
-        "SELECT category_id, field_id, required FROM category_fields ORDER BY position",
+    let links: Vec<(Uuid, Uuid, bool, Option<i32>)> = sqlx::query_as(
+        "SELECT category_id, field_id, required, remind_days FROM category_fields ORDER BY position",
     )
     .fetch_all(pool)
     .await?;
@@ -289,10 +319,11 @@ pub async fn list_categories(pool: &PgPool) -> Result<Vec<Category>> {
         .map(|(id, name, document_count)| Category {
             fields: links
                 .iter()
-                .filter(|(c, _, _)| *c == id)
-                .map(|(_, field_id, required)| CategoryField {
+                .filter(|(c, _, _, _)| *c == id)
+                .map(|(_, field_id, required, remind_days)| CategoryField {
                     field_id: *field_id,
                     required: *required,
+                    remind_days: *remind_days,
                 })
                 .collect(),
             id,
@@ -320,14 +351,20 @@ async fn set_category_fields(
         .execute(&mut **tx)
         .await?;
     for (pos, f) in fields.iter().enumerate() {
+        if f.remind_days.is_some_and(|d| !(0..=365).contains(&d)) {
+            return Err(Error::Validation(
+                "délai de rappel : de 0 à 365 jours".into(),
+            ));
+        }
         sqlx::query(
-            "INSERT INTO category_fields (category_id, field_id, required, position)
-             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            "INSERT INTO category_fields (category_id, field_id, required, position, remind_days)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
         )
         .bind(category)
         .bind(f.field_id)
         .bind(f.required)
         .bind(i32::try_from(pos).unwrap_or(i32::MAX))
+        .bind(f.remind_days)
         .execute(&mut **tx)
         .await
         .map_err(|e| match &e {
@@ -774,6 +811,31 @@ mod tests {
             json!({"currency": "CHF"})
         );
         assert!(normalize_options(FieldKind::Monetary, &json!({"currency": "euro"})).is_err());
+        assert_eq!(
+            normalize_options(FieldKind::Date, &json!({"remind_days": 3})).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            normalize_options(FieldKind::Date, &json!({"deadline": true})).unwrap(),
+            json!({"deadline": true, "remind_days": 7})
+        );
+        assert_eq!(
+            normalize_options(
+                FieldKind::Date,
+                &json!({"deadline": true, "remind_days": 60})
+            )
+            .unwrap(),
+            json!({"deadline": true, "remind_days": 60})
+        );
+        for bad in [json!(-1), json!(366), json!("7"), json!(1.5)] {
+            assert!(
+                normalize_options(
+                    FieldKind::Date,
+                    &json!({"deadline": true, "remind_days": bad})
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

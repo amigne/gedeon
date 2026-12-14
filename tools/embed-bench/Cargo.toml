@@ -1,0 +1,23 @@
+# Banc d'essai des modèles d'embeddings (jalon V2.0). Outil de développement : hors du
+# workspace de Gedeon et hors de l'image Docker. Voir docs/embeddings.md.
+[package]
+name = "embed-bench"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+# Projet autonome : ses dépendances (ONNX Runtime…) n'entrent pas dans le Cargo.lock de Gedeon.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "api-31"] }
+ort-sys = { version = "=2.0.0-rc.15", default-features = false, features = ["tls-rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+
+[profile.release]
+debug = false

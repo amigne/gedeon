@@ -67,7 +67,7 @@ pub struct ImapSettings {
     pub after: AfterImport,
     #[serde(default = "default_move_to")]
     pub move_to: String,
-    /// Conserver le texte du message comme document à part.
+    /// Conserver le texte du message, en fichier texte joint au document.
     #[serde(default)]
     pub keep_body: bool,
 }
@@ -137,6 +137,20 @@ impl Report {
     fn event(&mut self, text: impl Into<String>) {
         if self.events.len() < 50 {
             self.events.push(text.into());
+        }
+    }
+
+    fn record(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Imported => self.imported += 1,
+            Outcome::Duplicate(why) => {
+                self.duplicates += 1;
+                self.event(why);
+            }
+            Outcome::Rejected(why) => {
+                self.rejected += 1;
+                self.event(why);
+            }
         }
     }
 }
@@ -541,14 +555,16 @@ impl Runner {
         &self,
         src: &Source,
         incoming: Incoming,
+        companions: Vec<Incoming>,
         source_label: &str,
         notes: &str,
     ) -> Result<Outcome> {
         let name = incoming.original_name.clone();
-        let ingested = documents::ingest(
+        let ingested = documents::ingest_with_companions(
             &self.pool,
             &self.storage,
             vec![incoming],
+            companions,
             IngestOptions {
                 title: None,
                 source: source_label,
@@ -654,6 +670,7 @@ impl Runner {
                         original_name: name.clone(),
                         staged,
                     },
+                    Vec::new(),
                     "folder",
                     "",
                 )
@@ -757,78 +774,10 @@ impl Runner {
                 continue;
             };
             drop(fetched);
-            let mail = parse_mail(&raw);
-            let sender = mail.from.clone().unwrap_or_default();
-            if let Some(why) = &mail.spoofed {
-                // L'adresse « From » se falsifie : le verdict du serveur de réception prime.
-                report.ignored += 1;
-                report.event(format!(
-                    "message de « {} » ignoré (authentification de l'expéditeur en échec : {why}) : {}",
-                    if sender.is_empty() { "?" } else { &sender },
-                    mail.subject
-                ));
+            if !self.import_message(src, s, &raw, &mut report).await? {
+                // Message ignoré (expéditeur) : marqué lu, laissé en place.
                 mark_seen(&mut session, &set).await?;
                 continue;
-            }
-            if !sender_allowed(&sender, &s.allowed_senders) {
-                report.ignored += 1;
-                report.event(format!(
-                    "message de « {} » ignoré (expéditeur non autorisé) : {}",
-                    if sender.is_empty() { "?" } else { &sender },
-                    mail.subject
-                ));
-                mark_seen(&mut session, &set).await?;
-                continue;
-            }
-            let notes = format!(
-                "Reçu par e-mail de {sender}{}\nObjet : {}",
-                mail.date
-                    .as_deref()
-                    .map(|d| format!(" le {d}"))
-                    .unwrap_or_default(),
-                mail.subject
-            );
-            let mut files = mail.attachments;
-            if s.keep_body && !mail.body.trim().is_empty() {
-                let title = safe_name(&mail.subject, "message");
-                files.push((format!("{title}.txt"), mail.body.into_bytes()));
-            }
-            if files.is_empty() {
-                report.ignored += 1;
-                report.event(format!(
-                    "« {} » : aucune pièce jointe exploitable",
-                    mail.subject
-                ));
-            }
-            for (name, data) in files {
-                if data.len() as u64 > self.max_file_bytes {
-                    report.rejected += 1;
-                    report.event(format!("{name} : fichier trop volumineux"));
-                    continue;
-                }
-                let staged = self.storage.stage_bytes(&data, self.max_file_bytes).await?;
-                match self
-                    .integrate(
-                        src,
-                        Incoming {
-                            original_name: name,
-                            staged,
-                        },
-                        "email",
-                        &notes,
-                    )
-                    .await?
-                {
-                    Outcome::Imported => report.imported += 1,
-                    Outcome::Duplicate(why) => {
-                        report.duplicates += 1;
-                        report.event(why);
-                    }
-                    Outcome::Rejected(why) => {
-                        report.rejected += 1;
-                        report.event(why);
-                    }
-                }
             }
             // Message traité : rangé selon la configuration.
             match s.after {
@@ -849,6 +798,128 @@ impl Runner {
         }
         let _ = session.logout().await;
         Ok(report)
+    }
+
+    /// Intègre un message reçu : pièces jointes et, si demandé, son texte.
+    /// Retourne `false` si le message est ignoré (expéditeur refusé).
+    pub async fn import_message(
+        &self,
+        src: &Source,
+        s: &ImapSettings,
+        raw: &[u8],
+        report: &mut Report,
+    ) -> Result<bool> {
+        let mail = parse_mail(raw);
+        let sender = mail.from.clone().unwrap_or_default();
+        if let Some(why) = &mail.spoofed {
+            // L'adresse « From » se falsifie : le verdict du serveur de réception prime.
+            report.ignored += 1;
+            report.event(format!(
+                "message de « {} » ignoré (authentification de l'expéditeur en échec : {why}) : {}",
+                if sender.is_empty() { "?" } else { &sender },
+                mail.subject
+            ));
+            return Ok(false);
+        }
+        if !sender_allowed(&sender, &s.allowed_senders) {
+            report.ignored += 1;
+            report.event(format!(
+                "message de « {} » ignoré (expéditeur non autorisé) : {}",
+                if sender.is_empty() { "?" } else { &sender },
+                mail.subject
+            ));
+            return Ok(false);
+        }
+        let notes = format!(
+            "Reçu par e-mail de {sender}{}\nObjet : {}",
+            mail.date
+                .as_deref()
+                .map(|d| format!(" le {d}"))
+                .unwrap_or_default(),
+            mail.subject
+        );
+        // Texte du message : fichier joint au document issu de la pièce jointe.
+        let body = (s.keep_body && !mail.body.trim().is_empty()).then(|| mail.body.into_bytes());
+        let mut items: Vec<(String, Vec<u8>, bool)> = mail
+            .attachments
+            .into_iter()
+            .map(|(name, data)| (name, data, false))
+            .collect();
+        let body_alone = match (&body, items.len()) {
+            (Some(_), 0) => true,
+            (Some(_), n) => body_placement(n) == BodyPlacement::Separate,
+            (None, _) => false,
+        };
+        if body_alone && let Some(b) = &body {
+            // Sans pièce jointe : le texte du message devient le document.
+            let title = safe_name(&mail.subject, "message");
+            items.push((format!("{title}.txt"), b.clone(), true));
+        }
+        if items.is_empty() {
+            report.ignored += 1;
+            report.event(format!(
+                "« {} » : aucune pièce jointe exploitable",
+                mail.subject
+            ));
+        }
+        let attached_count = items.iter().filter(|i| !i.2).count();
+        for (index, (name, data, is_body)) in items.into_iter().enumerate() {
+            if data.len() as u64 > self.max_file_bytes {
+                report.rejected += 1;
+                report.event(format!("{name} : fichier trop volumineux"));
+                continue;
+            }
+            let staged = self.storage.stage_bytes(&data, self.max_file_bytes).await?;
+            let mut companions = Vec::new();
+            if !is_body
+                && let Some(b) = &body
+                && body_joined(body_placement(attached_count), index)
+                && b.len() as u64 <= self.max_file_bytes
+            {
+                companions.push(Incoming {
+                    original_name: BODY_FILE_NAME.into(),
+                    staged: self.storage.stage_bytes(b, self.max_file_bytes).await?,
+                });
+            }
+            let joined = !companions.is_empty();
+            let outcome = self
+                .integrate(
+                    src,
+                    Incoming {
+                        original_name: name,
+                        staged,
+                    },
+                    companions,
+                    "email",
+                    &notes,
+                )
+                .await?;
+            let rejected = matches!(outcome, Outcome::Rejected(_));
+            report.record(outcome);
+            // Pièce jointe refusée (type non pris en charge…) : le texte du message
+            // est conservé seul plutôt que perdu.
+            if rejected
+                && joined
+                && let Some(b) = &body
+            {
+                let title = safe_name(&mail.subject, "message");
+                let staged = self.storage.stage_bytes(b, self.max_file_bytes).await?;
+                let outcome = self
+                    .integrate(
+                        src,
+                        Incoming {
+                            original_name: format!("{title}.txt"),
+                            staged,
+                        },
+                        Vec::new(),
+                        "email",
+                        &notes,
+                    )
+                    .await?;
+                report.record(outcome);
+            }
+        }
+        Ok(true)
     }
 
     async fn connect_tls(
@@ -953,6 +1024,32 @@ where
         drain(session.uid_expunge(set).await.map_err(imap)?).await?;
     }
     Ok(())
+}
+
+/// Nom du fichier texte portant le corps d'un e-mail, joint au document.
+const BODY_FILE_NAME: &str = "message.txt";
+
+/// Où placer le texte d'un message selon son nombre de pièces jointes retenues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyPlacement {
+    /// Fichier texte joint à chaque document issu d'une pièce jointe.
+    Joined,
+    /// Document à part (message sans pièce jointe).
+    Separate,
+}
+
+fn body_placement(attachments: usize) -> BodyPlacement {
+    if attachments == 0 {
+        BodyPlacement::Separate
+    } else {
+        BodyPlacement::Joined
+    }
+}
+
+/// Le texte du message accompagne-t-il chaque pièce jointe ? Décision : oui,
+/// chacun des documents issus d'un même message reçoit sa copie du texte.
+fn body_joined(placement: BodyPlacement, _index: usize) -> bool {
+    placement == BodyPlacement::Joined
 }
 
 fn ignored_name(name: &str) -> bool {
@@ -1220,6 +1317,16 @@ mod tests {
         assert_eq!(m.attachments.len(), 1, "le logo est ignoré");
         assert_eq!(m.attachments[0].0, "_facture 03_2025.pdf");
         assert!(m.attachments[0].1.starts_with(b"%PDF"));
+    }
+
+    #[test]
+    fn place_du_texte_des_messages() {
+        assert_eq!(body_placement(0), BodyPlacement::Separate);
+        assert_eq!(body_placement(1), BodyPlacement::Joined);
+        assert_eq!(body_placement(3), BodyPlacement::Joined);
+        assert!(body_joined(BodyPlacement::Joined, 0));
+        assert!(body_joined(BodyPlacement::Joined, 2));
+        assert!(!body_joined(BodyPlacement::Separate, 0));
     }
 
     #[test]

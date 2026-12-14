@@ -133,6 +133,15 @@ pub struct Detail {
     pub review_notes: Value,
     /// Identifiants d'origine (document importé d'un autre logiciel).
     pub external_refs: Vec<ExternalRef>,
+    /// Dernière proposition de l'IA (F-60) et son éventuel échec.
+    pub ai_suggested_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub ai_error: Option<String>,
+    /// Proposition de l'IA (références résolues), pour l'affichage des écarts.
+    pub ai_proposal: Option<Value>,
+    /// La reprise du fonds migré (F-62) a trouvé un écart avec le classement.
+    pub ai_gap: bool,
+    /// Qualité de lecture estimée (F-63), de 0 à 1.
+    pub read_quality: Option<f32>,
 }
 
 macro_rules! summary_columns {
@@ -167,6 +176,20 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
         Value,
     ) = sqlx::query_as(
         "SELECT notes, source, created_by, storage_path, content, extracted, suggestions, review_notes
+         FROM documents WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    #[allow(clippy::type_complexity)]
+    let (ai_suggested_at, ai_error, ai_proposal, ai_gap, read_quality): (
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<String>,
+        Option<Value>,
+        bool,
+        Option<f32>,
+    ) = sqlx::query_as(
+        "SELECT ai_suggested_at, ai_error, ai_suggestions, ai_gap, read_quality
          FROM documents WHERE id = $1",
     )
     .bind(id)
@@ -226,6 +249,11 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
         processing,
         review_notes,
         external_refs,
+        ai_suggested_at,
+        ai_error,
+        ai_proposal,
+        ai_gap,
+        read_quality,
     })
 }
 
@@ -264,9 +292,19 @@ pub struct ListFilter {
     pub field_id: Option<Uuid>,
     pub field_op: Option<FieldOp>,
     pub field_value: Option<String>,
+    /// Échéance non traitée au plus tard à cette date (F-51), reports compris.
+    pub deadline_before: Option<NaiveDate>,
+    /// Lecture douteuse (F-63) : qualité de lecture estimée sous le seuil.
+    #[serde(default)]
+    pub doubtful: bool,
+    /// Écart entre la proposition de la reprise par l'IA et le classement (F-62).
+    #[serde(default)]
+    pub ai_gap: bool,
     /// Corbeille au lieu des documents actifs.
     #[serde(default)]
     pub trash: bool,
+    /// Recherche par le sens (F-34) : `false` revient au plein texte seul.
+    pub semantic: Option<bool>,
     /// Par défaut : pertinence s'il y a une recherche, sinon ajout récent.
     pub sort: Option<Sort>,
     pub limit: Option<i64>,
@@ -277,7 +315,24 @@ pub struct ListFilter {
 pub struct Page {
     pub total: i64,
     pub items: Vec<Summary>,
+    /// Recherche par le sens : utilisée (`true`), disponible mais écartée (`false`) ;
+    /// absent sans recherche ou sans modèle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<bool>,
 }
+
+/// Question vectorisée, pour la recherche hybride.
+pub struct QueryVector {
+    /// Vecteur au format pgvector (voir `semantic::literal`).
+    pub literal: String,
+    /// Similarité minimale d'un document trouvé seulement par le sens.
+    pub min_similarity: f32,
+}
+
+/// Constante de la fusion des classements (Reciprocal Rank Fusion).
+const RRF_K: f64 = 60.0;
+/// Morceaux les plus proches examinés pour une recherche par le sens.
+const VECTOR_CANDIDATES: i64 = 200;
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -312,15 +367,70 @@ impl Search {
 }
 
 /// `WITH s AS (…)` : requête plein texte et texte sans accents, une seule fois.
-fn push_search_cte(qb: &mut QueryBuilder<'_, Postgres>, s: &Search) {
+/// Avec `v` (recherche hybride), `v` : documents des morceaux les plus proches.
+fn push_search_cte(
+    qb: &mut QueryBuilder<'_, Postgres>,
+    s: &Search,
+    v: Option<(&QueryVector, &ListFilter)>,
+) {
     qb.push("WITH s AS (SELECT websearch_to_tsquery('gedeon_fr', ")
         .push_bind(s.q.clone())
         .push(") AS tsq, gedeon_unaccent(lower(")
         .push_bind(s.q.clone())
         .push(")) AS uq) ");
+    if let Some((v, f)) = v {
+        // Documents des morceaux les plus proches (index HNSW, parcours itératif) :
+        // filtres de la liste appliqués pendant le parcours, sinon les candidats
+        // seraient pris parmi tous les documents (corbeille comprise) et un filtre
+        // n'en laisserait parfois aucun. Vecteurs du modèle courant et du texte
+        // actuel seulement (pas ceux d'un texte modifié depuis).
+        qb.push(
+            ", v AS (SELECT c.document_id, max(1 - c.dist)::real AS sim FROM (
+                 SELECT ch.document_id, ch.embedding <=> ",
+        )
+        .push_bind(v.literal.clone())
+        .push(
+            "::halfvec AS dist FROM document_chunks ch
+             JOIN documents d ON d.id = ch.document_id
+             JOIN embedding_state e ON e.document_id = d.id AND e.model = ",
+        )
+        .push_bind(crate::semantic::model::MODEL_ID)
+        .push(" AND e.input_sha = d.embed_sha");
+        push_filters(qb, f, None, None);
+        qb.push(" ORDER BY ch.embedding <=> ")
+            .push_bind(v.literal.clone())
+            .push("::halfvec LIMIT ")
+            .push_bind(VECTOR_CANDIDATES)
+            .push(") c GROUP BY c.document_id) ");
+    }
 }
 
-fn push_filters(qb: &mut QueryBuilder<'_, Postgres>, f: &ListFilter, search: Option<&Search>) {
+/// Correspondance plein texte (exacte, ou approchée si la recherche le permet).
+fn push_text_match(qb: &mut QueryBuilder<'_, Postgres>, s: &Search) {
+    qb.push("(d.search_vector @@ s.tsq");
+    if s.fuzzy {
+        qb.push(" OR s.uq <% d.search_text");
+    }
+    qb.push(")");
+}
+
+/// Pertinence plein texte : correspondances exactes d'abord, puis approchées.
+fn push_text_rank(qb: &mut QueryBuilder<'_, Postgres>, s: &Search) {
+    qb.push("(CASE WHEN d.search_vector @@ s.tsq THEN 1 + ts_rank_cd(d.search_vector, s.tsq, 32)");
+    if s.fuzzy {
+        qb.push(" ELSE word_similarity(s.uq, d.search_text)");
+    } else {
+        qb.push(" ELSE 0");
+    }
+    qb.push(" END)");
+}
+
+fn push_filters(
+    qb: &mut QueryBuilder<'_, Postgres>,
+    f: &ListFilter,
+    search: Option<&Search>,
+    vector: Option<&QueryVector>,
+) {
     qb.push(if f.trash {
         " WHERE d.deleted_at IS NOT NULL"
     } else {
@@ -422,18 +532,49 @@ fn push_filters(qb: &mut QueryBuilder<'_, Postgres>, f: &ListFilter, search: Opt
         }
         qb.push(")");
     }
+    if f.doubtful {
+        qb.push(" AND d.read_quality < ")
+            .push_bind(crate::quality::DOUBTFUL_BELOW);
+    }
+    if f.ai_gap {
+        qb.push(" AND d.ai_gap");
+    }
+    if let Some(v) = f.deadline_before {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM deadline_items x WHERE x.document_id = d.id
+               AND x.done_at IS NULL AND x.effective_date <= ",
+        )
+        .push_bind(v)
+        .push(")");
+    }
     if let Some(s) = search {
-        qb.push(" AND (d.search_vector @@ s.tsq");
-        if s.fuzzy {
-            qb.push(" OR s.uq <% d.search_text");
+        qb.push(" AND (");
+        push_text_match(qb, s);
+        if let Some(v) = vector {
+            qb.push(" OR v.sim >= ").push_bind(v.min_similarity);
         }
         qb.push(")");
     }
 }
 
 pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<Page> {
+    list_with(pool, f, None).await
+}
+
+const SNIPPET: &str = "ts_headline('gedeon_fr', left(d.content, 50000), s.tsq, \
+     'StartSel=\u{2063}, StopSel=\u{2064}, MaxFragments=2, MaxWords=18, MinWords=6, \
+      FragmentDelimiter=\" … \"') AS snippet";
+
+/// Liste ; avec `vector`, la recherche est hybride : les classements plein texte et
+/// par le sens sont fusionnés (RRF), et les extraits restent ceux du plein texte.
+pub async fn list_with(
+    pool: &PgPool,
+    f: &ListFilter,
+    vector: Option<&QueryVector>,
+) -> Result<Page> {
     let search = Search::from(f.q.as_deref());
     let search = search.as_ref();
+    let vector = vector.filter(|_| search.is_some());
     let mut tx = pool.begin().await?;
     if search.is_some_and(|s| s.fuzzy) {
         // Seuil de similarité des mots (0.6 par défaut) un peu plus tolérant.
@@ -441,47 +582,23 @@ pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<Page> {
             .execute(&mut *tx)
             .await?;
     }
-
-    let mut count = QueryBuilder::<Postgres>::new("");
-    if let Some(s) = search {
-        push_search_cte(&mut count, s);
-        count.push("SELECT count(*) FROM documents d, s");
-    } else {
-        count.push("SELECT count(*) FROM documents d");
+    if vector.is_some() {
+        // Assez de candidats pour la limite de la sous-requête vectorielle (40 par
+        // défaut) ; parcours itératif (pgvector 0.8) : l'index continue tant que les
+        // filtres n'ont pas laissé assez de morceaux.
+        sqlx::query("SET LOCAL hnsw.ef_search = 200")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL hnsw.iterative_scan = relaxed_order")
+            .execute(&mut *tx)
+            .await?;
     }
-    push_filters(&mut count, f, search);
-    let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
-
-    let mut qb = QueryBuilder::<Postgres>::new("");
-    if let Some(s) = search {
-        push_search_cte(&mut qb, s);
-        qb.push(summary_columns!());
-        // Correspondances exactes d'abord, puis approchées (fautes de frappe, OCR).
-        qb.push(
-            ", (CASE WHEN d.search_vector @@ s.tsq THEN 1 + ts_rank_cd(d.search_vector, s.tsq, 32)",
-        );
-        if s.fuzzy {
-            qb.push(" ELSE word_similarity(s.uq, d.search_text)");
-        } else {
-            qb.push(" ELSE 0");
-        }
-        qb.push(
-            " END)::real AS rank, \
-             ts_headline('gedeon_fr', left(d.content, 50000), s.tsq, \
-             'StartSel=\u{2063}, StopSel=\u{2064}, MaxFragments=2, MaxWords=18, MinWords=6, \
-              FragmentDelimiter=\" … \"') AS snippet \
-             FROM documents d, s",
-        );
-    } else {
-        qb.push(SUMMARY_SELECT);
-    }
-    push_filters(&mut qb, f, search);
     let sort = f.sort.unwrap_or(if search.is_some() {
         Sort::Relevance
     } else {
         Sort::Added
     });
-    qb.push(match sort {
+    let order = match sort {
         Sort::Relevance if search.is_some() => {
             " ORDER BY rank DESC, d.document_date DESC NULLS LAST, d.id"
         }
@@ -489,14 +606,94 @@ pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<Page> {
         Sort::AddedAsc => " ORDER BY d.created_at, d.id",
         Sort::Date => " ORDER BY d.document_date DESC NULLS LAST, d.created_at DESC",
         Sort::Title => " ORDER BY lower(d.title), d.id",
-    });
-    qb.push(" LIMIT ")
-        .push_bind(f.limit.unwrap_or(50).clamp(1, 500))
-        .push(" OFFSET ")
-        .push_bind(f.offset.unwrap_or(0).max(0));
-    let items = qb.build_query_as::<Summary>().fetch_all(&mut *tx).await?;
+    };
+    let limit = f.limit.unwrap_or(50).clamp(1, 500);
+    let offset = f.offset.unwrap_or(0).max(0);
+
+    let (total, items) = match (search, vector) {
+        (Some(s), Some(v)) => {
+            // Candidats : plein texte ou proches par le sens, filtres appliqués.
+            let cand = |qb: &mut QueryBuilder<'_, Postgres>| {
+                push_search_cte(qb, s, Some((v, f)));
+                qb.push(", cand AS (SELECT d.id, ");
+                push_text_match(qb, s);
+                qb.push(" AS ft, ");
+                push_text_rank(qb, s);
+                qb.push(
+                    " AS fr, v.sim FROM documents d CROSS JOIN s LEFT JOIN v ON v.document_id = d.id",
+                );
+                push_filters(qb, f, Some(s), Some(v));
+                qb.push(") ");
+            };
+            let mut count = QueryBuilder::<Postgres>::new("");
+            cand(&mut count);
+            count.push("SELECT count(*) FROM cand");
+            let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
+
+            let mut qb = QueryBuilder::<Postgres>::new("");
+            cand(&mut qb);
+            qb.push(", r AS (SELECT id, (CASE WHEN ft THEN 1.0 / (")
+                .push_bind(RRF_K)
+                .push(
+                    " + row_number() OVER (PARTITION BY ft ORDER BY fr DESC, id)) ELSE 0 END
+                     + CASE WHEN sim IS NOT NULL THEN 1.0 / (",
+                )
+                .push_bind(RRF_K)
+                .push(
+                    " + row_number() OVER (PARTITION BY sim IS NOT NULL ORDER BY sim DESC, id))
+                       ELSE 0 END)::real AS score FROM cand) ",
+                );
+            qb.push(summary_columns!());
+            qb.push(", r.score AS rank, ")
+                .push(SNIPPET)
+                .push(" FROM r JOIN documents d ON d.id = r.id CROSS JOIN s")
+                .push(order)
+                .push(" LIMIT ")
+                .push_bind(limit)
+                .push(" OFFSET ")
+                .push_bind(offset);
+            let items = qb.build_query_as::<Summary>().fetch_all(&mut *tx).await?;
+            (total, items)
+        }
+        _ => {
+            let mut count = QueryBuilder::<Postgres>::new("");
+            if let Some(s) = search {
+                push_search_cte(&mut count, s, None);
+                count.push("SELECT count(*) FROM documents d, s");
+            } else {
+                count.push("SELECT count(*) FROM documents d");
+            }
+            push_filters(&mut count, f, search, None);
+            let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
+
+            let mut qb = QueryBuilder::<Postgres>::new("");
+            if let Some(s) = search {
+                push_search_cte(&mut qb, s, None);
+                qb.push(summary_columns!());
+                qb.push(", ");
+                push_text_rank(&mut qb, s);
+                qb.push("::real AS rank, ")
+                    .push(SNIPPET)
+                    .push(" FROM documents d, s");
+            } else {
+                qb.push(SUMMARY_SELECT);
+            }
+            push_filters(&mut qb, f, search, None);
+            qb.push(order)
+                .push(" LIMIT ")
+                .push_bind(limit)
+                .push(" OFFSET ")
+                .push_bind(offset);
+            let items = qb.build_query_as::<Summary>().fetch_all(&mut *tx).await?;
+            (total, items)
+        }
+    };
     tx.commit().await?;
-    Ok(Page { total, items })
+    Ok(Page {
+        total,
+        items,
+        semantic: None,
+    })
 }
 
 // --- Dépôt -----------------------------------------------------------------------
@@ -667,11 +864,29 @@ pub async fn ingest(
     files: Vec<Incoming>,
     opts: IngestOptions<'_>,
 ) -> Result<Ingested> {
+    ingest_with_companions(pool, storage, files, Vec::new(), opts).await
+}
+
+/// Comme [`ingest`], avec des fichiers d'accompagnement (texte d'un e-mail…)
+/// ajoutés après les fichiers principaux. Ils ne sont jamais refusés comme
+/// doublons et ne créent pas de document à eux seuls : si aucun fichier principal
+/// n'est accepté, ils sont abandonnés.
+pub async fn ingest_with_companions(
+    pool: &PgPool,
+    storage: &Storage,
+    files: Vec<Incoming>,
+    companions: Vec<Incoming>,
+    opts: IngestOptions<'_>,
+) -> Result<Ingested> {
     let mut out = Ingested::default();
-    let accepted = screen(pool, files, opts.allow_duplicates, &mut out).await?;
+    let mut accepted = screen(pool, files, opts.allow_duplicates, &mut out).await?;
     if accepted.is_empty() {
+        for c in companions {
+            c.staged.discard().await;
+        }
         return Ok(out);
     }
+    accepted.extend(screen(pool, companions, true, &mut out).await?);
     let id = Uuid::now_v7();
     let now = Utc::now();
     let rel_dir = Storage::document_rel_dir(id, now);
@@ -1191,6 +1406,65 @@ pub async fn export_metadata(pool: &PgPool, id: Uuid) -> Result<Value> {
     }))
 }
 
+/// Texte d'un fichier, pages relues validées substituées (`reread` : numéro de page
+/// → texte). Les pages sont séparées par un saut de page.
+pub fn merge_reread(text: &str, reread: &serde_json::Value) -> String {
+    let Some(map) = reread.as_object().filter(|m| !m.is_empty()) else {
+        return text.to_owned();
+    };
+    let mut pages: Vec<String> = text
+        .trim_end_matches('\u{c}')
+        .split('\u{c}')
+        .map(str::to_owned)
+        .collect();
+    for (k, v) in map {
+        let (Ok(n), Some(t)) = (k.parse::<usize>(), v.as_str()) else {
+            continue;
+        };
+        if n == 0 || n > 10_000 {
+            continue;
+        }
+        if pages.len() < n {
+            pages.resize(n, String::new());
+        }
+        pages[n - 1] = t.to_owned();
+    }
+    pages.join("\u{c}")
+}
+
+/// Texte du document : textes des fichiers (pages relues comprises), dans l'ordre,
+/// séparés par un saut de page.
+pub async fn effective_content(pool: &PgPool, id: Uuid) -> Result<String> {
+    let files: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT text_content, reread FROM document_files WHERE document_id = $1 ORDER BY position",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    Ok(files
+        .iter()
+        .map(|(t, r)| merge_reread(t, r).trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\u{c}\n"))
+}
+
+/// Recalcule le texte du document après une relecture (ou un retour au texte de
+/// Tesseract) : index plein texte, qualité de lecture ; les vecteurs de la recherche
+/// par le sens sont recalculés par le worker (texte modifié).
+pub async fn refresh_content(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    let content = effective_content(pool, id).await?;
+    sqlx::query(
+        "UPDATE documents SET content = $2, read_quality = $3, updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&content)
+    .bind(crate::quality::score(&content))
+    .execute(pool)
+    .await?;
+    sync_metadata(pool, storage, id).await
+}
+
 pub async fn sync_metadata(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
     let rel: String = sqlx::query_scalar("SELECT storage_path FROM documents WHERE id = $1")
         .bind(id)
@@ -1214,6 +1488,29 @@ pub async fn sync_metadata_where(pool: &PgPool, storage: &Storage, ids: &[Uuid])
     Ok(())
 }
 
+/// Remplace les suggestions d'un document non classé si elles valent encore
+/// `expected` (lecture puis écriture conditionnelle). Renvoie `false` si elles ont
+/// changé entre-temps ou si le document a été classé : à relire et recommencer.
+pub async fn replace_suggestions(
+    pool: &PgPool,
+    id: Uuid,
+    expected: &Value,
+    new: &crate::suggest::Suggestions,
+) -> Result<bool> {
+    let done = sqlx::query(
+        "UPDATE documents SET suggestions = $2
+         WHERE id = $1 AND status <> 'filed' AND deleted_at IS NULL
+           AND coalesce(suggestions, '{}'::jsonb) = $3",
+    )
+    .bind(id)
+    .bind(serde_json::to_value(new).unwrap_or_default())
+    .bind(expected)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(done == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,6 +1523,22 @@ mod tests {
         );
         assert_eq!(default_title(""), "Document sans titre");
         assert_eq!(default_title("___.pdf"), "Document sans titre");
+    }
+
+    #[test]
+    fn pages_relues() {
+        let t = "page un\u{c}pg deux mal lue\u{c}page trois\u{c}";
+        let r = serde_json::json!({"2": "page deux relue", "x": "ignoré"});
+        assert_eq!(
+            merge_reread(t, &r),
+            "page un\u{c}page deux relue\u{c}page trois"
+        );
+        assert_eq!(merge_reread(t, &serde_json::json!({})), t);
+        // Image sans texte lu : la page relue s'ajoute.
+        assert_eq!(
+            merge_reread("", &serde_json::json!({"1": "ticket"})),
+            "ticket"
+        );
     }
 
     #[test]

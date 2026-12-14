@@ -7,6 +7,7 @@
 		fileId,
 		pages,
 		title,
+		initialCuts = [],
 		ondone,
 		oncancel
 	}: {
@@ -14,11 +15,16 @@
 		fileId: string;
 		pages: number;
 		title: string;
+		/** Coupures proposées (par l'IA), modifiables. */
+		initialCuts?: number[];
 		ondone: (r: SplitResult) => void;
 		oncancel: () => void;
 	} = $props();
 
 	let cuts = $state<number[]>([]);
+	$effect(() => {
+		cuts = initialCuts.filter((c) => c >= 1 && c < pages);
+	});
 	let grouped = $state(true);
 	let folderTitle = $state('');
 	let busy = $state(false);

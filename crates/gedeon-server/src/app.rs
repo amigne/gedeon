@@ -12,6 +12,7 @@ use gedeon_core::config::{Config, ServerConfig};
 use gedeon_core::crypto::SecretBox;
 use gedeon_core::db;
 use gedeon_core::extract::Tools;
+use gedeon_core::mail::Mailer;
 use gedeon_core::sessions::SessionPolicy;
 use gedeon_core::storage::Storage;
 use serde_json::json;
@@ -44,6 +45,16 @@ pub struct AppState {
     pub render_slots: Arc<tokio::sync::Semaphore>,
     /// Paramètres de sauvegarde (affichés aux administrateurs).
     pub backup: Arc<gedeon_core::config::BackupConfig>,
+    /// Envoi d'e-mails (réglages SMTP lus en base à chaque envoi).
+    pub mailer: Mailer,
+    /// Recherche par le sens (absente si désactivée dans la configuration).
+    pub semantic: Option<Arc<gedeon_core::semantic::QueryEncoder>>,
+    /// Classification par l'IA (réglages lus en base à chaque appel).
+    pub ai: gedeon_core::ai::Ai,
+    /// Opérations coûteuses en cours, une par compte et par nature.
+    pub busy: crate::busy::Busy,
+    /// Envois d'e-mails simultanés, tous comptes confondus (pièces jointes en mémoire).
+    pub mail_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -61,7 +72,17 @@ impl AppState {
             max_file_bytes: config.storage.max_file_mb * 1024 * 1024,
             tools: Tools::new(&config.processing)?,
             render_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            busy: crate::busy::Busy::default(),
+            mail_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             backup: Arc::new(config.backup.clone()),
+            mailer: Mailer::new(config.security.secret_box()?, config.smtp.ca_file.clone()),
+            ai: gedeon_core::ai::Ai::new(config.security.secret_box()?, &config.ai)?,
+            semantic: config.semantic.enabled.then(|| {
+                Arc::new(gedeon_core::semantic::QueryEncoder::new(
+                    &config.semantic,
+                    &config.storage,
+                ))
+            }),
         })
     }
 }
@@ -83,6 +104,10 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         .merge(routes::saved::router())
         .merge(routes::sources::router())
         .merge(routes::backups::router())
+        .merge(routes::mail::router())
+        .merge(routes::semantic::router())
+        .merge(routes::ai::router())
+        .merge(routes::deadlines::router())
         .fallback(api_not_found)
         // Les réponses de l'API contiennent des données personnelles : jamais en cache.
         .layer(SetResponseHeaderLayer::overriding(
@@ -183,7 +208,13 @@ pub mod tests {
             max_file_bytes: 1024 * 1024,
             tools: Tools::new(&Default::default()).unwrap(),
             render_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            busy: crate::busy::Busy::default(),
+            mail_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             backup: Arc::new(Default::default()),
+            mailer: Mailer::new(SecretBox::from_bytes([7; 32]), None),
+            semantic: None,
+            ai: gedeon_core::ai::Ai::new(SecretBox::from_bytes([7; 32]), &Default::default())
+                .unwrap(),
         }
     }
 

@@ -13,6 +13,10 @@ use crate::{Error, Result};
 
 /// Traitement complet d'un document : texte, OCR, vignettes, extraction, suggestions.
 pub const PROCESS_DOCUMENT: &str = "process_document";
+/// Proposition de classement par l'IA (F-60), après le traitement.
+pub const AI_CLASSIFY: &str = "ai_classify";
+/// Relecture de pages par l'IA (F-63), demandée sur la fiche.
+pub const AI_REREAD: &str = "ai_reread";
 
 /// Priorités (plus petit = plus urgent).
 pub const PRIORITY_INTERACTIVE: i16 = 10;
@@ -78,6 +82,15 @@ pub async fn claim(pool: &PgPool) -> Result<Option<Job>> {
          RETURNING *",
     )
     .fetch_optional(pool)
+    .await?)
+}
+
+/// Une tâche attend-elle ? (La vectorisation, moins urgente, lui cède la place.)
+pub async fn ready(pool: &PgPool) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE status = 'queued' AND run_after <= now())",
+    )
+    .fetch_one(pool)
     .await?)
 }
 
@@ -239,7 +252,19 @@ pub async fn document_state(pool: &PgPool, document_id: Uuid) -> Result<Processi
     .bind(PROCESS_DOCUMENT)
     .fetch_optional(pool)
     .await?;
+    // Proposition ou relecture de l'IA en attente : la fiche se met à jour à son arrivée (un
+    // échec de l'IA n'est pas un échec du traitement).
+    let ai_pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE document_id = $1 AND kind IN ($2, $3)
+                        AND status IN ('queued', 'running'))",
+    )
+    .bind(document_id)
+    .bind(AI_CLASSIFY)
+    .bind(AI_REREAD)
+    .fetch_one(pool)
+    .await?;
     Ok(match row.map(|r| r.0) {
+        _ if ai_pending => Processing::Pending,
         Some(JobStatus::Queued | JobStatus::Running) => Processing::Pending,
         Some(JobStatus::Failed) => Processing::Failed,
         _ => Processing::Idle,

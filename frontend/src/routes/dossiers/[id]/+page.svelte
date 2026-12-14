@@ -10,10 +10,12 @@
 		session,
 		statusLabels,
 		Thumb,
+		EmailDialog,
 		type FolderDetail
 	} from '#lib';
 
 	let id = $derived(page.params.id as string);
+	let emailOpen = $state(false);
 	let canWrite = $derived(session.user?.role !== 'reader');
 	let folder = $state<FolderDetail | null>(null);
 	let error = $state('');
@@ -123,6 +125,7 @@
 					<a class="button secondary small" href="{zipUrl}?version=ocr" download title="PDF avec texte sélectionnable lorsqu’il existe"
 						>ZIP des PDF OCR</a
 					>
+					<button class="secondary small" onclick={() => (emailOpen = true)}>Envoyer par e-mail…</button>
 				</div>
 			{/if}
 		</div>
@@ -152,6 +155,10 @@
 			</table>
 		{/if}
 	</div>
+{/if}
+
+{#if emailOpen && folder}
+	<EmailDialog folderId={id} subject={folder.title} count={folder.document_count} onclose={() => (emailOpen = false)} />
 {/if}
 
 <style>

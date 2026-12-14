@@ -16,6 +16,7 @@
 		session,
 		SplitTool,
 		statusLabels,
+		type AiStatus,
 		type DocumentDetail,
 		type DocumentPage,
 		type Field,
@@ -25,7 +26,10 @@
 		type SplitResult,
 		type Status,
 		type Tag,
-		type UploadResult
+		type UploadResult,
+		EmailDialog,
+		DocumentDeadlines,
+		RereadPanel
 	} from '#lib';
 
 	let id = $derived(page.params.id as string);
@@ -65,6 +69,7 @@
 	}
 
 	let doc = $state<DocumentDetail | null>(null);
+	let emailOpen = $state(false);
 	let error = $state('');
 	let notice = $state('');
 	let saving = $state(false);
@@ -138,6 +143,19 @@
 				suggested[`field:${target.id}`] = why('amount');
 			}
 		}
+		// Champs proposés par l'IA : seulement ceux de la catégorie retenue.
+		const catFields = catalog.category(form.category_id || null)?.fields.map((cf) => cf.field_id) ?? [];
+		for (const [fid, v] of Object.entries(s.fields ?? {})) {
+			if (catFields.includes(fid) && (form.fields[fid] ?? '') === '' && v !== null) {
+				form.fields[fid] = v;
+				suggested[`field:${fid}`] = why(`field:${fid}`);
+			}
+		}
+	}
+
+	/** Valeur suggérée d'un champ (IA, sinon montant de la QR-facture). */
+	function suggestedField(fid: string): unknown {
+		return doc?.suggestions.fields?.[fid] ?? doc?.suggestions.amount;
 	}
 
 	async function load() {
@@ -300,8 +318,126 @@
 			form.tag_ids = [...new Set([...form.tag_ids, ...v.map(String)])];
 	}
 
+	// --- Écart avec la proposition de la reprise par l'IA (F-62) ---
+	interface Gap {
+		key: string;
+		label: string;
+		field: string;
+		current: unknown;
+		proposed: unknown;
+		apply: () => void;
+		applied: () => boolean;
+	}
+	let gaps = $derived.by((): Gap[] => {
+		const d = doc;
+		const p = d?.ai_proposal;
+		if (!d || !p || !d.ai_gap) return [];
+		const out: Gap[] = [];
+		if (p.category_id && p.category_id !== d.category_id)
+			out.push({
+				key: 'category_id',
+				label: 'Catégorie',
+				field: 'category_id',
+				current: d.category_id,
+				proposed: p.category_id,
+				apply: () => (form.category_id = p.category_id!),
+				applied: () => form.category_id === p.category_id
+			});
+		if (p.correspondent_id && p.correspondent_id !== d.correspondent_id)
+			out.push({
+				key: 'correspondent_id',
+				label: 'Correspondant',
+				field: 'correspondent_id',
+				current: d.correspondent_id,
+				proposed: p.correspondent_id,
+				apply: () => (form.correspondent_id = p.correspondent_id!),
+				applied: () => form.correspondent_id === p.correspondent_id
+			});
+		if (p.document_date && p.document_date !== d.document_date)
+			out.push({
+				key: 'document_date',
+				label: 'Date',
+				field: 'document_date',
+				current: d.document_date,
+				proposed: p.document_date,
+				apply: () => (form.document_date = p.document_date!),
+				applied: () => form.document_date === p.document_date
+			});
+		const missing = (p.tag_ids ?? []).filter((t) => !d.tag_ids.includes(t) && catalog.tag(t));
+		if (missing.length)
+			out.push({
+				key: 'tag_ids',
+				label: 'Étiquettes',
+				field: 'tag_ids',
+				current: d.tag_ids,
+				proposed: missing,
+				apply: () => (form.tag_ids = [...new Set([...form.tag_ids, ...missing])]),
+				applied: () => missing.every((t) => form.tag_ids.includes(t))
+			});
+		const saved = Object.fromEntries(d.fields.map((f) => [f.field_id, f.value]));
+		for (const [fid, v] of Object.entries(p.fields ?? {})) {
+			if (JSON.stringify(saved[fid]) === JSON.stringify(v)) continue;
+			out.push({
+				key: `field:${fid}`,
+				label: catalog.field(fid)?.name ?? 'Champ',
+				field: 'field',
+				current: saved[fid],
+				proposed: v,
+				apply: () => (form.fields = { ...form.fields, [fid]: v }),
+				applied: () => JSON.stringify(form.fields[fid]) === JSON.stringify(v)
+			});
+		}
+		return out;
+	});
+	async function gapReviewed() {
+		await act(api.delete(`/documents/${id}/ai-gap`), 'Écart examiné.');
+	}
+
+	// --- Classification par l'IA (F-60) ---
+	let ai = $state<AiStatus | null>(null);
+	let aiBusy = $state(false);
+	$effect(() => {
+		api
+			.get<AiStatus>('/ai/status')
+			.then((s) => (ai = s))
+			.catch(() => (ai = null));
+	});
+	async function aiSuggest() {
+		error = '';
+		notice = '';
+		aiBusy = true;
+		try {
+			const r = await api.post<{ cost_micros: number }>(`/documents/${id}/ai-suggest`, {});
+			const d = await api.get<DocumentDetail>(`/documents/${id}`);
+			if (dirty) {
+				doc = d;
+				notice = 'Proposition de l’IA reçue : enregistrez ou annulez vos modifications pour la voir.';
+			} else {
+				fill(d);
+				notice = `Proposition de l’IA reçue (coût estimé ${(r.cost_micros / 1e6).toFixed(4)} $) : vérifiez les champs marqués avant d’enregistrer.`;
+			}
+		} catch (e) {
+			error = errorMessage(e);
+			load();
+		} finally {
+			aiBusy = false;
+		}
+	}
+	async function createSuggestedCorrespondent() {
+		const n = doc?.suggestions.new_correspondent;
+		if (!n) return;
+		try {
+			const c = await api.post<{ id: string }>('/correspondents', { name: n.name, aliases: n.aliases });
+			await catalog.load(true);
+			form.correspondent_id = c.id;
+		} catch (e) {
+			error = errorMessage(e);
+		}
+	}
+
 	// --- Découpage, détachement et fusion ---
 	let splitting = $state(false);
+	let splitCuts = $state<number[]>([]);
 	let canSplit = $derived(
 		!!doc && doc.files.length === 1 && doc.files[0].mime_type === 'application/pdf' && (doc.files[0].page_count ?? 0) > 1
 	);
@@ -582,6 +718,7 @@
 			fileId={doc.files[0].id}
 			pages={doc.files[0].page_count ?? 0}
 			title={doc.title}
+			initialCuts={splitCuts}
 			ondone={splitDone}
 			oncancel={() => (splitting = false)}
 		/>
@@ -623,6 +760,9 @@
 					{#if doc.files.length > 1}
 						<a href={zipUrl} download>Tous les fichiers (ZIP)</a>
 					{/if}
+					{#if !doc.deleted_at}
+						<button class="secondary small" onclick={() => (emailOpen = true)}>Envoyer par e-mail…</button>
+					{/if}
 					<span class="muted"
 						>{file.original_name} · {formatSize(file.size)}{file.page_count
 							? ` · ${file.page_count} page${file.page_count > 1 ? 's' : ''}`
@@ -646,10 +786,66 @@
 					{#if canWrite}<button class="secondary small" onclick={reprocess}>Relancer le traitement</button>{/if}
 				</div>
 			{/if}
+			{#if !readonly && canSplit && doc.status !== 'filed' && doc.suggestions.split_after?.length}
+				<div class="card info row">
+					<span
+						>Ce fichier semble réunir plusieurs documents : découpage proposé après la page
+						{doc.suggestions.split_after.join(', ')} ({doc.suggestions.reasons?.split_after ?? 'suggestion'}).</span
+					>
+					<button
+						class="secondary small"
+						onclick={() => {
+							splitCuts = doc?.suggestions.split_after ?? [];
+							splitting = true;
+						}}>Voir le découpage…</button
+					>
+				</div>
+			{/if}
+			{#if doc.ai_error && doc.status !== 'filed' && canWrite}
+				<p class="muted small">Dernière proposition de l’IA sans résultat : {doc.ai_error}.</p>
+			{/if}
 			{#if Object.keys(suggested).length}
 				<p class="sugg-note">
 					<span class="sugg">suggéré</span> Champs pré-remplis automatiquement : vérifiez-les avant d’enregistrer.
 				</p>
+			{/if}
+			{#if doc.ai_gap && doc.ai_proposal}
+				<div class="card warn review">
+					<h2>Écart avec la proposition de l’IA</h2>
+					{#if gaps.length}
+						<table>
+							<thead><tr><th>Champ</th><th>Actuel</th><th>Proposé par l’IA</th><th></th></tr></thead>
+							<tbody>
+								{#each gaps as g (g.key)}
+									<tr>
+										<td>{g.label}</td>
+										<td>{reviewValue(g.field, g.current)}</td>
+										<td>{reviewValue(g.field, g.proposed)}</td>
+										<td>
+											{#if !readonly}
+												{#if g.applied()}<span class="muted small">appliqué</span>{:else}<button
+														type="button"
+														class="secondary small"
+														onclick={g.apply}>Appliquer</button
+													>{/if}
+											{/if}
+										</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					{/if}
+					{#if doc.ai_proposal.new_correspondent && !doc.correspondent_id}
+						<p class="small">Correspondant proposé, absent de la liste : « {doc.ai_proposal.new_correspondent.name} ».</p>
+					{/if}
+					<p class="muted small">
+						Proposition faite lors de la reprise du fonds migré ; rien n’a été modifié. Appliquez ce qui convient puis
+						enregistrez, et marquez l’écart comme examiné.
+					</p>
+					{#if !readonly}
+						<button type="button" class="secondary small" onclick={gapReviewed}>Marquer comme examiné</button>
+					{/if}
+				</div>
 			{/if}
 			{#if doc.review_notes?.length}
 				<div class="card warn review">
@@ -713,6 +909,16 @@
 							<button type="button" class="secondary small" onclick={newCorrespondent}>Nouveau</button>
 						{/if}
 					</div>
+					{#if !readonly && !form.correspondent_id && doc.suggestions.new_correspondent}
+						<span class="new-corr">
+							<span class="sugg">suggéré · {doc.suggestions.reasons?.new_correspondent ?? 'suggestion'}</span>
+							« {doc.suggestions.new_correspondent.name} », absent de la liste
+							{#if doc.suggestions.new_correspondent.aliases.length}(alias : {doc.suggestions.new_correspondent.aliases.join(
+									', '
+								)}){/if}
+							<button type="button" class="secondary small" onclick={createSuggestedCorrespondent}>Créer et choisir</button>
+						</span>
+					{/if}
 				</label>
 
 				{#if shownFields.length}
@@ -720,7 +926,7 @@
 						{#each shownFields as { field, required } (field.id)}
 							<label>
 								{field.name}{required ? ' *' : ''}
-								{@render badge(`field:${field.id}`, form.fields[field.id] === doc.suggestions.amount)}
+								{@render badge(`field:${field.id}`, form.fields[field.id] === suggestedField(field.id))}
 								{#if field.kind === 'select'}
 									<select bind:value={form.fields[field.id]} disabled={readonly}>
 										<option value={null}>—</option>
@@ -822,6 +1028,10 @@
 				{/if}
 			</form>
 
+			{#if !doc.deleted_at}
+				<DocumentDeadlines documentId={doc.id} {canWrite} version={doc.updated_at} />
+			{/if}
+
 			{#if qr}
 				<div class="card">
 					<h2>QR-facture</h2>
@@ -837,6 +1047,10 @@
 						{#if qr.debtor}<dt>Payable par</dt><dd>{qr.debtor.name}</dd>{/if}
 					</dl>
 				</div>
+			{/if}
+
+			{#if !doc.deleted_at}
+				<RereadPanel documentId={doc.id} {canWrite} {ai} version={doc.updated_at} onchanged={load} />
 			{/if}
 
 			{#if doc.content}
@@ -867,9 +1081,23 @@
 					<button class="secondary small" onclick={reprocess} disabled={doc.processing === 'pending'}
 						>Relancer le traitement</button
 					>
+					{#if ai?.enabled && doc.status !== 'filed'}
+						<button
+							class="secondary small"
+							onclick={aiSuggest}
+							disabled={aiBusy || doc.processing === 'pending'}
+							title="Le texte lu du document (tronqué) est envoyé à {ai.provider}, jamais le fichier."
+							>{aiBusy ? 'Proposition en cours…' : 'Proposer un classement par l’IA'}</button
+						>
+					{/if}
 					{#if canSplit}
-						<button class="secondary small" onclick={() => (splitting = true)} disabled={doc.processing === 'pending'}
-							>Découper…</button
+						<button
+							class="secondary small"
+							onclick={() => {
+								splitCuts = [];
+								splitting = true;
+							}}
+							disabled={doc.processing === 'pending'}>Découper…</button
 						>
 					{/if}
 					<input bind:this={fileInput} type="file" multiple hidden onchange={(e) => addFiles(e.currentTarget.files)} />
@@ -1009,6 +1237,10 @@
 	{/if}
 {/snippet}
 
+{#if emailOpen && doc}
+	<EmailDialog documentIds={[doc.id]} subject={doc.title} count={1} onclose={() => (emailOpen = false)} />
+{/if}
+
 <style>
 	.queue-bar {
 		align-items: center;
@@ -1095,6 +1327,15 @@
 		font-weight: normal;
 		background: color-mix(in srgb, var(--accent) 15%, transparent);
 		color: var(--accent);
+	}
+	.new-corr {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.4rem;
+		margin-top: 0.3rem;
+		font-weight: normal;
+		font-size: 0.9rem;
 	}
 	.sugg-note {
 		font-size: 0.85rem;

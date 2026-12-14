@@ -41,7 +41,7 @@ Il ne protège pas contre :
   passe, double authentification).
 - Cookie de session `HttpOnly`, `Secure`, `SameSite=Strict`. Expiration après inactivité
   et durée maximale. Sessions révocables depuis **Mon compte**.
-- Jeton anti-CSRF exigé sur toute requête qui modifie des données.
+- Jeton anti-CSRF exigé sur toute requête qui modifie des données, envoi d'e-mail compris.
 
 **Autorisations**
 
@@ -67,9 +67,74 @@ Il ne protège pas contre :
 - Messages ignorés lorsque le serveur de réception signale un échec DMARC ou SPF, sans
   signature DKIM valide.
 
+**Envoi d'e-mails**
+
+- SMTP en TLS uniquement : TLS implicite ou STARTTLS obligatoire. Sans STARTTLS proposé
+  par le serveur, rien n'est envoyé, identifiants compris.
+- Objet, nom de l'expéditeur et adresses refusés s'ils contiennent un retour à la ligne
+  ou un caractère de contrôle ; noms de pièces jointes assainis. Pas d'injection
+  d'en-tête.
+- 10 destinataires, 50 documents et une taille totale configurable au plus par envoi ;
+  20 envois par heure et par compte, un seul à la fois par compte et deux en tout (des
+  requêtes simultanées ne contournent pas la limite). Chaque envoi est journalisé
+  (destinataires, documents, taille).
+- Mot de passe SMTP chiffré, jamais réaffiché ; il doit être ressaisi si le serveur, le
+  port ou l'identifiant change : un administrateur (ou une session volée) ne peut pas
+  l'envoyer vers un autre serveur.
+- Rappels d'échéances envoyés seulement à l'adresse du compte concerné ; alertes aux
+  seuls administrateurs actifs. Un seul worker envoie à la fois (verrou en base).
+
+**Recherche par le sens** (désactivée par défaut)
+
+- Modèle exécuté localement : aucun texte de document ni question ne sort de la machine.
+- Fichiers du modèle téléchargés une fois en HTTPS (redirections vers HTTPS seulement ;
+  HTTP accepté uniquement vers la machine locale), à une révision figée, puis vérifiés
+  par leur taille et leur empreinte SHA-256 inscrites dans le code. Un fichier différent
+  (miroir compromis, copie altérée) est refusé et supprimé, quelle que soit sa source.
+- ONNX Runtime est lié statiquement au binaire ; ses binaires officiels sont vérifiés
+  par empreinte à la compilation.
+
+**Classification par l'IA** (désactivée par défaut) : nouvelle sortie de données
+
+- Seule fonction qui envoie du contenu de document hors de la machine : le texte lu
+  (OCR), tronqué à un plafond réglable, le titre et les noms du catalogue (catégories,
+  champs, correspondants et alias, étiquettes) partent chez le fournisseur (Anthropic).
+  Jamais le fichier ni ses images, sauf relecture des pages (ci-dessous).
+- **Relecture des pages par l'IA** (réglage distinct, désactivé par défaut) : l'image des
+  pages choisies (JPEG regénéré, 1568 pixels au plus, sans métadonnées) part chez le
+  fournisseur, seulement sur action d'un éditeur, document par document, après un
+  aperçu qui l'annonce ; 20 pages et 20 relectures par heure et par compte au plus.
+- **Reprise du fonds migré** (réglage distinct, désactivé par défaut, administrateurs) :
+  le texte des documents `from:mayan` part par lots (API Message Batches) ; résultats
+  relevés par identifiant de lot et de document, gardés 29 jours chez le fournisseur ;
+  aucun document migré n'est modifié sans validation.
+- Activée seulement par un administrateur, avec sa propre clé d'API ; proposition
+  automatique limitée aux documents arrivés depuis l'activation (ni le fonds existant ni
+  les documents migrés) ; proposition manuelle réservée aux éditeurs, 60 par heure et
+  par compte.
+- HTTPS obligatoire vers le fournisseur (HTTP refusé, sauf vers la machine locale pour
+  les essais) ; racines de confiance intégrées ; aucune redirection suivie (la clé ne
+  peut pas être renvoyée vers un autre hôte).
+- Clé d'API chiffrée en base par la clé maîtresse ; jamais renvoyée par l'API, ni écrite
+  dans les journaux ou les messages d'erreur.
+- Plafond de dépense mensuel (coût maximal réservé avant chaque appel, majoré d'un token
+  par octet du texte envoyé). Une requête restée sans réponse (délai dépassé) n'est pas
+  renvoyée automatiquement : elle a pu être facturée, son coût maximal est compté. Une
+  réservation jamais régularisée (arrêt pendant l'appel) est comptée comme dépensée. Un
+  lot dont la création n'est pas confirmée est retrouvé chez le fournisseur plutôt que
+  renvoyé ; un lot introuvable est compté à son coût réservé.
+- Un appel à la fois par compte pour les propositions et les relectures manuelles ;
+  refus d'une proposition sur un document classé ou en cours de traitement.
+- Chaque envoi est journalisé (document, fournisseur, modèle, tokens, coût), sans le
+  texte envoyé ni la réponse.
+- Le texte du document est encadré et signalé au modèle comme une donnée, jamais une
+  instruction ; toute balise fermante qu'il contiendrait est neutralisée. La réponse est validée strictement (schéma JSON, références au catalogue
+  existant, valeurs des champs) et ne fait que pré-remplir la fiche : un document piégé
+  ne peut au pire que fausser une proposition, que l'utilisateur voit avant de valider.
+
 **Secrets**
 
-- Secrets TOTP et mots de passe IMAP chiffrés en base (ChaCha20-Poly1305) par une clé
+- Clé d'API du fournisseur d'IA, secrets TOTP et mots de passe IMAP et SMTP chiffrés en base (ChaCha20-Poly1305) par une clé
   maîtresse hors de la base.
 
 **Sauvegardes**
@@ -92,7 +157,8 @@ Il ne protège pas contre :
 **Développement**
 
 - `unsafe` interdit dans le code Rust.
-- Dépendances auditées à chaque modification (`cargo audit`, `pnpm audit`).
+- Dépendances auditées à chaque modification (`cargo audit`, `pnpm audit`). Exceptions
+  et avis « non maintenu » justifiés dans `.cargo/audit.toml`.
 - Tests de bout en bout dans un navigateur.
 
 ## Limites connues
@@ -103,6 +169,16 @@ Il ne protège pas contre :
   fichier plafonnée.
 - **Aperçu des PDF.** L'aperçu passe par le lecteur PDF intégré du navigateur. Il est
   autorisé dans les pages de Gedeon uniquement (`frame-ancestors 'self'`).
+- **Envoi par les lecteurs.** Le cahier des charges autorise les lecteurs à envoyer des
+  documents par e-mail, à n'importe quelle adresse. Un compte compromis peut donc faire
+  sortir des documents, dans la limite du débit autorisé ; le journal d'audit en garde la
+  trace. Réservez les comptes aux personnes de confiance.
+- **Données envoyées au fournisseur d'IA.** Une fois la classification activée, le texte
+  des nouveaux documents (données personnelles comprises : nom, adresse, numéro
+  d'assuré, IBAN…) est traité par le fournisseur selon ses propres conditions. Lisez-les
+  avant d'activer ; Gedeon ne peut pas les garantir. Désactivez la fonction pour arrêter
+  tout envoi. La relecture des pages envoie en plus des images : tout ce qui est visible
+  sur la page (signature, photo, numéros) part, y compris ce que l'OCR n'avait pas lu.
 - **Authentification des courriels.** Le contrôle de l'expéditeur dépend des en-têtes
   `Authentication-Results` du serveur de réception. Sans ces en-têtes, seule l'adresse
   `From`, falsifiable, est vérifiée. Réservez la boîte surveillée à Gedeon et gardez sa

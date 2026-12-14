@@ -6,6 +6,12 @@ HTTPS sur le réseau local. Comptez une demi-heure.
 ## 1. Prérequis
 
 - **Machine** : Debian 13 (trixie), 2 vCPU et 3 Go de RAM suffisent pour un foyer.
+  La recherche par le sens, facultative, demande environ 600 Mo de mémoire de plus (voir
+  [exploitation](exploitation.md#recherche-par-le-sens)).
+- **Classification par l'IA** (facultative, désactivée par défaut) : une clé d'API
+  Anthropic et un accès sortant à `api.anthropic.com`. Le texte des documents est alors
+  envoyé au fournisseur : lisez [exploitation](exploitation.md#classification-par-lia)
+  avant de l'activer.
 - **Disque** : place pour les documents, environ 2,5 fois leur volume, plus les sauvegardes. Ce
   volume comprend les originaux, les versions OCR et les miniatures.
 - **Docker Engine** avec le greffon Compose, installé depuis le
@@ -27,7 +33,7 @@ Créez un utilisateur dédié, propriétaire des fichiers, puis récupérez la v
 
 ```bash
 sudo useradd --system --create-home --home-dir /opt/gedeon --shell /usr/sbin/nologin gedeon
-sudo -u gedeon git clone --branch v0.0.1 --depth 1 https://github.com/amigne/gedeon.git /opt/gedeon/app
+sudo -u gedeon git clone --branch v0.0.2 --depth 1 https://github.com/amigne/gedeon.git /opt/gedeon/app
 sudo mkdir -p /srv/gedeon/data /srv/gedeon/inbox /srv/gedeon/backups
 sudo chown -R gedeon:gedeon /srv/gedeon
 ```
@@ -51,7 +57,7 @@ Le script crée trois fichiers dans `secrets/`, lisibles uniquement par l'utilis
 - le mot de passe de la base ;
 - l'URL de connexion à la base ;
 - la **clé maîtresse**, qui chiffre les secrets stockés en base (double authentification,
-  mots de passe IMAP).
+  mots de passe IMAP et SMTP, clé d'API du fournisseur d'IA).
 
 Copiez `secrets/secret_key` en lieu sûr. Elle figure aussi dans chaque sauvegarde, mais
 il vous la faudra si vous restaurez sur une autre machine.
@@ -62,7 +68,7 @@ Créez le fichier `.env` à côté de `compose.yaml` :
 
 ```bash
 # Image publiée (sinon : construite localement avec --build)
-GEDEON_IMAGE=ghcr.io/amigne/gedeon:0.0.1
+GEDEON_IMAGE=ghcr.io/amigne/gedeon:0.0.2
 GEDEON_UID=…            # id -u gedeon
 GEDEON_GID=…            # id -g gedeon
 GEDEON_DATA_DIR=/srv/gedeon/data

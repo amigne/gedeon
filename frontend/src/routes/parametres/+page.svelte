@@ -12,6 +12,9 @@
 		session,
 		SourcesSettings,
 		BackupSettings,
+		MailSettings,
+		SemanticSettings,
+		AiSettings,
 		type Field,
 		type FieldKind,
 		type Rule,
@@ -19,7 +22,17 @@
 		type Tag
 	} from '#lib';
 
-	type Tab = 'categories' | 'fields' | 'correspondents' | 'tags' | 'rules' | 'sources' | 'backups';
+	type Tab =
+		| 'categories'
+		| 'fields'
+		| 'correspondents'
+		| 'tags'
+		| 'rules'
+		| 'sources'
+		| 'backups'
+		| 'mail'
+		| 'semantic'
+		| 'ai';
 	let tabs = $derived<[Tab, string][]>([
 		['categories', 'Catégories'],
 		['fields', 'Champs'],
@@ -29,7 +42,10 @@
 		...(session.user?.role === 'admin'
 			? ([
 					['sources', 'Sources'],
-					['backups', 'Sauvegardes']
+					['backups', 'Sauvegardes'],
+					['mail', 'E-mail'],
+					['semantic', 'Recherche par le sens'],
+					['ai', 'Classification par l’IA']
 				] as [Tab, string][])
 			: [])
 	]);
@@ -167,9 +183,15 @@
 	}
 
 	// --- Champs ---
-	let fieldEdit = $state<{ id: string | null; name: string; kind: FieldKind; choices: string; currency: string } | null>(
-		null
-	);
+	let fieldEdit = $state<{
+		id: string | null;
+		name: string;
+		kind: FieldKind;
+		choices: string;
+		currency: string;
+		deadline: boolean;
+		remind_days: number;
+	} | null>(null);
 	function editField(f?: Field) {
 		fieldEdit = f
 			? {
@@ -177,9 +199,11 @@
 					name: f.name,
 					kind: f.kind,
 					choices: (f.options.choices ?? []).join('\n'),
-					currency: f.options.currency ?? 'CHF'
+					currency: f.options.currency ?? 'CHF',
+					deadline: !!f.options.deadline,
+					remind_days: f.options.remind_days ?? 7
 				}
-			: { id: null, name: '', kind: 'text', choices: '', currency: 'CHF' };
+			: { id: null, name: '', kind: 'text', choices: '', currency: 'CHF', deadline: false, remind_days: 7 };
 	}
 	async function saveField(e: SubmitEvent) {
 		e.preventDefault();
@@ -189,7 +213,9 @@
 				? { choices: fieldEdit.choices.split('\n').map((s) => s.trim()).filter(Boolean) }
 				: fieldEdit.kind === 'monetary'
 					? { currency: fieldEdit.currency }
-					: {};
+					: fieldEdit.kind === 'date' && fieldEdit.deadline
+						? { deadline: true, remind_days: Number(fieldEdit.remind_days) }
+						: {};
 		const body = { name: fieldEdit.name, kind: fieldEdit.kind, options };
 		const ok = await run(
 			fieldEdit.id ? api.put(`/fields/${fieldEdit.id}`, body) : api.post('/fields', body),
@@ -317,6 +343,22 @@
 							<label class="inline muted"
 								><input type="checkbox" bind:checked={sel.required} />obligatoire pour classer</label
 							>
+							{#if f.options.deadline}
+								<label class="inline muted"
+									>rappel
+									<input
+										type="number"
+										class="days"
+										min="0"
+										max="365"
+										placeholder={String(f.options.remind_days ?? 7)}
+										value={sel.remind_days ?? ''}
+										oninput={(e) =>
+											(sel.remind_days = e.currentTarget.value === '' ? null : Number(e.currentTarget.value))}
+									/>
+									jours avant (vide : réglage du champ)</label
+								>
+							{/if}
 						{/if}
 					</li>
 				{/each}
@@ -383,6 +425,17 @@
 				<label>Choix (un par ligne) <textarea rows="4" bind:value={fieldEdit.choices}></textarea></label>
 			{:else if fieldEdit.kind === 'monetary'}
 				<label>Devise <input bind:value={fieldEdit.currency} maxlength="3" /></label>
+			{:else if fieldEdit.kind === 'date'}
+				<label class="inline"
+					><input type="checkbox" bind:checked={fieldEdit.deadline} /> Échéance : apparaît dans « Échéances à venir »
+					et fait l’objet d’un rappel par e-mail</label
+				>
+				{#if fieldEdit.deadline}
+					<label
+						>Rappel (jours avant la date)
+						<input type="number" min="0" max="365" bind:value={fieldEdit.remind_days} required />
+					</label>
+				{/if}
 			{/if}
 			<div class="row">
 				<button>Enregistrer</button>
@@ -402,6 +455,7 @@
 						<td class="muted">
 							{fieldKindLabels[f.kind]}
 							{#if f.options.currency}({f.options.currency}){/if}
+							{#if f.options.deadline}· échéance, rappel {f.options.remind_days} j avant{/if}
 							{#if f.options.choices}: {f.options.choices.join(', ')}{/if}
 						</td>
 						<td>
@@ -489,6 +543,12 @@
 	<SourcesSettings />
 {:else if tab === 'backups'}
 	<BackupSettings />
+{:else if tab === 'mail'}
+	<MailSettings />
+{:else if tab === 'semantic'}
+	<SemanticSettings />
+{:else if tab === 'ai'}
+	<AiSettings />
 {:else if tab === 'rules'}
 	<p class="muted">
 		Les règles proposent une catégorie, un correspondant ou des étiquettes quand un document est traité. Elles
@@ -672,5 +732,8 @@
 	button + .card,
 	.row + .card {
 		margin-top: 1rem;
+	}
+	input.days {
+		width: 5rem;
 	}
 </style>

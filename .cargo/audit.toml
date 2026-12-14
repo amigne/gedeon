@@ -3,6 +3,16 @@
 # Avis ignorés : uniquement des paquets présents dans Cargo.lock mais jamais
 # compilés (pilotes MySQL et SQLite optionnels de sqlx, non activés). À vérifier
 # à chaque mise à jour : `cargo tree -i <paquet> --target all -e all` doit rester vide.
+#
+# Avertissements « non maintenu » (informatifs, aucune faille connue), acceptés :
+# - basic-toml (RUSTSEC-2026-0374) : lecture de la configuration d'i18n de `age`
+#   à la compilation (macro), aucun TOML externe lu à l'exécution.
+# - chrono (RUSTSEC-2026-0543) : dates partout dans Gedeon ; pas de remplaçant mûr
+#   compatible avec sqlx et async-imap. À revoir à chaque mise à jour.
+# - paste (RUSTSEC-2024-0436) : macro de compilation de `tokenizers`, sans code à
+#   l'exécution.
+# - pin-utils (RUSTSEC-2026-0441) : macro d'épinglage (`pin_mut!`) d'async-imap,
+#   quelques lignes sans code dangereux.
 [advisories]
 ignore = [
     "RUSTSEC-2023-0071", # rsa (sqlx-mysql, non compilé)

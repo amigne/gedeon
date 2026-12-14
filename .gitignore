@@ -34,3 +34,4 @@ node_modules/
 /compose.override.yaml
 /Caddyfile
 /restore/
+/tools/embed-bench/target/

@@ -14,7 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:18-alpine
+        # Même image que compose.yaml : PostgreSQL 18 avec l'extension pgvector.
+        image: pgvector/pgvector:pg18-trixie
         env:
           POSTGRES_USER: gedeon
           POSTGRES_PASSWORD: ci
@@ -101,5 +102,9 @@ jobs:
           cache: pnpm
           cache-dependency-path: e2e/pnpm-lock.yaml
       - run: ./scripts/e2e.sh
+        env:
+          GEDEON_IMAGE: gedeon:ci
+      # Mise à jour d'une base créée en 0.0.1 (postgres:18-alpine) vers pgvector.
+      - run: ./scripts/test-upgrade-db.sh
         env:
           GEDEON_IMAGE: gedeon:ci

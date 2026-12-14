@@ -50,6 +50,14 @@ impl Client {
         }
     }
 
+    fn with_state(state: crate::app::AppState) -> Self {
+        Self {
+            app: router(state, None, &ServerConfig::default()),
+            cookie: None,
+            csrf: None,
+        }
+    }
+
     /// Envoi multipart : `files` = (nom, contenu), `fields` = (nom, valeur).
     async fn upload(
         &mut self,
@@ -2539,6 +2547,32 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
         ("POST", "/saved-searches".into(), false),
         ("PUT", format!("/saved-searches/{id}"), false),
         ("DELETE", format!("/saved-searches/{id}"), false),
+        ("PUT", "/settings/smtp".into(), true),
+        ("POST", "/settings/smtp/test".into(), true),
+        ("PUT", "/settings/ai".into(), true),
+        ("POST", "/settings/ai/test".into(), true),
+        ("POST", format!("/documents/{id}/ai-suggest"), true),
+        ("DELETE", format!("/documents/{id}/ai-gap"), true),
+        ("POST", format!("/documents/{id}/reread"), true),
+        ("POST", format!("/documents/{id}/reread/preview"), true),
+        ("POST", format!("/documents/{id}/reread/revert"), true),
+        (
+            "POST",
+            format!("/documents/{id}/reread/{other}/apply"),
+            true,
+        ),
+        (
+            "POST",
+            format!("/documents/{id}/reread/{other}/discard"),
+            true,
+        ),
+        ("POST", "/ai/backfill".into(), true),
+        ("POST", "/ai/backfill/preview".into(), true),
+        ("POST", "/ai/backfill/cancel".into(), true),
+        ("POST", "/ai/backfill/resume".into(), true),
+        ("POST", "/email".into(), false),
+        ("POST", format!("/deadlines/{id}/{other}"), true),
+        ("PUT", "/account/reminders".into(), false),
         ("POST", "/sources".into(), true),
         ("PUT", format!("/sources/{id}"), true),
         ("DELETE", format!("/sources/{id}"), true),
@@ -2575,6 +2609,14 @@ async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
         "/folders",
         "/saved-searches",
         "/documents/archive?ids=",
+        "/settings/smtp",
+        "/deadlines",
+        "/account/reminders",
+        "/semantic",
+        "/settings/ai",
+        "/settings/ai/usage",
+        "/ai/status",
+        "/ai/backfill",
     ] {
         let r = anon.get(path).await;
         assert_eq!(
@@ -2606,7 +2648,16 @@ async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
             r.status
         );
     }
-    for path in ["/users", "/audit", "/backups", "/sources"] {
+    for path in [
+        "/users",
+        "/audit",
+        "/backups",
+        "/sources",
+        "/settings/smtp",
+        "/settings/ai",
+        "/settings/ai/usage",
+        "/ai/backfill",
+    ] {
         assert_eq!(
             reader.get(path).await.status,
             StatusCode::FORBIDDEN,
@@ -2731,4 +2782,3267 @@ async fn cas_limites_depot_et_consultation(pool: PgPool) {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     assert!(tmp_files(dir.path()).is_empty());
+}
+
+// --- V2.1 : e-mail --------------------------------------------------------------------
+
+use gedeon_core::mail::testing::{FakeSmtp, Mode};
+
+/// État de test dont l'expéditeur fait confiance au certificat du faux serveur.
+fn mail_state(pool: &PgPool, dir: &std::path::Path, smtp: &FakeSmtp) -> crate::app::AppState {
+    crate::app::AppState {
+        mailer: gedeon_core::mail::Mailer::new(
+            gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+            Some(smtp.ca_file.clone()),
+        ),
+        ..test_state_with_storage(pool.clone(), dir)
+    }
+}
+
+async fn user_with_email(pool: &PgPool, username: &str, role: Role, email: &str) {
+    accounts::create(
+        pool,
+        NewUser {
+            username: username.into(),
+            display_name: username.into(),
+            email: Some(email.into()),
+            role,
+            password: PASSWORD.into(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+fn smtp_settings(smtp: &FakeSmtp, tls: &str) -> Value {
+    json!({
+        "host": "127.0.0.1", "port": smtp.port, "tls": tls,
+        "from_address": "ged@example.org", "from_name": "Gedeon",
+        "username": "ged", "password": "secret-smtp", "max_total_mb": 15
+    })
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn envoi_smtp_reglages_et_test(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let smtp = FakeSmtp::start(Mode::Implicit, None).await;
+    user_with_email(&pool, "admin", Role::Admin, "admin@example.org").await;
+    user(&pool, "lea", Role::Reader).await;
+    let mut a = Client::with_state(mail_state(&pool, dir.path(), &smtp));
+    a.login("admin", PASSWORD, None).await;
+    let mut r = Client::with_state(mail_state(&pool, dir.path(), &smtp));
+    r.login("lea", PASSWORD, None).await;
+
+    // Réglages : administrateurs seulement.
+    let st = a.get("/settings/smtp").await;
+    assert_eq!(st.status, StatusCode::OK);
+    assert_eq!(st.body["configured"], false);
+    assert_eq!(r.get("/settings/smtp").await.status, StatusCode::FORBIDDEN);
+    let put = r
+        .send(
+            "PUT",
+            "/settings/smtp",
+            Some(smtp_settings(&smtp, "implicit")),
+            true,
+        )
+        .await;
+    assert_eq!(put.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        r.post("/settings/smtp/test", json!({})).await.status,
+        StatusCode::FORBIDDEN
+    );
+    // Non configuré : l'envoi est refusé clairement.
+    let t = a.post("/settings/smtp/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::BAD_REQUEST, "{}", t.body);
+
+    // Valeurs refusées : jamais en clair, en-têtes sans retour à la ligne.
+    for (key, value) in [
+        ("tls", json!("none")),
+        ("host", json!("smtp example.org")),
+        ("from_address", json!("pas-une-adresse")),
+        ("from_name", json!("Gedeon\r\nBcc: x@evil.org")),
+        ("max_total_mb", json!(0)),
+        ("max_total_mb", json!(51)),
+    ] {
+        let mut body = smtp_settings(&smtp, "implicit");
+        body[key] = value.clone();
+        let res = a.send("PUT", "/settings/smtp", Some(body), true).await;
+        assert!(
+            res.status.is_client_error(),
+            "{key} = {value} : {}",
+            res.status
+        );
+    }
+    let mut no_pwd = smtp_settings(&smtp, "implicit");
+    no_pwd.as_object_mut().unwrap().remove("password");
+    let res = a
+        .send("PUT", "/settings/smtp", Some(no_pwd.clone()), true)
+        .await;
+    assert_eq!(
+        res.status,
+        StatusCode::BAD_REQUEST,
+        "identifiant sans mot de passe"
+    );
+
+    let saved = a
+        .send(
+            "PUT",
+            "/settings/smtp",
+            Some(smtp_settings(&smtp, "implicit")),
+            true,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["configured"], true);
+    assert_eq!(saved.body["has_password"], true);
+    assert!(!saved.body.to_string().contains("secret-smtp"));
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT secret FROM smtp_settings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&stored).contains("secret-smtp"),
+        "chiffré au repos"
+    );
+    // Mot de passe absent : inchangé.
+    let res = a
+        .send("PUT", "/settings/smtp", Some(no_pwd.clone()), true)
+        .await;
+    assert_eq!(res.body["has_password"], true);
+    // … mais pas s'il change de serveur, de port ou d'identifiant : sinon, il
+    // partirait vers un serveur qu'il ne vise pas.
+    for (key, value) in [
+        ("host", json!("smtp.example.org")),
+        ("port", json!(2525)),
+        ("username", json!("autre")),
+    ] {
+        let mut body = no_pwd.clone();
+        body[key] = value;
+        let res = a.send("PUT", "/settings/smtp", Some(body), true).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{key} : {}", res.body);
+        assert!(
+            res.body.to_string().contains("ressaisissez"),
+            "{}",
+            res.body
+        );
+    }
+    assert_eq!(a.get("/settings/smtp").await.body["host"], "127.0.0.1");
+
+    // E-mail de test : vers l'adresse du compte, avec authentification.
+    let t = a.post("/settings/smtp/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::OK, "{}", t.body);
+    let msgs = smtp.messages();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].to, ["<admin@example.org>"]);
+    assert_eq!(
+        msgs[0].auth,
+        Some(("ged".to_owned(), "secret-smtp".to_owned()))
+    );
+    assert_eq!(msgs[0].subject(), "[Gedeon] E-mail de test");
+    let t = a
+        .post(
+            "/settings/smtp/test",
+            json!({ "to": "x@example.org\r\nBcc: y@evil.org" }),
+        )
+        .await;
+    assert_eq!(t.status, StatusCode::BAD_REQUEST);
+    assert_eq!(smtp.messages().len(), 1);
+
+    // Mauvais mot de passe : erreur du serveur rapportée (502), sans le mot de passe.
+    let mut bad = smtp_settings(&smtp, "implicit");
+    bad["password"] = json!("mauvais");
+    a.send("PUT", "/settings/smtp", Some(bad), true).await;
+    let t = a.post("/settings/smtp/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::BAD_GATEWAY, "{}", t.body);
+    assert!(!t.body.to_string().contains("mauvais"));
+    let audit: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT action, details FROM audit_log WHERE action LIKE 'smtp.%' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|(a, d)| a == "smtp.test" && d["ok"] == false)
+    );
+    assert!(!format!("{audit:?}").contains("secret-smtp"));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn envoi_smtp_starttls_obligatoire(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user_with_email(&pool, "admin", Role::Admin, "admin@example.org").await;
+
+    // STARTTLS proposé : la session passe en TLS avant toute authentification.
+    let smtp = FakeSmtp::start(Mode::Starttls, None).await;
+    let mut a = Client::with_state(mail_state(&pool, dir.path(), &smtp));
+    a.login("admin", PASSWORD, None).await;
+    a.send(
+        "PUT",
+        "/settings/smtp",
+        Some(smtp_settings(&smtp, "starttls")),
+        true,
+    )
+    .await;
+    let t = a.post("/settings/smtp/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::OK, "{}", t.body);
+    assert_eq!(smtp.messages().len(), 1);
+    assert!(smtp.plaintext_commands.lock().unwrap().is_empty());
+
+    // Serveur sans STARTTLS : rien n'est envoyé, ni le mot de passe ni le message.
+    let plain = FakeSmtp::start(Mode::PlainOnly, None).await;
+    let mut a = Client::with_state(mail_state(&pool, dir.path(), &plain));
+    a.login("admin", PASSWORD, None).await;
+    a.send(
+        "PUT",
+        "/settings/smtp",
+        Some(smtp_settings(&plain, "starttls")),
+        true,
+    )
+    .await;
+    let t = a.post("/settings/smtp/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::BAD_GATEWAY, "{}", t.body);
+    assert!(plain.messages().is_empty());
+    let cmds = plain.plaintext_commands.lock().unwrap().clone();
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| c.to_ascii_uppercase().starts_with("AUTH")
+                || c.to_ascii_uppercase().starts_with("MAIL")),
+        "{cmds:?}"
+    );
+
+    // TLS implicite vers un serveur en clair : échec de la négociation.
+    a.send(
+        "PUT",
+        "/settings/smtp",
+        Some(smtp_settings(&plain, "implicit")),
+        true,
+    )
+    .await;
+    let t = a.post("/settings/smtp/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::BAD_GATEWAY, "{}", t.body);
+    assert!(plain.messages().is_empty());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn envoi_de_documents_par_e_mail(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let smtp = FakeSmtp::start(Mode::Implicit, None).await;
+    user_with_email(&pool, "admin", Role::Admin, "admin@example.org").await;
+    user(&pool, "alice", Role::Editor).await;
+    user_with_email(&pool, "lea", Role::Reader, "lea@example.org").await;
+    let state = || mail_state(&pool, dir.path(), &smtp);
+    let mut e = Client::with_state(state());
+    e.login("alice", PASSWORD, None).await;
+    let mut r = Client::with_state(state());
+    r.login("lea", PASSWORD, None).await;
+
+    let up = e
+        .upload(
+            "/documents",
+            &[("facture.pdf", PDF), ("photo.png", PNG)],
+            &[],
+        )
+        .await;
+    let d1 = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let d2 = up.body["documents"][1]["id"].as_str().unwrap().to_owned();
+    let body = |ids: Vec<&str>| {
+        json!({ "document_ids": ids, "to": ["alice@example.org", "bob@example.org"],
+                "subject": "Factures 2025", "message": "Bonjour,\nvoici les documents." })
+    };
+
+    // Non configuré.
+    let res = r.post("/email", body(vec![&d1])).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.body);
+    let mut a = Client::with_state(state());
+    a.login("admin", PASSWORD, None).await;
+    a.send(
+        "PUT",
+        "/settings/smtp",
+        Some(smtp_settings(&smtp, "implicit")),
+        true,
+    )
+    .await;
+
+    // CSRF exigé, même pour un lecteur.
+    let res = r.send("POST", "/email", Some(body(vec![&d1])), false).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(res.body["error"], "csrf");
+
+    // Le lecteur peut envoyer (cahier des charges, F-42).
+    let res = r.post("/email", body(vec![&d1, &d2])).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(res.body["files"], 2);
+    let msgs = smtp.messages();
+    assert_eq!(msgs.len(), 1);
+    let m = &msgs[0];
+    assert_eq!(m.to, ["<alice@example.org>", "<bob@example.org>"]);
+    assert_eq!(m.subject(), "Factures 2025");
+    assert!(m.data.contains("Reply-To: lea@example.org"), "{}", m.data);
+    assert_eq!(m.attachment_names(), ["facture.pdf", "photo.png"]);
+    assert!(m.data.contains("Content-Type: application/pdf"));
+    assert!(m.text().contains("voici les documents"), "{}", m.text());
+    assert!(m.text().contains("Envoyé par lea"), "{}", m.text());
+
+    // Journal : destinataires, documents, taille.
+    let (target, details): (Option<String>, Value) =
+        sqlx::query_as("SELECT target, details FROM audit_log WHERE action = 'documents.email'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(target, None);
+    assert_eq!(
+        details["to"],
+        json!(["alice@example.org", "bob@example.org"])
+    );
+    assert_eq!(details["documents"], json!([d1, d2]));
+    assert_eq!(
+        details["bytes"].as_u64().unwrap(),
+        (PDF.len() + PNG.len()) as u64
+    );
+
+    // Saisies refusées, rien n'est envoyé.
+    let cases = [
+        json!({ "document_ids": [d1], "to": ["pas-une-adresse"], "subject": "x" }),
+        json!({ "document_ids": [d1], "to": ["a@example.org\r\nBcc: x@evil.org"], "subject": "x" }),
+        json!({ "document_ids": [d1], "to": [], "subject": "x" }),
+        json!({ "document_ids": [d1], "to": (0..11).map(|i| format!("u{i}@example.org")).collect::<Vec<_>>(), "subject": "x" }),
+        json!({ "document_ids": [d1], "to": ["a@example.org"], "subject": "Facture\r\nBcc: x@evil.org" }),
+        json!({ "document_ids": [d1], "to": ["a@example.org"], "subject": "Facture\nX-Injecte: oui" }),
+        json!({ "document_ids": [d1], "to": ["a@example.org"], "subject": "" }),
+        json!({ "document_ids": [d1], "to": ["a@example.org"], "subject": "x", "message": "é".repeat(10_001) }),
+        json!({ "document_ids": [d1], "to": ["a@example.org"], "subject": "x", "version": "zip" }),
+        json!({ "document_ids": [], "to": ["a@example.org"], "subject": "x" }),
+        json!({ "document_ids": [uuid::Uuid::now_v7()], "to": ["a@example.org"], "subject": "x" }),
+        json!({ "document_ids": [d1], "to": ["a@example.org"], "subject": "x", "bcc": ["b@example.org"] }),
+    ];
+    for c in cases {
+        let res = r.post("/email", c.clone()).await;
+        assert!(res.status.is_client_error(), "{c} : {}", res.status);
+    }
+    assert_eq!(
+        smtp.messages().len(),
+        1,
+        "aucun envoi pour une saisie refusée"
+    );
+
+    // Nom de fichier hostile (issu du titre) : retours à la ligne neutralisés.
+    sqlx::query("UPDATE documents SET title = $1 WHERE id = $2::uuid")
+        .bind("photo\r\nX-Injecte: oui\r\nContent-Type: text/html")
+        .bind(&d2)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let res = r.post("/email", body(vec![&d2])).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let last = smtp.messages().pop().unwrap();
+    assert!(!last.data.contains("\r\nX-Injecte"), "{}", last.data);
+    assert_eq!(
+        last.attachment_names(),
+        ["photo__X-Injecte_ oui__Content-Type_ text_html.png"]
+    );
+    assert!(
+        !last.data.contains("\r\nContent-Type: text/html"),
+        "{}",
+        last.data
+    );
+
+    // Dossier : tous ses documents ; documents et dossier à la fois refusés.
+    let f = e.post("/folders", json!({ "title": "Assurance" })).await;
+    let fid = f.body["id"].as_str().unwrap().to_owned();
+    e.post(
+        &format!("/folders/{fid}/documents"),
+        json!({ "document_ids": [d1, d2] }),
+    )
+    .await;
+    let res = r
+        .post("/email", json!({ "folder_id": fid, "to": ["a@example.org"], "subject": "Dossier", "version": "ocr" }))
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(res.body["documents"], 2);
+    let res = r
+        .post("/email", json!({ "folder_id": fid, "document_ids": [d1], "to": ["a@example.org"], "subject": "x" }))
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+
+    // Taille totale plafonnée.
+    sqlx::query("UPDATE smtp_settings SET max_total_mb = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let big: Vec<u8> = PDF
+        .iter()
+        .copied()
+        .chain((0..700_000).map(|i| (i % 251) as u8))
+        .collect();
+    let big2: Vec<u8> = PDF
+        .iter()
+        .copied()
+        .chain((0..700_000).map(|i| (i % 241) as u8))
+        .collect();
+    let up = e
+        .upload("/documents", &[("a.pdf", &big), ("b.pdf", &big2)], &[])
+        .await;
+    assert_eq!(up.status, StatusCode::CREATED, "{}", up.body);
+    let b1 = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let b2 = up.body["documents"][1]["id"].as_str().unwrap().to_owned();
+    let before = smtp.messages().len();
+    let res = r.post("/email", body(vec![&b1, &b2])).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.body);
+    assert!(
+        res.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("volumineuse")
+    );
+    assert_eq!(
+        r.post("/email", body(vec![&b1])).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(smtp.messages().len(), before + 1);
+
+    // Document dans la corbeille : refusé.
+    e.send("DELETE", &format!("/documents/{b2}"), None, true)
+        .await;
+    let res = r.post("/email", body(vec![&b2])).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.body);
+
+    // Refus du serveur : 502, échec journalisé.
+    let refusing = FakeSmtp::start(Mode::Implicit, Some(550)).await;
+    a.send(
+        "PUT",
+        "/settings/smtp",
+        Some(smtp_settings(&refusing, "implicit")),
+        true,
+    )
+    .await;
+    let mut r2 = Client::with_state(mail_state(&pool, dir.path(), &refusing));
+    r2.login("lea", PASSWORD, None).await;
+    let res = r2.post("/email", body(vec![&d1])).await;
+    assert_eq!(res.status, StatusCode::BAD_GATEWAY, "{}", res.body);
+    let failed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'documents.email_failed'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(failed, 1);
+
+    // Limitation de débit : 20 envois par heure et par compte.
+    let lea: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username = 'lea'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        sqlx::query("INSERT INTO audit_log (user_id, username, action) VALUES ($1, 'lea', 'documents.email')")
+            .bind(lea)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let res = r2.post("/email", body(vec![&d1])).await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS, "{}", res.body);
+    // Un autre compte n'est pas concerné.
+    let mut e2 = Client::with_state(mail_state(&pool, dir.path(), &refusing));
+    e2.login("alice", PASSWORD, None).await;
+    assert_eq!(
+        e2.post("/email", body(vec![&d1])).await.status,
+        StatusCode::BAD_GATEWAY
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn alertes_aux_administrateurs(pool: PgPool) {
+    use gedeon_core::alerts;
+    let smtp = FakeSmtp::start(Mode::Implicit, None).await;
+    let mailer = gedeon_core::mail::Mailer::new(
+        gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        Some(smtp.ca_file.clone()),
+    );
+    let secrets = gedeon_core::crypto::SecretBox::from_bytes([7; 32]);
+    let check = || alerts::check(&pool, &mailer, "Gedeon", true);
+    sqlx::query("UPDATE backup_state SET last_error = 'disque plein', last_run_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Sans SMTP ni administrateur joignable : rien, incident laissé pour plus tard.
+    assert_eq!(check().await.unwrap(), alerts::Checked::default());
+    let input: gedeon_core::mail::SettingsInput =
+        serde_json::from_value(smtp_settings(&smtp, "implicit")).unwrap();
+    gedeon_core::mail::save(&pool, &secrets, &input)
+        .await
+        .unwrap();
+    user(&pool, "sans-adresse", Role::Admin).await;
+    user_with_email(&pool, "redacteur", Role::Editor, "redac@example.org").await;
+    assert_eq!(check().await.unwrap(), alerts::Checked::default());
+    assert_eq!(table_count(&pool, "alerts").await, 0);
+    user_with_email(&pool, "admin", Role::Admin, "admin@example.org").await;
+    user_with_email(&pool, "admin2", Role::Admin, "admin2@example.org").await;
+
+    // Ouverture : une seule alerte, quel que soit le nombre de vérifications.
+    let c = check().await.unwrap();
+    assert_eq!(c.opened, 1);
+    for _ in 0..3 {
+        assert_eq!(check().await.unwrap(), alerts::Checked::default());
+    }
+    let msgs = smtp.messages();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].to, ["<admin@example.org>", "<admin2@example.org>"]);
+    assert!(msgs[0].text().contains("disque plein"));
+
+    // Sans planification (sauvegarde désactivée) : pas d'incident de sauvegarde.
+    assert!(alerts::current(&pool, false).await.unwrap().is_empty());
+
+    // Résolution : un avis, puis plus rien.
+    sqlx::query("UPDATE backup_state SET last_error = NULL, last_ok_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(check().await.unwrap().resolved, 1);
+    assert_eq!(check().await.unwrap(), alerts::Checked::default());
+    let msgs = smtp.messages();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(
+        msgs[1].subject(),
+        "[Gedeon] Résolu : Échec de la sauvegarde"
+    );
+    assert!(msgs[0].subject().ends_with("Échec de la sauvegarde"));
+    assert_eq!(table_count(&pool, "alerts").await, 0);
+
+    // Sauvegarde sans réussite depuis plus de deux jours.
+    sqlx::query("UPDATE backup_state SET last_ok_at = now() - interval '3 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(check().await.unwrap().opened, 1);
+    sqlx::query("UPDATE backup_state SET last_ok_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(check().await.unwrap().resolved, 1);
+
+    // Source en défaut depuis plus d'une heure (une erreur passagère ne suffit pas).
+    let id = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO sources (id, kind, name, settings, last_error, last_ok_at)
+         VALUES ($1, 'folder', 'Scanner', '{\"path\":\"scan\"}', 'dossier introuvable', now() - interval '10 minutes')",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(check().await.unwrap(), alerts::Checked::default());
+    sqlx::query("UPDATE sources SET last_ok_at = now() - interval '2 hours' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(check().await.unwrap().opened, 1);
+    assert_eq!(check().await.unwrap(), alerts::Checked::default());
+    // Source désactivée : incident clos.
+    sqlx::query("UPDATE sources SET enabled = false WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(check().await.unwrap().resolved, 1);
+
+    // Échec d'envoi : nouvel essai à la vérification suivante, sans doublon.
+    let down = FakeSmtp::start(Mode::Implicit, Some(451)).await;
+    let mut input = input.clone();
+    input.port = down.port;
+    gedeon_core::mail::save(&pool, &secrets, &input)
+        .await
+        .unwrap();
+    let down_mailer = gedeon_core::mail::Mailer::new(
+        gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        Some(down.ca_file.clone()),
+    );
+    sqlx::query("UPDATE backup_state SET last_error = 'clé absente'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let c = alerts::check(&pool, &down_mailer, "Gedeon", true)
+        .await
+        .unwrap();
+    assert_eq!(c.opened, 0);
+    input.port = smtp.port;
+    gedeon_core::mail::save(&pool, &secrets, &input)
+        .await
+        .unwrap();
+    let before = smtp.messages().len();
+    assert_eq!(check().await.unwrap().opened, 1);
+    assert_eq!(smtp.messages().len(), before + 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn courriel_recu_corps_joint_au_document(pool: PgPool) {
+    use gedeon_core::sources::{self, ImapSettings, Report, Runner, SourceInput, SourceKind};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    storage.init().await.unwrap();
+    let secrets = gedeon_core::crypto::SecretBox::from_bytes([7; 32]);
+    let runner = Runner::new(
+        pool.clone(),
+        storage,
+        secrets.clone(),
+        Default::default(),
+        1024 * 1024,
+    );
+    let src = sources::create(
+        &pool,
+        &secrets,
+        &SourceInput {
+            kind: SourceKind::Imap,
+            name: "Courriel".into(),
+            enabled: false,
+            settings: json!({ "host": "imap.example.org", "username": "ged",
+                              "allowed_senders": ["@example.org"], "keep_body": true }),
+            password: Some("x".into()),
+            tag_ids: vec![],
+            interval_secs: None,
+        },
+    )
+    .await
+    .unwrap();
+    let settings: ImapSettings = serde_json::from_value(src.settings.clone()).unwrap();
+    let pdf_b64 = "JVBERi0xLjQKMSAwIG9iajw8Pj5lbmRvYmoKdHJhaWxlcjw8Pj4KJSVFT0YK";
+    let mail = |subject: &str, body: &str, parts: &[(&str, &str, &str)]| {
+        let mut m = format!(
+            "From: Scanner <scan@example.org>\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+             --b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n"
+        );
+        for (name, ctype, b64) in parts {
+            m.push_str(&format!(
+                "--b\r\nContent-Type: {ctype}\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\n{b64}\r\n"
+            ));
+        }
+        m.push_str("--b--\r\n");
+        m.into_bytes()
+    };
+    let files_of = |title: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT f.original_name FROM document_files f JOIN documents d ON d.id = f.document_id
+                 WHERE d.title = $1 ORDER BY f.position",
+            )
+            .bind(title)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Une pièce jointe : le texte du message devient un fichier du même document.
+    let mut report = Report::default();
+    let raw = mail(
+        "Facture mars",
+        "Voici la facture de mars.",
+        &[("facture-mars.pdf", "application/pdf", pdf_b64)],
+    );
+    assert!(
+        runner
+            .import_message(&src, &settings, &raw, &mut report)
+            .await
+            .unwrap()
+    );
+    assert_eq!(report.imported, 1);
+    assert_eq!(
+        files_of("facture mars").await,
+        ["facture-mars.pdf", "message.txt"]
+    );
+    assert_eq!(table_count(&pool, "documents").await, 1);
+
+    // Même facture renvoyée avec le même texte : doublon, et pas de document « texte » seul.
+    let mut report = Report::default();
+    runner
+        .import_message(&src, &settings, &raw, &mut report)
+        .await
+        .unwrap();
+    assert_eq!((report.imported, report.duplicates), (0, 1));
+    assert_eq!(table_count(&pool, "documents").await, 1);
+
+    // Autre facture, même texte : le texte n'est pas refusé comme doublon.
+    let other = "JVBERi0xLjQKJSBhdXRyZQoxIDAgb2JqPDw+PmVuZG9iagp0cmFpbGVyPDw+PgolJUVPRgo=";
+    let mut report = Report::default();
+    let raw = mail(
+        "Facture avril",
+        "Voici la facture de mars.",
+        &[("facture-avril.pdf", "application/pdf", other)],
+    );
+    runner
+        .import_message(&src, &settings, &raw, &mut report)
+        .await
+        .unwrap();
+    assert_eq!(report.imported, 1, "{:?}", report.events);
+    assert_eq!(
+        files_of("facture avril").await,
+        ["facture-avril.pdf", "message.txt"]
+    );
+
+    // Plusieurs pièces jointes : le texte est joint à chacun des documents.
+    let a = "JVBERi0xLjQKJSBwcmVtaWVyCjEgMCBvYmo8PD4+ZW5kb2JqCnRyYWlsZXI8PD4+CiUlRU9GCg==";
+    let b = "JVBERi0xLjQKJSBzZWNvbmQKMSAwIG9iajw8Pj5lbmRvYmoKdHJhaWxlcjw8Pj4KJSVFT0YK";
+    let mut report = Report::default();
+    let raw = mail(
+        "Contrat et annexe",
+        "Contrat signé et son annexe.",
+        &[
+            ("contrat.pdf", "application/pdf", a),
+            ("annexe.pdf", "application/pdf", b),
+        ],
+    );
+    runner
+        .import_message(&src, &settings, &raw, &mut report)
+        .await
+        .unwrap();
+    assert_eq!(report.imported, 2, "{:?}", report.events);
+    assert_eq!(files_of("contrat").await, ["contrat.pdf", "message.txt"]);
+    assert_eq!(files_of("annexe").await, ["annexe.pdf", "message.txt"]);
+    assert_eq!(table_count(&pool, "documents").await, 4);
+
+    // Sans pièce jointe : le texte seul devient le document.
+    let mut report = Report::default();
+    let raw = mail("Rappel de cotisation", "Merci de régler avant le 30.", &[]);
+    runner
+        .import_message(&src, &settings, &raw, &mut report)
+        .await
+        .unwrap();
+    assert_eq!(report.imported, 1);
+    assert_eq!(
+        files_of("Rappel de cotisation").await,
+        ["Rappel de cotisation.txt"]
+    );
+
+    // Pièce jointe refusée (type non pris en charge) : le texte est conservé seul.
+    let mut report = Report::default();
+    let raw = mail(
+        "Programme",
+        "Texte à garder.",
+        &[("outil.exe", "application/octet-stream", "TVqQAAMAAAAEAAAA")],
+    );
+    runner
+        .import_message(&src, &settings, &raw, &mut report)
+        .await
+        .unwrap();
+    assert_eq!(
+        (report.imported, report.rejected),
+        (1, 1),
+        "{:?}",
+        report.events
+    );
+    assert_eq!(files_of("Programme").await, ["Programme.txt"]);
+
+    // Expéditeur non autorisé : ignoré.
+    let mut report = Report::default();
+    let raw = String::from_utf8(mail("x", "y", &[]))
+        .unwrap()
+        .replace("scan@example.org", "x@autre.org");
+    assert!(
+        !runner
+            .import_message(&src, &settings, raw.as_bytes(), &mut report)
+            .await
+            .unwrap()
+    );
+
+    // Option désactivée : le texte n'est pas conservé.
+    let mut no_body = settings.clone();
+    no_body.keep_body = false;
+    let mut report = Report::default();
+    let third = "JVBERi0xLjQKJSB0cm9pc2llbWUKMSAwIG9iajw8Pj5lbmRvYmoKdHJhaWxlcjw8Pj4KJSVFT0YK";
+    let raw = mail(
+        "Facture mai",
+        "Texte ignoré.",
+        &[("facture-mai.pdf", "application/pdf", third)],
+    );
+    runner
+        .import_message(&src, &no_body, &raw, &mut report)
+        .await
+        .unwrap();
+    assert_eq!(files_of("facture mai").await, ["facture-mai.pdf"]);
+}
+
+// --- V2.2 : échéances --------------------------------------------------------------
+
+const DEADLINE_FIELD: &str = "00000000-0000-7000-8000-000000000205";
+const CONTRACT: &str = "00000000-0000-7000-8000-000000000102";
+
+fn day(offset: i64) -> chrono::NaiveDate {
+    gedeon_core::deadlines::today() + chrono::Duration::days(offset)
+}
+
+async fn set_due(pool: &PgPool, doc: &str, field: &str, offset: i64) {
+    sqlx::query(
+        "INSERT INTO document_field_values (document_id, field_id, value)
+         VALUES ($1::uuid, $2::uuid, to_jsonb($3::text))
+         ON CONFLICT (document_id, field_id) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(doc)
+    .bind(field)
+    .bind(day(offset).to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Dépose des documents texte distincts et renvoie leurs identifiants.
+async fn text_docs(c: &mut Client, names: &[&str]) -> Vec<String> {
+    let files: Vec<(String, Vec<u8>)> = names
+        .iter()
+        .map(|n| {
+            (
+                format!("{n}.txt"),
+                format!("Document fictif {n}").into_bytes(),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    let r = c.upload("/documents", &refs, &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    r.body["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn ids(list: &Value) -> Vec<String> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["document_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn echeances_liste_actions_et_filtre(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    user(&pool, "lea", Role::Reader).await;
+    let mut e = Client::with_storage(&pool, dir.path());
+    e.login("alice", PASSWORD, None).await;
+    let mut r = Client::with_storage(&pool, dir.path());
+    r.login("lea", PASSWORD, None).await;
+
+    // Le champ « Échéance » d'origine est marqué par la migration.
+    let fields = e.get("/fields").await.body;
+    let f = fields
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == DEADLINE_FIELD)
+        .unwrap();
+    assert_eq!(f["options"], json!({ "deadline": true, "remind_days": 7 }));
+
+    let d = text_docs(
+        &mut e,
+        &["bail", "retard", "ancien", "lointain", "corbeille"],
+    )
+    .await;
+    set_due(&pool, &d[0], DEADLINE_FIELD, 10).await;
+    set_due(&pool, &d[1], DEADLINE_FIELD, -3).await;
+    set_due(&pool, &d[2], DEADLINE_FIELD, -60).await;
+    set_due(&pool, &d[3], DEADLINE_FIELD, 100).await;
+    set_due(&pool, &d[4], DEADLINE_FIELD, 5).await;
+    e.send("DELETE", &format!("/documents/{}", d[4]), None, true)
+        .await;
+
+    // Une date impossible (reconstruction, saisie directe en base) est ignorée sans
+    // casser la liste de tous les comptes.
+    let bad = text_docs(&mut e, &["date impossible"]).await;
+    for v in ["2026-02-30", "0000-05-01"] {
+        sqlx::query(
+            "INSERT INTO document_field_values (document_id, field_id, value)
+             VALUES ($1::uuid, $2::uuid, to_jsonb($3::text))
+             ON CONFLICT (document_id, field_id) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(&bad[0])
+        .bind(DEADLINE_FIELD)
+        .bind(v)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let l = r.get("/deadlines").await;
+        assert_eq!(l.status, StatusCode::OK, "{v} : {}", l.body);
+    }
+    // L'API refuse l'an 0, que PostgreSQL ne connaît pas.
+    let res = e
+        .send(
+            "PATCH",
+            &format!("/documents/{}", bad[0]),
+            Some(json!({ "fields": { DEADLINE_FIELD: "0000-05-01" } })),
+            true,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.body);
+
+    // Accueil : en retard (30 jours au plus) et à venir ; corbeille exclue.
+    let l = r.get("/deadlines").await;
+    assert_eq!(l.status, StatusCode::OK, "{}", l.body);
+    assert_eq!(ids(&l.body["overdue"]), [d[1].clone()]);
+    assert_eq!(ids(&l.body["upcoming"]), [d[0].clone()]);
+    assert_eq!(l.body["upcoming"][0]["field_name"], "Échéance");
+    let l = r.get("/deadlines?days=120").await;
+    assert_eq!(ids(&l.body["upcoming"]), [d[0].clone(), d[3].clone()]);
+
+    // Filtre « échéance avant le… » (anciennes échéances comprises).
+    let q = r
+        .get(&format!(
+            "/documents?deadline_before={}&sort=title",
+            day(15)
+        ))
+        .await;
+    assert_eq!(q.body["total"], 3, "{}", q.body);
+    // Dans une recherche enregistrée.
+    let s = r
+        .post(
+            "/saved-searches",
+            json!({ "name": "Échéances du mois", "query": format!("deadline_before={}", day(30)) }),
+        )
+        .await;
+    assert_eq!(s.status, StatusCode::CREATED, "{}", s.body);
+
+    // Suite donnée : éditeurs seulement, journalisée.
+    let path = format!("/deadlines/{}/{DEADLINE_FIELD}", d[1]);
+    let res = r.post(&path, json!({ "action": "done" })).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    let res = e.post(&path, json!({ "action": "done" })).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(res.body["done_at"].is_string());
+    assert!(
+        r.get("/deadlines").await.body["overdue"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let q = r
+        .get(&format!("/documents?deadline_before={}", day(15)))
+        .await;
+    assert_eq!(q.body["total"], 2);
+    let res = e.post(&path, json!({ "action": "reopen" })).await;
+    assert!(res.body["done_at"].is_null());
+    assert_eq!(
+        ids(&r.get("/deadlines").await.body["overdue"]),
+        [d[1].clone()]
+    );
+
+    // Report : la date effective change ; refusé dans le passé.
+    let path0 = format!("/deadlines/{}/{DEADLINE_FIELD}", d[0]);
+    let res = e
+        .post(&path0, json!({ "action": "postpone", "to": day(-1) }))
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    let res = e
+        .post(&path0, json!({ "action": "postpone", "to": day(40) }))
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(res.body["effective_date"], json!(day(40)));
+    assert_eq!(res.body["due_date"], json!(day(10)));
+    assert!(
+        r.get("/deadlines").await.body["upcoming"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let res = e.post(&path0, json!({ "action": "maybe" })).await;
+    assert!(res.status.is_client_error());
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE action LIKE 'deadline.%' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit,
+        ["deadline.done", "deadline.reopened", "deadline.postponed"]
+    );
+
+    // Nouvelle date dans le champ : nouvelle échéance, le report ne s'applique plus.
+    set_due(&pool, &d[0], DEADLINE_FIELD, 12).await;
+    let items = r.get(&format!("/deadlines/{}", d[0])).await.body;
+    assert_eq!(items[0]["effective_date"], json!(day(12)));
+    assert!(items[0]["postponed_to"].is_null());
+    // Échéance inexistante.
+    let res = e
+        .post(
+            &format!("/deadlines/{}/{DEADLINE_FIELD}", d[4]),
+            json!({ "action": "done" }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+
+    // Délai propre à une catégorie (60 jours avant une résiliation de contrat).
+    let res = e
+        .send(
+            "PUT",
+            &format!("/categories/{CONTRACT}"),
+            Some(json!({ "name": "Contrat", "fields": [{ "field_id": DEADLINE_FIELD, "remind_days": 60 }] })),
+            true,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(res.body["fields"][0]["remind_days"], 60);
+    let res = e
+        .send(
+            "PUT",
+            &format!("/categories/{CONTRACT}"),
+            Some(json!({ "name": "Contrat", "fields": [{ "field_id": DEADLINE_FIELD, "remind_days": 366 }] })),
+            true,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    e.send(
+        "PATCH",
+        &format!("/documents/{}", d[3]),
+        Some(json!({ "category_id": CONTRACT })),
+        true,
+    )
+    .await;
+    let items = r.get(&format!("/deadlines/{}", d[3])).await.body;
+    assert_eq!(items[0]["remind_days"], 60);
+    // Champ retiré de la catégorie : la valeur reste, avec le délai du champ.
+    e.send(
+        "PUT",
+        &format!("/categories/{CONTRACT}"),
+        Some(json!({ "name": "Contrat", "fields": [] })),
+        true,
+    )
+    .await;
+    let items = r.get(&format!("/deadlines/{}", d[3])).await.body;
+    assert_eq!(items[0]["remind_days"], 7);
+
+    // Champ date ordinaire : pas une échéance tant qu'il n'est pas marqué.
+    let nf = e
+        .post("/fields", json!({ "name": "Résiliation", "kind": "date" }))
+        .await;
+    let nf_id = nf.body["id"].as_str().unwrap().to_owned();
+    set_due(&pool, &d[2], &nf_id, 20).await;
+    assert_eq!(
+        r.get(&format!("/deadlines/{}", d[2]))
+            .await
+            .body
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let res = e
+        .send(
+            "PUT",
+            &format!("/fields/{nf_id}"),
+            Some(json!({ "name": "Résiliation", "kind": "date", "options": { "deadline": true, "remind_days": 30 } })),
+            true,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(
+        r.get(&format!("/deadlines/{}", d[2]))
+            .await
+            .body
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Réglage du récapitulatif : propre à chaque compte, hebdomadaire par défaut.
+    assert_eq!(
+        r.get("/account/reminders").await.body,
+        json!({ "digest": "weekly" })
+    );
+    let res = r
+        .send(
+            "PUT",
+            "/account/reminders",
+            Some(json!({ "digest": "daily" })),
+            true,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(r.get("/account/reminders").await.body["digest"], "daily");
+    assert_eq!(e.get("/account/reminders").await.body["digest"], "weekly");
+    let res = r
+        .send(
+            "PUT",
+            "/account/reminders",
+            Some(json!({ "digest": "hourly" })),
+            true,
+        )
+        .await;
+    assert!(res.status.is_client_error());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rappels_d_echeances_par_e_mail(pool: PgPool) {
+    use gedeon_core::deadlines::send_digests;
+    let dir = tempfile::tempdir().unwrap();
+    let smtp = FakeSmtp::start(Mode::Implicit, None).await;
+    let mailer = gedeon_core::mail::Mailer::new(
+        gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        Some(smtp.ca_file.clone()),
+    );
+    user_with_email(&pool, "admin", Role::Admin, "admin@example.org").await;
+    user_with_email(&pool, "lea", Role::Reader, "lea@example.org").await;
+    user(&pool, "sans-adresse", Role::Editor).await;
+    user_with_email(&pool, "inactif", Role::Editor, "inactif@example.org").await;
+    user_with_email(&pool, "muet", Role::Editor, "muet@example.org").await;
+    sqlx::query("UPDATE users SET disabled = true WHERE username = 'inactif'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET deadline_digest = 'off' WHERE username = 'muet'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET deadline_digest = 'daily' WHERE username = 'admin'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("admin", PASSWORD, None).await;
+    let d = text_docs(
+        &mut c,
+        &["proche", "plus-tard", "recent", "migre", "jete", "semaine"],
+    )
+    .await;
+    set_due(&pool, &d[0], DEADLINE_FIELD, 5).await; // dans le délai (7 jours)
+    set_due(&pool, &d[1], DEADLINE_FIELD, 20).await; // pas encore
+    set_due(&pool, &d[2], DEADLINE_FIELD, -3).await; // dépassée récemment
+    set_due(&pool, &d[3], DEADLINE_FIELD, -400).await; // fonds migré : jamais rappelée
+    set_due(&pool, &d[4], DEADLINE_FIELD, 2).await; // corbeille : jamais
+    set_due(&pool, &d[5], DEADLINE_FIELD, 12).await; // entre dans le délai cette semaine
+    c.send("DELETE", &format!("/documents/{}", d[4]), None, true)
+        .await;
+
+    let today = gedeon_core::deadlines::today();
+    let at = |h: u32| today.and_hms_opt(h, 0, 0).unwrap();
+    let mail_for = |who: &str| {
+        smtp.messages()
+            .into_iter()
+            .filter(|m| m.to == [format!("<{who}@example.org>")])
+            .collect::<Vec<_>>()
+    };
+
+    // Sans SMTP : rien, et rien n'est marqué (l'accueil fonctionne quand même).
+    assert_eq!(
+        send_digests(&pool, &mailer, "Gedeon", at(8)).await.unwrap(),
+        0
+    );
+    let marked: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM users WHERE deadline_digest_at IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(marked, 0);
+    assert_eq!(c.get("/deadlines").await.status, StatusCode::OK);
+    let input: gedeon_core::mail::SettingsInput =
+        serde_json::from_value(smtp_settings(&smtp, "implicit")).unwrap();
+    gedeon_core::mail::save(
+        &pool,
+        &gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        &input,
+    )
+    .await
+    .unwrap();
+
+    // Avant 7 h : rien.
+    assert_eq!(
+        send_digests(&pool, &mailer, "Gedeon", at(6)).await.unwrap(),
+        0
+    );
+    // Premier passage : quotidien (admin) et hebdomadaire (lea, semaine à venir).
+    assert_eq!(
+        send_digests(&pool, &mailer, "Gedeon", at(8)).await.unwrap(),
+        2
+    );
+    let a = mail_for("admin");
+    assert_eq!(a.len(), 1);
+    let text = a[0].text();
+    assert!(text.contains("proche") && text.contains("recent"), "{text}");
+    assert!(!text.contains("plus tard") && !text.contains("migre") && !text.contains("jete"));
+    assert!(!text.contains("semaine"), "quotidien : pas d'anticipation");
+    assert_eq!(a[0].subject(), "[Gedeon] 2 échéances à suivre");
+    let l = mail_for("lea");
+    assert!(
+        l[0].text().contains("semaine"),
+        "hebdomadaire : semaine à venir"
+    );
+    assert_eq!(
+        smtp.messages().len(),
+        2,
+        "ni sans adresse, ni inactif, ni désactivé"
+    );
+
+    // Même jour : plus rien.
+    assert_eq!(
+        send_digests(&pool, &mailer, "Gedeon", at(18))
+            .await
+            .unwrap(),
+        0
+    );
+    // Lendemain : rien de nouveau pour l'admin (déjà rappelé), donc pas de message.
+    let tomorrow = (today + chrono::Duration::days(1))
+        .and_hms_opt(8, 0, 0)
+        .unwrap();
+    assert_eq!(
+        send_digests(&pool, &mailer, "Gedeon", tomorrow)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Échéance modifiée après rappel : nouveau rappel. Traitée : plus de rappel.
+    set_due(&pool, &d[0], DEADLINE_FIELD, 6).await;
+    let res = c
+        .post(
+            &format!("/deadlines/{}/{DEADLINE_FIELD}", d[2]),
+            json!({ "action": "done" }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    let day2 = (today + chrono::Duration::days(2))
+        .and_hms_opt(8, 0, 0)
+        .unwrap();
+    assert_eq!(
+        send_digests(&pool, &mailer, "Gedeon", day2).await.unwrap(),
+        1
+    );
+    let a = mail_for("admin");
+    assert_eq!(a.len(), 2);
+    assert!(a[1].text().contains("proche") && !a[1].text().contains("recent"));
+
+    // Échec d'envoi : rien n'est marqué, nouvel essai au passage suivant.
+    let down = FakeSmtp::start(Mode::Implicit, Some(451)).await;
+    let down_mailer = gedeon_core::mail::Mailer::new(
+        gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        Some(down.ca_file.clone()),
+    );
+    let mut input = input.clone();
+    input.port = down.port;
+    gedeon_core::mail::save(
+        &pool,
+        &gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        &input,
+    )
+    .await
+    .unwrap();
+    set_due(&pool, &d[1], DEADLINE_FIELD, 4).await;
+    let day3 = (today + chrono::Duration::days(3))
+        .and_hms_opt(8, 0, 0)
+        .unwrap();
+    assert_eq!(
+        send_digests(&pool, &down_mailer, "Gedeon", day3)
+            .await
+            .unwrap(),
+        0
+    );
+    input.port = smtp.port;
+    gedeon_core::mail::save(
+        &pool,
+        &gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        &input,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        send_digests(&pool, &mailer, "Gedeon", day3).await.unwrap(),
+        1
+    );
+    assert!(mail_for("admin")[2].text().contains("plus tard"));
+}
+
+// --- V2.3 : recherche par le sens ----------------------------------------------------
+
+fn semantic_cfg(chunk_tokens: usize) -> gedeon_core::config::SemanticConfig {
+    gedeon_core::config::SemanticConfig {
+        enabled: true,
+        chunk_tokens,
+        ..Default::default()
+    }
+}
+
+/// Documents avec un texte donné, sans traitement en attente.
+async fn docs_with_text(pool: &PgPool, c: &mut Client, texts: &[(&str, &str)]) -> Vec<String> {
+    let names: Vec<&str> = texts.iter().map(|(t, _)| *t).collect();
+    let ids = text_docs(c, &names).await;
+    for (id, (title, content)) in ids.iter().zip(texts) {
+        sqlx::query("UPDATE documents SET title = $2, content = $3 WHERE id = $1::uuid")
+            .bind(id)
+            .bind(title)
+            .bind(content)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE jobs SET status = 'done', finished_at = now() WHERE status <> 'done'")
+        .execute(pool)
+        .await
+        .unwrap();
+    ids
+}
+
+async fn embed_all(pool: &PgPool, cfg: &gedeon_core::config::SemanticConfig) -> usize {
+    let engine = gedeon_core::semantic::Engine::fake();
+    let mut n = 0;
+    loop {
+        match gedeon_core::semantic::step(pool, &engine, cfg, || async { false })
+            .await
+            .unwrap()
+        {
+            gedeon_core::semantic::Step::Idle => return n,
+            gedeon_core::semantic::Step::Done(_) => n += 1,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+fn titles(page: &Value) -> Vec<String> {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["title"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn recherche_hybride(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "lea", Role::Reader).await;
+    let state = crate::app::AppState {
+        semantic: Some(std::sync::Arc::new(
+            gedeon_core::semantic::QueryEncoder::with_engine(
+                gedeon_core::semantic::Engine::fake(),
+                0.3,
+            ),
+        )),
+        ..test_state_with_storage(pool.clone(), dir.path())
+    };
+    let mut c = Client::with_state(state.clone());
+    c.login("admin", PASSWORD, None).await;
+    let ids = docs_with_text(
+        &pool,
+        &mut c,
+        &[
+            (
+                "Transport scolaire",
+                "Abonnement de transport pour l'école, année 2026.",
+            ),
+            (
+                "Garage du Lac",
+                "Facture de transport et de remorquage du véhicule.",
+            ),
+            ("Recette", "Gâteau aux pommes et cannelle."),
+            ("Jeté", "Transport de meubles."),
+        ],
+    )
+    .await;
+    c.send("DELETE", &format!("/documents/{}", ids[3]), None, true)
+        .await;
+    let cfg = semantic_cfg(512);
+    // Corbeille exclue : 3 documents vectorisés.
+    assert_eq!(embed_all(&pool, &cfg).await, 3);
+    assert_eq!(embed_all(&pool, &cfg).await, 0);
+
+    // « transatlantique » : aucun mot commun (plein texte), mais proche par le sens
+    // (moteur simulé : même début de mot que « transport »).
+    let text_only = c.get("/documents?q=transatlantique&semantic=false").await;
+    assert_eq!(text_only.body["total"], 0, "{}", text_only.body);
+    assert_eq!(text_only.body["semantic"], false);
+    let hybrid = c.get("/documents?q=transatlantique").await;
+    assert_eq!(hybrid.status, StatusCode::OK, "{}", hybrid.body);
+    assert_eq!(hybrid.body["semantic"], true);
+    let mut found = titles(&hybrid.body);
+    found.sort();
+    assert_eq!(found, ["Garage du Lac", "Transport scolaire"]);
+    assert!(hybrid.body["items"][0]["rank"].as_f64().unwrap() > 0.0);
+
+    // Fusion : un document trouvé par les deux classements passe devant.
+    let r = c.get("/documents?q=remorquage%20transport").await;
+    assert_eq!(titles(&r.body)[0], "Garage du Lac");
+    assert!(
+        r.body["items"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains('\u{2063}'),
+        "extrait du plein texte, surligné"
+    );
+    // Filtres appliqués aux deux classements ; tri explicite respecté.
+    let r = c.get("/documents?q=transatlantique&status=filed").await;
+    assert_eq!(r.body["total"], 0);
+    let r = c.get("/documents?q=transatlantique&sort=title").await;
+    assert_eq!(titles(&r.body), ["Garage du Lac", "Transport scolaire"]);
+    // Rien de proche : aucun résultat (seuil de similarité).
+    let r = c.get("/documents?q=zzzz%20qqqq").await;
+    assert_eq!(r.body["total"], 0);
+
+    // Sans modèle : plein texte seul, sans indication.
+    let mut plain = Client::with_state(test_state_with_storage(pool.clone(), dir.path()));
+    plain.login("lea", PASSWORD, None).await;
+    let r = plain.get("/documents?q=transatlantique").await;
+    assert_eq!(r.body["total"], 0);
+    assert!(r.body.get("semantic").is_none());
+
+    // Le texte change : ses anciens vecteurs ne servent plus (pas de résultat d'après
+    // l'ancien texte), puis le document est revectorisé.
+    sqlx::query("UPDATE documents SET content = 'Location de skis' WHERE id = $1::uuid")
+        .bind(&ids[1])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r = c.get("/documents?q=transatlantique").await;
+    assert_eq!(titles(&r.body), ["Transport scolaire"]);
+    assert_eq!(embed_all(&pool, &cfg).await, 1);
+    let r = c.get("/documents?q=transatlantique").await;
+    assert_eq!(titles(&r.body), ["Transport scolaire"]);
+    // Nouveau modèle : tout est recalculé.
+    sqlx::query("UPDATE embedding_state SET model = 'ancien'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(embed_all(&pool, &cfg).await, 3);
+
+    // Avancement : administrateurs seulement.
+    let p = c.get("/semantic").await;
+    assert_eq!(p.status, StatusCode::OK, "{}", p.body);
+    assert_eq!(p.body["enabled"], true);
+    assert_eq!(p.body["documents"], 3);
+    assert_eq!(p.body["done"], 3);
+    let mut r = Client::with_state(state);
+    r.login("lea", PASSWORD, None).await;
+    assert_eq!(r.get("/semantic").await.status, StatusCode::FORBIDDEN);
+    // Recherche ouverte à tous les rôles.
+    assert_eq!(r.get("/documents?q=transatlantique").await.body["total"], 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn vectorisation_en_tache_de_fond(pool: PgPool) {
+    use gedeon_core::semantic::{Engine, Step, step};
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("admin", PASSWORD, None).await;
+    let long = (0..300)
+        .map(|i| format!("mot{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ids = docs_with_text(&pool, &mut c, &[("Long", &long)]).await;
+    let cfg = semantic_cfg(64);
+    let engine = Engine::fake();
+    let chunks = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM document_chunks")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    // Une tâche attend : la vectorisation s'arrête après le premier morceau et reprend.
+    let r = step(&pool, &engine, &cfg, || async { true }).await.unwrap();
+    assert!(matches!(r, Step::Yielded(_)), "{r:?}");
+    assert_eq!(chunks(pool.clone()).await, 1);
+    let (done, total): (i32, i32) = sqlx::query_as("SELECT done, total FROM embedding_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((done, total), (1, 5));
+    let r = step(&pool, &engine, &cfg, || async { false })
+        .await
+        .unwrap();
+    assert!(matches!(r, Step::Done(_)), "{r:?}");
+    assert_eq!(chunks(pool.clone()).await, 5);
+
+    // Traitement (OCR) en attente : le document attend la fin pour être vectorisé.
+    sqlx::query("UPDATE documents SET title = 'Long (modifié)' WHERE id = $1::uuid")
+        .bind(&ids[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    c.post(&format!("/documents/{}/reprocess", ids[0]), json!({}))
+        .await;
+    assert_eq!(
+        step(&pool, &engine, &cfg, || async { false })
+            .await
+            .unwrap(),
+        Step::Idle
+    );
+    sqlx::query("UPDATE jobs SET status = 'done' WHERE status = 'queued'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        step(&pool, &engine, &cfg, || async { false })
+            .await
+            .unwrap(),
+        Step::Done(_)
+    ));
+    // Document purgé : ses vecteurs disparaissent avec lui.
+    sqlx::query("DELETE FROM documents")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(chunks(pool.clone()).await, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn suggestions_par_documents_semblables(pool: PgPool) {
+    const INVOICE: &str = "00000000-0000-7000-8000-000000000101";
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("admin", PASSWORD, None).await;
+    let corr = c
+        .post("/correspondents", json!({ "name": "Énergies du Léman" }))
+        .await;
+    let corr = corr.body["id"].as_str().unwrap().to_owned();
+    let text = "Facture électricité consommation compteur kilowattheures réseau";
+    let ids = docs_with_text(
+        &pool,
+        &mut c,
+        &[
+            ("Électricité janvier", text),
+            ("Électricité février", text),
+            ("Électricité mars", text),
+            (
+                "Courrier sans rapport",
+                "Invitation anniversaire jardin gâteau",
+            ),
+            ("Électricité avril", text),
+        ],
+    )
+    .await;
+    for id in &ids[..3] {
+        let r = c
+            .send(
+                "PATCH",
+                &format!("/documents/{id}"),
+                Some(
+                    json!({ "category_id": INVOICE, "correspondent_id": corr, "status": "filed" }),
+                ),
+                true,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    embed_all(&pool, &semantic_cfg(512)).await;
+    let d = c.get(&format!("/documents/{}", ids[4])).await.body;
+    assert_eq!(
+        d["suggestions"]["category_id"], INVOICE,
+        "{}",
+        d["suggestions"]
+    );
+    assert_eq!(d["suggestions"]["correspondent_id"], json!(corr));
+    assert_eq!(
+        d["suggestions"]["reasons"]["category_id"],
+        "3 documents semblables sur 3"
+    );
+    // Sans voisins assez proches : rien.
+    let d = c.get(&format!("/documents/{}", ids[3])).await.body;
+    assert!(
+        d["suggestions"].get("category_id").is_none(),
+        "{}",
+        d["suggestions"]
+    );
+}
+
+// --- Classification par l'IA (V2.4, F-60) -------------------------------------------
+
+/// Faux serveur de l'API Anthropic : réponses programmées, requêtes enregistrées.
+mod fake_ai {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use axum::Router;
+    use axum::extract::{Path, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+
+    #[derive(Clone)]
+    pub struct Scripted {
+        pub status: u16,
+        pub headers: Vec<(&'static str, String)>,
+        pub body: String,
+    }
+
+    #[derive(Default)]
+    pub struct Seen {
+        pub messages: Vec<(HeaderMap, Value)>,
+        pub models: Vec<(HeaderMap, String)>,
+        /// API Message Batches : (méthode et chemin, corps).
+        pub batches: Vec<(String, Value)>,
+    }
+
+    #[derive(Clone, Default)]
+    struct Shared {
+        replies: Arc<Mutex<VecDeque<Scripted>>>,
+        seen: Arc<Mutex<Seen>>,
+    }
+
+    pub struct FakeAi {
+        pub url: String,
+        shared: Shared,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for FakeAi {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    pub fn answer(json_text: &str) -> Scripted {
+        let body = json!({
+            "id": "msg_test", "type": "message", "role": "assistant",
+            "model": "claude-haiku-5-5",
+            "content": [
+                { "type": "thinking", "thinking": "", "signature": "x" },
+                { "type": "text", "text": json_text }
+            ],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 1200, "output_tokens": 150,
+                "cache_creation_input_tokens": 800, "cache_read_input_tokens": 0
+            }
+        });
+        Scripted {
+            status: 200,
+            headers: vec![],
+            body: body.to_string(),
+        }
+    }
+
+    pub fn stop(reason: &str, text: &str) -> Scripted {
+        let body = json!({
+            "content": [{ "type": "text", "text": text }],
+            "stop_reason": reason,
+            "stop_details": if reason == "refusal" {
+                json!({ "type": "refusal", "category": "cyber", "explanation": null })
+            } else { Value::Null },
+            "usage": { "input_tokens": 1000, "output_tokens": 4096 }
+        });
+        Scripted {
+            status: 200,
+            headers: vec![],
+            body: body.to_string(),
+        }
+    }
+
+    pub fn error(status: u16, kind: &str) -> Scripted {
+        Scripted {
+            status,
+            headers: vec![],
+            body:
+                json!({ "type": "error", "error": { "type": kind, "message": "message de test" } })
+                    .to_string(),
+        }
+    }
+
+    async fn messages(State(s): State<Shared>, headers: HeaderMap, body: String) -> Response {
+        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        s.seen.lock().unwrap().messages.push((headers, v));
+        let next = s.replies.lock().unwrap().pop_front();
+        reply(next)
+    }
+
+    async fn model(
+        State(s): State<Shared>,
+        headers: HeaderMap,
+        Path(id): Path<String>,
+    ) -> Response {
+        s.seen.lock().unwrap().models.push((headers, id));
+        let next = s.replies.lock().unwrap().pop_front();
+        reply(next)
+    }
+
+    /// Description d'un lot.
+    pub fn batch(id: &str, status: &str) -> Scripted {
+        Scripted {
+            status: 200,
+            headers: vec![],
+            body: json!({
+                "id": id, "type": "message_batch", "processing_status": status,
+                "request_counts": { "processing": u8::from(status != "ended"), "succeeded": 0,
+                                    "errored": 0, "canceled": 0, "expired": 0 },
+                "created_at": "2026-12-14T10:00:00Z", "expires_at": "2026-12-15T10:00:00Z",
+                "ended_at": null, "cancel_initiated_at": null, "results_url": null
+            })
+            .to_string(),
+        }
+    }
+
+    /// Résultats d'un lot (JSONL), dans l'ordre donné.
+    pub fn results(lines: &[Value]) -> Scripted {
+        Scripted {
+            status: 200,
+            headers: vec![],
+            body: lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
+    /// Ligne de résultat réussie (réponse JSON du modèle).
+    pub fn succeeded(custom_id: &str, json_text: &str) -> Value {
+        let msg: Value = serde_json::from_str(&answer(json_text).body).unwrap();
+        json!({ "custom_id": custom_id, "result": { "type": "succeeded", "message": msg } })
+    }
+
+    async fn batches(
+        State(s): State<Shared>,
+        method: axum::http::Method,
+        uri: axum::http::Uri,
+        body: String,
+    ) -> Response {
+        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        s.seen
+            .lock()
+            .unwrap()
+            .batches
+            .push((format!("{method} {}", uri.path()), v));
+        let next = s.replies.lock().unwrap().pop_front();
+        reply(next)
+    }
+
+    fn reply(next: Option<Scripted>) -> Response {
+        let Some(r) = next else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "aucune réponse programmée",
+            )
+                .into_response();
+        };
+        let mut resp = (StatusCode::from_u16(r.status).unwrap(), r.body).into_response();
+        for (k, v) in r.headers {
+            resp.headers_mut().insert(k, v.parse().unwrap());
+        }
+        resp
+    }
+
+    impl FakeAi {
+        pub async fn start() -> Self {
+            let shared = Shared::default();
+            let app = Router::new()
+                .route("/v1/messages", post(messages))
+                .route("/v1/messages/batches", post(batches).get(batches))
+                .route("/v1/messages/batches/{id}", get(batches))
+                .route("/v1/messages/batches/{id}/cancel", post(batches))
+                .route("/v1/messages/batches/{id}/results", get(batches))
+                .route("/v1/models/{id}", get(model))
+                .with_state(shared.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let task = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            Self { url, shared, task }
+        }
+
+        pub fn push(&self, r: Scripted) {
+            self.shared.replies.lock().unwrap().push_back(r);
+        }
+
+        pub fn take(&self) -> Seen {
+            std::mem::take(&mut *self.shared.seen.lock().unwrap())
+        }
+    }
+}
+
+use fake_ai::FakeAi;
+
+const AI_KEY: &str = "sk-ant-test-0123456789";
+
+fn ai_state(pool: &PgPool, url: &str) -> crate::app::AppState {
+    let cfg = gedeon_core::config::AiConfig {
+        anthropic_url: url.into(),
+        timeout_secs: 10,
+    };
+    crate::app::AppState {
+        ai: gedeon_core::ai::Ai::new(gedeon_core::crypto::SecretBox::from_bytes([7; 32]), &cfg)
+            .unwrap()
+            .with_retry_base(std::time::Duration::from_millis(5)),
+        ..test_state(pool.clone())
+    }
+}
+
+fn ai_settings(enabled: bool, key: Option<&str>, budget_cents: u32) -> Value {
+    let mut v = json!({
+        "enabled": enabled, "provider": "anthropic", "model": "claude-haiku-5-5",
+        "monthly_budget_cents": budget_cents, "max_chars": 1000, "instructions": ""
+    });
+    if let Some(k) = key {
+        v["api_key"] = json!(k);
+    }
+    v
+}
+
+/// Catalogue fictif : catégorie « Factures » (montant), un correspondant, une étiquette.
+async fn ai_catalog(pool: &PgPool, c: &mut Client) -> (String, String, String, String) {
+    // Catalogue initial retiré : les références (C1, F1…) sont alors connues.
+    for t in ["category_fields", "categories", "custom_fields"] {
+        sqlx::query(&format!("DELETE FROM {t}"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    let f = c
+        .post("/fields", json!({ "name": "Montant", "kind": "monetary" }))
+        .await;
+    assert_eq!(f.status, StatusCode::CREATED, "{}", f.body);
+    let field = f.body["id"].as_str().unwrap().to_owned();
+    let cat = c
+        .post(
+            "/categories",
+            json!({ "name": "Factures", "fields": [{ "field_id": field }] }),
+        )
+        .await;
+    assert_eq!(cat.status, StatusCode::CREATED, "{}", cat.body);
+    let corr = c
+        .post(
+            "/correspondents",
+            json!({ "name": "Électricité du Lac", "aliases": ["EDL SA"] }),
+        )
+        .await;
+    assert_eq!(corr.status, StatusCode::CREATED, "{}", corr.body);
+    let tag = c.post("/tags", json!({ "name": "logement" })).await;
+    assert_eq!(tag.status, StatusCode::CREATED, "{}", tag.body);
+    (
+        cat.body["id"].as_str().unwrap().to_owned(),
+        field,
+        corr.body["id"].as_str().unwrap().to_owned(),
+        tag.body["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// Réponse valide : C1 = Factures, F1 = Montant, K1 = Électricité du Lac, T1 = logement.
+const AI_ANSWER: &str = r#"{"category":"C1","correspondent":"K1",
+  "new_correspondent":{"name":"","aliases":[]},"document_date":"2026-11-03",
+  "fields":[{"field":"F1","value":"84.20"}],"tags":["T1","T9"],"split_after_pages":[]}"#;
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ia_reglages_cle_et_test_de_connexion(pool: PgPool) {
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "lea", Role::Reader).await;
+    user(&pool, "eve", Role::Editor).await;
+    let mut a = Client::with_state(ai_state(&pool, &fake.url));
+    a.login("admin", PASSWORD, None).await;
+
+    // Valeurs par défaut : désactivée, Claude Haiku 5.5, aucune clé.
+    let st = a.get("/settings/ai").await;
+    assert_eq!(st.status, StatusCode::OK, "{}", st.body);
+    assert_eq!(st.body["enabled"], false);
+    assert_eq!(st.body["model"], "claude-haiku-5-5");
+    assert_eq!(st.body["has_key"], false);
+    assert_eq!(st.body["effort"], "low");
+
+    // Lecteur et éditeur : aucun accès aux réglages.
+    for who in ["lea", "eve"] {
+        let mut r = Client::with_state(ai_state(&pool, &fake.url));
+        r.login(who, PASSWORD, None).await;
+        assert_eq!(r.get("/settings/ai").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            r.get("/settings/ai/usage").await.status,
+            StatusCode::FORBIDDEN
+        );
+        let put = r
+            .send(
+                "PUT",
+                "/settings/ai",
+                Some(ai_settings(true, Some(AI_KEY), 500)),
+                true,
+            )
+            .await;
+        assert_eq!(put.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            r.post("/settings/ai/test", json!({})).await.status,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    // Refus : activation sans clé, fournisseur prévu mais non disponible, modèle
+    // inconnu, plafonds hors limites, champ inconnu.
+    let bad = [
+        ai_settings(true, None, 500),
+        json!({ "enabled": false, "provider": "mistral", "model": "claude-haiku-5-5",
+                "monthly_budget_cents": 500, "max_chars": 1000 }),
+        json!({ "enabled": false, "provider": "anthropic", "model": "gpt-5",
+                "monthly_budget_cents": 500, "max_chars": 1000 }),
+        json!({ "enabled": false, "provider": "anthropic", "model": "claude-haiku-5-5",
+                "monthly_budget_cents": 500, "max_chars": 10 }),
+        json!({ "enabled": false, "provider": "anthropic", "model": "claude-haiku-5-5",
+                "monthly_budget_cents": 500, "max_chars": 1000, "key": "x" }),
+    ];
+    for body in bad {
+        let r = a
+            .send("PUT", "/settings/ai", Some(body.clone()), true)
+            .await;
+        assert!(r.status.is_client_error(), "{body} : {}", r.status);
+    }
+    // Test sans clé : refusé sans appel.
+    assert_eq!(
+        a.post("/settings/ai/test", json!({})).await.status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Clé enregistrée : chiffrée, jamais renvoyée ni journalisée.
+    let r = a
+        .send(
+            "PUT",
+            "/settings/ai",
+            Some(ai_settings(true, Some(AI_KEY), 500)),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["has_key"], true);
+    assert!(!r.body.to_string().contains(AI_KEY));
+    assert!(
+        !a.get("/settings/ai")
+            .await
+            .body
+            .to_string()
+            .contains(AI_KEY)
+    );
+    let secret: Vec<u8> = sqlx::query_scalar("SELECT secret FROM ai_settings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!secret.windows(AI_KEY.len()).any(|w| w == AI_KEY.as_bytes()));
+    let audit: Vec<String> = sqlx::query_scalar("SELECT details::text FROM audit_log")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(audit.iter().all(|d| !d.contains(AI_KEY)));
+    // Sans nouvelle clé : la clé enregistrée est conservée.
+    let r = a
+        .send(
+            "PUT",
+            "/settings/ai",
+            Some(ai_settings(true, None, 700)),
+            true,
+        )
+        .await;
+    assert_eq!(r.body["has_key"], true, "{}", r.body);
+
+    // Test de connexion : description du modèle, avec la clé et la version d'API.
+    fake.push(fake_ai::Scripted {
+        status: 200,
+        headers: vec![],
+        body: "{}".into(),
+    });
+    let t = a.post("/settings/ai/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::OK, "{}", t.body);
+    let seen = fake.take();
+    let (h, model) = &seen.models[0];
+    assert_eq!(model, "claude-haiku-5-5");
+    assert_eq!(h["x-api-key"], AI_KEY);
+    assert_eq!(h["anthropic-version"], "2026-10-21");
+    // Clé refusée, modèle inconnu, service injoignable : messages clairs, sans la clé.
+    fake.push(fake_ai::error(401, "authentication_error"));
+    let t = a.post("/settings/ai/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::BAD_GATEWAY);
+    assert!(
+        t.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("clé d'API refusée")
+    );
+    assert!(!t.body.to_string().contains(AI_KEY));
+    fake.push(fake_ai::error(404, "not_found_error"));
+    let t = a.post("/settings/ai/test", json!({})).await;
+    assert!(
+        t.body["message"].as_str().unwrap().contains("inconnu"),
+        "{}",
+        t.body
+    );
+    let mut down = Client::with_state(ai_state(&pool, "http://127.0.0.1:9"));
+    down.login("admin", PASSWORD, None).await;
+    let t = down.post("/settings/ai/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::BAD_GATEWAY, "{}", t.body);
+
+    // Effacement de la clé : la classification ne peut plus rester active.
+    let mut body = ai_settings(false, None, 500);
+    body["clear_key"] = json!(true);
+    let r = a.send("PUT", "/settings/ai", Some(body), true).await;
+    assert_eq!(r.body["has_key"], false, "{}", r.body);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ia_proposition_manuelle_et_erreurs(pool: PgPool) {
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "eve", Role::Editor).await;
+    user(&pool, "lea", Role::Reader).await;
+    let mut a = Client::with_state(ai_state(&pool, &fake.url));
+    a.login("admin", PASSWORD, None).await;
+    let mut e = Client::with_state(ai_state(&pool, &fake.url));
+    e.login("eve", PASSWORD, None).await;
+    let (cat, field, corr, tag) = ai_catalog(&pool, &mut a).await;
+    let long = "Facture d'électricité novembre. Montant 84.20 CHF. ".repeat(60);
+    let ids = docs_with_text(
+        &pool,
+        &mut e,
+        &[("Scan 1", long.as_str()), ("Scan 2", "Texte")],
+    )
+    .await;
+    let path = format!("/documents/{}/ai-suggest", ids[0]);
+
+    // Désactivée : refus clair, aucun appel.
+    let r = e.post(&path, json!({})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings(true, Some(AI_KEY), 500)),
+        true,
+    )
+    .await;
+
+    // Lecteur : refusé.
+    let mut l = Client::with_state(ai_state(&pool, &fake.url));
+    l.login("lea", PASSWORD, None).await;
+    assert_eq!(l.post(&path, json!({})).await.status, StatusCode::FORBIDDEN);
+
+    // Réponse valide.
+    fake.push(fake_ai::answer(AI_ANSWER));
+    let r = e.post(&path, json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["proposal"]["category_id"], cat.as_str());
+    assert_eq!(r.body["proposal"]["correspondent_id"], corr.as_str());
+    assert_eq!(r.body["proposal"]["fields"][&field], "84.20");
+    assert_eq!(r.body["proposal"]["tag_ids"], json!([tag]));
+    assert_eq!(r.body["proposal"]["discarded"], 1);
+    let s = &r.body["suggestions"];
+    assert_eq!(s["category_id"], cat.as_str());
+    assert_eq!(s["document_date"], "2026-11-03");
+    assert_eq!(s["reasons"]["category_id"], "proposition de l'IA");
+    assert_eq!(s["fields"][&field], "84.20");
+
+    // Requête envoyée : modèle, effort, réponse structurée, cache, ni prefill ni
+    // température ; seul le texte tronqué part, jamais le fichier.
+    let seen = fake.take();
+    let (h, body) = &seen.messages[0];
+    assert_eq!(h["x-api-key"], AI_KEY);
+    assert_eq!(h["anthropic-version"], "2026-10-21");
+    assert_eq!(body["model"], "claude-haiku-5-5");
+    assert_eq!(body["output_config"]["effort"], "low");
+    assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+    assert_eq!(body["system"][1]["cache_control"]["type"], "ephemeral");
+    assert!(
+        body["system"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("K1 | Électricité du Lac | alias : EDL SA")
+    );
+    assert!(body.get("temperature").is_none());
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    let sent = body["messages"][0]["content"].as_str().unwrap();
+    assert!(sent.contains("<document>") && sent.contains("[… texte tronqué]"));
+    assert!(sent.chars().count() < 1200, "{}", sent.chars().count());
+    assert!(!body.to_string().contains("base64"));
+
+    // Suivi et journal : tokens et coût, sans le texte.
+    let u = a.get("/settings/ai/usage").await;
+    assert_eq!(u.status, StatusCode::OK, "{}", u.body);
+    let m = &u.body["months"][0];
+    assert_eq!(m["calls"], 1);
+    assert_eq!(m["input_tokens"], 1200);
+    assert_eq!(m["cache_write_tokens"], 800);
+    // 1200 × 0,10 + 800 × 0,125 + 150 × 0,50 = 295 micro-dollars.
+    assert_eq!(m["cost_micros"], 295);
+    let (details,): (Value,) = sqlx::query_as(
+        "SELECT details FROM audit_log WHERE action = 'ai.request' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(details["model"], "claude-haiku-5-5");
+    assert_eq!(details["provider"], "anthropic");
+    assert_eq!(details["trigger"], "manual");
+    assert_eq!(details["output_tokens"], 150);
+    assert!(!details.to_string().contains("Montant 84.20"));
+
+    // Les règles priment : une catégorie trouvée par une règle n'est pas remplacée,
+    // la nouvelle proposition remplace l'ancienne pour le reste.
+    let other = a.post("/categories", json!({ "name": "Divers" })).await;
+    let other = other.body["id"].as_str().unwrap().to_owned();
+    sqlx::query(
+        "UPDATE documents SET suggestions = jsonb_build_object('category_id', $2::text,
+            'reasons', jsonb_build_object('category_id', 'règle « Électricité »'))
+         WHERE id = $1::uuid",
+    )
+    .bind(&ids[0])
+    .bind(&other)
+    .execute(&pool)
+    .await
+    .unwrap();
+    fake.push(fake_ai::answer(AI_ANSWER));
+    let r = e.post(&path, json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let s = &r.body["suggestions"];
+    assert_eq!(s["category_id"], other.as_str());
+    assert_eq!(s["reasons"]["category_id"], "règle « Électricité »");
+    assert_eq!(s["correspondent_id"], corr.as_str());
+    assert_eq!(s["reasons"]["correspondent_id"], "proposition de l'IA");
+    fake.take();
+
+    // Erreurs : chacune laisse un message sur le document et compte comme échec.
+    let cases: Vec<(Vec<fake_ai::Scripted>, &str)> = vec![
+        (
+            vec![fake_ai::answer("Voici mon avis : Factures")],
+            "non conforme",
+        ),
+        (
+            vec![fake_ai::answer(r#"{"category":"C1"}"#)],
+            "non conforme",
+        ),
+        (vec![fake_ai::stop("refusal", "")], "refusé"),
+        (
+            vec![fake_ai::stop("max_tokens", "{\"category\":")],
+            "incomplète",
+        ),
+        (
+            vec![fake_ai::error(401, "authentication_error")],
+            "clé d'API refusée",
+        ),
+        (
+            vec![fake_ai::error(400, "invalid_request_error")],
+            "requête refusée (400)",
+        ),
+        (
+            vec![fake_ai::error(529, "overloaded_error"); 4],
+            "après 4 essais",
+        ),
+    ];
+    for (replies, expected) in cases {
+        for r in replies {
+            fake.push(r);
+        }
+        let r = e
+            .post(&format!("/documents/{}/ai-suggest", ids[1]), json!({}))
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{expected} : {}", r.body);
+        let msg = r.body["message"].as_str().unwrap();
+        assert!(msg.contains(expected), "{expected} : {msg}");
+        assert!(!msg.contains(AI_KEY));
+        let (err,): (Option<String>,) =
+            sqlx::query_as("SELECT ai_error FROM documents WHERE id = $1::uuid")
+                .bind(&ids[1])
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(err.unwrap().contains(expected));
+    }
+    // 429 puis 529 : nouveaux essais (retry-after respecté), puis succès.
+    fake.take();
+    let mut busy = fake_ai::error(429, "rate_limit_error");
+    busy.headers.push(("retry-after", "0".into()));
+    fake.push(busy);
+    fake.push(fake_ai::error(529, "overloaded_error"));
+    fake.push(fake_ai::answer(AI_ANSWER));
+    let r = e
+        .post(&format!("/documents/{}/ai-suggest", ids[1]), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(fake.take().messages.len(), 3);
+    // Service injoignable.
+    let mut down = Client::with_state(ai_state(&pool, "http://127.0.0.1:9"));
+    down.login("eve", PASSWORD, None).await;
+    let r = down.post(&path, json!({})).await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("connexion impossible")
+    );
+
+    let u = a.get("/settings/ai/usage").await;
+    // 2 réussites + 7 cas d'erreur (4 essais sur 529 : une seule demande) + 1 après
+    // nouveaux essais + 1 injoignable.
+    assert_eq!(u.body["months"][0]["calls"], 11, "{}", u.body);
+    assert_eq!(u.body["months"][0]["failures"], 8, "{}", u.body);
+
+    // Plafond : jamais dépassé, l'appel n'a pas lieu ; levé si le plafond est relevé.
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings(true, None, 0)),
+        true,
+    )
+    .await;
+    let r = e.post(&path, json!({})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert!(r.body["message"].as_str().unwrap().contains("plafond"));
+    assert!(fake.take().messages.is_empty());
+    let u = a.get("/settings/ai/usage").await;
+    assert_eq!(u.body["capped"], true);
+    let alerts = gedeon_core::alerts::current(&pool, false).await.unwrap();
+    assert!(alerts.iter().any(|i| i.key.starts_with("ai:budget:")));
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings(true, None, 500)),
+        true,
+    )
+    .await;
+    assert_eq!(a.get("/settings/ai/usage").await.body["capped"], false);
+    fake.push(fake_ai::answer(AI_ANSWER));
+    assert_eq!(e.post(&path, json!({})).await.status, StatusCode::OK);
+
+    // Budget pris par une réservation en cours (lot non relevé, appel en vol) :
+    // refus passager, sans suspendre le mois.
+    fake.take();
+    let month = gedeon_core::ai::current_month();
+    // Toute la place restante sous le plafond (5 $).
+    sqlx::query(
+        "INSERT INTO ai_reservations (id, month, cost_micros)
+         SELECT $1, $2, 5000000 - cost_micros FROM ai_usage WHERE month = $2",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(&month)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = e.post(&path, json!({})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("momentanément")
+    );
+    assert_eq!(a.get("/settings/ai/usage").await.body["capped"], false);
+    assert!(fake.take().messages.is_empty());
+    // Réservation jamais régularisée (arrêt pendant l'appel) : comptée comme dépensée
+    // une fois expirée, puis la place est libérée.
+    let before: i64 = sqlx::query_scalar("SELECT cost_micros FROM ai_usage WHERE month = $1")
+        .bind(&month)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE ai_reservations SET cost_micros = 1000, created_at = now() - interval '2 hours'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    fake.push(fake_ai::answer(AI_ANSWER));
+    assert_eq!(e.post(&path, json!({})).await.status, StatusCode::OK);
+    let (after, left): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT cost_micros FROM ai_usage WHERE month = $1),
+                (SELECT count(*) FROM ai_reservations)",
+    )
+    .bind(&month)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(after > before + 1000, "{before} → {after}");
+    assert_eq!(left, 0);
+
+    // Document classé : refusé avant tout appel (la proposition ne serait pas montrée).
+    sqlx::query("UPDATE documents SET status = 'filed' WHERE id = $1::uuid")
+        .bind(&ids[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    fake.take();
+    let r = e.post(&path, json!({})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(fake.take().messages.is_empty());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ia_proposition_automatique_apres_traitement(pool: PgPool) {
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    let state = ai_state(&pool, &fake.url);
+    let mut a = Client::with_state(state.clone());
+    a.login("admin", PASSWORD, None).await;
+    let (cat, _, _, _) = ai_catalog(&pool, &mut a).await;
+    // Document arrivé avant l'activation : jamais proposé automatiquement.
+    let old = docs_with_text(&pool, &mut a, &[("Ancien", "Facture EDL")]).await;
+    sqlx::query("UPDATE documents SET created_at = now() - interval '1 day'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings(true, Some(AI_KEY), 500)),
+        true,
+    )
+    .await;
+    let ids = docs_with_text(
+        &pool,
+        &mut a,
+        &[
+            ("Nouveau", "Facture EDL"),
+            ("Migré", "Facture EDL"),
+            ("Vide", " "),
+        ],
+    )
+    .await;
+    let mayan = a.post("/tags", json!({ "name": "from:mayan" })).await;
+    sqlx::query("INSERT INTO document_tags (document_id, tag_id) VALUES ($1::uuid, $2::uuid)")
+        .bind(&ids[1])
+        .bind(mayan.body["id"].as_str().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for id in old.iter().chain(&ids) {
+        gedeon_core::ai::after_processing(&pool, id.parse().unwrap())
+            .await
+            .unwrap();
+    }
+    let queued: Vec<String> = sqlx::query_scalar(
+        "SELECT document_id::text FROM jobs WHERE kind = 'ai_classify' AND status = 'queued'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, vec![ids[0].clone()]);
+
+    // Le worker traite la tâche ; la proposition est fusionnée et n'est pas refaite.
+    fake.push(fake_ai::answer(AI_ANSWER));
+    let dir = tempfile::tempdir().unwrap();
+    let p = gedeon_core::processing::Processor::new(
+        pool.clone(),
+        gedeon_core::storage::Storage::new(dir.path()),
+        &Default::default(),
+    )
+    .unwrap()
+    .with_ai(state.ai.clone());
+    let job = gedeon_core::jobs::claim(&pool).await.unwrap().unwrap();
+    assert_eq!(job.kind, "ai_classify");
+    p.run(&job).await.unwrap();
+    let d = a.get(&format!("/documents/{}", ids[0])).await;
+    assert_eq!(d.body["suggestions"]["category_id"], cat.as_str());
+    assert!(
+        !gedeon_core::ai::wants_auto(&pool, ids[0].parse().unwrap())
+            .await
+            .unwrap()
+    );
+    let (details,): (Value,) =
+        sqlx::query_as("SELECT details FROM audit_log WHERE action = 'ai.request'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(details["trigger"], "auto");
+
+    // Service indisponible : la tâche échoue (nouvel essai plus tard par la file) ;
+    // refus : noté, sans nouvel essai.
+    let fresh = docs_with_text(&pool, &mut a, &[("Autre", "Facture EDL")]).await;
+    let id: uuid::Uuid = fresh[0].parse().unwrap();
+    for _ in 0..4 {
+        fake.push(fake_ai::error(503, "api_error"));
+    }
+    assert!(state.ai.run_job(&pool, id).await.is_err());
+    assert!(gedeon_core::ai::wants_auto(&pool, id).await.unwrap());
+    fake.push(fake_ai::stop("refusal", ""));
+    assert!(state.ai.run_job(&pool, id).await.is_ok());
+    assert!(!gedeon_core::ai::wants_auto(&pool, id).await.unwrap());
+
+    // Plafond atteint : plus de mise en file.
+    let next = docs_with_text(&pool, &mut a, &[("Encore", "Facture EDL")]).await;
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings(true, None, 0)),
+        true,
+    )
+    .await;
+    let r = a
+        .post(&format!("/documents/{}/ai-suggest", next[0]), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        !gedeon_core::ai::wants_auto(&pool, next[0].parse().unwrap())
+            .await
+            .unwrap()
+    );
+}
+
+// --- V2.5 : relecture des pages (F-63) et reprise par lots (F-62) -------------------
+
+/// Rendu factice des pages (pas de `pdftoppm` dans les tests) : petit JPEG de 1109 × 1568.
+struct FakeRenderer;
+
+impl gedeon_core::ai::reread::PageRenderer for FakeRenderer {
+    async fn render_jpeg(
+        &self,
+        work: &std::path::Path,
+        _pdf: &std::path::Path,
+        page: usize,
+        _size: u32,
+        _quality: u8,
+    ) -> gedeon_core::Result<std::path::PathBuf> {
+        let mut b = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00];
+        b.extend([
+            0xff, 0xc0, 0x00, 0x11, 0x08, 0x06, 0x20, 0x04, 0x55, 0x03, 0, 0, 0, 0,
+        ]);
+        let path = work.join(format!("page-{page}.jpg"));
+        tokio::fs::write(&path, b).await?;
+        Ok(path)
+    }
+}
+
+fn ai_settings_v25(reread: bool, backfill: bool, budget_cents: u32) -> Value {
+    let mut v = ai_settings(false, Some(AI_KEY), budget_cents);
+    v["reread_enabled"] = json!(reread);
+    v["backfill_enabled"] = json!(backfill);
+    v
+}
+
+/// Réponse de relecture : texte des pages et proposition (catalogue de `ai_catalog`).
+fn reread_answer(pages: &[(u32, &str)]) -> String {
+    let mut v: Value = serde_json::from_str(AI_ANSWER).unwrap();
+    v["pages"] = pages
+        .iter()
+        .map(|(n, t)| json!({ "page": n, "text": t }))
+        .collect();
+    v.to_string()
+}
+
+const TICKET_P1: &str = "hrTicle duant Prin 12.90 niyau ('afrosage 1 Durgg garantie |l ,. \
+    ii— tl1 rrnn Q0 BOULANGFRIE d.u PONT vvx 14.50 Crsnt ~~ ;; Tqrte aux pmmmmes";
+const TICKET_P2: &str = "Merci de votre visite et à bientôt dans notre magasin";
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ia_relecture_des_pages(pool: PgPool) {
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "eve", Role::Editor).await;
+    user(&pool, "lea", Role::Reader).await;
+    let state = ai_state(&pool, &fake.url);
+    let mut a = Client::with_state(state.clone());
+    a.login("admin", PASSWORD, None).await;
+    let mut e = Client::with_state(state.clone());
+    e.login("eve", PASSWORD, None).await;
+    let mut l = Client::with_state(state.clone());
+    l.login("lea", PASSWORD, None).await;
+    let (cat, _, _, _) = ai_catalog(&pool, &mut a).await;
+    let tesseract = format!("{TICKET_P1}\u{c}{TICKET_P2}");
+    let ids = docs_with_text(&pool, &mut e, &[("Ticket", tesseract.as_str())]).await;
+    let id = ids[0].clone();
+    // Fichier lu par l'OCR : deux pages rendables.
+    let file: String = sqlx::query_scalar(
+        "UPDATE document_files SET text_content = $2, ocr_name = 'ticket.ocr.pdf', page_count = 2
+         WHERE document_id = $1::uuid RETURNING id::text",
+    )
+    .bind(&id)
+    .bind(&tesseract)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let doc_id: uuid::Uuid = id.parse().unwrap();
+    let p1 = json!({ "pages": [{ "file_id": file, "page": 1 }] });
+    let path = format!("/documents/{id}/reread");
+
+    // Pages et qualité de lecture, pour tous les comptes.
+    let st = l.get(&path).await;
+    assert_eq!(st.status, StatusCode::OK, "{}", st.body);
+    assert_eq!(st.body["pages"].as_array().unwrap().len(), 2);
+    assert!(st.body["pages"][0]["quality"].as_f64().unwrap() < 0.7);
+    assert!(st.body["pages"][0]["renderable"].as_bool().unwrap());
+    assert_eq!(st.body["latest"], Value::Null);
+
+    // Désactivée par défaut : refus, aucun appel.
+    let r = e.post(&path, p1.clone()).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let st = a.get("/ai/status").await;
+    assert_eq!(st.body["reread"], false);
+    let r = a
+        .send(
+            "PUT",
+            "/settings/ai",
+            Some(ai_settings_v25(true, false, 500)),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(a.get("/ai/status").await.body["reread"], true);
+
+    // Lecteur : refusé ; choix de pages invalide : refusé.
+    assert_eq!(
+        l.post(&path, p1.clone()).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let too_many: Vec<Value> = (1..=21)
+        .map(|n| json!({ "file_id": file, "page": n }))
+        .collect();
+    for bad in [
+        json!({ "pages": [] }),
+        json!({ "pages": [{ "file_id": file, "page": 3 }] }),
+        json!({ "pages": [{ "file_id": uuid::Uuid::now_v7(), "page": 1 }] }),
+        json!({ "pages": too_many }),
+    ] {
+        let r = e.post(&path, bad).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+
+    // Aperçu : rien n'est envoyé.
+    let pv = state
+        .ai
+        .reread_preview(
+            &pool,
+            &state.storage,
+            &FakeRenderer,
+            doc_id,
+            &[gedeon_core::ai::reread::PageRef {
+                file_id: file.parse().unwrap(),
+                page: 1,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(pv.pages, vec![1]);
+    assert!(pv.bytes > 0);
+    assert!(pv.max_cost_micros > pv.estimated_cost_micros && pv.estimated_cost_micros > 0);
+    assert!(fake.take().messages.is_empty());
+
+    // Demande confirmée : en file pour le worker ; une seule à la fois.
+    let r = e.post(&path, p1.clone()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    assert_eq!(e.post(&path, p1.clone()).await.status, StatusCode::CONFLICT);
+    let d = e.get(&format!("/documents/{id}")).await;
+    assert_eq!(d.body["processing"], "pending");
+
+    // Le worker relit la page : image et texte partent, la proposition aussi.
+    fake.push(fake_ai::answer(&reread_answer(&[
+        (1, "Article Tuyau d'arrosage 12.90\nDurée de garantie 2 ans"),
+        (2, "page non demandée"),
+    ])));
+    state
+        .ai
+        .run_reread(&pool, &state.storage, &FakeRenderer, doc_id)
+        .await
+        .unwrap();
+    let seen = fake.take();
+    let (_, body) = &seen.messages[0];
+    let content = body["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 3);
+    assert_eq!(content[0]["text"], "Page 1 :");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["source"]["media_type"], "image/jpeg");
+    assert!(
+        content[2]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Relecture")
+    );
+    assert_eq!(body["output_config"]["effort"], "low");
+    assert_eq!(body["max_tokens"], 4000);
+    assert!(body["output_config"]["format"]["schema"]["properties"]["pages"].is_object());
+    assert_eq!(body["system"][1]["cache_control"]["type"], "ephemeral");
+
+    // Prête à valider : texte relu et texte de Tesseract en regard ; rien d'appliqué.
+    let st = e.get(&path).await;
+    let latest = &st.body["latest"];
+    assert_eq!(latest["status"], "ready", "{}", st.body);
+    assert_eq!(latest["result"].as_array().unwrap().len(), 1);
+    assert!(
+        latest["result"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Tuyau d'arrosage")
+    );
+    assert!(
+        latest["result"][0]["previous"]
+            .as_str()
+            .unwrap()
+            .contains("hrTicle")
+    );
+    assert!(latest["cost_micros"].as_i64().unwrap() > 0);
+    let d = e.get(&format!("/documents/{id}")).await;
+    assert!(d.body["content"].as_str().unwrap().contains("hrTicle"));
+    assert_eq!(d.body["suggestions"]["category_id"], cat.as_str());
+    // Journal sans contenu.
+    let (details,): (Value,) =
+        sqlx::query_as("SELECT details FROM audit_log WHERE action = 'ai.reread'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(details["pages"], json!([1]));
+    assert!(details["image_bytes"].as_u64().unwrap() > 0);
+    assert!(!details.to_string().contains("arrosage") && !details.to_string().contains("hrTicle"));
+
+    // Validation : le texte relu remplace celui de la page 1 (recherche comprise).
+    let rid = latest["id"].as_str().unwrap().to_owned();
+    let apply = format!("/documents/{id}/reread/{rid}/apply");
+    assert_eq!(
+        l.post(&apply, json!({})).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let r = e.post(&apply, json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["pages"], json!([1]));
+    let d = e.get(&format!("/documents/{id}")).await;
+    let content = d.body["content"].as_str().unwrap();
+    assert!(content.contains("Tuyau d'arrosage") && content.contains(TICKET_P2));
+    assert!(!content.contains("hrTicle"));
+    assert!(d.body["read_quality"].as_f64().unwrap() > 0.7);
+    // Expression exacte : pas de tolérance aux fautes (« afrosage » ressemble à « arrosage »).
+    let exact = "/documents?q=%22Tuyau%20d%27arrosage%22";
+    let found = e.get(exact).await;
+    assert_eq!(found.body["total"], 1, "{}", found.body);
+    assert_eq!(e.get(&path).await.body["pages"][0]["reread"], true);
+    // Couche texte : le texte de Tesseract reste dans le fichier.
+    let kept: String =
+        sqlx::query_scalar("SELECT text_content FROM document_files WHERE id = $1::uuid")
+            .bind(&file)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, tesseract);
+    assert_eq!(e.post(&apply, json!({})).await.status, StatusCode::CONFLICT);
+
+    // Retour au texte de Tesseract.
+    let r = e
+        .post(&format!("/documents/{id}/reread/revert"), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+    assert!(
+        e.get(&format!("/documents/{id}")).await.body["content"]
+            .as_str()
+            .unwrap()
+            .contains("hrTicle")
+    );
+    assert_eq!(e.get(exact).await.body["total"], 0);
+    let r = e
+        .post(&format!("/documents/{id}/reread/revert"), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Lecture douteuse : filtre de la liste.
+    let doubtful = e.get("/documents?doubtful=true").await;
+    assert_eq!(doubtful.body["total"], 1, "{}", doubtful.body);
+
+    // Requête refusée par le fournisseur : relecture en échec, puis écartée.
+    let r = e.post(&path, p1.clone()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    fake.push(fake_ai::error(400, "invalid_request_error"));
+    state
+        .ai
+        .run_reread(&pool, &state.storage, &FakeRenderer, doc_id)
+        .await
+        .unwrap();
+    let st = e.get(&path).await;
+    assert_eq!(st.body["latest"]["status"], "failed");
+    assert!(
+        st.body["latest"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("requête refusée")
+    );
+    let rid = st.body["latest"]["id"].as_str().unwrap();
+    let r = e
+        .post(&format!("/documents/{id}/reread/{rid}/discard"), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+
+    // Service indisponible : erreur passagère, la tâche sera reprise par la file.
+    let r = e.post(&path, p1.clone()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    for _ in 0..4 {
+        fake.push(fake_ai::error(529, "overloaded_error"));
+    }
+    assert!(
+        state
+            .ai
+            .run_reread(&pool, &state.storage, &FakeRenderer, doc_id)
+            .await
+            .is_err()
+    );
+    assert_eq!(e.get(&path).await.body["latest"]["status"], "queued");
+
+    // Plafond commun avec la classification : rien n'est envoyé.
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings_v25(true, false, 0)),
+        true,
+    )
+    .await;
+    fake.take();
+    state
+        .ai
+        .run_reread(&pool, &state.storage, &FakeRenderer, doc_id)
+        .await
+        .unwrap();
+    let st = e.get(&path).await;
+    assert_eq!(st.body["latest"]["status"], "failed");
+    assert!(
+        st.body["latest"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("plafond")
+    );
+    assert!(fake.take().messages.is_empty());
+
+    // Une seule relecture en file par document ; une relecture restée en file plus
+    // d'une heure (worker arrêté) est close par une nouvelle demande.
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings_v25(true, false, 500)),
+        true,
+    )
+    .await;
+    let r = e.post(&path, p1.clone()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    let r = e.post(&path, p1.clone()).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    sqlx::query(
+        "UPDATE ai_rereads SET created_at = now() - interval '2 hours' WHERE status = 'queued'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = e.post(&path, p1.clone()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM ai_rereads WHERE status = 'queued'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 1);
+
+    // Erreurs passagères répétées : après trois essais, la relecture passe en échec
+    // au lieu de rester « en cours » pour toujours.
+    for attempt in 1..=3 {
+        for _ in 0..4 {
+            fake.push(fake_ai::error(529, "overloaded_error"));
+        }
+        let res = state
+            .ai
+            .run_reread(&pool, &state.storage, &FakeRenderer, doc_id)
+            .await;
+        assert_eq!(res.is_err(), attempt < 3, "essai {attempt}");
+    }
+    assert_eq!(e.get(&path).await.body["latest"]["status"], "failed");
+}
+
+/// Documents migrés (étiquette `from:mayan`) pour la reprise.
+async fn migrated_docs(pool: &PgPool, c: &mut Client, n: usize) -> Vec<String> {
+    let texts: Vec<(String, String)> = (0..n)
+        .map(|i| {
+            (
+                format!("Migré {i}"),
+                format!("Facture EDL numéro {i}. Montant 84.20"),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = texts
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let ids = docs_with_text(pool, c, &refs).await;
+    let tag = c.post("/tags", json!({ "name": "from:mayan" })).await;
+    let tag = match tag.body["id"].as_str() {
+        Some(t) => t.to_owned(),
+        None => sqlx::query_scalar("SELECT id::text FROM tags WHERE name = 'from:mayan'")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+    };
+    for id in &ids {
+        sqlx::query("INSERT INTO document_tags (document_id, tag_id) VALUES ($1::uuid, $2::uuid)")
+            .bind(id)
+            .bind(&tag)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE documents SET status = 'filed' WHERE id = $1::uuid")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    ids
+}
+
+async fn poll_now(pool: &PgPool) {
+    sqlx::query("UPDATE ai_batches SET checked_at = now() - interval '2 minutes'")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Lot dont la création n'est pas confirmée (refus, arrêt du worker) : jamais
+/// renvoyé à l'aveugle, retrouvé chez le fournisseur ou abandonné.
+#[sqlx::test(migrations = "../../migrations")]
+async fn ia_reprise_lot_non_confirme(pool: PgPool) {
+    use gedeon_core::ai::backfill::Tick;
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    let state = ai_state(&pool, &fake.url);
+    let mut a = Client::with_state(state.clone());
+    a.login("admin", PASSWORD, None).await;
+    ai_catalog(&pool, &mut a).await;
+    migrated_docs(&pool, &mut a, 3).await;
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings_v25(false, true, 500)),
+        true,
+    )
+    .await;
+    let r = a.post("/ai/backfill", json!({ "filters": {} })).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    let items = |pool: &PgPool| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, i16, bool)>(
+                "SELECT state, attempts, batch_id IS NULL FROM ai_backfill_items ORDER BY document_id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let batches = |pool: &PgPool| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT status, provider_batch_id FROM ai_batches",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Service indisponible (réponses 5xx) : aucun lot créé, réservation libérée,
+    // documents en attente sans essai compté.
+    for _ in 0..4 {
+        fake.push(fake_ai::error(500, "api_error"));
+    }
+    let t = state.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(t, Tick::default());
+    assert!(batches(&pool).await.is_empty());
+    assert!(
+        items(&pool)
+            .await
+            .iter()
+            .all(|i| i == &("pending".into(), 0, true))
+    );
+
+    // Lot créé, puis arrêt du worker avant l'enregistrement de son identifiant.
+    fake.take();
+    fake.push(fake_ai::batch("msgbatch_10", "in_progress"));
+    state.ai.backfill_tick(&pool).await.unwrap();
+    fake.take();
+    sqlx::query(
+        "UPDATE ai_batches SET status = 'preparing', provider_batch_id = NULL,
+            created_at = now() - interval '5 minutes'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Les documents restent rattachés au lot : pas de second lot.
+    assert!(
+        items(&pool)
+            .await
+            .iter()
+            .all(|i| i == &("submitted".into(), 1, false))
+    );
+    let created = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    let listed = |id: &str, total: u32| {
+        json!({ "id": id, "type": "message_batch", "processing_status": "in_progress",
+                "request_counts": { "processing": total, "succeeded": 0, "errored": 0,
+                                    "canceled": 0, "expired": 0 },
+                "created_at": created })
+    };
+    fake.push(fake_ai::Scripted {
+        status: 200,
+        headers: vec![],
+        body: json!({ "data": [listed("msgbatch_autre", 2), listed("msgbatch_10", 3)],
+                      "has_more": false })
+        .to_string(),
+    });
+    let t = state.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(t, Tick::default());
+    assert_eq!(
+        batches(&pool).await,
+        [("submitted".to_owned(), Some("msgbatch_10".to_owned()))]
+    );
+    let seen = fake.take();
+    assert_eq!(seen.batches[0].0, "GET /v1/messages/batches");
+    assert!(
+        !seen
+            .batches
+            .iter()
+            .any(|(r, _)| r == "POST /v1/messages/batches")
+    );
+
+    // Lot introuvable chez le fournisseur après 30 minutes : abandonné, documents
+    // renvoyés au passage suivant.
+    sqlx::query(
+        "UPDATE ai_batches SET status = 'preparing', provider_batch_id = NULL,
+            created_at = now() - interval '40 minutes'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    fake.push(fake_ai::Scripted {
+        status: 200,
+        headers: vec![],
+        body: json!({ "data": [], "has_more": false }).to_string(),
+    });
+    fake.push(fake_ai::batch("msgbatch_11", "in_progress"));
+    let t = state.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(
+        t,
+        Tick {
+            submitted: 1,
+            collected: 0
+        }
+    );
+    assert_eq!(
+        batches(&pool).await,
+        [("submitted".to_owned(), Some("msgbatch_11".to_owned()))]
+    );
+    assert!(
+        items(&pool)
+            .await
+            .iter()
+            .all(|i| i == &("submitted".into(), 1, false))
+    );
+
+    // Résultats introuvables (lot supprimé chez le fournisseur) : lot abandonné au
+    // coût réservé, la reprise n'est pas bloquée.
+    poll_now(&pool).await;
+    fake.take();
+    fake.push(fake_ai::error(404, "not_found_error"));
+    state.ai.backfill_tick(&pool).await.unwrap();
+    let (status, cost, reserved): (String, i64, i64) =
+        sqlx::query_as("SELECT status, cost_micros, reserved_micros FROM ai_batches")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "collected");
+    assert_eq!(cost, reserved);
+    let spent: i64 = sqlx::query_scalar("SELECT cost_micros FROM ai_usage")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(spent, reserved);
+    assert!(
+        items(&pool)
+            .await
+            .iter()
+            .all(|i| i == &("pending".into(), 1, true))
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ia_reprise_du_fonds_par_lots(pool: PgPool) {
+    use gedeon_core::ai::backfill::Tick;
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "eve", Role::Editor).await;
+    let state = ai_state(&pool, &fake.url);
+    let mut a = Client::with_state(state.clone());
+    a.login("admin", PASSWORD, None).await;
+    let mut e = Client::with_state(state.clone());
+    e.login("eve", PASSWORD, None).await;
+    let (cat, _, corr, _) = ai_catalog(&pool, &mut a).await;
+    let ids = migrated_docs(&pool, &mut a, 3).await;
+    // Document B déjà catégorisé ; un document non migré n'est jamais repris.
+    sqlx::query("UPDATE documents SET category_id = $2::uuid WHERE id = $1::uuid")
+        .bind(&ids[1])
+        .bind(&cat)
+        .execute(&pool)
+        .await
+        .unwrap();
+    docs_with_text(&pool, &mut a, &[("Récent", "Facture EDL")]).await;
+
+    // Administrateurs seulement.
+    assert_eq!(e.get("/ai/backfill").await.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        e.post("/ai/backfill/preview", json!({})).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        e.post("/ai/backfill", json!({})).await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    // Aperçu : nombre de documents, lots, coût (tarif des lots).
+    let pv = a
+        .post("/ai/backfill/preview", json!({ "filters": {} }))
+        .await;
+    assert_eq!(pv.status, StatusCode::OK, "{}", pv.body);
+    assert_eq!(pv.body["documents"], 3);
+    assert_eq!(pv.body["batches"], 1);
+    let likely = pv.body["estimated_cost_micros"].as_i64().unwrap();
+    assert!(likely > 0 && pv.body["max_cost_micros"].as_i64().unwrap() > likely);
+    let pv = a
+        .post(
+            "/ai/backfill/preview",
+            json!({ "filters": { "without_category": true } }),
+        )
+        .await;
+    assert_eq!(pv.body["documents"], 2);
+    let bad = a
+        .post(
+            "/ai/backfill/preview",
+            json!({ "filters": { "inconnu": true } }),
+        )
+        .await;
+    assert!(bad.status.is_client_error());
+
+    // Désactivée : refus. Puis lancement ; une seule campagne à la fois.
+    let r = a.post("/ai/backfill", json!({ "filters": {} })).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings_v25(false, true, 500)),
+        true,
+    )
+    .await;
+    let r = a.post("/ai/backfill", json!({ "filters": {} })).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    assert_eq!(
+        a.post("/ai/backfill", json!({ "filters": {} }))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+
+    // Premier passage du worker : un lot de trois requêtes, coût réservé.
+    fake.push(fake_ai::batch("msgbatch_01", "in_progress"));
+    let t = state.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(
+        t,
+        Tick {
+            submitted: 1,
+            collected: 0
+        }
+    );
+    let seen = fake.take();
+    let (route, body) = &seen.batches[0];
+    assert_eq!(route, "POST /v1/messages/batches");
+    let reqs = body["requests"].as_array().unwrap();
+    assert_eq!(reqs.len(), 3);
+    let mut sent: Vec<String> = reqs
+        .iter()
+        .map(|r| r["custom_id"].as_str().unwrap().to_owned())
+        .collect();
+    sent.sort();
+    let mut expected = ids.clone();
+    expected.sort();
+    assert_eq!(sent, expected);
+    assert_eq!(reqs[0]["params"]["output_config"]["effort"], "low");
+    assert!(reqs[0]["params"].get("stream").is_none());
+    let reserved: i64 =
+        sqlx::query_scalar("SELECT reserved_micros FROM ai_batches WHERE status = 'submitted'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(reserved > 0);
+
+    // Interrogation pas encore due : aucun appel.
+    let t = state.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(t, Tick::default());
+    assert!(fake.take().batches.is_empty());
+
+    // Redémarrage du worker (nouveau client) : le lot est retrouvé en base. Résultats
+    // dans un ordre quelconque : A proposé, B en erreur définitive, C expiré (renvoyé).
+    let restarted = ai_state(&pool, &fake.url);
+    poll_now(&pool).await;
+    fake.push(fake_ai::batch("msgbatch_01", "ended"));
+    fake.push(fake_ai::results(&[
+        json!({ "custom_id": ids[2], "result": { "type": "expired" } }),
+        json!({ "custom_id": ids[1], "result": { "type": "errored",
+                "error": { "type": "error", "error": { "type": "invalid_request_error", "message": "mauvais" } } } }),
+        fake_ai::succeeded(&ids[0], AI_ANSWER),
+    ]));
+    fake.push(fake_ai::batch("msgbatch_02", "in_progress"));
+    let t = restarted.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(
+        t,
+        Tick {
+            submitted: 1,
+            collected: 1
+        }
+    );
+    let seen = fake.take();
+    let routes: Vec<&str> = seen.batches.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(
+        routes,
+        [
+            "GET /v1/messages/batches/msgbatch_01",
+            "GET /v1/messages/batches/msgbatch_01/results",
+            "POST /v1/messages/batches"
+        ]
+    );
+    assert_eq!(seen.batches[2].1["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        seen.batches[2].1["requests"][0]["custom_id"],
+        ids[2].as_str()
+    );
+    // A : proposition enregistrée, écart avec le classement (déjà classé) ; rien appliqué.
+    let d = a.get(&format!("/documents/{}", ids[0])).await;
+    assert_eq!(d.body["ai_gap"], true);
+    assert_eq!(d.body["ai_proposal"]["category_id"], cat.as_str());
+    assert_eq!(d.body["category_id"], Value::Null);
+    assert_eq!(d.body["status"], "filed");
+    let (state_b, err_b): (String, Option<String>) =
+        sqlx::query_as("SELECT state, error FROM ai_backfill_items WHERE document_id = $1::uuid")
+            .bind(&ids[1])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state_b, "failed");
+    assert!(err_b.unwrap().contains("invalid_request_error"));
+    let usage = a.get("/settings/ai/usage").await;
+    assert_eq!(usage.body["months"][0]["calls"], 1);
+    // 1200 × 0,05 + 800 × 0,0625 + 150 × 0,25 = 147,5 → 148 micro-dollars (moitié prix).
+    assert_eq!(usage.body["months"][0]["cost_micros"], 148);
+    let (details,): (Value,) =
+        sqlx::query_as("SELECT details FROM audit_log WHERE action = 'ai.batch_collected'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(details["proposals"], 1);
+    assert_eq!(details["resent"], 1);
+    assert!(!details.to_string().contains("EDL"));
+
+    // Second lot : C réussit, la campagne se termine.
+    poll_now(&pool).await;
+    fake.push(fake_ai::batch("msgbatch_02", "ended"));
+    fake.push(fake_ai::results(&[fake_ai::succeeded(
+        &ids[2],
+        &AI_ANSWER.replace("\"K1\"", "\"\""),
+    )]));
+    let t = restarted.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(
+        t,
+        Tick {
+            submitted: 0,
+            collected: 1
+        }
+    );
+    let bf = a.get("/ai/backfill").await;
+    assert_eq!(bf.body["status"], "done", "{}", bf.body);
+    assert_eq!(bf.body["progress"]["done"], 2);
+    assert_eq!(bf.body["progress"]["failed"], 1);
+    assert_eq!(bf.body["gaps"], 2);
+    assert_eq!(bf.body["batches"].as_array().unwrap().len(), 2);
+    assert!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ai_batches WHERE status <> 'collected'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            == 0
+    );
+
+    // Écarts : filtre de la liste, puis examiné.
+    let gaps = e.get("/documents?ai_gap=true").await;
+    assert_eq!(gaps.body["total"], 2, "{}", gaps.body);
+    let r = e
+        .send(
+            "DELETE",
+            &format!("/documents/{}/ai-gap", ids[0]),
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(e.get("/documents?ai_gap=true").await.body["total"], 1);
+
+    // Annulation : le lot en cours est annulé chez le fournisseur.
+    let r = a
+        .post(
+            "/ai/backfill",
+            json!({ "filters": { "include_proposed": true } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    fake.push(fake_ai::batch("msgbatch_03", "in_progress"));
+    restarted.ai.backfill_tick(&pool).await.unwrap();
+    let r = a.post("/ai/backfill/cancel", json!({})).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    fake.take();
+    fake.push(fake_ai::batch("msgbatch_03", "canceling"));
+    restarted.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(
+        fake.take().batches[0].0,
+        "POST /v1/messages/batches/msgbatch_03/cancel"
+    );
+    poll_now(&pool).await;
+    fake.push(fake_ai::batch("msgbatch_03", "ended"));
+    fake.push(fake_ai::results(&[
+        json!({ "custom_id": ids[0], "result": { "type": "canceled" } }),
+        json!({ "custom_id": ids[1], "result": { "type": "canceled" } }),
+        json!({ "custom_id": ids[2], "result": { "type": "canceled" } }),
+    ]));
+    restarted.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(a.get("/ai/backfill").await.body["status"], "canceled");
+
+    // Plafond trop bas : pas de soumission, campagne en pause ; reprise après relèvement.
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings_v25(false, true, 0)),
+        true,
+    )
+    .await;
+    let r = a
+        .post(
+            "/ai/backfill",
+            json!({ "filters": { "include_proposed": true } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    fake.take();
+    let t = restarted.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(t, Tick::default());
+    assert!(fake.take().batches.is_empty());
+    let bf = a.get("/ai/backfill").await;
+    assert_eq!(bf.body["status"], "paused");
+    assert!(bf.body["message"].as_str().unwrap().contains("plafond"));
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings_v25(false, true, 500)),
+        true,
+    )
+    .await;
+    assert_eq!(
+        a.post("/ai/backfill/resume", json!({})).await.status,
+        StatusCode::NO_CONTENT
+    );
+    // Clé refusée à l'envoi : pause, avec le motif.
+    fake.push(fake_ai::error(401, "authentication_error"));
+    restarted.ai.backfill_tick(&pool).await.unwrap();
+    let bf = a.get("/ai/backfill").await;
+    assert_eq!(bf.body["status"], "paused");
+    assert!(bf.body["message"].as_str().unwrap().contains("clé"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ai_batches WHERE status <> 'collected'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let _ = corr;
 }

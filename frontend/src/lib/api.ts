@@ -52,12 +52,14 @@ export interface Field {
 	id: string;
 	name: string;
 	kind: FieldKind;
-	options: { choices?: string[]; currency?: string };
+	options: { choices?: string[]; currency?: string; deadline?: boolean; remind_days?: number };
 }
 
 export interface CategoryField {
 	field_id: string;
 	required: boolean;
+	/** Délai de rappel propre à la catégorie (champ « échéance »). */
+	remind_days?: number | null;
 }
 
 export interface Category {
@@ -142,8 +144,80 @@ export interface Suggestions {
 	document_date?: string;
 	tag_ids?: string[];
 	amount?: string;
+	/** Valeurs de champs proposées par l'IA, par identifiant de champ. */
+	fields?: Record<string, unknown>;
+	/** Correspondant absent du catalogue, proposé par l'IA. */
+	new_correspondent?: { name: string; aliases: string[] };
+	/** Pages après lesquelles découper le document (IA). */
+	split_after?: number[];
 	reasons?: Record<string, string>;
 }
+
+export interface AiStatus {
+	enabled: boolean;
+	/** Relecture des pages par l'IA (F-63) disponible. */
+	reread: boolean;
+	provider: string;
+	model: string;
+}
+
+/** Proposition de l'IA enregistrée (références résolues). */
+export interface AiProposal {
+	category_id?: string;
+	correspondent_id?: string;
+	new_correspondent?: { name: string; aliases: string[] };
+	document_date?: string;
+	fields?: Record<string, unknown>;
+	tag_ids?: string[];
+	split_after?: number[];
+	discarded?: number;
+}
+
+export interface RereadPageInfo {
+	number: number;
+	file_id: string;
+	page: number;
+	quality: number | null;
+	reread: boolean;
+	renderable: boolean;
+}
+
+export interface RereadPage {
+	number: number;
+	file_id: string;
+	page: number;
+	text?: string;
+	previous?: string;
+}
+
+export interface Reread {
+	id: string;
+	status: 'queued' | 'ready' | 'failed' | 'applied' | 'discarded';
+	created_at: string;
+	finished_at: string | null;
+	pages: RereadPage[];
+	result: RereadPage[] | null;
+	error: string | null;
+	cost_micros: number;
+}
+
+export interface RereadState {
+	pages: RereadPageInfo[];
+	latest: Reread | null;
+	max_pages: number;
+}
+
+export interface RereadPreview {
+	pages: number[];
+	bytes: number;
+	max_cost_micros: number;
+	estimated_cost_micros: number;
+	provider: string;
+	model: string;
+}
+
+/** En dessous : lecture douteuse (même seuil que le serveur). */
+export const DOUBTFUL_BELOW = 0.7;
 
 export type RuleKind = 'keyword' | 'regex' | 'iban';
 
@@ -188,6 +262,13 @@ export interface DocumentDetail extends DocumentSummary {
 	suggestions: Suggestions;
 	processing: 'idle' | 'pending' | 'failed';
 	review_notes: ReviewNote[];
+	ai_suggested_at: string | null;
+	ai_error: string | null;
+	ai_proposal: AiProposal | null;
+	/** La reprise du fonds migré a trouvé un écart avec le classement. */
+	ai_gap: boolean;
+	/** Qualité de lecture estimée, de 0 à 1. */
+	read_quality: number | null;
 	/** Identifiants d'origine (document importé d'un autre logiciel). */
 	external_refs: { system: string; external_id: string }[];
 }
@@ -214,6 +295,21 @@ export interface BulkResult {
 export interface DocumentPage {
 	total: number;
 	items: DocumentSummary[];
+	/** Recherche par le sens : utilisée (true), écartée (false), absente sans modèle. */
+	semantic?: boolean;
+}
+
+/** Recherche par le sens : avancement (administrateurs). */
+export interface SemanticProgress {
+	enabled: boolean;
+	model: string;
+	state: 'missing' | 'downloading' | 'ready' | 'error' | null;
+	message: string | null;
+	state_at: string | null;
+	documents: number;
+	done: number;
+	failed: number;
+	chunks: number;
 }
 
 export interface UploadResult {
@@ -371,4 +467,35 @@ export const roleLabels: Record<Role, string> = {
 
 export function formatDate(iso: string): string {
 	return new Date(iso).toLocaleString('fr-CH', { dateStyle: 'short', timeStyle: 'short' });
+}
+
+/** Échéance d'un document (F-50). */
+export interface Deadline {
+	document_id: string;
+	title: string;
+	field_id: string;
+	field_name: string;
+	due_date: string;
+	effective_date: string;
+	postponed_to: string | null;
+	done_at: string | null;
+	remind_days: number;
+}
+
+/** Jours entre aujourd'hui (local) et une date AAAA-MM-JJ. */
+export function daysUntil(day: string): number {
+	const [y, m, d] = day.split('-').map(Number);
+	const target = Date.UTC(y, m - 1, d);
+	const now = new Date();
+	const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+	return Math.round((target - today) / 86400_000);
+}
+
+export function dueLabel(day: string): string {
+	const n = daysUntil(day);
+	if (n === 0) return 'aujourd’hui';
+	if (n === 1) return 'demain';
+	if (n > 1) return `dans ${n} jours`;
+	if (n === -1) return 'hier';
+	return `dépassée de ${-n} jours`;
 }
