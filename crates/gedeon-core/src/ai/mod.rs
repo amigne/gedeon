@@ -18,9 +18,11 @@
 //! OpenAI sont prévus (même interface : [`Request`], [`Reply`]).
 
 mod anthropic;
+pub mod backfill;
 mod prompt;
 #[cfg(test)]
 mod real_test;
+pub mod reread;
 
 use std::time::Duration;
 
@@ -211,6 +213,15 @@ pub struct Request<'a> {
     pub schema: &'a serde_json::Value,
     pub max_tokens: u32,
     pub effort: &'a str,
+    /// Images de pages (relecture, F-63) ; vide pour une classification.
+    pub images: &'a [PageImage],
+}
+
+/// Image d'une page envoyée au fournisseur (JPEG produit par Gedeon, sans
+/// métadonnées de l'original).
+pub struct PageImage {
+    pub label: String,
+    pub jpeg: Vec<u8>,
 }
 
 pub enum Outcome {
@@ -263,6 +274,8 @@ struct Row {
     max_chars: i32,
     instructions: String,
     updated_at: Option<DateTime<Utc>>,
+    reread_enabled: bool,
+    backfill_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -283,6 +296,10 @@ pub struct Settings {
     pub max_chars: u32,
     pub instructions: String,
     pub updated_at: Option<DateTime<Utc>>,
+    /// Relecture des pages par l'IA (F-63).
+    pub reread_enabled: bool,
+    /// Reprise du fonds migré par lots (F-62).
+    pub backfill_enabled: bool,
     pub providers: Vec<ProviderInfo>,
     pub models: Vec<Model>,
     pub effort: &'static str,
@@ -300,6 +317,8 @@ impl From<&Row> for Settings {
             max_chars: u32::try_from(r.max_chars).unwrap_or(12_000),
             instructions: r.instructions.clone(),
             updated_at: r.updated_at,
+            reread_enabled: r.reread_enabled,
+            backfill_enabled: r.backfill_enabled,
             providers: Provider::ALL
                 .into_iter()
                 .map(|p| ProviderInfo {
@@ -331,12 +350,16 @@ pub struct SettingsInput {
     pub max_chars: u32,
     #[serde(default)]
     pub instructions: String,
+    #[serde(default)]
+    pub reread_enabled: bool,
+    #[serde(default)]
+    pub backfill_enabled: bool,
 }
 
 async fn row(pool: &PgPool) -> Result<Row> {
     Ok(sqlx::query_as::<_, Row>(
         "SELECT enabled, provider, model, secret, monthly_budget_cents, max_chars,
-                instructions, updated_at FROM ai_settings",
+                instructions, updated_at, reread_enabled, backfill_enabled FROM ai_settings",
     )
     .fetch_one(pool)
     .await?)
@@ -390,9 +413,9 @@ pub async fn save(pool: &PgPool, secrets: &SecretBox, input: &SettingsInput) -> 
         }
         (false, None) => current.secret,
     };
-    if input.enabled && secret.is_none() {
+    if (input.enabled || input.reread_enabled || input.backfill_enabled) && secret.is_none() {
         return Err(Error::Validation(
-            "indiquez la clé d'API pour activer la classification".into(),
+            "indiquez la clé d'API pour activer les fonctions d'IA".into(),
         ));
     }
     let budget = i32::try_from(input.monthly_budget_cents).unwrap_or(0);
@@ -400,7 +423,8 @@ pub async fn save(pool: &PgPool, secrets: &SecretBox, input: &SettingsInput) -> 
         "UPDATE ai_settings SET
             enabled_at = CASE WHEN NOT $1 THEN NULL WHEN enabled THEN enabled_at ELSE now() END,
             enabled = $1, provider = $2, model = $3, secret = $4,
-            monthly_budget_cents = $5, max_chars = $6, instructions = $7, updated_at = now()",
+            monthly_budget_cents = $5, max_chars = $6, instructions = $7, updated_at = now(),
+            reread_enabled = $8, backfill_enabled = $9",
     )
     .bind(input.enabled)
     .bind(input.provider.as_str())
@@ -409,6 +433,8 @@ pub async fn save(pool: &PgPool, secrets: &SecretBox, input: &SettingsInput) -> 
     .bind(budget)
     .bind(i32::try_from(input.max_chars).unwrap_or(12_000))
     .bind(instructions)
+    .bind(input.reread_enabled)
+    .bind(input.backfill_enabled)
     .execute(pool)
     .await?;
     // Plafond relevé : la suspension du mois en cours est levée.
@@ -503,6 +529,16 @@ async fn reserve(pool: &PgPool, month: &str, cost: i64, budget: i64) -> Result<O
     .bind(RESERVATION_TTL_MINUTES)
     .fetch_one(&mut *tx)
     .await?;
+    // Lots en cours (jusqu'à 24 h) : leur coût maximal reste réservé jusqu'au relevé
+    // des résultats.
+    let batches: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(reserved_micros), 0)::bigint FROM ai_batches
+         WHERE month = $1 AND status <> 'collected'",
+    )
+    .bind(month)
+    .fetch_one(&mut *tx)
+    .await?;
+    let reserved = reserved + batches;
     if capped || spent + reserved + cost > budget {
         sqlx::query(
             "INSERT INTO ai_usage (month, capped_at) VALUES ($1, now())
@@ -736,14 +772,7 @@ impl Ai {
                 "le document n'a pas de texte : rien à proposer".into(),
             )));
         }
-        // Découpage possible : un seul PDF de plusieurs pages.
-        let pages = match doc.files.as_slice() {
-            [f] if f.mime_type == "application/pdf" => f
-                .page_count
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| n >= 2),
-            _ => None,
-        };
+        let pages = split_pages(&doc);
 
         let catalog = prompt::Catalog::build(
             catalog::list_categories(pool).await?,
@@ -769,6 +798,7 @@ impl Ai {
             schema: &schema,
             max_tokens: MAX_TOKENS,
             effort: EFFORT,
+            images: &[],
         };
 
         let month = current_month();
@@ -925,6 +955,17 @@ impl Ai {
             usage: u,
             cost_micros: cost,
         })
+    }
+}
+
+/// Découpage possible : un seul PDF de plusieurs pages (nombre de pages).
+fn split_pages(doc: &documents::Detail) -> Option<u32> {
+    match doc.files.as_slice() {
+        [f] if f.mime_type == "application/pdf" => f
+            .page_count
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n >= 2),
+        _ => None,
     }
 }
 

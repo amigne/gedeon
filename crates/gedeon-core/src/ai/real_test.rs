@@ -6,8 +6,12 @@
 //!
 //! ```sh
 //! GEDEON_TEST_ANTHROPIC_KEY_FILE=~/.config/gedeon/anthropic_key \
-//!   cargo test -p gedeon-core --lib ai::real_test -- --ignored --nocapture
+//!   cargo test -p gedeon-core --lib ai::real_test::essai_reel -- --ignored --exact --nocapture
 //! ```
+//!
+//! Relecture des pages (V2.5) : `essai_reel_relecture`, avec les pages produites par
+//! `scripts/essai-reel-pages.py` dans le dossier `GEDEON_TEST_PAGES_DIR`. Reprise par
+//! lots : `essai_reel_lot` (trois documents fictifs, interrogation toutes les 30 s).
 
 use std::time::Duration;
 
@@ -15,8 +19,12 @@ use chrono::NaiveDate;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::anthropic::BatchResult;
 use super::prompt::{self, Catalog};
-use super::{EFFORT, INSTRUCTIONS, MAX_TOKENS, Outcome, Request, anthropic, model};
+use super::{
+    EFFORT, INSTRUCTIONS, MAX_TOKENS, Outcome, PageImage, Request, anthropic, backfill, model,
+    reread,
+};
 use crate::catalog::{Category, CategoryField, Correspondent, Field, FieldKind, Tag};
 
 /// Dépense maximale de l'essai, en micro-dollars.
@@ -199,19 +207,30 @@ fn cases() -> Vec<Case> {
     ]
 }
 
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "appel réel à l'API Anthropic (clé et coût)"]
-async fn essai_reel() {
+/// Clé lue dans le fichier indiqué (jamais affichée).
+fn key() -> String {
     let path = std::env::var("GEDEON_TEST_ANTHROPIC_KEY_FILE")
         .expect("GEDEON_TEST_ANTHROPIC_KEY_FILE : chemin du fichier de la clé");
-    let key = std::fs::read_to_string(path).expect("fichier de la clé illisible");
-    let key = key.trim();
-    let client = anthropic::Anthropic {
+    std::fs::read_to_string(path)
+        .expect("fichier de la clé illisible")
+        .trim()
+        .to_owned()
+}
+
+fn client() -> anthropic::Anthropic {
+    anthropic::Anthropic {
         http: crate::http::client(Duration::from_secs(120), Some(Duration::from_secs(120)))
             .unwrap(),
         base_url: "https://api.anthropic.com".into(),
         retry_base: Duration::from_secs(2),
-    };
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "appel réel à l'API Anthropic (clé et coût)"]
+async fn essai_reel() {
+    let key = &key();
+    let client = client();
     let m = model("claude-haiku-5-5").unwrap();
     let cat = catalog();
     let schema = prompt::schema();
@@ -234,6 +253,7 @@ async fn essai_reel() {
                 schema: &schema,
                 max_tokens: MAX_TOKENS,
                 effort,
+                images: &[],
             };
             assert!(
                 spent + m.max_cost_micros(20_000) <= BUDGET_MICROS,
@@ -321,4 +341,263 @@ async fn essai_reel() {
         "dépense totale : {:.6} $ (effort par défaut : {EFFORT})",
         spent as f64 / 1e6
     );
+}
+
+/// Texte réellement imprimé sur les pages de `scripts/essai-reel-pages.py`.
+const PAGE1: &[&str] = &[
+    "BOULANGERIE DU PONT FICTIF",
+    "Rue des Essais 12, 1000 Lausanne",
+    "TVA CHE-000.000.000",
+    "Date 2026-10-05 Caisse 2",
+    "Pain complet 500g 4.20",
+    "Croissant x3 5.40",
+    "Tarte aux pommes 12.90",
+    "Tuyau d'arrosage 15m 24.50",
+    "TOTAL CHF 47.00",
+    "Carte 47.00",
+    "Merci de votre visite",
+];
+const PAGE2: &[&str] = &[
+    "Electricite du Lac SA - Service clients",
+    "Case postale 99, 1000 Lausanne",
+    "FACTURE No 2026-48213",
+    "Date de facture : 3 novembre 2026",
+    "Periode : 01.08.2026 - 31.10.2026",
+    "Consommation 812 kWh 0.2150 174.58",
+    "Abonnement 27.00",
+    "Taxes 11.62",
+    "Montant a payer CHF 213.20",
+    "Echeance : 3 decembre 2026",
+];
+
+/// Lignes attendues retrouvées telles quelles (casse, accents et espaces ignorés).
+fn found_lines(text: &str, expected: &[&str]) -> usize {
+    let norm = |t: &str| {
+        crate::text::fold(t)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let lines: Vec<String> = text.lines().map(norm).collect();
+    expected
+        .iter()
+        .filter(|e| {
+            let e = norm(e);
+            lines.iter().any(|l| l.contains(&e))
+        })
+        .count()
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "appel réel à l'API Anthropic (clé, coût, images fictives)"]
+async fn essai_reel_relecture() {
+    let key = &key();
+    let client = client();
+    let dir = std::path::PathBuf::from(
+        std::env::var("GEDEON_TEST_PAGES_DIR").expect("GEDEON_TEST_PAGES_DIR : pages fictives"),
+    );
+    let read = |n: &str| std::fs::read(dir.join(n)).expect("page fictive manquante");
+    let images = vec![
+        PageImage {
+            label: "Page 1 :".into(),
+            jpeg: read("page1.jpg"),
+        },
+        PageImage {
+            label: "Page 2 :".into(),
+            jpeg: read("page2.jpg"),
+        },
+    ];
+    let ocr = |n: &str| String::from_utf8(read(n)).unwrap();
+    let previous = [ocr("page1.txt"), ocr("page2.txt")];
+    let m = model("claude-haiku-5-5").unwrap();
+    let cat = catalog();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+    let content = format!("{}\u{c}{}", previous[0], previous[1]);
+    let (text, _) = prompt::document_text("Scan 2026-12-14", &content, true, 12_000, today);
+    let document = format!("{}\n\n{text}", reread::REREAD);
+    let schema = reread::schema();
+    let req = Request {
+        model: m.id,
+        instructions: INSTRUCTIONS,
+        catalog: &cat.text,
+        document: &document,
+        schema: &schema,
+        max_tokens: reread::max_tokens(images.len()),
+        effort: EFFORT,
+        images: &images,
+    };
+    // Majorant : 20 000 tokens de texte, deux images au palier haute résolution.
+    let max = m.cost_micros(&super::Usage {
+        cache_write_tokens: 20_000 + 2 * 4_784,
+        output_tokens: u64::from(reread::max_tokens(2)),
+        ..Default::default()
+    });
+    assert!(
+        max <= BUDGET_MICROS,
+        "coût maximal {max} µ$ au-delà du budget"
+    );
+    println!(
+        "images : {} + {} octets ; Tesseract : page 1 {} lignes justes sur {}, page 2 {} sur {}",
+        images[0].jpeg.len(),
+        images[1].jpeg.len(),
+        found_lines(&previous[0], PAGE1),
+        PAGE1.len(),
+        found_lines(&previous[1], PAGE2),
+        PAGE2.len()
+    );
+    let t = std::time::Instant::now();
+    let reply = match client.message(key, &req, Some(reread::TIMEOUT)).await {
+        Ok(r) => r,
+        Err(f) => panic!("échec de l'appel : {}", f.message()),
+    };
+    let u = reply.usage;
+    println!(
+        "durée {} ms ; entrée {} (cache écrit {}, lu {}) ; sortie {} ; coût {:.6} $",
+        t.elapsed().as_millis(),
+        u.input_tokens,
+        u.cache_write_tokens,
+        u.cache_read_tokens,
+        u.output_tokens,
+        m.cost_micros(&u) as f64 / 1e6
+    );
+    let Outcome::Answer(a) = reply.outcome else {
+        panic!("refus ou réponse tronquée");
+    };
+    let wanted = [1, 2].into_iter().collect();
+    let (texts, rest) = reread::split_answer(&a, &wanted).expect("réponse de relecture");
+    for (n, expected) in [(1, PAGE1), (2, PAGE2)] {
+        let t = texts.get(&n).map_or("", String::as_str);
+        println!(
+            "--- page {n} relue : {} lignes justes sur {}\n{t}",
+            found_lines(t, expected),
+            expected.len()
+        );
+    }
+    let p = prompt::parse(&cat, &rest, Some(2), today).expect("proposition");
+    println!(
+        "proposition : catégorie {:?}, correspondant {:?} / nouveau {:?}, date {:?}, champs {:?}, découpage {:?}",
+        p.category_id,
+        p.correspondent_id,
+        p.new_correspondent.map(|n| n.name),
+        p.document_date,
+        p.fields,
+        p.split_after
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "appel réel à l'API Message Batches d'Anthropic (clé, coût, délai)"]
+async fn essai_reel_lot() {
+    let key = &key();
+    let client = client();
+    let m = model("claude-haiku-5-5").unwrap();
+    let cat = catalog();
+    let schema = prompt::schema();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+    let cases: Vec<Case> = cases().into_iter().take(3).collect();
+    let mut requests = Vec::new();
+    for (i, c) in cases.iter().enumerate() {
+        let (document, _) =
+            prompt::document_text(c.title, c.text, c.pages.is_some(), 12_000, today);
+        let req = Request {
+            model: m.id,
+            instructions: INSTRUCTIONS,
+            catalog: &cat.text,
+            document: &document,
+            schema: &schema,
+            max_tokens: MAX_TOKENS,
+            effort: EFFORT,
+            images: &[],
+        };
+        requests.push((format!("essai-{i}"), anthropic::body(&req)));
+    }
+    let max = 3 * m.max_cost_micros(20_000);
+    assert!(
+        max <= BUDGET_MICROS,
+        "coût maximal {max} µ$ au-delà du budget"
+    );
+    let start = std::time::Instant::now();
+    let info = match client.batch_create(key, &requests).await {
+        Ok(i) => i,
+        Err(f) => panic!("création du lot refusée : {}", f.message()),
+    };
+    println!("lot {} créé ({})", info.id, info.processing_status);
+    let mut last = info;
+    while last.processing_status != "ended" {
+        assert!(
+            start.elapsed() < Duration::from_secs(3 * 3600),
+            "lot non terminé après 3 h"
+        );
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        last = match client.batch_get(key, &last.id).await {
+            Ok(i) => i,
+            Err(f) => {
+                println!("interrogation en échec ({}), nouvel essai", f.message());
+                continue;
+            }
+        };
+        println!(
+            "{:>5} s : {} (en cours {}, réussies {}, erreurs {}, expirées {})",
+            start.elapsed().as_secs(),
+            last.processing_status,
+            last.request_counts.processing,
+            last.request_counts.succeeded,
+            last.request_counts.errored,
+            last.request_counts.expired
+        );
+    }
+    println!("lot terminé en {} s", start.elapsed().as_secs());
+    let results = match client.batch_results(key, &last.id).await {
+        Ok(r) => r,
+        Err(f) => panic!("résultats illisibles : {}", f.message()),
+    };
+    let mut spent = 0;
+    for (custom_id, r) in results {
+        let i: usize = custom_id.trim_start_matches("essai-").parse().unwrap();
+        let c = &cases[i];
+        match r {
+            BatchResult::Succeeded(Ok(reply)) => {
+                let cost = backfill::batch_cost(m, &reply.usage);
+                spent += cost;
+                let u = reply.usage;
+                let verdict = match reply.outcome {
+                    Outcome::Answer(a) => match prompt::parse(&cat, &a, c.pages, today) {
+                        Ok(p) => format!(
+                            "catégorie {}, date {}",
+                            if p.category_id == Some(id(c.category)) {
+                                "juste"
+                            } else {
+                                "fausse"
+                            },
+                            if p.document_date.map(|d| d.to_string()).as_deref() == Some(c.date) {
+                                "juste"
+                            } else {
+                                "fausse"
+                            }
+                        ),
+                        Err(e) => format!("réponse non conforme ({e})"),
+                    },
+                    _ => "refus ou réponse tronquée".into(),
+                };
+                println!(
+                    "{:<20} entrée {:>5} (cache écrit {:>5}, lu {:>5}) sortie {:>4} {:.6} $ (tarif des lots) : {verdict}",
+                    c.title,
+                    u.input_tokens,
+                    u.cache_write_tokens,
+                    u.cache_read_tokens,
+                    u.output_tokens,
+                    cost as f64 / 1e6
+                );
+            }
+            BatchResult::Succeeded(Err(f)) => {
+                println!("{} : réponse illisible ({})", c.title, f.message())
+            }
+            BatchResult::Errored { kind, message } => {
+                println!("{} : erreur {kind} ({message})", c.title)
+            }
+            BatchResult::Canceled => println!("{} : annulée", c.title),
+            BatchResult::Expired => println!("{} : expirée", c.title),
+        }
+    }
+    println!("dépense du lot : {spent} µ$");
 }

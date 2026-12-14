@@ -155,9 +155,69 @@ export interface Suggestions {
 
 export interface AiStatus {
 	enabled: boolean;
+	/** Relecture des pages par l'IA (F-63) disponible. */
+	reread: boolean;
 	provider: string;
 	model: string;
 }
+
+/** Proposition de l'IA enregistrée (références résolues). */
+export interface AiProposal {
+	category_id?: string;
+	correspondent_id?: string;
+	new_correspondent?: { name: string; aliases: string[] };
+	document_date?: string;
+	fields?: Record<string, unknown>;
+	tag_ids?: string[];
+	split_after?: number[];
+	discarded?: number;
+}
+
+export interface RereadPageInfo {
+	number: number;
+	file_id: string;
+	page: number;
+	quality: number | null;
+	reread: boolean;
+	renderable: boolean;
+}
+
+export interface RereadPage {
+	number: number;
+	file_id: string;
+	page: number;
+	text?: string;
+	previous?: string;
+}
+
+export interface Reread {
+	id: string;
+	status: 'queued' | 'ready' | 'failed' | 'applied' | 'discarded';
+	created_at: string;
+	finished_at: string | null;
+	pages: RereadPage[];
+	result: RereadPage[] | null;
+	error: string | null;
+	cost_micros: number;
+}
+
+export interface RereadState {
+	pages: RereadPageInfo[];
+	latest: Reread | null;
+	max_pages: number;
+}
+
+export interface RereadPreview {
+	pages: number[];
+	bytes: number;
+	max_cost_micros: number;
+	estimated_cost_micros: number;
+	provider: string;
+	model: string;
+}
+
+/** En dessous : lecture douteuse (même seuil que le serveur). */
+export const DOUBTFUL_BELOW = 0.7;
 
 export type RuleKind = 'keyword' | 'regex' | 'iban';
 
@@ -204,6 +264,11 @@ export interface DocumentDetail extends DocumentSummary {
 	review_notes: ReviewNote[];
 	ai_suggested_at: string | null;
 	ai_error: string | null;
+	ai_proposal: AiProposal | null;
+	/** La reprise du fonds migré a trouvé un écart avec le classement. */
+	ai_gap: boolean;
+	/** Qualité de lecture estimée, de 0 à 1. */
+	read_quality: number | null;
 	/** Identifiants d'origine (document importé d'un autre logiciel). */
 	external_refs: { system: string; external_id: string }[];
 }

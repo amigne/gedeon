@@ -350,3 +350,111 @@ test('classification par l’IA : réglages, proposition automatique et manuelle
 	await expect(page.getByLabel('Titre')).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Proposer un classement par l’IA' })).toHaveCount(0);
 });
+
+test('IA : relecture des pages choisies et reprise du fonds migré par lots (faux fournisseur)', async ({ page }) => {
+	test.setTimeout(330_000);
+	const word = unique('Vorlix');
+	await login(page, ADMIN, PASSWORD);
+
+	// Réglages : relecture et reprise désactivées par défaut, activées séparément.
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'Classification par l’IA' }).click();
+	const reread = page.getByRole('checkbox', { name: /^Relecture des pages par l’IA/ });
+	const backfill = page.getByRole('checkbox', { name: /^Reprise du fonds migré par lots/ });
+	await expect(reread).not.toBeChecked();
+	await expect(backfill).not.toBeChecked();
+	await page.getByLabel(/^Clé d’API/).fill('sk-ant-e2e-cle-fictive');
+	await reread.check();
+	await backfill.check();
+	await page.getByRole('button', { name: 'Enregistrer' }).click();
+	await expect(page.getByText('Réglages enregistrés.')).toBeVisible();
+
+	// Document de deux pages.
+	await page.goto('/');
+	await page.locator('input[type="file"]').setInputFiles({
+		name: `ticket ${word}.pdf`,
+		mimeType: 'application/pdf',
+		buffer: textPdf([`Ticket de caisse ${word}`, 'Date 2026-10-05', 'Montant : 12.90'])
+	});
+	await expect(page.getByText('1 document ajouté')).toBeVisible();
+	await page.getByRole('link', { name: 'Classer maintenant' }).click();
+	await expect(page.getByText(/Texte extrait \(/)).toBeVisible({ timeout: 90_000 });
+	const docId = page.url().split('/documents/')[1].split('?')[0];
+
+	// Relecture : choix de la page, aperçu de ce qui part, puis envoi confirmé.
+	await page.getByText('Faire relire par l’IA…').click();
+	await page.getByRole('checkbox', { name: /^Page 1\b/ }).check();
+	await page.getByRole('button', { name: /^Faire relire 1 page\(s\) par l’IA/ }).click();
+	await expect(page.getByText(/Les images de 1 page\(s\) vont quitter votre instance/)).toBeVisible();
+	await page.getByRole('button', { name: 'Envoyer pour relecture' }).click();
+	await expect(page.getByRole('heading', { name: 'Texte relu, à valider' })).toBeVisible({ timeout: 60_000 });
+	await expect(page.getByText("Texte relu par l'IA, page 1")).toBeVisible();
+	let detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(detail.content).not.toContain("Texte relu par l'IA");
+	await page.getByRole('button', { name: 'Appliquer le texte relu' }).click();
+	await expect(page.getByText(/Texte relu appliqué/)).toBeVisible();
+	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(detail.content).toContain("Texte relu par l'IA, page 1");
+	// Retour au texte lu par l'OCR.
+	await page.getByRole('button', { name: 'Revenir au texte de Tesseract' }).click();
+	await expect(page.getByText('Texte de Tesseract rétabli.')).toBeVisible();
+	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(detail.content).toContain(word);
+	expect(detail.content).not.toContain("Texte relu par l'IA");
+	// Journal : pages et taille, jamais le contenu.
+	const entries: { action: string; details: unknown }[] = await (await page.request.get('/api/v1/audit')).json();
+	const rereads = entries.filter((e) => e.action === 'ai.reread');
+	expect(rereads.length).toBeGreaterThan(0);
+	for (const e of rereads) expect(JSON.stringify(e.details)).not.toContain(word);
+
+	// Reprise : le document devient « migré ».
+	const me = await (await page.request.get('/api/v1/auth/me')).json();
+	const headers = { 'x-csrf-token': me.csrf_token };
+	const tag = await page.request.post('/api/v1/tags', { data: { name: 'from:mayan' }, headers });
+	expect(tag.status()).toBe(201);
+	const tagId = (await tag.json()).id;
+	const patched = await page.request.patch(`/api/v1/documents/${docId}`, {
+		data: { tag_ids: [tagId] },
+		headers
+	});
+	expect(patched.status()).toBe(200);
+
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'Classification par l’IA' }).click();
+	await expect(page.getByRole('heading', { name: 'Reprise du fonds migré' })).toBeVisible();
+	await page.getByLabel('Reprendre aussi les documents déjà proposés').check();
+	await page.getByRole('button', { name: 'Estimer' }).click();
+	await expect(page.getByText(/^1 document\(s\), 1 lot\(s\)/)).toBeVisible();
+	await page.getByRole('button', { name: 'Lancer la reprise' }).click();
+	await expect(page.getByText(/Dernière reprise : en cours/)).toBeVisible();
+	// Envoi puis relevé par le worker (interrogation toutes les minutes).
+	await expect
+		.poll(async () => (await (await page.request.get('/api/v1/ai/backfill')).json()).status, {
+			timeout: 240_000,
+			intervals: [5_000]
+		})
+		.toBe('done');
+	const done = await (await page.request.get('/api/v1/ai/backfill')).json();
+	expect(done.progress.done).toBe(1);
+	expect(done.gaps).toBe(1);
+
+	// Écart : rien n'a été appliqué ; examen depuis la liste filtrée.
+	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(detail.category_id).toBeNull();
+	expect(detail.ai_gap).toBe(true);
+	await page.goto('/documents?ai_gap=true');
+	await page.getByRole('link', { name: new RegExp(word) }).first().click();
+	await expect(page.getByRole('heading', { name: 'Écart avec la proposition de l’IA' })).toBeVisible();
+	// Document à classer : la proposition pré-remplit déjà la fiche ; on vide la catégorie
+	// pour l'appliquer depuis le tableau des écarts.
+	await page.getByLabel(/^Catégorie/).selectOption('');
+	await page.getByRole('row', { name: /Catégorie/ }).getByRole('button', { name: 'Appliquer' }).click();
+	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText('Facture');
+	await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
+	await expect(page.getByText(/enregistré/i).first()).toBeVisible();
+	await page.getByRole('button', { name: 'Marquer comme examiné' }).click();
+	await expect(page.getByRole('heading', { name: 'Écart avec la proposition de l’IA' })).toHaveCount(0);
+	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(detail.ai_gap).toBe(false);
+	expect(detail.category_id).toBeTruthy();
+});

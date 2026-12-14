@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Classification par l'IA (F-60) : fournisseur, clé, plafonds, test et consommation (administrateurs).
 	import { api, errorMessage, formatDate } from './api';
+	import BackfillPanel from './BackfillPanel.svelte';
 
 	type Provider = 'anthropic' | 'mistral' | 'openai' | 'openai_compatible';
 	interface Model {
@@ -18,6 +19,8 @@
 		max_chars: number;
 		instructions: string;
 		updated_at: string | null;
+		reread_enabled: boolean;
+		backfill_enabled: boolean;
 		providers: { id: Provider; label: string; available: boolean }[];
 		models: Model[];
 		effort: string;
@@ -52,7 +55,9 @@
 		clear_key: false,
 		budget: '5.00',
 		max_chars: 12000,
-		instructions: ''
+		instructions: '',
+		reread_enabled: false,
+		backfill_enabled: false
 	});
 	let error = $state('');
 	let notice = $state('');
@@ -68,7 +73,9 @@
 			clear_key: false,
 			budget: (s.monthly_budget_cents / 100).toFixed(2),
 			max_chars: s.max_chars,
-			instructions: s.instructions
+			instructions: s.instructions,
+			reread_enabled: s.reread_enabled,
+			backfill_enabled: s.backfill_enabled
 		};
 	}
 
@@ -117,7 +124,9 @@
 				model: form.model,
 				monthly_budget_cents: cents,
 				max_chars: Number(form.max_chars),
-				instructions: form.instructions
+				instructions: form.instructions,
+				reread_enabled: form.reread_enabled,
+				backfill_enabled: form.backfill_enabled
 			};
 			if (form.api_key.trim()) body.api_key = form.api_key.trim();
 			if (form.clear_key) body.clear_key = true;
@@ -223,9 +232,26 @@
 				placeholder="Ex. : les décomptes de caisse maladie vont dans « Santé »."
 			></textarea>
 		</label>
+		<h2>Autres usages</h2>
+		<label class="inline"
+			><input type="checkbox" bind:checked={form.reread_enabled} /> Relecture des pages par l’IA (sur demande, document par
+			document)</label
+		>
 		<p class="muted small">
-			Ce qui est envoyé : le texte lu du document (tronqué), son titre et la liste de vos catégories, champs,
-			correspondants et étiquettes. Jamais le fichier. La clé est chiffrée et n’est jamais réaffichée. Réglages
+			Sur la fiche d’un document mal lu, un éditeur peut faire relire les pages qu’il choisit. <strong
+				>Exception : l’image de ces pages est envoyée au fournisseur</strong
+			> (1568 pixels au plus, sans les métadonnées du fichier), jamais automatiquement.
+		</p>
+		<label class="inline"
+			><input type="checkbox" bind:checked={form.backfill_enabled} /> Reprise du fonds migré par lots (moitié prix)</label
+		>
+		<p class="muted small">
+			Propose un classement pour les documents importés de Mayan, en lots traités par le fournisseur en quelques heures.
+			Seul le texte part, comme pour les nouveaux documents. Lancement ci-dessous, une fois activée.
+		</p>
+		<p class="muted small">
+			Ce qui est envoyé pour une proposition : le texte lu du document (tronqué), son titre et la liste de vos catégories,
+			champs, correspondants et étiquettes. Jamais le fichier. La clé est chiffrée et n’est jamais réaffichée. Réglages
 			techniques : effort « {data.effort} », {n(data.max_tokens)} tokens de réponse au plus.
 			{#if data.updated_at}Dernière modification : {formatDate(data.updated_at)}.{/if}
 		</p>
@@ -236,6 +262,10 @@
 			>
 		</div>
 	</form>
+
+	{#if data.backfill_enabled && data.has_key}
+		<BackfillPanel onchange={loadUsage} />
+	{/if}
 
 	<div class="card table-wrap">
 		<h2>Consommation</h2>

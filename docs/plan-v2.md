@@ -108,6 +108,7 @@ Les principes de travail de la V1 restent valables : voir [plan-v1.md](plan-v1.m
   - Lots de taille limitée, suivi et reprise après interruption.
   - Les résultats sont lus par identifiant de requête, car ils arrivent dans un ordre quelconque.
   - Les écarts avec le classement existant alimentent l'écran de revue.
+- Réalisé : détection par heuristique sur le texte (pas de TSV Tesseract ni de prétraitement OCRmyPDF, reportés), relecture en un appel (texte des pages et proposition), texte relu validé page par page et réversible ; reprise par lots de 100 enchaînés avec réservation du coût, reprise après redémarrage, annulation, documents migrés marqués « écart avec l'IA » sans modification. Détails : [exploitation](exploitation.md#relecture-des-pages-par-lia) et [reprise](exploitation.md#reprise-du-fonds-migré-par-lia).
 
 ### V2.6 — Release V2
 

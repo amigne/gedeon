@@ -280,12 +280,11 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
     let storage = Storage::new(&config.storage.data_dir);
     storage.init().await?;
     storage.clean_work_dirs().await?;
+    let ai = gedeon_core::ai::Ai::new(config.security.secret_box()?, &config.ai)
+        .context("client de l'IA")?;
     let processor = Processor::new(pool.clone(), storage.clone(), &config.processing)
         .context("configuration du traitement")?
-        .with_ai(
-            gedeon_core::ai::Ai::new(config.security.secret_box()?, &config.ai)
-                .context("client de l'IA")?,
-        );
+        .with_ai(ai.clone());
     // Un seul worker par instance : les tâches « en cours » au démarrage ont été interrompues.
     let n = jobs::requeue_stale(&pool, chrono::Duration::zero()).await?;
     if n > 0 {
@@ -334,6 +333,24 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
                     ),
                     Ok(None) => {}
                     Err(e) => tracing::error!(erreur = %e, "échec de la sauvegarde"),
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        })
+    };
+    // Reprise du fonds migré par l'IA (F-62) : suivi des lots et envoi du suivant.
+    let backfill_task = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            loop {
+                match ai.backfill_tick(&pool).await {
+                    Ok(t) if t.submitted + t.collected > 0 => tracing::info!(
+                        envoyes = t.submitted,
+                        releves = t.collected,
+                        "reprise du fonds migré par l'IA"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::error!(erreur = %e, "reprise du fonds migré par l'IA"),
                 }
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
@@ -487,6 +504,7 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
     sources_task.abort();
     backup_task.abort();
     alerts_task.abort();
+    backfill_task.abort();
     if let Some(t) = semantic_task {
         t.abort();
     }

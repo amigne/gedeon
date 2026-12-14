@@ -44,6 +44,8 @@
 		added_from: params.get('added_from') ?? '',
 		added_to: params.get('added_to') ?? '',
 		deadline_before: params.get('deadline_before') ?? '',
+		doubtful: params.get('doubtful') === 'true',
+		ai_gap: params.get('ai_gap') === 'true',
 		field_id: params.get('field_id') ?? '',
 		field_op: params.get('field_op') ?? '',
 		field_value: params.get('field_value') ?? '',
@@ -54,7 +56,7 @@
 	});
 	let selectedTags = $derived(filters.tags ? filters.tags.split(',').filter(Boolean) : []);
 	let advancedCount = $derived(
-		[filters.folder_id, filters.date_from, filters.date_to, filters.added_from, filters.added_to, filters.deadline_before, filters.field_id].filter(
+		[filters.folder_id, filters.date_from, filters.date_to, filters.added_from, filters.added_to, filters.deadline_before, filters.field_id, filters.doubtful, filters.ai_gap].filter(
 			Boolean
 		).length + (selectedTags.length > 1 ? 1 : 0)
 	);
@@ -437,6 +439,23 @@
 						onchange={(e) => setFilter({ deadline_before: e.currentTarget.value })}
 					/>
 				</div>
+			</fieldset>
+			<fieldset>
+				<legend>Lecture et IA</legend>
+				<label class="row nowrap"
+					><input
+						type="checkbox"
+						checked={filters.doubtful}
+						onchange={(e) => setFilter({ doubtful: e.currentTarget.checked })}
+					/> Lecture douteuse</label
+				>
+				<label class="row nowrap"
+					><input
+						type="checkbox"
+						checked={filters.ai_gap}
+						onchange={(e) => setFilter({ ai_gap: e.currentTarget.checked })}
+					/> Écart avec l’IA</label
+				>
 			</fieldset>
 		</div>
 		<form class="row field-filter" onsubmit={applyField}>

@@ -13,7 +13,7 @@ use crate::extract::Tools;
 use crate::jobs::{self, Job};
 use crate::qrbill::{self, QrBill};
 use crate::storage::Storage;
-use crate::{Error, Result, dates, semantic, suggest};
+use crate::{Error, Result, dates, quality, semantic, suggest};
 
 /// Résolution du rendu des pages pour la lecture des QR-codes.
 const QR_DPI: u32 = 250;
@@ -54,6 +54,13 @@ impl Processor {
                 Some(ai) => ai.run_job(&self.pool, id).await,
                 None => Ok(()),
             },
+            (jobs::AI_REREAD, Some(id)) => match &self.ai {
+                Some(ai) => {
+                    ai.run_reread(&self.pool, &self.storage, &self.tools, id)
+                        .await
+                }
+                None => Ok(()),
+            },
             (kind, _) => Err(Error::Processing(format!("type de tâche inconnu : {kind}"))),
         }
     }
@@ -85,7 +92,7 @@ impl Processor {
             }
         }
 
-        // Synthèse au niveau du document.
+        // Synthèse au niveau du document (pages relues par l'IA et validées comprises).
         let files: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
             "SELECT text_content, mime_type, stored_name, ocr_name FROM document_files
              WHERE document_id = $1 ORDER BY position",
@@ -93,12 +100,7 @@ impl Processor {
         .bind(id)
         .fetch_all(&self.pool)
         .await?;
-        let content = files
-            .iter()
-            .map(|f| f.0.trim())
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\u{c}\n");
+        let content = documents::effective_content(&self.pool, id).await?;
 
         let mut qr: Option<QrBill> = None;
         for (text, mime, stored, ocr) in &files {
@@ -122,12 +124,14 @@ impl Processor {
             "dates": found_dates.iter().take(5).map(|f| f.date).collect::<Vec<_>>(),
         });
         sqlx::query(
-            "UPDATE documents SET content = $2, extracted = $3, suggestions = $4 WHERE id = $1",
+            "UPDATE documents SET content = $2, extracted = $3, suggestions = $4,
+                    read_quality = $5 WHERE id = $1",
         )
         .bind(id)
         .bind(&content)
         .bind(extracted)
         .bind(serde_json::to_value(&suggestions).unwrap_or_default())
+        .bind(quality::score(&content))
         .execute(&self.pool)
         .await?;
         // Documents semblables (vecteurs déjà calculés, texte inchangé).

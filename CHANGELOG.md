@@ -32,6 +32,19 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   - Suivi par mois : appels, tokens (entrée, cache, sortie) et coût estimé. Chaque envoi
     est journalisé, sans le texte.
   - Bouton « Proposer un classement par l'IA » sur la fiche (éditeurs).
+- **Relecture des pages par l'IA** (F-63, issue #3), désactivée par défaut.
+  - Qualité de lecture estimée par page, sans IA : badge « lecture douteuse » et filtre
+    de la liste.
+  - Sur la fiche, un éditeur choisit des pages (20 au plus), voit ce qui part (pages,
+    taille, coût, avertissement : les images quittent l'instance) et confirme.
+  - Texte relu comparé à celui de Tesseract, appliqué page par page après validation,
+    réversible ; recherche et vecteurs recalculés ; couche texte du PDF inchangée.
+- **Reprise du fonds migré par l'IA** (F-62), désactivée par défaut (administrateurs).
+  - API Message Batches d'Anthropic, moitié prix : aperçu et filtres, lots de 100
+    enchaînés, suivi, annulation, reprise après redémarrage du worker.
+  - Coût maximal de chaque lot réservé sur le plafond mensuel ; pause sinon.
+  - Aucun document migré modifié : marque « écart avec l'IA », filtre de la liste,
+    différences appliquées ou ignorées champ par champ sur la fiche.
 - **Recherche par le sens** (F-34, F-61), désactivée par défaut (`[semantic] enabled`).
   - Modèle local voyage-4-nano (ONNX 4 bits, 512 dimensions), téléchargé une fois et
     vérifié par son empreinte SHA-256. Aucun texte ne sort de la machine.

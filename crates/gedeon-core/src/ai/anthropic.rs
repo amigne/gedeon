@@ -8,11 +8,16 @@
 //!   s'il est fourni) ; jamais sur 400, 401, 403 ;
 //! - `stop_reason` `refusal` et `max_tokens` traités à part.
 //!
+//! API Message Batches (F-62) : création, suivi, résultats (lus par `custom_id`) et
+//! annulation ; les résultats sont toujours demandés à l'adresse de base configurée,
+//! jamais à une adresse reçue dans une réponse.
+//!
 //! La clé d'API n'apparaît dans aucun message d'erreur ni journal.
 
 use std::time::Duration;
 
-use reqwest::StatusCode;
+use base64::Engine;
+use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -70,7 +75,26 @@ struct ApiResponse {
     usage: ApiUsage,
 }
 
-/// Corps de la requête (exposé pour les tests).
+/// Contenu du message de l'utilisateur : le texte seul, ou chaque image de page
+/// précédée de son libellé, puis le texte.
+fn user_content(req: &Request<'_>) -> Value {
+    if req.images.is_empty() {
+        return Value::String(req.document.to_owned());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut blocks = Vec::with_capacity(req.images.len() * 2 + 1);
+    for img in req.images {
+        blocks.push(json!({ "type": "text", "text": img.label }));
+        blocks.push(json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": "image/jpeg", "data": b64.encode(&img.jpeg) }
+        }));
+    }
+    blocks.push(json!({ "type": "text", "text": req.document }));
+    Value::Array(blocks)
+}
+
+/// Corps de la requête (exposé pour les tests ; aussi `params` d'une requête de lot).
 pub(super) fn body(req: &Request<'_>) -> Value {
     json!({
         "model": req.model,
@@ -83,7 +107,7 @@ pub(super) fn body(req: &Request<'_>) -> Value {
                 "cache_control": { "type": "ephemeral" }
             }
         ],
-        "messages": [ { "role": "user", "content": req.document } ],
+        "messages": [ { "role": "user", "content": user_content(req) } ],
         "output_config": {
             "effort": req.effort,
             "format": { "type": "json_schema", "schema": req.schema }
@@ -116,21 +140,67 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
 }
 
+/// Identifiant de lot sûr à placer dans un chemin d'URL.
+fn valid_batch_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// État d'un lot (API Message Batches).
+#[derive(Debug, Clone, Deserialize)]
+pub struct BatchInfo {
+    pub id: String,
+    /// `in_progress`, `canceling` ou `ended`.
+    pub processing_status: String,
+    #[serde(default)]
+    pub request_counts: BatchCounts,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BatchCounts {
+    #[serde(default)]
+    pub processing: u64,
+    #[serde(default)]
+    pub succeeded: u64,
+    #[serde(default)]
+    pub errored: u64,
+    #[serde(default)]
+    pub canceled: u64,
+    #[serde(default)]
+    pub expired: u64,
+}
+
+/// Résultat d'une requête d'un lot.
+pub enum BatchResult {
+    /// Réponse reçue (analysée comme un appel direct).
+    Succeeded(Result<Reply, Failure>),
+    /// Erreur de la requête (`invalid_request_error` : inutile de la renvoyer).
+    Errored {
+        kind: String,
+        message: String,
+    },
+    Canceled,
+    Expired,
+}
+
 impl Anthropic {
-    fn post(&self, key: &str, body: &Value) -> reqwest::RequestBuilder {
-        self.http
-            .post(format!(
-                "{}/v1/messages",
-                self.base_url.trim_end_matches('/')
-            ))
-            .header("x-api-key", key)
-            .header("anthropic-version", API_VERSION)
-            .header("content-type", "application/json")
-            .body(body.to_string())
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url.trim_end_matches('/'))
     }
 
-    pub(super) async fn classify(&self, key: &str, req: &Request<'_>) -> Result<Reply, Failure> {
-        let body = body(req);
+    /// Appel avec nouveaux essais sur les erreurs passagères ; renvoie le corps.
+    async fn send(
+        &self,
+        key: &str,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Option<Duration>,
+    ) -> Result<String, Failure> {
+        let body = body.map(Value::to_string);
         let mut delay = self.retry_base;
         let mut last = String::new();
         for attempt in 1..=ATTEMPTS {
@@ -138,7 +208,20 @@ impl Anthropic {
                 tokio::time::sleep(delay).await;
                 delay = delay.saturating_mul(2);
             }
-            let resp = match self.post(key, &body).send().await {
+            let mut rb = self
+                .http
+                .request(method.clone(), self.url(path))
+                .header("x-api-key", key)
+                .header("anthropic-version", API_VERSION);
+            if let Some(t) = timeout {
+                rb = rb.timeout(t);
+            }
+            if let Some(b) = &body {
+                rb = rb
+                    .header("content-type", "application/json")
+                    .body(b.clone());
+            }
+            let resp = match rb.send().await {
                 Ok(r) => r,
                 Err(e) => {
                     // Erreur réseau ou délai dépassé : sans la clé (jamais dans l'URL).
@@ -155,13 +238,14 @@ impl Anthropic {
             let wait = retry_after(resp.headers());
             let text = resp.text().await.unwrap_or_default();
             if status.is_success() {
-                return parse(&text);
+                return Ok(text);
             }
             let msg = api_message(&text);
             match status.as_u16() {
                 401 => return Err(Failure::Auth("clé d'API refusée".into())),
                 403 => return Err(Failure::Auth(format!("accès refusé : {msg}"))),
                 402 => return Err(Failure::Rejected(format!("facturation : {msg}"))),
+                404 => return Err(Failure::Rejected(format!("introuvable : {msg}"))),
                 429 if error_code(&text).as_deref() == Some("enforced_spend_limit_reached") => {
                     return Err(Failure::Rejected(
                         "plafond de dépense du compte Anthropic atteint".into(),
@@ -191,6 +275,100 @@ impl Anthropic {
         )))
     }
 
+    pub(super) async fn classify(&self, key: &str, req: &Request<'_>) -> Result<Reply, Failure> {
+        self.message(key, req, None).await
+    }
+
+    /// Appel à l'API Messages ; `timeout` remplace le délai par défaut (relecture de
+    /// plusieurs pages, réponse longue).
+    pub(super) async fn message(
+        &self,
+        key: &str,
+        req: &Request<'_>,
+        timeout: Option<Duration>,
+    ) -> Result<Reply, Failure> {
+        let text = self
+            .send(key, Method::POST, "/v1/messages", Some(&body(req)), timeout)
+            .await?;
+        parse(&text)
+    }
+
+    /// Crée un lot : `(custom_id, requête)` ; les `custom_id` suivent
+    /// `^[a-zA-Z0-9_-]{1,64}$`.
+    pub(super) async fn batch_create(
+        &self,
+        key: &str,
+        requests: &[(String, Value)],
+    ) -> Result<BatchInfo, Failure> {
+        let requests: Vec<Value> = requests
+            .iter()
+            .map(|(id, params)| json!({ "custom_id": id, "params": params }))
+            .collect();
+        let text = self
+            .send(
+                key,
+                Method::POST,
+                "/v1/messages/batches",
+                Some(&json!({ "requests": requests })),
+                None,
+            )
+            .await?;
+        batch_info(&text)
+    }
+
+    pub(super) async fn batch_get(&self, key: &str, id: &str) -> Result<BatchInfo, Failure> {
+        if !valid_batch_id(id) {
+            return Err(Failure::Rejected("identifiant de lot invalide".into()));
+        }
+        let text = self
+            .send(
+                key,
+                Method::GET,
+                &format!("/v1/messages/batches/{id}"),
+                None,
+                None,
+            )
+            .await?;
+        batch_info(&text)
+    }
+
+    pub(super) async fn batch_cancel(&self, key: &str, id: &str) -> Result<BatchInfo, Failure> {
+        if !valid_batch_id(id) {
+            return Err(Failure::Rejected("identifiant de lot invalide".into()));
+        }
+        let text = self
+            .send(
+                key,
+                Method::POST,
+                &format!("/v1/messages/batches/{id}/cancel"),
+                None,
+                None,
+            )
+            .await?;
+        batch_info(&text)
+    }
+
+    /// Résultats d'un lot terminé, dans un ordre quelconque : `(custom_id, résultat)`.
+    pub(super) async fn batch_results(
+        &self,
+        key: &str,
+        id: &str,
+    ) -> Result<Vec<(String, BatchResult)>, Failure> {
+        if !valid_batch_id(id) {
+            return Err(Failure::Rejected("identifiant de lot invalide".into()));
+        }
+        let text = self
+            .send(
+                key,
+                Method::GET,
+                &format!("/v1/messages/batches/{id}/results"),
+                None,
+                None,
+            )
+            .await?;
+        Ok(parse_results(&text))
+    }
+
     /// Test de connexion : description du modèle (`GET /v1/models/{id}`), gratuit.
     pub(super) async fn check(&self, key: &str, model: &str) -> Result<(), Failure> {
         let resp = self
@@ -218,6 +396,49 @@ impl Anthropic {
             ))),
         }
     }
+}
+
+fn batch_info(text: &str) -> Result<BatchInfo, Failure> {
+    let info: BatchInfo = serde_json::from_str(text)
+        .map_err(|_| Failure::Malformed(None, "description de lot illisible".into()))?;
+    if !valid_batch_id(&info.id) {
+        return Err(Failure::Malformed(
+            None,
+            "identifiant de lot invalide".into(),
+        ));
+    }
+    Ok(info)
+}
+
+/// Lignes JSONL des résultats ; une ligne illisible est ignorée (sa requête sera
+/// considérée comme sans résultat).
+fn parse_results(text: &str) -> Vec<(String, BatchResult)> {
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(id) = v["custom_id"].as_str() else {
+            continue;
+        };
+        let r = &v["result"];
+        let result = match r["type"].as_str() {
+            Some("succeeded") => BatchResult::Succeeded(parse(&r["message"].to_string())),
+            Some("errored") => BatchResult::Errored {
+                kind: r["error"]["error"]["type"]
+                    .as_str()
+                    .or_else(|| r["error"]["type"].as_str())
+                    .unwrap_or("erreur")
+                    .to_owned(),
+                message: api_message(&r["error"].to_string()),
+            },
+            Some("canceled") => BatchResult::Canceled,
+            Some("expired") => BatchResult::Expired,
+            _ => continue,
+        };
+        out.push((id.to_owned(), result));
+    }
+    out
 }
 
 fn parse(text: &str) -> Result<Reply, Failure> {
@@ -282,6 +503,7 @@ mod tests {
             schema: &schema,
             max_tokens: 4096,
             effort: "low",
+            images: &[],
         });
         assert_eq!(b["system"][1]["cache_control"]["type"], "ephemeral");
         assert_eq!(b["output_config"]["effort"], "low");
@@ -290,5 +512,53 @@ mod tests {
         // Pas de prefill : un seul message, de l'utilisateur.
         assert_eq!(b["messages"].as_array().unwrap().len(), 1);
         assert_eq!(b["messages"][0]["role"], "user");
+    }
+
+    #[test]
+    fn images_et_lots() {
+        let schema = json!({"type": "object"});
+        let images = [super::super::PageImage {
+            label: "Page 2".into(),
+            jpeg: vec![0xff, 0xd8],
+        }];
+        let b = body(&Request {
+            model: "claude-haiku-5-5",
+            instructions: "consignes",
+            catalog: "catalogue",
+            document: "texte",
+            schema: &schema,
+            max_tokens: 4096,
+            effort: "low",
+            images: &images,
+        });
+        let c = &b["messages"][0]["content"];
+        assert_eq!(c[0]["text"], "Page 2");
+        assert_eq!(c[1]["source"]["media_type"], "image/jpeg");
+        assert_eq!(c[1]["source"]["data"], "/9g=");
+        assert_eq!(c[2]["text"], "texte");
+
+        assert!(valid_batch_id("msgbatch_01AbC-x"));
+        assert!(!valid_batch_id("../x") && !valid_batch_id("a/b") && !valid_batch_id(""));
+        let lines = format!(
+            "{}\n{}\n{}\n{}\nnot json\n",
+            r#"{"custom_id":"a","result":{"type":"succeeded","message":{"content":[{"type":"text","text":"{}"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}}}"#,
+            r#"{"custom_id":"b","result":{"type":"errored","error":{"type":"error","error":{"type":"invalid_request_error","message":"mauvais"}}}}"#,
+            r#"{"custom_id":"c","result":{"type":"expired"}}"#,
+            r#"{"custom_id":"d","result":{"type":"canceled"}}"#,
+        );
+        let r = parse_results(&lines);
+        assert_eq!(r.len(), 4);
+        assert!(matches!(
+            &r[0].1,
+            BatchResult::Succeeded(Ok(Reply {
+                outcome: Outcome::Answer(_),
+                ..
+            }))
+        ));
+        assert!(
+            matches!(&r[1].1, BatchResult::Errored { kind, .. } if kind == "invalid_request_error")
+        );
+        assert!(matches!(r[2].1, BatchResult::Expired));
+        assert!(matches!(r[3].1, BatchResult::Canceled));
     }
 }

@@ -23,6 +23,7 @@ pub mod organize;
 pub mod password;
 pub mod processing;
 pub mod qrbill;
+pub mod quality;
 pub mod rebuild;
 pub mod restore;
 pub mod saved;

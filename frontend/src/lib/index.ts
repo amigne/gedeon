@@ -16,3 +16,4 @@ export { default as DeadlinesCard } from './DeadlinesCard.svelte';
 export { default as DocumentDeadlines } from './DocumentDeadlines.svelte';
 export { default as SemanticSettings } from './SemanticSettings.svelte';
 export { default as AiSettings } from './AiSettings.svelte';
+export { default as RereadPanel } from './RereadPanel.svelte';

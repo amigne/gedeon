@@ -258,16 +258,30 @@ impl Tools {
         page: usize,
         size: u32,
     ) -> Result<PathBuf> {
-        let base = work.join(format!("thumb-{page}"));
+        self.page_jpeg(work, pdf, page, size, 75).await
+    }
+
+    /// Image JPEG d'une page, `size` pixels au plus sur le grand côté. L'image est
+    /// produite à neuf par le rendu : aucune métadonnée de l'original.
+    pub async fn page_jpeg(
+        &self,
+        work: &Path,
+        pdf: &Path,
+        page: usize,
+        size: u32,
+        quality: u8,
+    ) -> Result<PathBuf> {
+        let base = work.join(format!("thumb-{page}-{size}"));
         let page_s = page.to_string();
         let size_s = size.to_string();
+        let quality_s = format!("quality={quality}");
         self.run(
             work,
             "pdftoppm",
             &[
                 "-jpeg".as_ref(),
                 "-jpegopt".as_ref(),
-                "quality=75".as_ref(),
+                quality_s.as_ref(),
                 "-f".as_ref(),
                 page_s.as_ref(),
                 "-l".as_ref(),

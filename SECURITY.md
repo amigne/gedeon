@@ -92,7 +92,15 @@ Il ne protège pas contre :
 - Seule fonction qui envoie du contenu de document hors de la machine : le texte lu
   (OCR), tronqué à un plafond réglable, le titre et les noms du catalogue (catégories,
   champs, correspondants et alias, étiquettes) partent chez le fournisseur (Anthropic).
-  Jamais le fichier ni ses images.
+  Jamais le fichier ni ses images, sauf relecture des pages (ci-dessous).
+- **Relecture des pages par l'IA** (réglage distinct, désactivé par défaut) : l'image des
+  pages choisies (JPEG regénéré, 1568 pixels au plus, sans métadonnées) part chez le
+  fournisseur, seulement sur action d'un éditeur, document par document, après un
+  aperçu qui l'annonce ; 20 pages et 20 relectures par heure et par compte au plus.
+- **Reprise du fonds migré** (réglage distinct, désactivé par défaut, administrateurs) :
+  le texte des documents `from:mayan` part par lots (API Message Batches) ; résultats
+  relevés par identifiant de lot et de document, gardés 29 jours chez le fournisseur ;
+  aucun document migré n'est modifié sans validation.
 - Activée seulement par un administrateur, avec sa propre clé d'API ; proposition
   automatique limitée aux documents arrivés depuis l'activation (ni le fonds existant ni
   les documents migrés) ; proposition manuelle réservée aux éditeurs, 60 par heure et
@@ -153,7 +161,8 @@ Il ne protège pas contre :
   des nouveaux documents (données personnelles comprises : nom, adresse, numéro
   d'assuré, IBAN…) est traité par le fournisseur selon ses propres conditions. Lisez-les
   avant d'activer ; Gedeon ne peut pas les garantir. Désactivez la fonction pour arrêter
-  tout envoi.
+  tout envoi. La relecture des pages envoie en plus des images : tout ce qui est visible
+  sur la page (signature, photo, numéros) part, y compris ce que l'OCR n'avait pas lu.
 - **Authentification des courriels.** Le contrôle de l'expéditeur dépend des en-têtes
   `Authentication-Results` du serveur de réception. Sans ces en-têtes, seule l'adresse
   `From`, falsifiable, est vérifiée. Réservez la boîte surveillée à Gedeon et gardez sa

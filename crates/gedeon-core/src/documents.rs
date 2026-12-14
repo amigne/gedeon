@@ -136,6 +136,12 @@ pub struct Detail {
     /// Dernière proposition de l'IA (F-60) et son éventuel échec.
     pub ai_suggested_at: Option<chrono::DateTime<chrono::Utc>>,
     pub ai_error: Option<String>,
+    /// Proposition de l'IA (références résolues), pour l'affichage des écarts.
+    pub ai_proposal: Option<Value>,
+    /// La reprise du fonds migré (F-62) a trouvé un écart avec le classement.
+    pub ai_gap: bool,
+    /// Qualité de lecture estimée (F-63), de 0 à 1.
+    pub read_quality: Option<f32>,
 }
 
 macro_rules! summary_columns {
@@ -175,11 +181,20 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
     .bind(id)
     .fetch_one(pool)
     .await?;
-    let (ai_suggested_at, ai_error): (Option<chrono::DateTime<chrono::Utc>>, Option<String>) =
-        sqlx::query_as("SELECT ai_suggested_at, ai_error FROM documents WHERE id = $1")
-            .bind(id)
-            .fetch_one(pool)
-            .await?;
+    #[allow(clippy::type_complexity)]
+    let (ai_suggested_at, ai_error, ai_proposal, ai_gap, read_quality): (
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<String>,
+        Option<Value>,
+        bool,
+        Option<f32>,
+    ) = sqlx::query_as(
+        "SELECT ai_suggested_at, ai_error, ai_suggestions, ai_gap, read_quality
+         FROM documents WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
     let processing = jobs::document_state(pool, id).await?;
     let files = sqlx::query_as::<_, DocumentFile>(
         "SELECT * FROM document_files WHERE document_id = $1 ORDER BY position",
@@ -236,6 +251,9 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
         external_refs,
         ai_suggested_at,
         ai_error,
+        ai_proposal,
+        ai_gap,
+        read_quality,
     })
 }
 
@@ -276,6 +294,12 @@ pub struct ListFilter {
     pub field_value: Option<String>,
     /// Échéance non traitée au plus tard à cette date (F-51), reports compris.
     pub deadline_before: Option<NaiveDate>,
+    /// Lecture douteuse (F-63) : qualité de lecture estimée sous le seuil.
+    #[serde(default)]
+    pub doubtful: bool,
+    /// Écart entre la proposition de la reprise par l'IA et le classement (F-62).
+    #[serde(default)]
+    pub ai_gap: bool,
     /// Corbeille au lieu des documents actifs.
     #[serde(default)]
     pub trash: bool,
@@ -492,6 +516,13 @@ fn push_filters(
             }
         }
         qb.push(")");
+    }
+    if f.doubtful {
+        qb.push(" AND d.read_quality < ")
+            .push_bind(crate::quality::DOUBTFUL_BELOW);
+    }
+    if f.ai_gap {
+        qb.push(" AND d.ai_gap");
     }
     if let Some(v) = f.deadline_before {
         qb.push(
@@ -1355,6 +1386,65 @@ pub async fn export_metadata(pool: &PgPool, id: Uuid) -> Result<Value> {
     }))
 }
 
+/// Texte d'un fichier, pages relues validées substituées (`reread` : numéro de page
+/// → texte). Les pages sont séparées par un saut de page.
+pub fn merge_reread(text: &str, reread: &serde_json::Value) -> String {
+    let Some(map) = reread.as_object().filter(|m| !m.is_empty()) else {
+        return text.to_owned();
+    };
+    let mut pages: Vec<String> = text
+        .trim_end_matches('\u{c}')
+        .split('\u{c}')
+        .map(str::to_owned)
+        .collect();
+    for (k, v) in map {
+        let (Ok(n), Some(t)) = (k.parse::<usize>(), v.as_str()) else {
+            continue;
+        };
+        if n == 0 || n > 10_000 {
+            continue;
+        }
+        if pages.len() < n {
+            pages.resize(n, String::new());
+        }
+        pages[n - 1] = t.to_owned();
+    }
+    pages.join("\u{c}")
+}
+
+/// Texte du document : textes des fichiers (pages relues comprises), dans l'ordre,
+/// séparés par un saut de page.
+pub async fn effective_content(pool: &PgPool, id: Uuid) -> Result<String> {
+    let files: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT text_content, reread FROM document_files WHERE document_id = $1 ORDER BY position",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    Ok(files
+        .iter()
+        .map(|(t, r)| merge_reread(t, r).trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\u{c}\n"))
+}
+
+/// Recalcule le texte du document après une relecture (ou un retour au texte de
+/// Tesseract) : index plein texte, qualité de lecture ; les vecteurs de la recherche
+/// par le sens sont recalculés par le worker (texte modifié).
+pub async fn refresh_content(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    let content = effective_content(pool, id).await?;
+    sqlx::query(
+        "UPDATE documents SET content = $2, read_quality = $3, updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&content)
+    .bind(crate::quality::score(&content))
+    .execute(pool)
+    .await?;
+    sync_metadata(pool, storage, id).await
+}
+
 pub async fn sync_metadata(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
     let rel: String = sqlx::query_scalar("SELECT storage_path FROM documents WHERE id = $1")
         .bind(id)
@@ -1390,6 +1480,22 @@ mod tests {
         );
         assert_eq!(default_title(""), "Document sans titre");
         assert_eq!(default_title("___.pdf"), "Document sans titre");
+    }
+
+    #[test]
+    fn pages_relues() {
+        let t = "page un\u{c}pg deux mal lue\u{c}page trois\u{c}";
+        let r = serde_json::json!({"2": "page deux relue", "x": "ignoré"});
+        assert_eq!(
+            merge_reread(t, &r),
+            "page un\u{c}page deux relue\u{c}page trois"
+        );
+        assert_eq!(merge_reread(t, &serde_json::json!({})), t);
+        // Image sans texte lu : la page relue s'ajoute.
+        assert_eq!(
+            merge_reread("", &serde_json::json!({"1": "ticket"})),
+            "ticket"
+        );
     }
 
     #[test]

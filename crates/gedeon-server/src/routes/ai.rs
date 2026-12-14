@@ -1,12 +1,15 @@
-//! Classification par l'IA (F-60) : réglages, test de connexion et consommation
-//! (administrateurs) ; proposition de classement à la demande (éditeurs).
+//! IA : classification (F-60), relecture des pages (F-63), reprise du fonds migré
+//! (F-62). Réglages, test de connexion, consommation et reprise : administrateurs ;
+//! proposition et relecture à la demande : éditeurs.
 
 use axum::extract::{Path, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use gedeon_core::ai::backfill::{self, Backfill, Filters};
+use gedeon_core::ai::reread::{self, PageInfo, PageRef, Reread};
 use gedeon_core::ai::{self, Classified, Settings, SettingsInput, Trigger, UsageReport};
 use gedeon_core::{Error, audit, documents};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -21,6 +24,19 @@ pub fn router() -> Router<AppState> {
         .route("/settings/ai/usage", get(usage))
         .route("/ai/status", get(status))
         .route("/documents/{id}/ai-suggest", post(suggest))
+        .route("/documents/{id}/ai-gap", axum::routing::delete(clear_gap))
+        .route(
+            "/documents/{id}/reread",
+            get(reread_state).post(reread_request),
+        )
+        .route("/documents/{id}/reread/preview", post(reread_preview))
+        .route("/documents/{id}/reread/revert", post(reread_revert))
+        .route("/documents/{id}/reread/{rid}/apply", post(reread_apply))
+        .route("/documents/{id}/reread/{rid}/discard", post(reread_discard))
+        .route("/ai/backfill", get(backfill_state).post(backfill_start))
+        .route("/ai/backfill/preview", post(backfill_preview))
+        .route("/ai/backfill/cancel", post(backfill_cancel))
+        .route("/ai/backfill/resume", post(backfill_resume))
 }
 
 async fn read_settings(State(s): State<AppState>, _: Admin) -> ApiResult<Json<Settings>> {
@@ -45,6 +61,8 @@ async fn save_settings(
             "model": saved.model,
             "monthly_budget_cents": saved.monthly_budget_cents,
             "max_chars": saved.max_chars,
+            "reread_enabled": saved.reread_enabled,
+            "backfill_enabled": saved.backfill_enabled,
             "key_changed": input.api_key.is_some() || input.clear_key,
         }),
     )
@@ -78,6 +96,8 @@ async fn usage(State(s): State<AppState>, _: Admin) -> ApiResult<Json<UsageRepor
 #[derive(Serialize)]
 struct Status {
     enabled: bool,
+    /// Relecture des pages (F-63) proposée sur la fiche.
+    reread: bool,
     provider: &'static str,
     model: String,
 }
@@ -85,8 +105,10 @@ struct Status {
 /// État de la classification, pour la fiche (tous les comptes) : sans détail de coût.
 async fn status(State(s): State<AppState>, _: Auth) -> ApiResult<Json<Status>> {
     let st = ai::settings(&s.pool).await?;
+    let usable = st.has_key && st.provider.available();
     Ok(Json(Status {
-        enabled: st.enabled && st.has_key && st.provider.available(),
+        enabled: st.enabled && usable,
+        reread: st.reread_enabled && usable,
         provider: st.provider.label(),
         model: st.model,
     }))
@@ -122,4 +144,183 @@ async fn suggest(
         classified,
         suggestions: doc.suggestions,
     }))
+}
+
+/// Écart examiné (F-62) : le document quitte la liste « écart IA ».
+async fn clear_gap(
+    State(s): State<AppState>,
+    Writer(_): Writer,
+    Path(id): Path<Uuid>,
+) -> ApiResult<axum::http::StatusCode> {
+    documents::get(&s.pool, id).await?;
+    backfill::clear_gap(&s.pool, id).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+// --- Relecture des pages (F-63) ---------------------------------------------------
+
+#[derive(Serialize)]
+struct RereadState {
+    pages: Vec<PageInfo>,
+    latest: Option<Reread>,
+    max_pages: usize,
+}
+
+async fn reread_state(
+    State(s): State<AppState>,
+    _: Auth,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<RereadState>> {
+    documents::get(&s.pool, id).await?;
+    Ok(Json(RereadState {
+        pages: reread::pages(&s.pool, id).await?,
+        latest: reread::latest(&s.pool, id).await?,
+        max_pages: reread::MAX_PAGES,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PagesInput {
+    pages: Vec<PageRef>,
+}
+
+async fn reread_preview(
+    State(s): State<AppState>,
+    Writer(_): Writer,
+    Path(id): Path<Uuid>,
+    Json(input): Json<PagesInput>,
+) -> ApiResult<Json<reread::Preview>> {
+    let _slot = s
+        .render_slots
+        .acquire()
+        .await
+        .map_err(|_| Error::NotFound)?;
+    Ok(Json(
+        s.ai.reread_preview(&s.pool, &s.storage, &s.tools, id, &input.pages)
+            .await?,
+    ))
+}
+
+#[derive(Serialize)]
+struct Requested {
+    id: Uuid,
+}
+
+async fn reread_request(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Path(id): Path<Uuid>,
+    Json(input): Json<PagesInput>,
+) -> ApiResult<(axum::http::StatusCode, Json<Requested>)> {
+    if reread::requested_count(&s.pool, auth.user.id).await? >= reread::PER_HOUR {
+        return Err(Error::RateLimited(format!(
+            "{} relectures par heure au plus : réessayez plus tard",
+            reread::PER_HOUR
+        ))
+        .into());
+    }
+    let rid =
+        s.ai.reread_request(&s.pool, id, &input.pages, &auth.actor())
+            .await?;
+    Ok((
+        axum::http::StatusCode::ACCEPTED,
+        Json(Requested { id: rid }),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ApplyInput {
+    /// Numéros des pages à appliquer ; absent : toutes.
+    #[serde(default)]
+    pages: Option<Vec<u32>>,
+}
+
+#[derive(Serialize)]
+struct Applied {
+    pages: Vec<u32>,
+}
+
+async fn reread_apply(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Path((id, rid)): Path<(Uuid, Uuid)>,
+    Json(input): Json<ApplyInput>,
+) -> ApiResult<Json<Applied>> {
+    let pages = reread::apply(
+        &s.pool,
+        &s.storage,
+        id,
+        rid,
+        input.pages.as_deref(),
+        &auth.actor(),
+    )
+    .await?;
+    Ok(Json(Applied { pages }))
+}
+
+async fn reread_discard(
+    State(s): State<AppState>,
+    Writer(_): Writer,
+    Path((id, rid)): Path<(Uuid, Uuid)>,
+) -> ApiResult<axum::http::StatusCode> {
+    reread::discard(&s.pool, id, rid).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+async fn reread_revert(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Path(id): Path<Uuid>,
+) -> ApiResult<axum::http::StatusCode> {
+    documents::get(&s.pool, id).await?;
+    reread::revert(&s.pool, &s.storage, id, &auth.actor()).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+// --- Reprise du fonds migré (F-62) -------------------------------------------------
+
+async fn backfill_state(State(s): State<AppState>, _: Admin) -> ApiResult<Json<Option<Backfill>>> {
+    Ok(Json(backfill::current(&s.pool).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FiltersInput {
+    #[serde(default)]
+    filters: Filters,
+}
+
+async fn backfill_preview(
+    State(s): State<AppState>,
+    _: Admin,
+    Json(input): Json<FiltersInput>,
+) -> ApiResult<Json<backfill::Preview>> {
+    Ok(Json(backfill::preview(&s.pool, &input.filters).await?))
+}
+
+async fn backfill_start(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+    Json(input): Json<FiltersInput>,
+) -> ApiResult<(axum::http::StatusCode, Json<Requested>)> {
+    let id = backfill::start(&s.pool, &input.filters, &auth.actor()).await?;
+    Ok((axum::http::StatusCode::ACCEPTED, Json(Requested { id })))
+}
+
+async fn backfill_cancel(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+) -> ApiResult<axum::http::StatusCode> {
+    backfill::cancel(&s.pool, &auth.actor()).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+async fn backfill_resume(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+) -> ApiResult<axum::http::StatusCode> {
+    backfill::resume(&s.pool, &auth.actor()).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }

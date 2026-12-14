@@ -28,7 +28,8 @@
 		type Tag,
 		type UploadResult,
 		EmailDialog,
-		DocumentDeadlines
+		DocumentDeadlines,
+		RereadPanel
 	} from '#lib';
 
 	let id = $derived(page.params.id as string);
@@ -315,6 +316,81 @@
 		else if (n.field === 'document_date') form.document_date = v ? String(v) : '';
 		else if (n.field === 'tag_ids' && Array.isArray(v))
 			form.tag_ids = [...new Set([...form.tag_ids, ...v.map(String)])];
+	}
+
+	// --- Écart avec la proposition de la reprise par l'IA (F-62) ---
+	interface Gap {
+		key: string;
+		label: string;
+		field: string;
+		current: unknown;
+		proposed: unknown;
+		apply: () => void;
+		applied: () => boolean;
+	}
+	let gaps = $derived.by((): Gap[] => {
+		const d = doc;
+		const p = d?.ai_proposal;
+		if (!d || !p || !d.ai_gap) return [];
+		const out: Gap[] = [];
+		if (p.category_id && p.category_id !== d.category_id)
+			out.push({
+				key: 'category_id',
+				label: 'Catégorie',
+				field: 'category_id',
+				current: d.category_id,
+				proposed: p.category_id,
+				apply: () => (form.category_id = p.category_id!),
+				applied: () => form.category_id === p.category_id
+			});
+		if (p.correspondent_id && p.correspondent_id !== d.correspondent_id)
+			out.push({
+				key: 'correspondent_id',
+				label: 'Correspondant',
+				field: 'correspondent_id',
+				current: d.correspondent_id,
+				proposed: p.correspondent_id,
+				apply: () => (form.correspondent_id = p.correspondent_id!),
+				applied: () => form.correspondent_id === p.correspondent_id
+			});
+		if (p.document_date && p.document_date !== d.document_date)
+			out.push({
+				key: 'document_date',
+				label: 'Date',
+				field: 'document_date',
+				current: d.document_date,
+				proposed: p.document_date,
+				apply: () => (form.document_date = p.document_date!),
+				applied: () => form.document_date === p.document_date
+			});
+		const missing = (p.tag_ids ?? []).filter((t) => !d.tag_ids.includes(t) && catalog.tag(t));
+		if (missing.length)
+			out.push({
+				key: 'tag_ids',
+				label: 'Étiquettes',
+				field: 'tag_ids',
+				current: d.tag_ids,
+				proposed: missing,
+				apply: () => (form.tag_ids = [...new Set([...form.tag_ids, ...missing])]),
+				applied: () => missing.every((t) => form.tag_ids.includes(t))
+			});
+		const saved = Object.fromEntries(d.fields.map((f) => [f.field_id, f.value]));
+		for (const [fid, v] of Object.entries(p.fields ?? {})) {
+			if (JSON.stringify(saved[fid]) === JSON.stringify(v)) continue;
+			out.push({
+				key: `field:${fid}`,
+				label: catalog.field(fid)?.name ?? 'Champ',
+				field: 'field',
+				current: saved[fid],
+				proposed: v,
+				apply: () => (form.fields = { ...form.fields, [fid]: v }),
+				applied: () => JSON.stringify(form.fields[fid]) === JSON.stringify(v)
+			});
+		}
+		return out;
+	});
+	async function gapReviewed() {
+		await act(api.delete(`/documents/${id}/ai-gap`), 'Écart examiné.');
 	}
 
 	// --- Classification par l'IA (F-60) ---
@@ -733,6 +809,44 @@
 					<span class="sugg">suggéré</span> Champs pré-remplis automatiquement : vérifiez-les avant d’enregistrer.
 				</p>
 			{/if}
+			{#if doc.ai_gap && doc.ai_proposal}
+				<div class="card warn review">
+					<h2>Écart avec la proposition de l’IA</h2>
+					{#if gaps.length}
+						<table>
+							<thead><tr><th>Champ</th><th>Actuel</th><th>Proposé par l’IA</th><th></th></tr></thead>
+							<tbody>
+								{#each gaps as g (g.key)}
+									<tr>
+										<td>{g.label}</td>
+										<td>{reviewValue(g.field, g.current)}</td>
+										<td>{reviewValue(g.field, g.proposed)}</td>
+										<td>
+											{#if !readonly}
+												{#if g.applied()}<span class="muted small">appliqué</span>{:else}<button
+														type="button"
+														class="secondary small"
+														onclick={g.apply}>Appliquer</button
+													>{/if}
+											{/if}
+										</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					{/if}
+					{#if doc.ai_proposal.new_correspondent && !doc.correspondent_id}
+						<p class="small">Correspondant proposé, absent de la liste : « {doc.ai_proposal.new_correspondent.name} ».</p>
+					{/if}
+					<p class="muted small">
+						Proposition faite lors de la reprise du fonds migré ; rien n’a été modifié. Appliquez ce qui convient puis
+						enregistrez, et marquez l’écart comme examiné.
+					</p>
+					{#if !readonly}
+						<button type="button" class="secondary small" onclick={gapReviewed}>Marquer comme examiné</button>
+					{/if}
+				</div>
+			{/if}
 			{#if doc.review_notes?.length}
 				<div class="card warn review">
 					<h2>Écarts à vérifier</h2>
@@ -933,6 +1047,10 @@
 						{#if qr.debtor}<dt>Payable par</dt><dd>{qr.debtor.name}</dd>{/if}
 					</dl>
 				</div>
+			{/if}
+
+			{#if !doc.deleted_at}
+				<RereadPanel documentId={doc.id} {canWrite} {ai} version={doc.updated_at} onchanged={load} />
 			{/if}
 
 			{#if doc.content}

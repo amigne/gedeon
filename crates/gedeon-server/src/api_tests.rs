@@ -2552,6 +2552,24 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
         ("PUT", "/settings/ai".into(), true),
         ("POST", "/settings/ai/test".into(), true),
         ("POST", format!("/documents/{id}/ai-suggest"), true),
+        ("DELETE", format!("/documents/{id}/ai-gap"), true),
+        ("POST", format!("/documents/{id}/reread"), true),
+        ("POST", format!("/documents/{id}/reread/preview"), true),
+        ("POST", format!("/documents/{id}/reread/revert"), true),
+        (
+            "POST",
+            format!("/documents/{id}/reread/{other}/apply"),
+            true,
+        ),
+        (
+            "POST",
+            format!("/documents/{id}/reread/{other}/discard"),
+            true,
+        ),
+        ("POST", "/ai/backfill".into(), true),
+        ("POST", "/ai/backfill/preview".into(), true),
+        ("POST", "/ai/backfill/cancel".into(), true),
+        ("POST", "/ai/backfill/resume".into(), true),
         ("POST", "/email".into(), false),
         ("POST", format!("/deadlines/{id}/{other}"), true),
         ("PUT", "/account/reminders".into(), false),
@@ -2598,6 +2616,7 @@ async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
         "/settings/ai",
         "/settings/ai/usage",
         "/ai/status",
+        "/ai/backfill",
     ] {
         let r = anon.get(path).await;
         assert_eq!(
@@ -2637,6 +2656,7 @@ async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
         "/settings/smtp",
         "/settings/ai",
         "/settings/ai/usage",
+        "/ai/backfill",
     ] {
         assert_eq!(
             reader.get(path).await.status,
@@ -4309,6 +4329,8 @@ mod fake_ai {
     pub struct Seen {
         pub messages: Vec<(HeaderMap, Value)>,
         pub models: Vec<(HeaderMap, String)>,
+        /// API Message Batches : (méthode et chemin, corps).
+        pub batches: Vec<(String, Value)>,
     }
 
     #[derive(Clone, Default)]
@@ -4393,6 +4415,57 @@ mod fake_ai {
         reply(next)
     }
 
+    /// Description d'un lot.
+    pub fn batch(id: &str, status: &str) -> Scripted {
+        Scripted {
+            status: 200,
+            headers: vec![],
+            body: json!({
+                "id": id, "type": "message_batch", "processing_status": status,
+                "request_counts": { "processing": u8::from(status != "ended"), "succeeded": 0,
+                                    "errored": 0, "canceled": 0, "expired": 0 },
+                "created_at": "2026-12-14T10:00:00Z", "expires_at": "2026-12-15T10:00:00Z",
+                "ended_at": null, "cancel_initiated_at": null, "results_url": null
+            })
+            .to_string(),
+        }
+    }
+
+    /// Résultats d'un lot (JSONL), dans l'ordre donné.
+    pub fn results(lines: &[Value]) -> Scripted {
+        Scripted {
+            status: 200,
+            headers: vec![],
+            body: lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
+    /// Ligne de résultat réussie (réponse JSON du modèle).
+    pub fn succeeded(custom_id: &str, json_text: &str) -> Value {
+        let msg: Value = serde_json::from_str(&answer(json_text).body).unwrap();
+        json!({ "custom_id": custom_id, "result": { "type": "succeeded", "message": msg } })
+    }
+
+    async fn batches(
+        State(s): State<Shared>,
+        method: axum::http::Method,
+        uri: axum::http::Uri,
+        body: String,
+    ) -> Response {
+        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        s.seen
+            .lock()
+            .unwrap()
+            .batches
+            .push((format!("{method} {}", uri.path()), v));
+        let next = s.replies.lock().unwrap().pop_front();
+        reply(next)
+    }
+
     fn reply(next: Option<Scripted>) -> Response {
         let Some(r) = next else {
             return (
@@ -4413,6 +4486,10 @@ mod fake_ai {
             let shared = Shared::default();
             let app = Router::new()
                 .route("/v1/messages", post(messages))
+                .route("/v1/messages/batches", post(batches))
+                .route("/v1/messages/batches/{id}", get(batches))
+                .route("/v1/messages/batches/{id}/cancel", post(batches))
+                .route("/v1/messages/batches/{id}/results", get(batches))
                 .route("/v1/models/{id}", get(model))
                 .with_state(shared.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4987,4 +5064,664 @@ async fn ia_proposition_automatique_apres_traitement(pool: PgPool) {
             .await
             .unwrap()
     );
+}
+
+// --- V2.5 : relecture des pages (F-63) et reprise par lots (F-62) -------------------
+
+/// Rendu factice des pages (pas de `pdftoppm` dans les tests) : petit JPEG de 1109 × 1568.
+struct FakeRenderer;
+
+impl gedeon_core::ai::reread::PageRenderer for FakeRenderer {
+    async fn render_jpeg(
+        &self,
+        work: &std::path::Path,
+        _pdf: &std::path::Path,
+        page: usize,
+        _size: u32,
+        _quality: u8,
+    ) -> gedeon_core::Result<std::path::PathBuf> {
+        let mut b = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00];
+        b.extend([
+            0xff, 0xc0, 0x00, 0x11, 0x08, 0x06, 0x20, 0x04, 0x55, 0x03, 0, 0, 0, 0,
+        ]);
+        let path = work.join(format!("page-{page}.jpg"));
+        tokio::fs::write(&path, b).await?;
+        Ok(path)
+    }
+}
+
+fn ai_settings_v25(reread: bool, backfill: bool, budget_cents: u32) -> Value {
+    let mut v = ai_settings(false, Some(AI_KEY), budget_cents);
+    v["reread_enabled"] = json!(reread);
+    v["backfill_enabled"] = json!(backfill);
+    v
+}
+
+/// Réponse de relecture : texte des pages et proposition (catalogue de `ai_catalog`).
+fn reread_answer(pages: &[(u32, &str)]) -> String {
+    let mut v: Value = serde_json::from_str(AI_ANSWER).unwrap();
+    v["pages"] = pages
+        .iter()
+        .map(|(n, t)| json!({ "page": n, "text": t }))
+        .collect();
+    v.to_string()
+}
+
+const TICKET_P1: &str = "hrTicle duant Prin 12.90 niyau ('afrosage 1 Durgg garantie |l ,. \
+    ii— tl1 rrnn Q0 BOULANGFRIE d.u PONT vvx 14.50 Crsnt ~~ ;; Tqrte aux pmmmmes";
+const TICKET_P2: &str = "Merci de votre visite et à bientôt dans notre magasin";
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ia_relecture_des_pages(pool: PgPool) {
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "eve", Role::Editor).await;
+    user(&pool, "lea", Role::Reader).await;
+    let state = ai_state(&pool, &fake.url);
+    let mut a = Client::with_state(state.clone());
+    a.login("admin", PASSWORD, None).await;
+    let mut e = Client::with_state(state.clone());
+    e.login("eve", PASSWORD, None).await;
+    let mut l = Client::with_state(state.clone());
+    l.login("lea", PASSWORD, None).await;
+    let (cat, _, _, _) = ai_catalog(&pool, &mut a).await;
+    let tesseract = format!("{TICKET_P1}\u{c}{TICKET_P2}");
+    let ids = docs_with_text(&pool, &mut e, &[("Ticket", tesseract.as_str())]).await;
+    let id = ids[0].clone();
+    // Fichier lu par l'OCR : deux pages rendables.
+    let file: String = sqlx::query_scalar(
+        "UPDATE document_files SET text_content = $2, ocr_name = 'ticket.ocr.pdf', page_count = 2
+         WHERE document_id = $1::uuid RETURNING id::text",
+    )
+    .bind(&id)
+    .bind(&tesseract)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let doc_id: uuid::Uuid = id.parse().unwrap();
+    let p1 = json!({ "pages": [{ "file_id": file, "page": 1 }] });
+    let path = format!("/documents/{id}/reread");
+
+    // Pages et qualité de lecture, pour tous les comptes.
+    let st = l.get(&path).await;
+    assert_eq!(st.status, StatusCode::OK, "{}", st.body);
+    assert_eq!(st.body["pages"].as_array().unwrap().len(), 2);
+    assert!(st.body["pages"][0]["quality"].as_f64().unwrap() < 0.7);
+    assert!(st.body["pages"][0]["renderable"].as_bool().unwrap());
+    assert_eq!(st.body["latest"], Value::Null);
+
+    // Désactivée par défaut : refus, aucun appel.
+    let r = e.post(&path, p1.clone()).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let st = a.get("/ai/status").await;
+    assert_eq!(st.body["reread"], false);
+    let r = a
+        .send(
+            "PUT",
+            "/settings/ai",
+            Some(ai_settings_v25(true, false, 500)),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(a.get("/ai/status").await.body["reread"], true);
+
+    // Lecteur : refusé ; choix de pages invalide : refusé.
+    assert_eq!(
+        l.post(&path, p1.clone()).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let too_many: Vec<Value> = (1..=21)
+        .map(|n| json!({ "file_id": file, "page": n }))
+        .collect();
+    for bad in [
+        json!({ "pages": [] }),
+        json!({ "pages": [{ "file_id": file, "page": 3 }] }),
+        json!({ "pages": [{ "file_id": uuid::Uuid::now_v7(), "page": 1 }] }),
+        json!({ "pages": too_many }),
+    ] {
+        let r = e.post(&path, bad).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+
+    // Aperçu : rien n'est envoyé.
+    let pv = state
+        .ai
+        .reread_preview(
+            &pool,
+            &state.storage,
+            &FakeRenderer,
+            doc_id,
+            &[gedeon_core::ai::reread::PageRef {
+                file_id: file.parse().unwrap(),
+                page: 1,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(pv.pages, vec![1]);
+    assert!(pv.bytes > 0);
+    assert!(pv.max_cost_micros > pv.estimated_cost_micros && pv.estimated_cost_micros > 0);
+    assert!(fake.take().messages.is_empty());
+
+    // Demande confirmée : en file pour le worker ; une seule à la fois.
+    let r = e.post(&path, p1.clone()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    assert_eq!(e.post(&path, p1.clone()).await.status, StatusCode::CONFLICT);
+    let d = e.get(&format!("/documents/{id}")).await;
+    assert_eq!(d.body["processing"], "pending");
+
+    // Le worker relit la page : image et texte partent, la proposition aussi.
+    fake.push(fake_ai::answer(&reread_answer(&[
+        (1, "Article Tuyau d'arrosage 12.90\nDurée de garantie 2 ans"),
+        (2, "page non demandée"),
+    ])));
+    state
+        .ai
+        .run_reread(&pool, &state.storage, &FakeRenderer, doc_id)
+        .await
+        .unwrap();
+    let seen = fake.take();
+    let (_, body) = &seen.messages[0];
+    let content = body["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 3);
+    assert_eq!(content[0]["text"], "Page 1 :");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["source"]["media_type"], "image/jpeg");
+    assert!(
+        content[2]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Relecture")
+    );
+    assert_eq!(body["output_config"]["effort"], "low");
+    assert_eq!(body["max_tokens"], 4000);
+    assert!(body["output_config"]["format"]["schema"]["properties"]["pages"].is_object());
+    assert_eq!(body["system"][1]["cache_control"]["type"], "ephemeral");
+
+    // Prête à valider : texte relu et texte de Tesseract en regard ; rien d'appliqué.
+    let st = e.get(&path).await;
+    let latest = &st.body["latest"];
+    assert_eq!(latest["status"], "ready", "{}", st.body);
+    assert_eq!(latest["result"].as_array().unwrap().len(), 1);
+    assert!(
+        latest["result"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Tuyau d'arrosage")
+    );
+    assert!(
+        latest["result"][0]["previous"]
+            .as_str()
+            .unwrap()
+            .contains("hrTicle")
+    );
+    assert!(latest["cost_micros"].as_i64().unwrap() > 0);
+    let d = e.get(&format!("/documents/{id}")).await;
+    assert!(d.body["content"].as_str().unwrap().contains("hrTicle"));
+    assert_eq!(d.body["suggestions"]["category_id"], cat.as_str());
+    // Journal sans contenu.
+    let (details,): (Value,) =
+        sqlx::query_as("SELECT details FROM audit_log WHERE action = 'ai.reread'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(details["pages"], json!([1]));
+    assert!(details["image_bytes"].as_u64().unwrap() > 0);
+    assert!(!details.to_string().contains("arrosage") && !details.to_string().contains("hrTicle"));
+
+    // Validation : le texte relu remplace celui de la page 1 (recherche comprise).
+    let rid = latest["id"].as_str().unwrap().to_owned();
+    let apply = format!("/documents/{id}/reread/{rid}/apply");
+    assert_eq!(
+        l.post(&apply, json!({})).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let r = e.post(&apply, json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["pages"], json!([1]));
+    let d = e.get(&format!("/documents/{id}")).await;
+    let content = d.body["content"].as_str().unwrap();
+    assert!(content.contains("Tuyau d'arrosage") && content.contains(TICKET_P2));
+    assert!(!content.contains("hrTicle"));
+    assert!(d.body["read_quality"].as_f64().unwrap() > 0.7);
+    // Expression exacte : pas de tolérance aux fautes (« afrosage » ressemble à « arrosage »).
+    let exact = "/documents?q=%22Tuyau%20d%27arrosage%22";
+    let found = e.get(exact).await;
+    assert_eq!(found.body["total"], 1, "{}", found.body);
+    assert_eq!(e.get(&path).await.body["pages"][0]["reread"], true);
+    // Couche texte : le texte de Tesseract reste dans le fichier.
+    let kept: String =
+        sqlx::query_scalar("SELECT text_content FROM document_files WHERE id = $1::uuid")
+            .bind(&file)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, tesseract);
+    assert_eq!(e.post(&apply, json!({})).await.status, StatusCode::CONFLICT);
+
+    // Retour au texte de Tesseract.
+    let r = e
+        .post(&format!("/documents/{id}/reread/revert"), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+    assert!(
+        e.get(&format!("/documents/{id}")).await.body["content"]
+            .as_str()
+            .unwrap()
+            .contains("hrTicle")
+    );
+    assert_eq!(e.get(exact).await.body["total"], 0);
+    let r = e
+        .post(&format!("/documents/{id}/reread/revert"), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Lecture douteuse : filtre de la liste.
+    let doubtful = e.get("/documents?doubtful=true").await;
+    assert_eq!(doubtful.body["total"], 1, "{}", doubtful.body);
+
+    // Requête refusée par le fournisseur : relecture en échec, puis écartée.
+    let r = e.post(&path, p1.clone()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    fake.push(fake_ai::error(400, "invalid_request_error"));
+    state
+        .ai
+        .run_reread(&pool, &state.storage, &FakeRenderer, doc_id)
+        .await
+        .unwrap();
+    let st = e.get(&path).await;
+    assert_eq!(st.body["latest"]["status"], "failed");
+    assert!(
+        st.body["latest"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("requête refusée")
+    );
+    let rid = st.body["latest"]["id"].as_str().unwrap();
+    let r = e
+        .post(&format!("/documents/{id}/reread/{rid}/discard"), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+
+    // Service indisponible : erreur passagère, la tâche sera reprise par la file.
+    let r = e.post(&path, p1.clone()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    for _ in 0..4 {
+        fake.push(fake_ai::error(529, "overloaded_error"));
+    }
+    assert!(
+        state
+            .ai
+            .run_reread(&pool, &state.storage, &FakeRenderer, doc_id)
+            .await
+            .is_err()
+    );
+    assert_eq!(e.get(&path).await.body["latest"]["status"], "queued");
+
+    // Plafond commun avec la classification : rien n'est envoyé.
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings_v25(true, false, 0)),
+        true,
+    )
+    .await;
+    fake.take();
+    state
+        .ai
+        .run_reread(&pool, &state.storage, &FakeRenderer, doc_id)
+        .await
+        .unwrap();
+    let st = e.get(&path).await;
+    assert_eq!(st.body["latest"]["status"], "failed");
+    assert!(
+        st.body["latest"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("plafond")
+    );
+    assert!(fake.take().messages.is_empty());
+}
+
+/// Documents migrés (étiquette `from:mayan`) pour la reprise.
+async fn migrated_docs(pool: &PgPool, c: &mut Client, n: usize) -> Vec<String> {
+    let texts: Vec<(String, String)> = (0..n)
+        .map(|i| {
+            (
+                format!("Migré {i}"),
+                format!("Facture EDL numéro {i}. Montant 84.20"),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = texts
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let ids = docs_with_text(pool, c, &refs).await;
+    let tag = c.post("/tags", json!({ "name": "from:mayan" })).await;
+    let tag = match tag.body["id"].as_str() {
+        Some(t) => t.to_owned(),
+        None => sqlx::query_scalar("SELECT id::text FROM tags WHERE name = 'from:mayan'")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+    };
+    for id in &ids {
+        sqlx::query("INSERT INTO document_tags (document_id, tag_id) VALUES ($1::uuid, $2::uuid)")
+            .bind(id)
+            .bind(&tag)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE documents SET status = 'filed' WHERE id = $1::uuid")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    ids
+}
+
+async fn poll_now(pool: &PgPool) {
+    sqlx::query("UPDATE ai_batches SET checked_at = now() - interval '2 minutes'")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ia_reprise_du_fonds_par_lots(pool: PgPool) {
+    use gedeon_core::ai::backfill::Tick;
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "eve", Role::Editor).await;
+    let state = ai_state(&pool, &fake.url);
+    let mut a = Client::with_state(state.clone());
+    a.login("admin", PASSWORD, None).await;
+    let mut e = Client::with_state(state.clone());
+    e.login("eve", PASSWORD, None).await;
+    let (cat, _, corr, _) = ai_catalog(&pool, &mut a).await;
+    let ids = migrated_docs(&pool, &mut a, 3).await;
+    // Document B déjà catégorisé ; un document non migré n'est jamais repris.
+    sqlx::query("UPDATE documents SET category_id = $2::uuid WHERE id = $1::uuid")
+        .bind(&ids[1])
+        .bind(&cat)
+        .execute(&pool)
+        .await
+        .unwrap();
+    docs_with_text(&pool, &mut a, &[("Récent", "Facture EDL")]).await;
+
+    // Administrateurs seulement.
+    assert_eq!(e.get("/ai/backfill").await.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        e.post("/ai/backfill/preview", json!({})).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        e.post("/ai/backfill", json!({})).await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    // Aperçu : nombre de documents, lots, coût (tarif des lots).
+    let pv = a
+        .post("/ai/backfill/preview", json!({ "filters": {} }))
+        .await;
+    assert_eq!(pv.status, StatusCode::OK, "{}", pv.body);
+    assert_eq!(pv.body["documents"], 3);
+    assert_eq!(pv.body["batches"], 1);
+    let likely = pv.body["estimated_cost_micros"].as_i64().unwrap();
+    assert!(likely > 0 && pv.body["max_cost_micros"].as_i64().unwrap() > likely);
+    let pv = a
+        .post(
+            "/ai/backfill/preview",
+            json!({ "filters": { "without_category": true } }),
+        )
+        .await;
+    assert_eq!(pv.body["documents"], 2);
+    let bad = a
+        .post(
+            "/ai/backfill/preview",
+            json!({ "filters": { "inconnu": true } }),
+        )
+        .await;
+    assert!(bad.status.is_client_error());
+
+    // Désactivée : refus. Puis lancement ; une seule campagne à la fois.
+    let r = a.post("/ai/backfill", json!({ "filters": {} })).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings_v25(false, true, 500)),
+        true,
+    )
+    .await;
+    let r = a.post("/ai/backfill", json!({ "filters": {} })).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    assert_eq!(
+        a.post("/ai/backfill", json!({ "filters": {} }))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+
+    // Premier passage du worker : un lot de trois requêtes, coût réservé.
+    fake.push(fake_ai::batch("msgbatch_01", "in_progress"));
+    let t = state.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(
+        t,
+        Tick {
+            submitted: 1,
+            collected: 0
+        }
+    );
+    let seen = fake.take();
+    let (route, body) = &seen.batches[0];
+    assert_eq!(route, "POST /v1/messages/batches");
+    let reqs = body["requests"].as_array().unwrap();
+    assert_eq!(reqs.len(), 3);
+    let mut sent: Vec<String> = reqs
+        .iter()
+        .map(|r| r["custom_id"].as_str().unwrap().to_owned())
+        .collect();
+    sent.sort();
+    let mut expected = ids.clone();
+    expected.sort();
+    assert_eq!(sent, expected);
+    assert_eq!(reqs[0]["params"]["output_config"]["effort"], "low");
+    assert!(reqs[0]["params"].get("stream").is_none());
+    let reserved: i64 =
+        sqlx::query_scalar("SELECT reserved_micros FROM ai_batches WHERE status = 'submitted'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(reserved > 0);
+
+    // Interrogation pas encore due : aucun appel.
+    let t = state.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(t, Tick::default());
+    assert!(fake.take().batches.is_empty());
+
+    // Redémarrage du worker (nouveau client) : le lot est retrouvé en base. Résultats
+    // dans un ordre quelconque : A proposé, B en erreur définitive, C expiré (renvoyé).
+    let restarted = ai_state(&pool, &fake.url);
+    poll_now(&pool).await;
+    fake.push(fake_ai::batch("msgbatch_01", "ended"));
+    fake.push(fake_ai::results(&[
+        json!({ "custom_id": ids[2], "result": { "type": "expired" } }),
+        json!({ "custom_id": ids[1], "result": { "type": "errored",
+                "error": { "type": "error", "error": { "type": "invalid_request_error", "message": "mauvais" } } } }),
+        fake_ai::succeeded(&ids[0], AI_ANSWER),
+    ]));
+    fake.push(fake_ai::batch("msgbatch_02", "in_progress"));
+    let t = restarted.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(
+        t,
+        Tick {
+            submitted: 1,
+            collected: 1
+        }
+    );
+    let seen = fake.take();
+    let routes: Vec<&str> = seen.batches.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(
+        routes,
+        [
+            "GET /v1/messages/batches/msgbatch_01",
+            "GET /v1/messages/batches/msgbatch_01/results",
+            "POST /v1/messages/batches"
+        ]
+    );
+    assert_eq!(seen.batches[2].1["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        seen.batches[2].1["requests"][0]["custom_id"],
+        ids[2].as_str()
+    );
+    // A : proposition enregistrée, écart avec le classement (déjà classé) ; rien appliqué.
+    let d = a.get(&format!("/documents/{}", ids[0])).await;
+    assert_eq!(d.body["ai_gap"], true);
+    assert_eq!(d.body["ai_proposal"]["category_id"], cat.as_str());
+    assert_eq!(d.body["category_id"], Value::Null);
+    assert_eq!(d.body["status"], "filed");
+    let (state_b, err_b): (String, Option<String>) =
+        sqlx::query_as("SELECT state, error FROM ai_backfill_items WHERE document_id = $1::uuid")
+            .bind(&ids[1])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state_b, "failed");
+    assert!(err_b.unwrap().contains("invalid_request_error"));
+    let usage = a.get("/settings/ai/usage").await;
+    assert_eq!(usage.body["months"][0]["calls"], 1);
+    // 1200 × 0,05 + 800 × 0,0625 + 150 × 0,25 = 147,5 → 148 micro-dollars (moitié prix).
+    assert_eq!(usage.body["months"][0]["cost_micros"], 148);
+    let (details,): (Value,) =
+        sqlx::query_as("SELECT details FROM audit_log WHERE action = 'ai.batch_collected'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(details["proposals"], 1);
+    assert_eq!(details["resent"], 1);
+    assert!(!details.to_string().contains("EDL"));
+
+    // Second lot : C réussit, la campagne se termine.
+    poll_now(&pool).await;
+    fake.push(fake_ai::batch("msgbatch_02", "ended"));
+    fake.push(fake_ai::results(&[fake_ai::succeeded(
+        &ids[2],
+        &AI_ANSWER.replace("\"K1\"", "\"\""),
+    )]));
+    let t = restarted.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(
+        t,
+        Tick {
+            submitted: 0,
+            collected: 1
+        }
+    );
+    let bf = a.get("/ai/backfill").await;
+    assert_eq!(bf.body["status"], "done", "{}", bf.body);
+    assert_eq!(bf.body["progress"]["done"], 2);
+    assert_eq!(bf.body["progress"]["failed"], 1);
+    assert_eq!(bf.body["gaps"], 2);
+    assert_eq!(bf.body["batches"].as_array().unwrap().len(), 2);
+    assert!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ai_batches WHERE status <> 'collected'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            == 0
+    );
+
+    // Écarts : filtre de la liste, puis examiné.
+    let gaps = e.get("/documents?ai_gap=true").await;
+    assert_eq!(gaps.body["total"], 2, "{}", gaps.body);
+    let r = e
+        .send(
+            "DELETE",
+            &format!("/documents/{}/ai-gap", ids[0]),
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(e.get("/documents?ai_gap=true").await.body["total"], 1);
+
+    // Annulation : le lot en cours est annulé chez le fournisseur.
+    let r = a
+        .post(
+            "/ai/backfill",
+            json!({ "filters": { "include_proposed": true } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    fake.push(fake_ai::batch("msgbatch_03", "in_progress"));
+    restarted.ai.backfill_tick(&pool).await.unwrap();
+    let r = a.post("/ai/backfill/cancel", json!({})).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    fake.take();
+    fake.push(fake_ai::batch("msgbatch_03", "canceling"));
+    restarted.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(
+        fake.take().batches[0].0,
+        "POST /v1/messages/batches/msgbatch_03/cancel"
+    );
+    poll_now(&pool).await;
+    fake.push(fake_ai::batch("msgbatch_03", "ended"));
+    fake.push(fake_ai::results(&[
+        json!({ "custom_id": ids[0], "result": { "type": "canceled" } }),
+        json!({ "custom_id": ids[1], "result": { "type": "canceled" } }),
+        json!({ "custom_id": ids[2], "result": { "type": "canceled" } }),
+    ]));
+    restarted.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(a.get("/ai/backfill").await.body["status"], "canceled");
+
+    // Plafond trop bas : pas de soumission, campagne en pause ; reprise après relèvement.
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings_v25(false, true, 0)),
+        true,
+    )
+    .await;
+    let r = a
+        .post(
+            "/ai/backfill",
+            json!({ "filters": { "include_proposed": true } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    fake.take();
+    let t = restarted.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(t, Tick::default());
+    assert!(fake.take().batches.is_empty());
+    let bf = a.get("/ai/backfill").await;
+    assert_eq!(bf.body["status"], "paused");
+    assert!(bf.body["message"].as_str().unwrap().contains("plafond"));
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings_v25(false, true, 500)),
+        true,
+    )
+    .await;
+    assert_eq!(
+        a.post("/ai/backfill/resume", json!({})).await.status,
+        StatusCode::NO_CONTENT
+    );
+    // Clé refusée à l'envoi : pause, avec le motif.
+    fake.push(fake_ai::error(401, "authentication_error"));
+    restarted.ai.backfill_tick(&pool).await.unwrap();
+    let bf = a.get("/ai/backfill").await;
+    assert_eq!(bf.body["status"], "paused");
+    assert!(bf.body["message"].as_str().unwrap().contains("clé"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ai_batches WHERE status <> 'collected'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let _ = corr;
 }
