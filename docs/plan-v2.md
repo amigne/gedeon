@@ -93,6 +93,7 @@ Les principes de travail de la V1 restent valables : voir [plan-v1.md](plan-v1.m
   - Les propositions passent par l'écran de revue. Les règles de la V1 priment ; l'IA complète.
 - Suivi : nombre d'appels, tokens et coût estimé par mois, dans **Paramètres**.
 - Tests : fournisseur simulé, réponses malformées, refus, quota dépassé, panne.
+- Réalisé : Anthropic seul (Mistral, OpenAI, compatible OpenAI prévus derrière la même interface), Claude Haiku 5.5 en effort `low`, réponse structurée validée strictement, catalogue mis en cache, plafond jamais dépassé par réservation du coût maximal. Détails : [exploitation](exploitation.md#classification-par-lia).
 
 ### V2.5 — Relecture par IA et reprise du fonds migré
 

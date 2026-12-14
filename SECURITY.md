@@ -87,9 +87,31 @@ Il ne protège pas contre :
 - ONNX Runtime est lié statiquement au binaire ; ses binaires officiels sont vérifiés
   par empreinte à la compilation.
 
+**Classification par l'IA** (désactivée par défaut) : nouvelle sortie de données
+
+- Seule fonction qui envoie du contenu de document hors de la machine : le texte lu
+  (OCR), tronqué à un plafond réglable, le titre et les noms du catalogue (catégories,
+  champs, correspondants et alias, étiquettes) partent chez le fournisseur (Anthropic).
+  Jamais le fichier ni ses images.
+- Activée seulement par un administrateur, avec sa propre clé d'API ; proposition
+  automatique limitée aux documents arrivés depuis l'activation (ni le fonds existant ni
+  les documents migrés) ; proposition manuelle réservée aux éditeurs, 60 par heure et
+  par compte.
+- HTTPS obligatoire vers le fournisseur (HTTP refusé, sauf vers la machine locale pour
+  les essais) ; racines de confiance intégrées.
+- Clé d'API chiffrée en base par la clé maîtresse ; jamais renvoyée par l'API, ni écrite
+  dans les journaux ou les messages d'erreur.
+- Plafond de dépense mensuel jamais dépassé (coût maximal réservé avant chaque appel).
+- Chaque envoi est journalisé (document, fournisseur, modèle, tokens, coût), sans le
+  texte envoyé ni la réponse.
+- Le texte du document est encadré et signalé au modèle comme une donnée, jamais une
+  instruction. La réponse est validée strictement (schéma JSON, références au catalogue
+  existant, valeurs des champs) et ne fait que pré-remplir la fiche : un document piégé
+  ne peut au pire que fausser une proposition, que l'utilisateur voit avant de valider.
+
 **Secrets**
 
-- Secrets TOTP et mots de passe IMAP et SMTP chiffrés en base (ChaCha20-Poly1305) par une clé
+- Clé d'API du fournisseur d'IA, secrets TOTP et mots de passe IMAP et SMTP chiffrés en base (ChaCha20-Poly1305) par une clé
   maîtresse hors de la base.
 
 **Sauvegardes**
@@ -127,6 +149,11 @@ Il ne protège pas contre :
   documents par e-mail, à n'importe quelle adresse. Un compte compromis peut donc faire
   sortir des documents, dans la limite du débit autorisé ; le journal d'audit en garde la
   trace. Réservez les comptes aux personnes de confiance.
+- **Données envoyées au fournisseur d'IA.** Une fois la classification activée, le texte
+  des nouveaux documents (données personnelles comprises : nom, adresse, numéro
+  d'assuré, IBAN…) est traité par le fournisseur selon ses propres conditions. Lisez-les
+  avant d'activer ; Gedeon ne peut pas les garantir. Désactivez la fonction pour arrêter
+  tout envoi.
 - **Authentification des courriels.** Le contrôle de l'expéditeur dépend des en-têtes
   `Authentication-Results` du serveur de réception. Sans ces en-têtes, seule l'adresse
   `From`, falsifiable, est vérifiée. Réservez la boîte surveillée à Gedeon et gardez sa

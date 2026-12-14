@@ -280,3 +280,73 @@ test('recherche par le sens : désactivée par défaut, plein texte inchangé', 
 	const list = await (await page.request.get('/api/v1/documents?q=facture')).json();
 	expect(list.semantic).toBeUndefined();
 });
+
+test('classification par l’IA : réglages, proposition automatique et manuelle (faux fournisseur)', async ({
+	page
+}) => {
+	const word = unique('Quarkon');
+	await login(page, ADMIN, PASSWORD);
+
+	// Réglages : désactivée par défaut ; clé enregistrée, test de connexion.
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'Classification par l’IA' }).click();
+	const enable = page.getByLabel('Proposer un classement par l’IA pour les nouveaux documents');
+	await expect(enable).not.toBeChecked();
+	await page.getByLabel(/^Clé d’API/).fill('sk-ant-e2e-cle-fictive');
+	await enable.check();
+	await page.getByLabel(/^Plafond de dépense mensuel/).fill('2');
+	await page.getByRole('button', { name: 'Enregistrer' }).click();
+	await expect(page.getByText('Réglages enregistrés.')).toBeVisible();
+	await page.getByRole('button', { name: 'Tester la connexion' }).click();
+	await expect(page.getByText(/Connexion réussie/)).toBeVisible();
+	// La clé n'est jamais renvoyée.
+	const settings = await (await page.request.get('/api/v1/settings/ai')).text();
+	expect(settings).not.toContain('sk-ant-e2e');
+	expect(JSON.parse(settings).has_key).toBe(true);
+
+	// Nouveau document : la proposition arrive après l'OCR, sans validation automatique.
+	await page.goto('/');
+	await page.locator('input[type="file"]').setInputFiles({
+		name: `scan ${word}.pdf`,
+		mimeType: 'application/pdf',
+		buffer: textPdf(['Electricite du Lac SA, Rue Fictive 2, 1000 Lausanne', `Facture ${word}`, 'Date 2026-11-03', 'Montant : 84.20'])
+	});
+	await expect(page.getByText('1 document ajouté')).toBeVisible();
+	await page.getByRole('link', { name: 'Classer maintenant' }).click();
+	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText('Facture', { timeout: 90_000 });
+	await expect(page.getByText('suggéré · proposition de l\'IA').first()).toBeVisible();
+	await expect(page.getByLabel(/^Montant/)).toHaveValue('84.20');
+	const docId = page.url().split('/documents/')[1].split('?')[0];
+	let detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(detail.category_id).toBeNull();
+	expect(detail.status).toBe('inbox');
+
+	// Correspondant absent du catalogue : créé seulement à la demande.
+	await expect(page.getByText(/« Électricité du Lac », absent de la liste/)).toBeVisible();
+	await page.getByRole('button', { name: 'Créer et choisir' }).click();
+	await expect(page.getByLabel(/^Correspondant/).locator('option:checked')).toHaveText('Électricité du Lac');
+
+	// Action manuelle : nouvelle proposition, coût affiché.
+	await page.getByRole('button', { name: 'Proposer un classement par l’IA' }).click();
+	await expect(page.getByText(/Proposition de l’IA reçue/)).toBeVisible();
+	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(detail.ai_error).toBeNull();
+	expect(detail.suggestions.correspondent_id).toBeTruthy();
+
+	// Suivi de la consommation.
+	const usage = await (await page.request.get('/api/v1/settings/ai/usage')).json();
+	expect(usage.months[0].calls).toBeGreaterThanOrEqual(2);
+	expect(usage.spent_micros).toBeGreaterThan(0);
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'Classification par l’IA' }).click();
+	await expect(page.getByRole('heading', { name: 'Consommation' })).toBeVisible();
+	await expect(page.getByText(/^Ce mois-ci :/)).toBeVisible();
+
+	// Désactivation : plus d'action manuelle sur la fiche.
+	await page.getByLabel('Proposer un classement par l’IA pour les nouveaux documents').uncheck();
+	await page.getByRole('button', { name: 'Enregistrer' }).click();
+	await expect(page.getByText('Réglages enregistrés.')).toBeVisible();
+	await page.goto(`/documents/${docId}`);
+	await expect(page.getByLabel('Titre')).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Proposer un classement par l’IA' })).toHaveCount(0);
+});

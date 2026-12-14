@@ -113,3 +113,11 @@ min_similarity = 0.45
 format = "text"
 # Filtre des journaux (syntaxe tracing), surchargeable par RUST_LOG.
 filter = "info"
+
+[ai]
+# Classification par l'IA (F-60). Activation, fournisseur, modèle, clé et plafonds se
+# règlent dans Paramètres (administrateurs) ; ici, seulement le raccordement réseau.
+# Adresse de l'API Anthropic (relais d'entreprise possible ; HTTPS obligatoire).
+anthropic_url = "https://api.anthropic.com"
+# Délai maximal d'un appel, en secondes.
+timeout_secs = 120

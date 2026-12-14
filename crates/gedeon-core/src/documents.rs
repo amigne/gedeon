@@ -133,6 +133,9 @@ pub struct Detail {
     pub review_notes: Value,
     /// Identifiants d'origine (document importé d'un autre logiciel).
     pub external_refs: Vec<ExternalRef>,
+    /// Dernière proposition de l'IA (F-60) et son éventuel échec.
+    pub ai_suggested_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub ai_error: Option<String>,
 }
 
 macro_rules! summary_columns {
@@ -172,6 +175,11 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
     .bind(id)
     .fetch_one(pool)
     .await?;
+    let (ai_suggested_at, ai_error): (Option<chrono::DateTime<chrono::Utc>>, Option<String>) =
+        sqlx::query_as("SELECT ai_suggested_at, ai_error FROM documents WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
     let processing = jobs::document_state(pool, id).await?;
     let files = sqlx::query_as::<_, DocumentFile>(
         "SELECT * FROM document_files WHERE document_id = $1 ORDER BY position",
@@ -226,6 +234,8 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
         processing,
         review_notes,
         external_refs,
+        ai_suggested_at,
+        ai_error,
     })
 }
 

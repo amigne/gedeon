@@ -41,6 +41,49 @@ pub struct Config {
     pub smtp: SmtpConfig,
     #[serde(default)]
     pub semantic: SemanticConfig,
+    #[serde(default)]
+    pub ai: AiConfig,
+}
+
+/// Classification assistée par IA (F-60). L'activation, le fournisseur, le modèle,
+/// la clé et les plafonds se règlent dans **Paramètres** (administrateurs) ; ce
+/// fichier ne fixe que le raccordement réseau.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AiConfig {
+    /// Adresse de l'API Anthropic (relais d'entreprise possible). HTTPS obligatoire,
+    /// sauf vers la machine locale (essais).
+    pub anthropic_url: String,
+    /// Délai maximal d'une requête, en secondes.
+    pub timeout_secs: u64,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            anthropic_url: "https://api.anthropic.com".into(),
+            timeout_secs: 120,
+        }
+    }
+}
+
+impl AiConfig {
+    pub fn validate(&self) -> Result<()> {
+        let u = self.anthropic_url.as_str();
+        let local = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
+            .iter()
+            .any(|p| u.starts_with(p));
+        if !(u.starts_with("https://") || local) || u.chars().any(char::is_whitespace) {
+            return Err(Error::Config(
+                "ai.anthropic_url : adresse https:// (http:// seulement vers la machine locale)"
+                    .into(),
+            ));
+        }
+        if !(10..=600).contains(&self.timeout_secs) {
+            return Err(Error::Config("ai.timeout_secs : de 10 à 600".into()));
+        }
+        Ok(())
+    }
 }
 
 /// Recherche par le sens (F-34, F-61) : modèle d'embeddings local.
@@ -501,6 +544,7 @@ impl Config {
         config.security.secret_box()?;
         config.backup.validate()?;
         config.semantic.validate()?;
+        config.ai.validate()?;
         Ok(config)
     }
 }

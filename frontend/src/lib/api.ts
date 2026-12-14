@@ -144,7 +144,19 @@ export interface Suggestions {
 	document_date?: string;
 	tag_ids?: string[];
 	amount?: string;
+	/** Valeurs de champs proposées par l'IA, par identifiant de champ. */
+	fields?: Record<string, unknown>;
+	/** Correspondant absent du catalogue, proposé par l'IA. */
+	new_correspondent?: { name: string; aliases: string[] };
+	/** Pages après lesquelles découper le document (IA). */
+	split_after?: number[];
 	reasons?: Record<string, string>;
+}
+
+export interface AiStatus {
+	enabled: boolean;
+	provider: string;
+	model: string;
 }
 
 export type RuleKind = 'keyword' | 'regex' | 'iban';
@@ -190,6 +202,8 @@ export interface DocumentDetail extends DocumentSummary {
 	suggestions: Suggestions;
 	processing: 'idle' | 'pending' | 'failed';
 	review_notes: ReviewNote[];
+	ai_suggested_at: string | null;
+	ai_error: string | null;
 	/** Identifiants d'origine (document importé d'un autre logiciel). */
 	external_refs: { system: string; external_id: string }[];
 }

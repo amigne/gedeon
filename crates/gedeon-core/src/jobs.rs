@@ -13,6 +13,8 @@ use crate::{Error, Result};
 
 /// Traitement complet d'un document : texte, OCR, vignettes, extraction, suggestions.
 pub const PROCESS_DOCUMENT: &str = "process_document";
+/// Proposition de classement par l'IA (F-60), après le traitement.
+pub const AI_CLASSIFY: &str = "ai_classify";
 
 /// Priorités (plus petit = plus urgent).
 pub const PRIORITY_INTERACTIVE: i16 = 10;
@@ -248,7 +250,18 @@ pub async fn document_state(pool: &PgPool, document_id: Uuid) -> Result<Processi
     .bind(PROCESS_DOCUMENT)
     .fetch_optional(pool)
     .await?;
+    // Proposition de l'IA en attente : la fiche se met à jour à son arrivée (un
+    // échec de l'IA n'est pas un échec du traitement).
+    let ai_pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE document_id = $1 AND kind = $2
+                        AND status IN ('queued', 'running'))",
+    )
+    .bind(document_id)
+    .bind(AI_CLASSIFY)
+    .fetch_one(pool)
+    .await?;
     Ok(match row.map(|r| r.0) {
+        _ if ai_pending => Processing::Pending,
         Some(JobStatus::Queued | JobStatus::Running) => Processing::Pending,
         Some(JobStatus::Failed) => Processing::Failed,
         _ => Processing::Idle,

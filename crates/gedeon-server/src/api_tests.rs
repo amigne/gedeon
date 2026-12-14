@@ -2549,6 +2549,9 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
         ("DELETE", format!("/saved-searches/{id}"), false),
         ("PUT", "/settings/smtp".into(), true),
         ("POST", "/settings/smtp/test".into(), true),
+        ("PUT", "/settings/ai".into(), true),
+        ("POST", "/settings/ai/test".into(), true),
+        ("POST", format!("/documents/{id}/ai-suggest"), true),
         ("POST", "/email".into(), false),
         ("POST", format!("/deadlines/{id}/{other}"), true),
         ("PUT", "/account/reminders".into(), false),
@@ -2592,6 +2595,9 @@ async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
         "/deadlines",
         "/account/reminders",
         "/semantic",
+        "/settings/ai",
+        "/settings/ai/usage",
+        "/ai/status",
     ] {
         let r = anon.get(path).await;
         assert_eq!(
@@ -2623,7 +2629,15 @@ async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
             r.status
         );
     }
-    for path in ["/users", "/audit", "/backups", "/sources", "/settings/smtp"] {
+    for path in [
+        "/users",
+        "/audit",
+        "/backups",
+        "/sources",
+        "/settings/smtp",
+        "/settings/ai",
+        "/settings/ai/usage",
+    ] {
         assert_eq!(
             reader.get(path).await.status,
             StatusCode::FORBIDDEN,
@@ -4267,5 +4281,710 @@ async fn suggestions_par_documents_semblables(pool: PgPool) {
         d["suggestions"].get("category_id").is_none(),
         "{}",
         d["suggestions"]
+    );
+}
+
+// --- Classification par l'IA (V2.4, F-60) -------------------------------------------
+
+/// Faux serveur de l'API Anthropic : réponses programmées, requêtes enregistrées.
+mod fake_ai {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use axum::Router;
+    use axum::extract::{Path, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+
+    #[derive(Clone)]
+    pub struct Scripted {
+        pub status: u16,
+        pub headers: Vec<(&'static str, String)>,
+        pub body: String,
+    }
+
+    #[derive(Default)]
+    pub struct Seen {
+        pub messages: Vec<(HeaderMap, Value)>,
+        pub models: Vec<(HeaderMap, String)>,
+    }
+
+    #[derive(Clone, Default)]
+    struct Shared {
+        replies: Arc<Mutex<VecDeque<Scripted>>>,
+        seen: Arc<Mutex<Seen>>,
+    }
+
+    pub struct FakeAi {
+        pub url: String,
+        shared: Shared,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for FakeAi {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    pub fn answer(json_text: &str) -> Scripted {
+        let body = json!({
+            "id": "msg_test", "type": "message", "role": "assistant",
+            "model": "claude-haiku-5-5",
+            "content": [
+                { "type": "thinking", "thinking": "", "signature": "x" },
+                { "type": "text", "text": json_text }
+            ],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 1200, "output_tokens": 150,
+                "cache_creation_input_tokens": 800, "cache_read_input_tokens": 0
+            }
+        });
+        Scripted {
+            status: 200,
+            headers: vec![],
+            body: body.to_string(),
+        }
+    }
+
+    pub fn stop(reason: &str, text: &str) -> Scripted {
+        let body = json!({
+            "content": [{ "type": "text", "text": text }],
+            "stop_reason": reason,
+            "stop_details": if reason == "refusal" {
+                json!({ "type": "refusal", "category": "cyber", "explanation": null })
+            } else { Value::Null },
+            "usage": { "input_tokens": 1000, "output_tokens": 4096 }
+        });
+        Scripted {
+            status: 200,
+            headers: vec![],
+            body: body.to_string(),
+        }
+    }
+
+    pub fn error(status: u16, kind: &str) -> Scripted {
+        Scripted {
+            status,
+            headers: vec![],
+            body:
+                json!({ "type": "error", "error": { "type": kind, "message": "message de test" } })
+                    .to_string(),
+        }
+    }
+
+    async fn messages(State(s): State<Shared>, headers: HeaderMap, body: String) -> Response {
+        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        s.seen.lock().unwrap().messages.push((headers, v));
+        let next = s.replies.lock().unwrap().pop_front();
+        reply(next)
+    }
+
+    async fn model(
+        State(s): State<Shared>,
+        headers: HeaderMap,
+        Path(id): Path<String>,
+    ) -> Response {
+        s.seen.lock().unwrap().models.push((headers, id));
+        let next = s.replies.lock().unwrap().pop_front();
+        reply(next)
+    }
+
+    fn reply(next: Option<Scripted>) -> Response {
+        let Some(r) = next else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "aucune réponse programmée",
+            )
+                .into_response();
+        };
+        let mut resp = (StatusCode::from_u16(r.status).unwrap(), r.body).into_response();
+        for (k, v) in r.headers {
+            resp.headers_mut().insert(k, v.parse().unwrap());
+        }
+        resp
+    }
+
+    impl FakeAi {
+        pub async fn start() -> Self {
+            let shared = Shared::default();
+            let app = Router::new()
+                .route("/v1/messages", post(messages))
+                .route("/v1/models/{id}", get(model))
+                .with_state(shared.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let task = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            Self { url, shared, task }
+        }
+
+        pub fn push(&self, r: Scripted) {
+            self.shared.replies.lock().unwrap().push_back(r);
+        }
+
+        pub fn take(&self) -> Seen {
+            std::mem::take(&mut *self.shared.seen.lock().unwrap())
+        }
+    }
+}
+
+use fake_ai::FakeAi;
+
+const AI_KEY: &str = "sk-ant-test-0123456789";
+
+fn ai_state(pool: &PgPool, url: &str) -> crate::app::AppState {
+    let cfg = gedeon_core::config::AiConfig {
+        anthropic_url: url.into(),
+        timeout_secs: 10,
+    };
+    crate::app::AppState {
+        ai: gedeon_core::ai::Ai::new(gedeon_core::crypto::SecretBox::from_bytes([7; 32]), &cfg)
+            .unwrap()
+            .with_retry_base(std::time::Duration::from_millis(5)),
+        ..test_state(pool.clone())
+    }
+}
+
+fn ai_settings(enabled: bool, key: Option<&str>, budget_cents: u32) -> Value {
+    let mut v = json!({
+        "enabled": enabled, "provider": "anthropic", "model": "claude-haiku-5-5",
+        "monthly_budget_cents": budget_cents, "max_chars": 1000, "instructions": ""
+    });
+    if let Some(k) = key {
+        v["api_key"] = json!(k);
+    }
+    v
+}
+
+/// Catalogue fictif : catégorie « Factures » (montant), un correspondant, une étiquette.
+async fn ai_catalog(pool: &PgPool, c: &mut Client) -> (String, String, String, String) {
+    // Catalogue initial retiré : les références (C1, F1…) sont alors connues.
+    for t in ["category_fields", "categories", "custom_fields"] {
+        sqlx::query(&format!("DELETE FROM {t}"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    let f = c
+        .post("/fields", json!({ "name": "Montant", "kind": "monetary" }))
+        .await;
+    assert_eq!(f.status, StatusCode::CREATED, "{}", f.body);
+    let field = f.body["id"].as_str().unwrap().to_owned();
+    let cat = c
+        .post(
+            "/categories",
+            json!({ "name": "Factures", "fields": [{ "field_id": field }] }),
+        )
+        .await;
+    assert_eq!(cat.status, StatusCode::CREATED, "{}", cat.body);
+    let corr = c
+        .post(
+            "/correspondents",
+            json!({ "name": "Électricité du Lac", "aliases": ["EDL SA"] }),
+        )
+        .await;
+    assert_eq!(corr.status, StatusCode::CREATED, "{}", corr.body);
+    let tag = c.post("/tags", json!({ "name": "logement" })).await;
+    assert_eq!(tag.status, StatusCode::CREATED, "{}", tag.body);
+    (
+        cat.body["id"].as_str().unwrap().to_owned(),
+        field,
+        corr.body["id"].as_str().unwrap().to_owned(),
+        tag.body["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// Réponse valide : C1 = Factures, F1 = Montant, K1 = Électricité du Lac, T1 = logement.
+const AI_ANSWER: &str = r#"{"category":"C1","correspondent":"K1",
+  "new_correspondent":{"name":"","aliases":[]},"document_date":"2026-11-03",
+  "fields":[{"field":"F1","value":"84.20"}],"tags":["T1","T9"],"split_after_pages":[]}"#;
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ia_reglages_cle_et_test_de_connexion(pool: PgPool) {
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "lea", Role::Reader).await;
+    user(&pool, "eve", Role::Editor).await;
+    let mut a = Client::with_state(ai_state(&pool, &fake.url));
+    a.login("admin", PASSWORD, None).await;
+
+    // Valeurs par défaut : désactivée, Claude Haiku 5.5, aucune clé.
+    let st = a.get("/settings/ai").await;
+    assert_eq!(st.status, StatusCode::OK, "{}", st.body);
+    assert_eq!(st.body["enabled"], false);
+    assert_eq!(st.body["model"], "claude-haiku-5-5");
+    assert_eq!(st.body["has_key"], false);
+    assert_eq!(st.body["effort"], "low");
+
+    // Lecteur et éditeur : aucun accès aux réglages.
+    for who in ["lea", "eve"] {
+        let mut r = Client::with_state(ai_state(&pool, &fake.url));
+        r.login(who, PASSWORD, None).await;
+        assert_eq!(r.get("/settings/ai").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            r.get("/settings/ai/usage").await.status,
+            StatusCode::FORBIDDEN
+        );
+        let put = r
+            .send(
+                "PUT",
+                "/settings/ai",
+                Some(ai_settings(true, Some(AI_KEY), 500)),
+                true,
+            )
+            .await;
+        assert_eq!(put.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            r.post("/settings/ai/test", json!({})).await.status,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    // Refus : activation sans clé, fournisseur prévu mais non disponible, modèle
+    // inconnu, plafonds hors limites, champ inconnu.
+    let bad = [
+        ai_settings(true, None, 500),
+        json!({ "enabled": false, "provider": "mistral", "model": "claude-haiku-5-5",
+                "monthly_budget_cents": 500, "max_chars": 1000 }),
+        json!({ "enabled": false, "provider": "anthropic", "model": "gpt-5",
+                "monthly_budget_cents": 500, "max_chars": 1000 }),
+        json!({ "enabled": false, "provider": "anthropic", "model": "claude-haiku-5-5",
+                "monthly_budget_cents": 500, "max_chars": 10 }),
+        json!({ "enabled": false, "provider": "anthropic", "model": "claude-haiku-5-5",
+                "monthly_budget_cents": 500, "max_chars": 1000, "key": "x" }),
+    ];
+    for body in bad {
+        let r = a
+            .send("PUT", "/settings/ai", Some(body.clone()), true)
+            .await;
+        assert!(r.status.is_client_error(), "{body} : {}", r.status);
+    }
+    // Test sans clé : refusé sans appel.
+    assert_eq!(
+        a.post("/settings/ai/test", json!({})).await.status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Clé enregistrée : chiffrée, jamais renvoyée ni journalisée.
+    let r = a
+        .send(
+            "PUT",
+            "/settings/ai",
+            Some(ai_settings(true, Some(AI_KEY), 500)),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["has_key"], true);
+    assert!(!r.body.to_string().contains(AI_KEY));
+    assert!(
+        !a.get("/settings/ai")
+            .await
+            .body
+            .to_string()
+            .contains(AI_KEY)
+    );
+    let secret: Vec<u8> = sqlx::query_scalar("SELECT secret FROM ai_settings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!secret.windows(AI_KEY.len()).any(|w| w == AI_KEY.as_bytes()));
+    let audit: Vec<String> = sqlx::query_scalar("SELECT details::text FROM audit_log")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(audit.iter().all(|d| !d.contains(AI_KEY)));
+    // Sans nouvelle clé : la clé enregistrée est conservée.
+    let r = a
+        .send(
+            "PUT",
+            "/settings/ai",
+            Some(ai_settings(true, None, 700)),
+            true,
+        )
+        .await;
+    assert_eq!(r.body["has_key"], true, "{}", r.body);
+
+    // Test de connexion : description du modèle, avec la clé et la version d'API.
+    fake.push(fake_ai::Scripted {
+        status: 200,
+        headers: vec![],
+        body: "{}".into(),
+    });
+    let t = a.post("/settings/ai/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::OK, "{}", t.body);
+    let seen = fake.take();
+    let (h, model) = &seen.models[0];
+    assert_eq!(model, "claude-haiku-5-5");
+    assert_eq!(h["x-api-key"], AI_KEY);
+    assert_eq!(h["anthropic-version"], "2026-10-21");
+    // Clé refusée, modèle inconnu, service injoignable : messages clairs, sans la clé.
+    fake.push(fake_ai::error(401, "authentication_error"));
+    let t = a.post("/settings/ai/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::BAD_GATEWAY);
+    assert!(
+        t.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("clé d'API refusée")
+    );
+    assert!(!t.body.to_string().contains(AI_KEY));
+    fake.push(fake_ai::error(404, "not_found_error"));
+    let t = a.post("/settings/ai/test", json!({})).await;
+    assert!(
+        t.body["message"].as_str().unwrap().contains("inconnu"),
+        "{}",
+        t.body
+    );
+    let mut down = Client::with_state(ai_state(&pool, "http://127.0.0.1:9"));
+    down.login("admin", PASSWORD, None).await;
+    let t = down.post("/settings/ai/test", json!({})).await;
+    assert_eq!(t.status, StatusCode::BAD_GATEWAY, "{}", t.body);
+
+    // Effacement de la clé : la classification ne peut plus rester active.
+    let mut body = ai_settings(false, None, 500);
+    body["clear_key"] = json!(true);
+    let r = a.send("PUT", "/settings/ai", Some(body), true).await;
+    assert_eq!(r.body["has_key"], false, "{}", r.body);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ia_proposition_manuelle_et_erreurs(pool: PgPool) {
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "eve", Role::Editor).await;
+    user(&pool, "lea", Role::Reader).await;
+    let mut a = Client::with_state(ai_state(&pool, &fake.url));
+    a.login("admin", PASSWORD, None).await;
+    let mut e = Client::with_state(ai_state(&pool, &fake.url));
+    e.login("eve", PASSWORD, None).await;
+    let (cat, field, corr, tag) = ai_catalog(&pool, &mut a).await;
+    let long = "Facture d'électricité novembre. Montant 84.20 CHF. ".repeat(60);
+    let ids = docs_with_text(
+        &pool,
+        &mut e,
+        &[("Scan 1", long.as_str()), ("Scan 2", "Texte")],
+    )
+    .await;
+    let path = format!("/documents/{}/ai-suggest", ids[0]);
+
+    // Désactivée : refus clair, aucun appel.
+    let r = e.post(&path, json!({})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings(true, Some(AI_KEY), 500)),
+        true,
+    )
+    .await;
+
+    // Lecteur : refusé.
+    let mut l = Client::with_state(ai_state(&pool, &fake.url));
+    l.login("lea", PASSWORD, None).await;
+    assert_eq!(l.post(&path, json!({})).await.status, StatusCode::FORBIDDEN);
+
+    // Réponse valide.
+    fake.push(fake_ai::answer(AI_ANSWER));
+    let r = e.post(&path, json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["proposal"]["category_id"], cat.as_str());
+    assert_eq!(r.body["proposal"]["correspondent_id"], corr.as_str());
+    assert_eq!(r.body["proposal"]["fields"][&field], "84.20");
+    assert_eq!(r.body["proposal"]["tag_ids"], json!([tag]));
+    assert_eq!(r.body["proposal"]["discarded"], 1);
+    let s = &r.body["suggestions"];
+    assert_eq!(s["category_id"], cat.as_str());
+    assert_eq!(s["document_date"], "2026-11-03");
+    assert_eq!(s["reasons"]["category_id"], "proposition de l'IA");
+    assert_eq!(s["fields"][&field], "84.20");
+
+    // Requête envoyée : modèle, effort, réponse structurée, cache, ni prefill ni
+    // température ; seul le texte tronqué part, jamais le fichier.
+    let seen = fake.take();
+    let (h, body) = &seen.messages[0];
+    assert_eq!(h["x-api-key"], AI_KEY);
+    assert_eq!(h["anthropic-version"], "2026-10-21");
+    assert_eq!(body["model"], "claude-haiku-5-5");
+    assert_eq!(body["output_config"]["effort"], "low");
+    assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+    assert_eq!(body["system"][1]["cache_control"]["type"], "ephemeral");
+    assert!(
+        body["system"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("K1 | Électricité du Lac | alias : EDL SA")
+    );
+    assert!(body.get("temperature").is_none());
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    let sent = body["messages"][0]["content"].as_str().unwrap();
+    assert!(sent.contains("<document>") && sent.contains("[… texte tronqué]"));
+    assert!(sent.chars().count() < 1200, "{}", sent.chars().count());
+    assert!(!body.to_string().contains("base64"));
+
+    // Suivi et journal : tokens et coût, sans le texte.
+    let u = a.get("/settings/ai/usage").await;
+    assert_eq!(u.status, StatusCode::OK, "{}", u.body);
+    let m = &u.body["months"][0];
+    assert_eq!(m["calls"], 1);
+    assert_eq!(m["input_tokens"], 1200);
+    assert_eq!(m["cache_write_tokens"], 800);
+    // 1200 × 0,10 + 800 × 0,125 + 150 × 0,50 = 295 micro-dollars.
+    assert_eq!(m["cost_micros"], 295);
+    let (details,): (Value,) = sqlx::query_as(
+        "SELECT details FROM audit_log WHERE action = 'ai.request' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(details["model"], "claude-haiku-5-5");
+    assert_eq!(details["provider"], "anthropic");
+    assert_eq!(details["trigger"], "manual");
+    assert_eq!(details["output_tokens"], 150);
+    assert!(!details.to_string().contains("Montant 84.20"));
+
+    // Les règles priment : une catégorie trouvée par une règle n'est pas remplacée,
+    // la nouvelle proposition remplace l'ancienne pour le reste.
+    let other = a.post("/categories", json!({ "name": "Divers" })).await;
+    let other = other.body["id"].as_str().unwrap().to_owned();
+    sqlx::query(
+        "UPDATE documents SET suggestions = jsonb_build_object('category_id', $2::text,
+            'reasons', jsonb_build_object('category_id', 'règle « Électricité »'))
+         WHERE id = $1::uuid",
+    )
+    .bind(&ids[0])
+    .bind(&other)
+    .execute(&pool)
+    .await
+    .unwrap();
+    fake.push(fake_ai::answer(AI_ANSWER));
+    let r = e.post(&path, json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let s = &r.body["suggestions"];
+    assert_eq!(s["category_id"], other.as_str());
+    assert_eq!(s["reasons"]["category_id"], "règle « Électricité »");
+    assert_eq!(s["correspondent_id"], corr.as_str());
+    assert_eq!(s["reasons"]["correspondent_id"], "proposition de l'IA");
+    fake.take();
+
+    // Erreurs : chacune laisse un message sur le document et compte comme échec.
+    let cases: Vec<(Vec<fake_ai::Scripted>, &str)> = vec![
+        (
+            vec![fake_ai::answer("Voici mon avis : Factures")],
+            "non conforme",
+        ),
+        (
+            vec![fake_ai::answer(r#"{"category":"C1"}"#)],
+            "non conforme",
+        ),
+        (vec![fake_ai::stop("refusal", "")], "refusé"),
+        (
+            vec![fake_ai::stop("max_tokens", "{\"category\":")],
+            "incomplète",
+        ),
+        (
+            vec![fake_ai::error(401, "authentication_error")],
+            "clé d'API refusée",
+        ),
+        (
+            vec![fake_ai::error(400, "invalid_request_error")],
+            "requête refusée (400)",
+        ),
+        (
+            vec![fake_ai::error(529, "overloaded_error"); 4],
+            "après 4 essais",
+        ),
+    ];
+    for (replies, expected) in cases {
+        for r in replies {
+            fake.push(r);
+        }
+        let r = e
+            .post(&format!("/documents/{}/ai-suggest", ids[1]), json!({}))
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{expected} : {}", r.body);
+        let msg = r.body["message"].as_str().unwrap();
+        assert!(msg.contains(expected), "{expected} : {msg}");
+        assert!(!msg.contains(AI_KEY));
+        let (err,): (Option<String>,) =
+            sqlx::query_as("SELECT ai_error FROM documents WHERE id = $1::uuid")
+                .bind(&ids[1])
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(err.unwrap().contains(expected));
+    }
+    // 429 puis 529 : nouveaux essais (retry-after respecté), puis succès.
+    fake.take();
+    let mut busy = fake_ai::error(429, "rate_limit_error");
+    busy.headers.push(("retry-after", "0".into()));
+    fake.push(busy);
+    fake.push(fake_ai::error(529, "overloaded_error"));
+    fake.push(fake_ai::answer(AI_ANSWER));
+    let r = e
+        .post(&format!("/documents/{}/ai-suggest", ids[1]), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(fake.take().messages.len(), 3);
+    // Service injoignable.
+    let mut down = Client::with_state(ai_state(&pool, "http://127.0.0.1:9"));
+    down.login("eve", PASSWORD, None).await;
+    let r = down.post(&path, json!({})).await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("connexion impossible")
+    );
+
+    let u = a.get("/settings/ai/usage").await;
+    // 2 réussites + 7 cas d'erreur (4 essais sur 529 : une seule demande) + 1 après
+    // nouveaux essais + 1 injoignable.
+    assert_eq!(u.body["months"][0]["calls"], 11, "{}", u.body);
+    assert_eq!(u.body["months"][0]["failures"], 8, "{}", u.body);
+
+    // Plafond : jamais dépassé, l'appel n'a pas lieu ; levé si le plafond est relevé.
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings(true, None, 0)),
+        true,
+    )
+    .await;
+    let r = e.post(&path, json!({})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert!(r.body["message"].as_str().unwrap().contains("plafond"));
+    assert!(fake.take().messages.is_empty());
+    let u = a.get("/settings/ai/usage").await;
+    assert_eq!(u.body["capped"], true);
+    let alerts = gedeon_core::alerts::current(&pool, false).await.unwrap();
+    assert!(alerts.iter().any(|i| i.key.starts_with("ai:budget:")));
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings(true, None, 500)),
+        true,
+    )
+    .await;
+    assert_eq!(a.get("/settings/ai/usage").await.body["capped"], false);
+    fake.push(fake_ai::answer(AI_ANSWER));
+    assert_eq!(e.post(&path, json!({})).await.status, StatusCode::OK);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn ia_proposition_automatique_apres_traitement(pool: PgPool) {
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    let state = ai_state(&pool, &fake.url);
+    let mut a = Client::with_state(state.clone());
+    a.login("admin", PASSWORD, None).await;
+    let (cat, _, _, _) = ai_catalog(&pool, &mut a).await;
+    // Document arrivé avant l'activation : jamais proposé automatiquement.
+    let old = docs_with_text(&pool, &mut a, &[("Ancien", "Facture EDL")]).await;
+    sqlx::query("UPDATE documents SET created_at = now() - interval '1 day'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings(true, Some(AI_KEY), 500)),
+        true,
+    )
+    .await;
+    let ids = docs_with_text(
+        &pool,
+        &mut a,
+        &[
+            ("Nouveau", "Facture EDL"),
+            ("Migré", "Facture EDL"),
+            ("Vide", " "),
+        ],
+    )
+    .await;
+    let mayan = a.post("/tags", json!({ "name": "from:mayan" })).await;
+    sqlx::query("INSERT INTO document_tags (document_id, tag_id) VALUES ($1::uuid, $2::uuid)")
+        .bind(&ids[1])
+        .bind(mayan.body["id"].as_str().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for id in old.iter().chain(&ids) {
+        gedeon_core::ai::after_processing(&pool, id.parse().unwrap())
+            .await
+            .unwrap();
+    }
+    let queued: Vec<String> = sqlx::query_scalar(
+        "SELECT document_id::text FROM jobs WHERE kind = 'ai_classify' AND status = 'queued'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, vec![ids[0].clone()]);
+
+    // Le worker traite la tâche ; la proposition est fusionnée et n'est pas refaite.
+    fake.push(fake_ai::answer(AI_ANSWER));
+    let dir = tempfile::tempdir().unwrap();
+    let p = gedeon_core::processing::Processor::new(
+        pool.clone(),
+        gedeon_core::storage::Storage::new(dir.path()),
+        &Default::default(),
+    )
+    .unwrap()
+    .with_ai(state.ai.clone());
+    let job = gedeon_core::jobs::claim(&pool).await.unwrap().unwrap();
+    assert_eq!(job.kind, "ai_classify");
+    p.run(&job).await.unwrap();
+    let d = a.get(&format!("/documents/{}", ids[0])).await;
+    assert_eq!(d.body["suggestions"]["category_id"], cat.as_str());
+    assert!(
+        !gedeon_core::ai::wants_auto(&pool, ids[0].parse().unwrap())
+            .await
+            .unwrap()
+    );
+    let (details,): (Value,) =
+        sqlx::query_as("SELECT details FROM audit_log WHERE action = 'ai.request'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(details["trigger"], "auto");
+
+    // Service indisponible : la tâche échoue (nouvel essai plus tard par la file) ;
+    // refus : noté, sans nouvel essai.
+    let fresh = docs_with_text(&pool, &mut a, &[("Autre", "Facture EDL")]).await;
+    let id: uuid::Uuid = fresh[0].parse().unwrap();
+    for _ in 0..4 {
+        fake.push(fake_ai::error(503, "api_error"));
+    }
+    assert!(state.ai.run_job(&pool, id).await.is_err());
+    assert!(gedeon_core::ai::wants_auto(&pool, id).await.unwrap());
+    fake.push(fake_ai::stop("refusal", ""));
+    assert!(state.ai.run_job(&pool, id).await.is_ok());
+    assert!(!gedeon_core::ai::wants_auto(&pool, id).await.unwrap());
+
+    // Plafond atteint : plus de mise en file.
+    let next = docs_with_text(&pool, &mut a, &[("Encore", "Facture EDL")]).await;
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings(true, None, 0)),
+        true,
+    )
+    .await;
+    let r = a
+        .post(&format!("/documents/{}/ai-suggest", next[0]), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        !gedeon_core::ai::wants_auto(&pool, next[0].parse().unwrap())
+            .await
+            .unwrap()
     );
 }

@@ -58,15 +58,30 @@ if [ -n "${GEDEON_IMAGE:-}" ]; then
     echo "GEDEON_IMAGE=$GEDEON_IMAGE" >> "$work/.env"
 fi
 
+image=${GEDEON_IMAGE:-gedeon:local}
 cat > "$work/compose.override.yaml" <<YAML
-# HTTP local : cookie sans l'attribut Secure.
+# HTTP local : cookie sans l'attribut Secure. Classification par l'IA : faux
+# fournisseur (e2e/fake-ai.py) dans l'espace réseau de l'app et du worker, sur
+# 127.0.0.1 ; aucun appel réel.
 services:
   app:
     environment:
       GEDEON_SESSION__COOKIE_SECURE: "false"
+      GEDEON_AI__ANTHROPIC_URL: "http://127.0.0.1:18080"
   worker:
     environment:
       GEDEON_SESSION__COOKIE_SECURE: "false"
+      GEDEON_AI__ANTHROPIC_URL: "http://127.0.0.1:18080"
+  fake-ai-app:
+    image: $image
+    entrypoint: ["python3", "/fake/fake-ai.py", "18080"]
+    network_mode: "service:app"
+    volumes: ["$root/e2e/fake-ai.py:/fake/fake-ai.py:ro"]
+  fake-ai-worker:
+    image: $image
+    entrypoint: ["python3", "/fake/fake-ai.py", "18080"]
+    network_mode: "service:worker"
+    volumes: ["$root/e2e/fake-ai.py:/fake/fake-ai.py:ro"]
 secrets:
   db_password:
     file: $work/secrets/db_password

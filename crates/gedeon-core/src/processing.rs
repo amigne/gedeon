@@ -6,6 +6,7 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::ai::{self, Ai};
 use crate::config::ProcessingConfig;
 use crate::documents::{self, Detail, DocumentFile};
 use crate::extract::Tools;
@@ -21,6 +22,8 @@ pub struct Processor {
     pool: PgPool,
     storage: Storage,
     tools: Tools,
+    /// Classification par l'IA (absente : les tâches correspondantes sont ignorées).
+    ai: Option<Ai>,
 }
 
 /// Nom de la version OCR : `01-facture.pdf` → `01-facture.ocr.pdf`.
@@ -35,12 +38,22 @@ impl Processor {
             pool,
             storage,
             tools: Tools::new(config)?,
+            ai: None,
         })
+    }
+
+    pub fn with_ai(mut self, ai: Ai) -> Self {
+        self.ai = Some(ai);
+        self
     }
 
     pub async fn run(&self, job: &Job) -> Result<()> {
         match (job.kind.as_str(), job.document_id) {
             (jobs::PROCESS_DOCUMENT, Some(id)) => self.process_document(id).await,
+            (jobs::AI_CLASSIFY, Some(id)) => match &self.ai {
+                Some(ai) => ai.run_job(&self.pool, id).await,
+                None => Ok(()),
+            },
             (kind, _) => Err(Error::Processing(format!("type de tâche inconnu : {kind}"))),
         }
     }
@@ -119,6 +132,8 @@ impl Processor {
         .await?;
         // Documents semblables (vecteurs déjà calculés, texte inchangé).
         semantic::apply_neighbor_suggestions(&self.pool, id).await?;
+        // Proposition de l'IA : fusion d'une proposition existante, ou mise en file.
+        ai::after_processing(&self.pool, id).await?;
         documents::sync_metadata(&self.pool, &self.storage, id).await?;
 
         if errors.is_empty() {

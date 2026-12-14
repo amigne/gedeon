@@ -8,6 +8,10 @@ HTTPS sur le réseau local. Comptez une demi-heure.
 - **Machine** : Debian 13 (trixie), 2 vCPU et 3 Go de RAM suffisent pour un foyer.
   La recherche par le sens, facultative, demande environ 600 Mo de mémoire de plus (voir
   [exploitation](exploitation.md#recherche-par-le-sens)).
+- **Classification par l'IA** (facultative, désactivée par défaut) : une clé d'API
+  Anthropic et un accès sortant à `api.anthropic.com`. Le texte des documents est alors
+  envoyé au fournisseur : lisez [exploitation](exploitation.md#classification-par-lia)
+  avant de l'activer.
 - **Disque** : place pour les documents, environ 2,5 fois leur volume, plus les sauvegardes. Ce
   volume comprend les originaux, les versions OCR et les miniatures.
 - **Docker Engine** avec le greffon Compose, installé depuis le

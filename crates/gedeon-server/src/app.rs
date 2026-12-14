@@ -49,6 +49,8 @@ pub struct AppState {
     pub mailer: Mailer,
     /// Recherche par le sens (absente si désactivée dans la configuration).
     pub semantic: Option<Arc<gedeon_core::semantic::QueryEncoder>>,
+    /// Classification par l'IA (réglages lus en base à chaque appel).
+    pub ai: gedeon_core::ai::Ai,
 }
 
 impl AppState {
@@ -68,6 +70,7 @@ impl AppState {
             render_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             backup: Arc::new(config.backup.clone()),
             mailer: Mailer::new(config.security.secret_box()?, config.smtp.ca_file.clone()),
+            ai: gedeon_core::ai::Ai::new(config.security.secret_box()?, &config.ai)?,
             semantic: config.semantic.enabled.then(|| {
                 Arc::new(gedeon_core::semantic::QueryEncoder::new(
                     &config.semantic,
@@ -97,6 +100,7 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         .merge(routes::backups::router())
         .merge(routes::mail::router())
         .merge(routes::semantic::router())
+        .merge(routes::ai::router())
         .merge(routes::deadlines::router())
         .fallback(api_not_found)
         // Les réponses de l'API contiennent des données personnelles : jamais en cache.
@@ -201,6 +205,8 @@ pub mod tests {
             backup: Arc::new(Default::default()),
             mailer: Mailer::new(SecretBox::from_bytes([7; 32]), None),
             semantic: None,
+            ai: gedeon_core::ai::Ai::new(SecretBox::from_bytes([7; 32]), &Default::default())
+                .unwrap(),
         }
     }
 

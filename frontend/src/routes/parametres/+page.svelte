@@ -14,6 +14,7 @@
 		BackupSettings,
 		MailSettings,
 		SemanticSettings,
+		AiSettings,
 		type Field,
 		type FieldKind,
 		type Rule,
@@ -30,7 +31,8 @@
 		| 'sources'
 		| 'backups'
 		| 'mail'
-		| 'semantic';
+		| 'semantic'
+		| 'ai';
 	let tabs = $derived<[Tab, string][]>([
 		['categories', 'Catégories'],
 		['fields', 'Champs'],
@@ -42,7 +44,8 @@
 					['sources', 'Sources'],
 					['backups', 'Sauvegardes'],
 					['mail', 'E-mail'],
-					['semantic', 'Recherche par le sens']
+					['semantic', 'Recherche par le sens'],
+					['ai', 'Classification par l’IA']
 				] as [Tab, string][])
 			: [])
 	]);
@@ -544,6 +547,8 @@
 	<MailSettings />
 {:else if tab === 'semantic'}
 	<SemanticSettings />
+{:else if tab === 'ai'}
+	<AiSettings />
 {:else if tab === 'rules'}
 	<p class="muted">
 		Les règles proposent une catégorie, un correspondant ou des étiquettes quand un document est traité. Elles

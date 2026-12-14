@@ -60,6 +60,10 @@ impl From<gedeon_core::Error> for ApiError {
                 tracing::warn!(erreur = %e, "envoi d'e-mail");
                 Self::new(StatusCode::BAD_GATEWAY, "mail", e.to_string())
             }
+            e @ E::Ai(_) => {
+                tracing::warn!(erreur = %e, "appel au service d'IA");
+                Self::new(StatusCode::BAD_GATEWAY, "ai", e.to_string())
+            }
             other => {
                 tracing::error!(erreur = %other, "erreur interne");
                 Self::new(

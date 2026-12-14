@@ -17,6 +17,21 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Ajouté
 
+- **Classification assistée par l'IA** (F-60), désactivée par défaut, réglée dans
+  **Paramètres › Classification par l'IA** (administrateurs).
+  - Après l'OCR, propositions de catégorie, correspondant (existant, ou nouveau avec ses
+    alias), date, champs de la catégorie, étiquettes et points de découpage. Les règles
+    priment ; l'IA complète. Rien n'est appliqué sans validation sur la fiche.
+  - Seul le texte lu, tronqué, est envoyé, avec le catalogue ; jamais le fichier.
+  - Fournisseur Anthropic, modèle par défaut Claude Haiku 5.5 ; réponse structurée et
+    validée strictement, catalogue mis en cache, nouveaux essais sur 429 et 529.
+    Mistral, OpenAI et les services compatibles OpenAI sont prévus.
+  - Clé d'API chiffrée, jamais réaffichée ; test de connexion sans frais.
+  - Plafond de dépense mensuel jamais dépassé, avec arrêt jusqu'au mois suivant et alerte
+    aux administrateurs ; plafond de texte par document.
+  - Suivi par mois : appels, tokens (entrée, cache, sortie) et coût estimé. Chaque envoi
+    est journalisé, sans le texte.
+  - Bouton « Proposer un classement par l'IA » sur la fiche (éditeurs).
 - **Recherche par le sens** (F-34, F-61), désactivée par défaut (`[semantic] enabled`).
   - Modèle local voyage-4-nano (ONNX 4 bits, 512 dimensions), téléchargé une fois et
     vérifié par son empreinte SHA-256. Aucun texte ne sort de la machine.

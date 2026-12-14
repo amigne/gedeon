@@ -83,6 +83,25 @@ pub async fn current(pool: &PgPool, backup_enabled: bool) -> Result<Vec<Incident
             ),
         });
     }
+    // Plafond de dépense de l'IA atteint pour le mois en cours.
+    let ai_cap: Option<i32> = sqlx::query_scalar(
+        "SELECT s.monthly_budget_cents FROM ai_usage u, ai_settings s
+         WHERE u.month = $1 AND u.capped_at IS NOT NULL AND s.enabled",
+    )
+    .bind(crate::ai::current_month())
+    .fetch_optional(pool)
+    .await?;
+    if let Some(cents) = ai_cap {
+        out.push(Incident {
+            key: format!("ai:budget:{}", crate::ai::current_month()),
+            subject: "Plafond de dépense de l'IA atteint".into(),
+            detail: format!(
+                "Le plafond mensuel de la classification par l'IA ({:.2} $) est atteint :                  plus aucune proposition automatique ni manuelle jusqu'au 1er du mois                  prochain.
+Un administrateur peut relever le plafond dans Paramètres,                  Classification par l'IA.",
+                f64::from(cents) / 100.0
+            ),
+        });
+    }
     Ok(out)
 }
 

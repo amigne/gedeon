@@ -37,6 +37,10 @@ pub enum Error {
     #[error("envoi de l'e-mail impossible : {0}")]
     Mail(String),
 
+    /// Échec de l'appel au fournisseur d'IA ; message destiné à l'utilisateur.
+    #[error("service d'IA : {0}")]
+    Ai(String),
+
     /// Trop de demandes ; message destiné à l'utilisateur.
     #[error("{0}")]
     RateLimited(String),

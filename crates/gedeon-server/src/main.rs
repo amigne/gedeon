@@ -281,7 +281,11 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
     storage.init().await?;
     storage.clean_work_dirs().await?;
     let processor = Processor::new(pool.clone(), storage.clone(), &config.processing)
-        .context("configuration du traitement")?;
+        .context("configuration du traitement")?
+        .with_ai(
+            gedeon_core::ai::Ai::new(config.security.secret_box()?, &config.ai)
+                .context("client de l'IA")?,
+        );
     // Un seul worker par instance : les tâches « en cours » au démarrage ont été interrompues.
     let n = jobs::requeue_stale(&pool, chrono::Duration::zero()).await?;
     if n > 0 {

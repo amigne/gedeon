@@ -6,7 +6,6 @@
 //! copie manuelle (installation hors ligne) conviennent s'ils sont identiques.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -115,23 +114,8 @@ pub async fn verify(dir: &Path) -> Result<Vec<&'static ModelFile>> {
 }
 
 fn client() -> Result<reqwest::Client> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[allow(deprecated)]
-    let provider = rustls::crypto::ring::default_provider();
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| Error::Processing(format!("TLS : {e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    reqwest::Client::builder()
-        .use_preconfigured_tls(tls)
-        .connect_timeout(Duration::from_secs(30))
-        // Lecture : pas de délai global (fichier de 243 Mo), mais pas de blocage.
-        .read_timeout(Duration::from_secs(120))
-        .user_agent(concat!("gedeon/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| Error::Processing(format!("client HTTP : {e}")))
+    // Lecture : pas de délai global (fichier de 243 Mo), mais pas de blocage.
+    crate::http::client(Duration::from_secs(120), None)
 }
 
 async fn download(http: &reqwest::Client, base_url: &str, dir: &Path, f: &ModelFile) -> Result<()> {
