@@ -502,10 +502,11 @@ test('IA : relecture des pages choisies et reprise du fonds migré par lots (fau
 	await page.getByLabel(/^Catégorie/).selectOption('');
 	await page.getByRole('row', { name: /Catégorie/ }).getByRole('button', { name: 'Appliquer' }).click();
 	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText('Facture');
-	await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
-	await expect(page.getByText(/enregistré/i).first()).toBeVisible();
+	// Sans enregistrer : « Marquer comme examiné » enregistre la proposition appliquée (issue #6).
 	await page.getByRole('button', { name: 'Marquer comme examiné' }).click();
+	await expect(page.getByText('Modifications enregistrées, écart examiné.')).toBeVisible();
 	await expect(page.getByRole('heading', { name: 'Écart avec la proposition de l’IA' })).toHaveCount(0);
+	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText('Facture');
 	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
 	expect(detail.ai_gap).toBe(false);
 	expect(detail.category_id).toBeTruthy();

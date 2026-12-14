@@ -1166,7 +1166,9 @@ pub async fn update(pool: &PgPool, storage: &Storage, id: Uuid, upd: Update) -> 
     sqlx::query(
         "UPDATE documents SET title = $2, category_id = $3, correspondent_id = $4,
          document_date = $5, notes = $6, status = $7, updated_at = now(),
-         review_notes = CASE WHEN $7 = 'review' THEN review_notes ELSE '[]'::jsonb END
+         review_notes = CASE WHEN $7 = 'review' THEN review_notes ELSE '[]'::jsonb END,
+         -- Classer le document vaut examen de l'écart avec la proposition de l'IA.
+         ai_gap = ai_gap AND $7 <> 'filed'
          WHERE id = $1",
     )
     .bind(id)

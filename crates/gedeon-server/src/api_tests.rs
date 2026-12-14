@@ -6079,6 +6079,24 @@ async fn ia_reprise_du_fonds_par_lots(pool: PgPool) {
         .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     assert_eq!(e.get("/documents?ai_gap=true").await.body["total"], 1);
+    // Enregistrer sans classer garde l'écart ; classer le document l'efface (issue #6).
+    let doc_c = format!("/documents/{}", ids[2]);
+    let r = e
+        .send("PATCH", &doc_c, Some(json!({ "status": "review" })), true)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["ai_gap"], true);
+    let r = e
+        .send(
+            "PATCH",
+            &doc_c,
+            Some(json!({ "status": "filed", "category_id": cat })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["ai_gap"], false);
+    assert_eq!(e.get("/documents?ai_gap=true").await.body["total"], 0);
 
     // Annulation : le lot en cours est annulé chez le fournisseur.
     let r = a

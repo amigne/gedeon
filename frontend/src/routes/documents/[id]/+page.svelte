@@ -390,7 +390,14 @@
 		return out;
 	});
 	async function gapReviewed() {
-		await act(api.delete(`/documents/${id}/ai-gap`), 'Écart examiné.');
+		// Modifications en cours (propositions appliquées, champs pré-remplis non encore
+		// enregistrés) : enregistrées d'abord, jamais perdues.
+		const pending = dirty || Object.keys(suggested).length > 0;
+		if (pending && !(await save())) return;
+		await act(
+			api.delete(`/documents/${id}/ai-gap`),
+			pending ? 'Modifications enregistrées, écart examiné.' : 'Écart examiné.'
+		);
 	}
 
 	// --- Classification par l'IA (F-60) ---
@@ -840,7 +847,8 @@
 					{/if}
 					<p class="muted small">
 						Proposition faite lors de la reprise du fonds migré ; rien n’a été modifié. Appliquez ce qui convient puis
-						enregistrez, et marquez l’écart comme examiné.
+						classez le document : l’écart est alors considéré comme examiné. « Marquer comme examiné » enregistre aussi
+						les modifications en cours.
 					</p>
 					{#if !readonly}
 						<button type="button" class="secondary small" onclick={gapReviewed}>Marquer comme examiné</button>

@@ -34,6 +34,12 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Corrigé
 
+- Fiche d'un document en écart avec l'IA : « Marquer comme examiné » enregistre d'abord
+  les modifications en cours, dont les propositions appliquées, au lieu de les perdre sans
+  avertissement (issue #6).
+- Classer un document en écart avec l'IA (« Classer et suivant », « Valider et suivant »,
+  « Enregistrer et classer », ou enregistrer un document déjà classé) efface l'écart : il
+  quitte le filtre « Écart avec l'IA ».
 - Relecture des pages : une page absente de la réponse de l'IA est signalée sur la fiche
   et dans le journal, au lieu d'être ignorée sans le dire.
 - Relecture des pages : le texte relu validé est écrit dans `metadata.json` et n'est plus
