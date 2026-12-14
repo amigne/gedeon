@@ -53,7 +53,10 @@ enum Command {
     /// Génère une clé maîtresse (à placer dans security.secret_key_file).
     GenerateSecretKey,
     /// Crée une sauvegarde chiffrée maintenant (dans backup.dir), puis applique la rétention.
-    Backup,
+    Backup {
+        #[command(subcommand)]
+        command: Option<cli::BackupCommand>,
+    },
     /// Restaure une sauvegarde dans une installation neuve (base et dossier de données vides).
     Restore {
         /// Archive `gedeon-….tar.zst.age`.
@@ -78,6 +81,10 @@ async fn main() -> anyhow::Result<()> {
     if let Command::GenerateSecretKey = cli.command {
         println!("{}", SecretBox::generate_base64());
         return Ok(());
+    }
+    // Sans configuration ni base : la clé se génère sur n'importe quel poste.
+    if let Command::Backup { command: Some(cmd) } = cli.command {
+        return cli::run_backup(cmd);
     }
 
     let config = Config::load(&cli.config).context("chargement de la configuration")?;
@@ -106,7 +113,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve => serve(config, pool).await,
         Command::Worker => worker(config, pool, cli.config.clone()).await,
         Command::User(cmd) => cli::run_user(&pool, cmd).await,
-        Command::Backup => {
+        Command::Backup { command: None } => {
             let storage = Storage::new(&config.storage.data_dir);
             storage.init().await?;
             let report = backup::create(&pool, &storage, &config, Some(&cli.config), VERSION)
@@ -156,7 +163,9 @@ async fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
-        Command::GenerateSecretKey | Command::Restore { .. } => unreachable!(),
+        Command::GenerateSecretKey
+        | Command::Restore { .. }
+        | Command::Backup { command: Some(_) } => unreachable!(),
     }
 }
 

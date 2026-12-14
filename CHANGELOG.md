@@ -16,6 +16,10 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Ajouté
 
+- Commande `gedeon backup keygen` : génère une clé age post-quantique pour les
+  sauvegardes, comme `age-keygen -pq`, sans installer age 1.3 (issue #1). La clé privée va
+  dans un fichier (`-o`, mode 600, jamais écrasé) ou sur la sortie standard, la clé
+  publique s'affiche sur la sortie d'erreur.
 - Mise à jour automatique de l'extension pgvector au démarrage (`ALTER EXTENSION vector
   UPDATE`) quand l'image de la base en apporte une version plus récente ; testée par
   `scripts/test-upgrade-db.sh` depuis pgvector 0.8.1.

@@ -34,7 +34,19 @@ age -d -i cle-privee.txt gedeon-20261212-030000.tar.zst.age | zstd -d | tar -t
    age-keygen -pq -o gedeon-sauvegarde.key
    ```
 
-   La commande (age 1.3 ou plus récent) affiche la clé publique (`age1pq1…`). Ces clés
+   L'option `-pq` demande age 1.3 ou plus récent, que toutes les distributions ne
+   fournissent pas encore. À défaut, l'image de Gedeon (versions postérieures à la 0.0.2)
+   sait générer la même clé, sans configuration ni base de données :
+
+   ```bash
+   docker run --rm ghcr.io/amigne/gedeon:VERSION backup keygen > gedeon-sauvegarde.key
+   ```
+
+   (ou `gedeon backup keygen -o gedeon-sauvegarde.key` avec le binaire : le fichier est
+   créé en mode 600 et n'est jamais écrasé). La clé privée part dans le fichier, la clé
+   publique s'affiche à l'écran.
+
+   Les deux commandes affichent la clé publique (`age1pq1…`). Ces clés
    post-quantiques protègent aussi les archives contre un futur ordinateur quantique ; les
    clés classiques (`age-keygen` sans `-pq`, clé publique `age1…`) restent acceptées, mais
    les deux types ne peuvent pas être mélangés. Conservez `gedeon-sauvegarde.key` en lieu

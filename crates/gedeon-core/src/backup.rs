@@ -92,6 +92,40 @@ pub fn recipients(cfg: &BackupConfig) -> Result<Vec<Box<dyn age::Recipient + Sen
         .collect()
 }
 
+/// Texte secret (clé privée), effacé de la mémoire à sa libération.
+pub type SecretText = age::secrecy::SecretString;
+
+/// Accès explicite au texte secret.
+pub fn expose(s: &SecretText) -> &str {
+    use age::secrecy::ExposeSecret;
+    s.expose_secret()
+}
+
+/// Nouvelle clé age post-quantique pour les sauvegardes (`gedeon backup keygen`).
+pub struct GeneratedKey {
+    /// Contenu du fichier d'identité, au format de `age-keygen` : commentaires
+    /// (date, clé publique) puis la clé privée `AGE-SECRET-KEY-PQ-1…`.
+    pub identity_file: SecretText,
+    /// Clé publique `age1pq1…`, à placer dans `backup.recipients`.
+    pub public_key: String,
+}
+
+/// Génère une identité age post-quantique (ML-KEM-768 + X25519), comme `age-keygen -pq`.
+pub fn generate_key() -> GeneratedKey {
+    use age::secrecy::ExposeSecret;
+    let identity = age::pq::Identity::generate();
+    let public_key = identity.to_public().to_string();
+    let identity_file = format!(
+        "# created: {}\n# public key: {public_key}\n{}\n",
+        Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+        identity.to_string().expose_secret()
+    );
+    GeneratedKey {
+        identity_file: identity_file.into(),
+        public_key,
+    }
+}
+
 /// Nom d'une archive : `gedeon-AAAAMMJJ-HHMMSS.tar.zst.age` (heure UTC).
 pub fn archive_name(at: DateTime<Utc>) -> String {
     format!("gedeon-{}.tar.zst.age", at.format("%Y%m%d-%H%M%S"))
@@ -593,6 +627,41 @@ mod tests {
 
     fn at(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn cle_generee_dechiffre_ce_qui_est_chiffre_vers_sa_cle_publique() {
+        use age::secrecy::ExposeSecret;
+        let key = generate_key();
+        assert!(key.public_key.starts_with("age1pq1"));
+        let text = key.identity_file.expose_secret();
+        assert!(text.contains(&format!("# public key: {}\n", key.public_key)));
+        assert!(text.contains("\nAGE-SECRET-KEY-PQ-1"));
+        // La clé publique est acceptée par la configuration des sauvegardes.
+        let cfg = BackupConfig {
+            recipients: vec![key.public_key.clone()],
+            ..BackupConfig::default()
+        };
+        let recipients = recipients(&cfg).unwrap();
+        let mut out = Vec::new();
+        let mut w = age::Encryptor::with_recipients(recipients.iter().map(|r| r.as_ref() as _))
+            .unwrap()
+            .wrap_output(&mut out)
+            .unwrap();
+        w.write_all(b"archive").unwrap();
+        w.finish().unwrap();
+        // Le fichier d'identité se relit comme le fait `gedeon restore`.
+        let identities = age::IdentityFile::from_buffer(text.as_bytes())
+            .unwrap()
+            .into_identities()
+            .unwrap();
+        let mut r = age::Decryptor::new(&out[..])
+            .unwrap()
+            .decrypt(identities.iter().map(|i| i.as_ref() as &dyn age::Identity))
+            .unwrap();
+        let mut plain = Vec::new();
+        std::io::Read::read_to_end(&mut r, &mut plain).unwrap();
+        assert_eq!(plain, b"archive");
     }
 
     #[test]
