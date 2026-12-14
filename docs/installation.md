@@ -33,7 +33,7 @@ Créez un utilisateur dédié, propriétaire des fichiers, puis récupérez la v
 
 ```bash
 sudo useradd --system --create-home --home-dir /opt/gedeon --shell /usr/sbin/nologin gedeon
-sudo -u gedeon git clone --branch v0.1.0 --depth 1 https://github.com/amigne/gedeon.git /opt/gedeon/app
+sudo -u gedeon git clone --branch v0.0.2 --depth 1 https://github.com/amigne/gedeon.git /opt/gedeon/app
 sudo mkdir -p /srv/gedeon/data /srv/gedeon/inbox /srv/gedeon/backups
 sudo chown -R gedeon:gedeon /srv/gedeon
 ```
@@ -68,7 +68,7 @@ Créez le fichier `.env` à côté de `compose.yaml` :
 
 ```bash
 # Image publiée (sinon : construite localement avec --build)
-GEDEON_IMAGE=ghcr.io/amigne/gedeon:0.1.0
+GEDEON_IMAGE=ghcr.io/amigne/gedeon:0.0.2
 GEDEON_UID=…            # id -u gedeon
 GEDEON_GID=…            # id -g gedeon
 GEDEON_DATA_DIR=/srv/gedeon/data

@@ -4,19 +4,19 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
-## [0.1.0] - 2026-12-14
+## [0.0.2] - 2026-12-14
 
 Première version de la V2.
 
 ### Remarques de mise à jour
 
-Procédure complète : [mise à jour de la 0.0.1 vers la 0.1.0](docs/exploitation.md#mise-à-jour-de-la-001-vers-la-010).
+Procédure complète : [mise à jour de la 0.0.1 vers la 0.0.2](docs/exploitation.md#mise-à-jour-de-la-001-vers-la-002).
 
 - **Sauvegardez avant** (`docker compose run --rm worker backup`), et copiez la
   sauvegarde hors du serveur : un retour à la 0.0.1 passe par sa restauration.
 - **Image de la base** : `postgres:18-alpine` est remplacée par
   `pgvector/pgvector:pg18-trixie` (même PostgreSQL 18, extension `vector` en plus).
-  Récupérez le nouveau `compose.yaml` (`git checkout v0.1.0`) ou changez l'image de `db`
+  Récupérez le nouveau `compose.yaml` (`git checkout v0.0.2`) ou changez l'image de `db`
   dans votre propre fichier. Le volume de données est repris tel quel. Les migrations
   installent l'extension et reconstruisent tous les index, car l'ordre de tri des textes
   diffère entre Alpine et Debian. Avec l'ancienne image, Gedeon refuse de démarrer sans
