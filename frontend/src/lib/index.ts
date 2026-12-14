@@ -14,3 +14,4 @@ export { default as MailSettings } from './MailSettings.svelte';
 export { default as EmailDialog } from './EmailDialog.svelte';
 export { default as DeadlinesCard } from './DeadlinesCard.svelte';
 export { default as DocumentDeadlines } from './DocumentDeadlines.svelte';
+export { default as SemanticSettings } from './SemanticSettings.svelte';

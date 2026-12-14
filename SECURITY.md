@@ -78,6 +78,15 @@ Il ne protège pas contre :
   20 envois par heure et par compte. Chaque envoi est journalisé (destinataires,
   documents, taille).
 
+**Recherche par le sens** (désactivée par défaut)
+
+- Modèle exécuté localement : aucun texte de document ni question ne sort de la machine.
+- Fichiers du modèle téléchargés une fois en HTTPS, à une révision figée, puis vérifiés
+  par leur taille et leur empreinte SHA-256 inscrites dans le code. Un fichier différent
+  (miroir compromis, copie altérée) est refusé et supprimé, quelle que soit sa source.
+- ONNX Runtime est lié statiquement au binaire ; ses binaires officiels sont vérifiés
+  par empreinte à la compilation.
+
 **Secrets**
 
 - Secrets TOTP et mots de passe IMAP et SMTP chiffrés en base (ChaCha20-Poly1305) par une clé

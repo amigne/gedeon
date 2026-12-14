@@ -265,3 +265,18 @@ test('échéances : accueil, fiche, filtre et réglage des rappels', async ({ pa
 	const r = await (await page.request.get('/api/v1/account/reminders')).json();
 	expect(r.digest).toBe('daily');
 });
+
+test('recherche par le sens : désactivée par défaut, plein texte inchangé', async ({ page }) => {
+	await login(page, ADMIN, PASSWORD);
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'Recherche par le sens' }).click();
+	await expect(page.getByText('Désactivée.')).toBeVisible();
+	const progress = await (await page.request.get('/api/v1/semantic')).json();
+	expect(progress.enabled).toBe(false);
+	// Sans modèle : recherche plein texte seule, sans la case « Par le sens ».
+	await page.goto('/documents?q=facture');
+	await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+	await expect(page.getByLabel('Par le sens')).toHaveCount(0);
+	const list = await (await page.request.get('/api/v1/documents?q=facture')).json();
+	expect(list.semantic).toBeUndefined();
+});

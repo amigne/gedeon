@@ -81,6 +81,15 @@ pub async fn claim(pool: &PgPool) -> Result<Option<Job>> {
     .await?)
 }
 
+/// Une tâche attend-elle ? (La vectorisation, moins urgente, lui cède la place.)
+pub async fn ready(pool: &PgPool) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE status = 'queued' AND run_after <= now())",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
 pub async fn complete(pool: &PgPool, id: i64) -> Result<()> {
     sqlx::query(
         "UPDATE jobs SET status = 'done', locked_at = NULL, last_error = NULL, finished_at = now()

@@ -13,6 +13,7 @@
 		SourcesSettings,
 		BackupSettings,
 		MailSettings,
+		SemanticSettings,
 		type Field,
 		type FieldKind,
 		type Rule,
@@ -20,7 +21,16 @@
 		type Tag
 	} from '#lib';
 
-	type Tab = 'categories' | 'fields' | 'correspondents' | 'tags' | 'rules' | 'sources' | 'backups' | 'mail';
+	type Tab =
+		| 'categories'
+		| 'fields'
+		| 'correspondents'
+		| 'tags'
+		| 'rules'
+		| 'sources'
+		| 'backups'
+		| 'mail'
+		| 'semantic';
 	let tabs = $derived<[Tab, string][]>([
 		['categories', 'Catégories'],
 		['fields', 'Champs'],
@@ -31,7 +41,8 @@
 			? ([
 					['sources', 'Sources'],
 					['backups', 'Sauvegardes'],
-					['mail', 'E-mail']
+					['mail', 'E-mail'],
+					['semantic', 'Recherche par le sens']
 				] as [Tab, string][])
 			: [])
 	]);
@@ -531,6 +542,8 @@
 	<BackupSettings />
 {:else if tab === 'mail'}
 	<MailSettings />
+{:else if tab === 'semantic'}
+	<SemanticSettings />
 {:else if tab === 'rules'}
 	<p class="muted">
 		Les règles proposent une catégorie, un correspondant ou des étiquettes quand un document est traité. Elles

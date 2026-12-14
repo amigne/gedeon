@@ -269,6 +269,8 @@ pub struct ListFilter {
     /// Corbeille au lieu des documents actifs.
     #[serde(default)]
     pub trash: bool,
+    /// Recherche par le sens (F-34) : `false` revient au plein texte seul.
+    pub semantic: Option<bool>,
     /// Par défaut : pertinence s'il y a une recherche, sinon ajout récent.
     pub sort: Option<Sort>,
     pub limit: Option<i64>,
@@ -279,7 +281,24 @@ pub struct ListFilter {
 pub struct Page {
     pub total: i64,
     pub items: Vec<Summary>,
+    /// Recherche par le sens : utilisée (`true`), disponible mais écartée (`false`) ;
+    /// absent sans recherche ou sans modèle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<bool>,
 }
+
+/// Question vectorisée, pour la recherche hybride.
+pub struct QueryVector {
+    /// Vecteur au format pgvector (voir `semantic::literal`).
+    pub literal: String,
+    /// Similarité minimale d'un document trouvé seulement par le sens.
+    pub min_similarity: f32,
+}
+
+/// Constante de la fusion des classements (Reciprocal Rank Fusion).
+const RRF_K: f64 = 60.0;
+/// Morceaux les plus proches examinés pour une recherche par le sens.
+const VECTOR_CANDIDATES: i64 = 200;
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -314,15 +333,55 @@ impl Search {
 }
 
 /// `WITH s AS (…)` : requête plein texte et texte sans accents, une seule fois.
-fn push_search_cte(qb: &mut QueryBuilder<'_, Postgres>, s: &Search) {
+fn push_search_cte(qb: &mut QueryBuilder<'_, Postgres>, s: &Search, v: Option<&QueryVector>) {
     qb.push("WITH s AS (SELECT websearch_to_tsquery('gedeon_fr', ")
         .push_bind(s.q.clone())
         .push(") AS tsq, gedeon_unaccent(lower(")
         .push_bind(s.q.clone())
         .push(")) AS uq) ");
+    if let Some(v) = v {
+        // Documents des morceaux les plus proches (index HNSW), modèle courant seulement.
+        qb.push(
+            ", v AS (SELECT c.document_id, max(1 - c.dist)::real AS sim FROM (
+                 SELECT document_id, embedding <=> ",
+        )
+        .push_bind(v.literal.clone())
+        .push("::halfvec AS dist FROM document_chunks ORDER BY embedding <=> ")
+        .push_bind(v.literal.clone())
+        .push("::halfvec LIMIT ")
+        .push_bind(VECTOR_CANDIDATES)
+        .push(") c JOIN embedding_state e ON e.document_id = c.document_id AND e.model = ")
+        .push_bind(crate::semantic::model::MODEL_ID)
+        .push(" GROUP BY c.document_id) ");
+    }
 }
 
-fn push_filters(qb: &mut QueryBuilder<'_, Postgres>, f: &ListFilter, search: Option<&Search>) {
+/// Correspondance plein texte (exacte, ou approchée si la recherche le permet).
+fn push_text_match(qb: &mut QueryBuilder<'_, Postgres>, s: &Search) {
+    qb.push("(d.search_vector @@ s.tsq");
+    if s.fuzzy {
+        qb.push(" OR s.uq <% d.search_text");
+    }
+    qb.push(")");
+}
+
+/// Pertinence plein texte : correspondances exactes d'abord, puis approchées.
+fn push_text_rank(qb: &mut QueryBuilder<'_, Postgres>, s: &Search) {
+    qb.push("(CASE WHEN d.search_vector @@ s.tsq THEN 1 + ts_rank_cd(d.search_vector, s.tsq, 32)");
+    if s.fuzzy {
+        qb.push(" ELSE word_similarity(s.uq, d.search_text)");
+    } else {
+        qb.push(" ELSE 0");
+    }
+    qb.push(" END)");
+}
+
+fn push_filters(
+    qb: &mut QueryBuilder<'_, Postgres>,
+    f: &ListFilter,
+    search: Option<&Search>,
+    vector: Option<&QueryVector>,
+) {
     qb.push(if f.trash {
         " WHERE d.deleted_at IS NOT NULL"
     } else {
@@ -433,17 +492,33 @@ fn push_filters(qb: &mut QueryBuilder<'_, Postgres>, f: &ListFilter, search: Opt
         .push(")");
     }
     if let Some(s) = search {
-        qb.push(" AND (d.search_vector @@ s.tsq");
-        if s.fuzzy {
-            qb.push(" OR s.uq <% d.search_text");
+        qb.push(" AND (");
+        push_text_match(qb, s);
+        if let Some(v) = vector {
+            qb.push(" OR v.sim >= ").push_bind(v.min_similarity);
         }
         qb.push(")");
     }
 }
 
 pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<Page> {
+    list_with(pool, f, None).await
+}
+
+const SNIPPET: &str = "ts_headline('gedeon_fr', left(d.content, 50000), s.tsq, \
+     'StartSel=\u{2063}, StopSel=\u{2064}, MaxFragments=2, MaxWords=18, MinWords=6, \
+      FragmentDelimiter=\" … \"') AS snippet";
+
+/// Liste ; avec `vector`, la recherche est hybride : les classements plein texte et
+/// par le sens sont fusionnés (RRF), et les extraits restent ceux du plein texte.
+pub async fn list_with(
+    pool: &PgPool,
+    f: &ListFilter,
+    vector: Option<&QueryVector>,
+) -> Result<Page> {
     let search = Search::from(f.q.as_deref());
     let search = search.as_ref();
+    let vector = vector.filter(|_| search.is_some());
     let mut tx = pool.begin().await?;
     if search.is_some_and(|s| s.fuzzy) {
         // Seuil de similarité des mots (0.6 par défaut) un peu plus tolérant.
@@ -451,47 +526,18 @@ pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<Page> {
             .execute(&mut *tx)
             .await?;
     }
-
-    let mut count = QueryBuilder::<Postgres>::new("");
-    if let Some(s) = search {
-        push_search_cte(&mut count, s);
-        count.push("SELECT count(*) FROM documents d, s");
-    } else {
-        count.push("SELECT count(*) FROM documents d");
+    if vector.is_some() {
+        // Assez de candidats pour la limite de la sous-requête vectorielle (40 par défaut).
+        sqlx::query("SET LOCAL hnsw.ef_search = 200")
+            .execute(&mut *tx)
+            .await?;
     }
-    push_filters(&mut count, f, search);
-    let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
-
-    let mut qb = QueryBuilder::<Postgres>::new("");
-    if let Some(s) = search {
-        push_search_cte(&mut qb, s);
-        qb.push(summary_columns!());
-        // Correspondances exactes d'abord, puis approchées (fautes de frappe, OCR).
-        qb.push(
-            ", (CASE WHEN d.search_vector @@ s.tsq THEN 1 + ts_rank_cd(d.search_vector, s.tsq, 32)",
-        );
-        if s.fuzzy {
-            qb.push(" ELSE word_similarity(s.uq, d.search_text)");
-        } else {
-            qb.push(" ELSE 0");
-        }
-        qb.push(
-            " END)::real AS rank, \
-             ts_headline('gedeon_fr', left(d.content, 50000), s.tsq, \
-             'StartSel=\u{2063}, StopSel=\u{2064}, MaxFragments=2, MaxWords=18, MinWords=6, \
-              FragmentDelimiter=\" … \"') AS snippet \
-             FROM documents d, s",
-        );
-    } else {
-        qb.push(SUMMARY_SELECT);
-    }
-    push_filters(&mut qb, f, search);
     let sort = f.sort.unwrap_or(if search.is_some() {
         Sort::Relevance
     } else {
         Sort::Added
     });
-    qb.push(match sort {
+    let order = match sort {
         Sort::Relevance if search.is_some() => {
             " ORDER BY rank DESC, d.document_date DESC NULLS LAST, d.id"
         }
@@ -499,14 +545,94 @@ pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<Page> {
         Sort::AddedAsc => " ORDER BY d.created_at, d.id",
         Sort::Date => " ORDER BY d.document_date DESC NULLS LAST, d.created_at DESC",
         Sort::Title => " ORDER BY lower(d.title), d.id",
-    });
-    qb.push(" LIMIT ")
-        .push_bind(f.limit.unwrap_or(50).clamp(1, 500))
-        .push(" OFFSET ")
-        .push_bind(f.offset.unwrap_or(0).max(0));
-    let items = qb.build_query_as::<Summary>().fetch_all(&mut *tx).await?;
+    };
+    let limit = f.limit.unwrap_or(50).clamp(1, 500);
+    let offset = f.offset.unwrap_or(0).max(0);
+
+    let (total, items) = match (search, vector) {
+        (Some(s), Some(v)) => {
+            // Candidats : plein texte ou proches par le sens, filtres appliqués.
+            let cand = |qb: &mut QueryBuilder<'_, Postgres>| {
+                push_search_cte(qb, s, Some(v));
+                qb.push(", cand AS (SELECT d.id, ");
+                push_text_match(qb, s);
+                qb.push(" AS ft, ");
+                push_text_rank(qb, s);
+                qb.push(
+                    " AS fr, v.sim FROM documents d CROSS JOIN s LEFT JOIN v ON v.document_id = d.id",
+                );
+                push_filters(qb, f, Some(s), Some(v));
+                qb.push(") ");
+            };
+            let mut count = QueryBuilder::<Postgres>::new("");
+            cand(&mut count);
+            count.push("SELECT count(*) FROM cand");
+            let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
+
+            let mut qb = QueryBuilder::<Postgres>::new("");
+            cand(&mut qb);
+            qb.push(", r AS (SELECT id, (CASE WHEN ft THEN 1.0 / (")
+                .push_bind(RRF_K)
+                .push(
+                    " + row_number() OVER (PARTITION BY ft ORDER BY fr DESC, id)) ELSE 0 END
+                     + CASE WHEN sim IS NOT NULL THEN 1.0 / (",
+                )
+                .push_bind(RRF_K)
+                .push(
+                    " + row_number() OVER (PARTITION BY sim IS NOT NULL ORDER BY sim DESC, id))
+                       ELSE 0 END)::real AS score FROM cand) ",
+                );
+            qb.push(summary_columns!());
+            qb.push(", r.score AS rank, ")
+                .push(SNIPPET)
+                .push(" FROM r JOIN documents d ON d.id = r.id CROSS JOIN s")
+                .push(order)
+                .push(" LIMIT ")
+                .push_bind(limit)
+                .push(" OFFSET ")
+                .push_bind(offset);
+            let items = qb.build_query_as::<Summary>().fetch_all(&mut *tx).await?;
+            (total, items)
+        }
+        _ => {
+            let mut count = QueryBuilder::<Postgres>::new("");
+            if let Some(s) = search {
+                push_search_cte(&mut count, s, None);
+                count.push("SELECT count(*) FROM documents d, s");
+            } else {
+                count.push("SELECT count(*) FROM documents d");
+            }
+            push_filters(&mut count, f, search, None);
+            let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
+
+            let mut qb = QueryBuilder::<Postgres>::new("");
+            if let Some(s) = search {
+                push_search_cte(&mut qb, s, None);
+                qb.push(summary_columns!());
+                qb.push(", ");
+                push_text_rank(&mut qb, s);
+                qb.push("::real AS rank, ")
+                    .push(SNIPPET)
+                    .push(" FROM documents d, s");
+            } else {
+                qb.push(SUMMARY_SELECT);
+            }
+            push_filters(&mut qb, f, search, None);
+            qb.push(order)
+                .push(" LIMIT ")
+                .push_bind(limit)
+                .push(" OFFSET ")
+                .push_bind(offset);
+            let items = qb.build_query_as::<Summary>().fetch_all(&mut *tx).await?;
+            (total, items)
+        }
+    };
     tx.commit().await?;
-    Ok(Page { total, items })
+    Ok(Page {
+        total,
+        items,
+        semantic: None,
+    })
 }
 
 // --- Dépôt -----------------------------------------------------------------------

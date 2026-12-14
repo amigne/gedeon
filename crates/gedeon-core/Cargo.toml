@@ -23,6 +23,14 @@ rand = "0.10.5"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"], optional = true }
 regex = "1.13.2"
 nix = { version = "0.32.0", default-features = false, features = ["signal"] }
+# Recherche par le sens : ONNX Runtime lié statiquement (binaires officiels vérifiés par
+# empreinte à la compilation), tokenizer Hugging Face.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "api-31"] }
+ort-sys = { version = "=2.0.0-rc.15", default-features = false, features = ["tls-rustls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "thread"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 rqrr = "0.11.0"
 rustls-pki-types = "1.16.0"
 serde = { version = "1.0.230", features = ["derive"] }

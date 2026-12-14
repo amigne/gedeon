@@ -17,6 +17,15 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Ajouté
 
+- **Recherche par le sens** (F-34, F-61), désactivée par défaut (`[semantic] enabled`).
+  - Modèle local voyage-4-nano (ONNX 4 bits, 512 dimensions), téléchargé une fois et
+    vérifié par son empreinte SHA-256. Aucun texte ne sort de la machine.
+  - Le worker vectorise titre et texte par morceaux quand il n'a rien de plus urgent,
+    reprend le fonds existant (le plus récent d'abord) et recalcule un document dont le
+    texte ou le titre change. Avancement dans **Paramètres › Recherche par le sens**.
+  - Recherche hybride : classements plein texte et par le sens fusionnés (RRF), extraits
+    du plein texte ; case « Par le sens » pour revenir au plein texte seul.
+  - Suggestions de classement d'après les documents classés les plus semblables.
 - **Échéances** (F-50) : un champ de type date peut être marqué « échéance », avec un
   délai de rappel réglable par champ et par catégorie. Le champ « Échéance » d'origine
   l'est d'office (7 jours). Sur la fiche, une échéance se marque traitée ou se reporte.

@@ -49,6 +49,7 @@
 		field_value: params.get('field_value') ?? '',
 		q: params.get('q') ?? '',
 		sort: params.get('sort') ?? '',
+		semantic: params.get('semantic') ?? '',
 		offset: Number(params.get('offset') ?? 0)
 	});
 	let selectedTags = $derived(filters.tags ? filters.tags.split(',').filter(Boolean) : []);
@@ -362,6 +363,17 @@
 		<option value="title">Titre</option>
 		<option value="added_asc">Ajout ancien</option>
 	</select>
+	{#if filters.q && result.semantic !== undefined}
+		<label
+			class="inline semantic"
+			title="Trouve aussi les documents proches par le sens, sans les mots cherchés. Décochée : plein texte seul."
+			><input
+				type="checkbox"
+				checked={filters.semantic !== 'false'}
+				onchange={(e) => setFilter({ semantic: e.currentTarget.checked ? '' : 'false' })}
+			/>Par le sens</label
+		>
+	{/if}
 	<button class="secondary small" aria-expanded={advancedOpen} onclick={() => (advancedOpen = !advancedOpen)}
 		>Plus de filtres{advancedCount ? ` (${advancedCount})` : ''}</button
 	>

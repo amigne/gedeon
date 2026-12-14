@@ -12,7 +12,7 @@ use crate::extract::Tools;
 use crate::jobs::{self, Job};
 use crate::qrbill::{self, QrBill};
 use crate::storage::Storage;
-use crate::{Error, Result, dates, suggest};
+use crate::{Error, Result, dates, semantic, suggest};
 
 /// Résolution du rendu des pages pour la lecture des QR-codes.
 const QR_DPI: u32 = 250;
@@ -117,6 +117,8 @@ impl Processor {
         .bind(serde_json::to_value(&suggestions).unwrap_or_default())
         .execute(&self.pool)
         .await?;
+        // Documents semblables (vecteurs déjà calculés, texte inchangé).
+        semantic::apply_neighbor_suggestions(&self.pool, id).await?;
         documents::sync_metadata(&self.pool, &self.storage, id).await?;
 
         if errors.is_empty() {

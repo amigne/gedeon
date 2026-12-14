@@ -2591,6 +2591,7 @@ async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
         "/settings/smtp",
         "/deadlines",
         "/account/reminders",
+        "/semantic",
     ] {
         let r = anon.get(path).await;
         assert_eq!(
@@ -3976,4 +3977,295 @@ async fn rappels_d_echeances_par_e_mail(pool: PgPool) {
         1
     );
     assert!(mail_for("admin")[2].text().contains("plus tard"));
+}
+
+// --- V2.3 : recherche par le sens ----------------------------------------------------
+
+fn semantic_cfg(chunk_tokens: usize) -> gedeon_core::config::SemanticConfig {
+    gedeon_core::config::SemanticConfig {
+        enabled: true,
+        chunk_tokens,
+        ..Default::default()
+    }
+}
+
+/// Documents avec un texte donné, sans traitement en attente.
+async fn docs_with_text(pool: &PgPool, c: &mut Client, texts: &[(&str, &str)]) -> Vec<String> {
+    let names: Vec<&str> = texts.iter().map(|(t, _)| *t).collect();
+    let ids = text_docs(c, &names).await;
+    for (id, (title, content)) in ids.iter().zip(texts) {
+        sqlx::query("UPDATE documents SET title = $2, content = $3 WHERE id = $1::uuid")
+            .bind(id)
+            .bind(title)
+            .bind(content)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE jobs SET status = 'done', finished_at = now() WHERE status <> 'done'")
+        .execute(pool)
+        .await
+        .unwrap();
+    ids
+}
+
+async fn embed_all(pool: &PgPool, cfg: &gedeon_core::config::SemanticConfig) -> usize {
+    let engine = gedeon_core::semantic::Engine::fake();
+    let mut n = 0;
+    loop {
+        match gedeon_core::semantic::step(pool, &engine, cfg, || async { false })
+            .await
+            .unwrap()
+        {
+            gedeon_core::semantic::Step::Idle => return n,
+            gedeon_core::semantic::Step::Done(_) => n += 1,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+fn titles(page: &Value) -> Vec<String> {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["title"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn recherche_hybride(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "lea", Role::Reader).await;
+    let state = crate::app::AppState {
+        semantic: Some(std::sync::Arc::new(
+            gedeon_core::semantic::QueryEncoder::with_engine(
+                gedeon_core::semantic::Engine::fake(),
+                0.3,
+            ),
+        )),
+        ..test_state_with_storage(pool.clone(), dir.path())
+    };
+    let mut c = Client::with_state(state.clone());
+    c.login("admin", PASSWORD, None).await;
+    let ids = docs_with_text(
+        &pool,
+        &mut c,
+        &[
+            (
+                "Transport scolaire",
+                "Abonnement de transport pour l'école, année 2026.",
+            ),
+            (
+                "Garage du Lac",
+                "Facture de transport et de remorquage du véhicule.",
+            ),
+            ("Recette", "Gâteau aux pommes et cannelle."),
+            ("Jeté", "Transport de meubles."),
+        ],
+    )
+    .await;
+    c.send("DELETE", &format!("/documents/{}", ids[3]), None, true)
+        .await;
+    let cfg = semantic_cfg(512);
+    // Corbeille exclue : 3 documents vectorisés.
+    assert_eq!(embed_all(&pool, &cfg).await, 3);
+    assert_eq!(embed_all(&pool, &cfg).await, 0);
+
+    // « transatlantique » : aucun mot commun (plein texte), mais proche par le sens
+    // (moteur simulé : même début de mot que « transport »).
+    let text_only = c.get("/documents?q=transatlantique&semantic=false").await;
+    assert_eq!(text_only.body["total"], 0, "{}", text_only.body);
+    assert_eq!(text_only.body["semantic"], false);
+    let hybrid = c.get("/documents?q=transatlantique").await;
+    assert_eq!(hybrid.status, StatusCode::OK, "{}", hybrid.body);
+    assert_eq!(hybrid.body["semantic"], true);
+    let mut found = titles(&hybrid.body);
+    found.sort();
+    assert_eq!(found, ["Garage du Lac", "Transport scolaire"]);
+    assert!(hybrid.body["items"][0]["rank"].as_f64().unwrap() > 0.0);
+
+    // Fusion : un document trouvé par les deux classements passe devant.
+    let r = c.get("/documents?q=remorquage%20transport").await;
+    assert_eq!(titles(&r.body)[0], "Garage du Lac");
+    assert!(
+        r.body["items"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains('\u{2063}'),
+        "extrait du plein texte, surligné"
+    );
+    // Filtres appliqués aux deux classements ; tri explicite respecté.
+    let r = c.get("/documents?q=transatlantique&status=filed").await;
+    assert_eq!(r.body["total"], 0);
+    let r = c.get("/documents?q=transatlantique&sort=title").await;
+    assert_eq!(titles(&r.body), ["Garage du Lac", "Transport scolaire"]);
+    // Rien de proche : aucun résultat (seuil de similarité).
+    let r = c.get("/documents?q=zzzz%20qqqq").await;
+    assert_eq!(r.body["total"], 0);
+
+    // Sans modèle : plein texte seul, sans indication.
+    let mut plain = Client::with_state(test_state_with_storage(pool.clone(), dir.path()));
+    plain.login("lea", PASSWORD, None).await;
+    let r = plain.get("/documents?q=transatlantique").await;
+    assert_eq!(r.body["total"], 0);
+    assert!(r.body.get("semantic").is_none());
+
+    // Le texte change : le document est revectorisé.
+    sqlx::query("UPDATE documents SET content = 'Location de skis' WHERE id = $1::uuid")
+        .bind(&ids[1])
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(embed_all(&pool, &cfg).await, 1);
+    let r = c.get("/documents?q=transatlantique").await;
+    assert_eq!(titles(&r.body), ["Transport scolaire"]);
+    // Nouveau modèle : tout est recalculé.
+    sqlx::query("UPDATE embedding_state SET model = 'ancien'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(embed_all(&pool, &cfg).await, 3);
+
+    // Avancement : administrateurs seulement.
+    let p = c.get("/semantic").await;
+    assert_eq!(p.status, StatusCode::OK, "{}", p.body);
+    assert_eq!(p.body["enabled"], true);
+    assert_eq!(p.body["documents"], 3);
+    assert_eq!(p.body["done"], 3);
+    let mut r = Client::with_state(state);
+    r.login("lea", PASSWORD, None).await;
+    assert_eq!(r.get("/semantic").await.status, StatusCode::FORBIDDEN);
+    // Recherche ouverte à tous les rôles.
+    assert_eq!(r.get("/documents?q=transatlantique").await.body["total"], 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn vectorisation_en_tache_de_fond(pool: PgPool) {
+    use gedeon_core::semantic::{Engine, Step, step};
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("admin", PASSWORD, None).await;
+    let long = (0..300)
+        .map(|i| format!("mot{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ids = docs_with_text(&pool, &mut c, &[("Long", &long)]).await;
+    let cfg = semantic_cfg(64);
+    let engine = Engine::fake();
+    let chunks = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM document_chunks")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    // Une tâche attend : la vectorisation s'arrête après le premier morceau et reprend.
+    let r = step(&pool, &engine, &cfg, || async { true }).await.unwrap();
+    assert!(matches!(r, Step::Yielded(_)), "{r:?}");
+    assert_eq!(chunks(pool.clone()).await, 1);
+    let (done, total): (i32, i32) = sqlx::query_as("SELECT done, total FROM embedding_state")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((done, total), (1, 5));
+    let r = step(&pool, &engine, &cfg, || async { false })
+        .await
+        .unwrap();
+    assert!(matches!(r, Step::Done(_)), "{r:?}");
+    assert_eq!(chunks(pool.clone()).await, 5);
+
+    // Traitement (OCR) en attente : le document attend la fin pour être vectorisé.
+    sqlx::query("UPDATE documents SET title = 'Long (modifié)' WHERE id = $1::uuid")
+        .bind(&ids[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    c.post(&format!("/documents/{}/reprocess", ids[0]), json!({}))
+        .await;
+    assert_eq!(
+        step(&pool, &engine, &cfg, || async { false })
+            .await
+            .unwrap(),
+        Step::Idle
+    );
+    sqlx::query("UPDATE jobs SET status = 'done' WHERE status = 'queued'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        step(&pool, &engine, &cfg, || async { false })
+            .await
+            .unwrap(),
+        Step::Done(_)
+    ));
+    // Document purgé : ses vecteurs disparaissent avec lui.
+    sqlx::query("DELETE FROM documents")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(chunks(pool.clone()).await, 0);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn suggestions_par_documents_semblables(pool: PgPool) {
+    const INVOICE: &str = "00000000-0000-7000-8000-000000000101";
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("admin", PASSWORD, None).await;
+    let corr = c
+        .post("/correspondents", json!({ "name": "Énergies du Léman" }))
+        .await;
+    let corr = corr.body["id"].as_str().unwrap().to_owned();
+    let text = "Facture électricité consommation compteur kilowattheures réseau";
+    let ids = docs_with_text(
+        &pool,
+        &mut c,
+        &[
+            ("Électricité janvier", text),
+            ("Électricité février", text),
+            ("Électricité mars", text),
+            (
+                "Courrier sans rapport",
+                "Invitation anniversaire jardin gâteau",
+            ),
+            ("Électricité avril", text),
+        ],
+    )
+    .await;
+    for id in &ids[..3] {
+        let r = c
+            .send(
+                "PATCH",
+                &format!("/documents/{id}"),
+                Some(
+                    json!({ "category_id": INVOICE, "correspondent_id": corr, "status": "filed" }),
+                ),
+                true,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    embed_all(&pool, &semantic_cfg(512)).await;
+    let d = c.get(&format!("/documents/{}", ids[4])).await.body;
+    assert_eq!(
+        d["suggestions"]["category_id"], INVOICE,
+        "{}",
+        d["suggestions"]
+    );
+    assert_eq!(d["suggestions"]["correspondent_id"], json!(corr));
+    assert_eq!(
+        d["suggestions"]["reasons"]["category_id"],
+        "3 documents semblables sur 3"
+    );
+    // Sans voisins assez proches : rien.
+    let d = c.get(&format!("/documents/{}", ids[3])).await.body;
+    assert!(
+        d["suggestions"].get("category_id").is_none(),
+        "{}",
+        d["suggestions"]
+    );
 }

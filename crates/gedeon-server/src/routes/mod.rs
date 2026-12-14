@@ -8,5 +8,6 @@ pub mod folders;
 pub mod mail;
 pub mod processing;
 pub mod saved;
+pub mod semantic;
 pub mod sources;
 pub mod users;

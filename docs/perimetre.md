@@ -104,6 +104,9 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
 - **F-32 Résultats** classés par pertinence avec extraits surlignés ; tri par date possible.
 - **F-33 Recherches enregistrées** (voir §4).
 - **F-34 (V2) Recherche par le sens** : embeddings calculés localement, combinés à la recherche plein texte (recherche hybride).
+  - Fusion des classements par Reciprocal Rank Fusion ; extraits surlignés du plein texte ; case « Par le sens » pour revenir au plein texte seul.
+  - Un document trouvé seulement par le sens doit dépasser une similarité réglable (0,45 par défaut).
+  - La similarité entre documents complète les suggestions de classement (F-13).
 
 ### 5.5 Consultation et partage (V1, e-mail en V2)
 
@@ -129,6 +132,8 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
   - Utilisation exclusive d'API dont les conditions excluent l'entraînement sur les données transmises.
   - Les suggestions ne sont jamais appliquées sans validation, sauf règle explicite.
 - **F-61 Embeddings locaux** (modèle multilingue léger, exécution CPU) pour la recherche sémantique et la similarité. **Modèle retenu : voyage-4-nano** (Apache 2.0), ONNX quantifié en 4 bits, vecteurs de 512 dimensions ; second choix : snowflake-arctic-embed-m-v2.0 en int8. Banc d'essai et justification : [embeddings.md](embeddings.md).
+  - Décision (distribution des poids) : rien n'est publié par le projet. À l'activation, le worker télécharge les fichiers de `onnx-community/voyage-4-nano-ONNX` à une révision figée ; leurs empreintes SHA-256 sont inscrites dans le code. Miroir configurable et dépôt manuel hors ligne possibles, avec la même vérification.
+  - Décision (ressources) : fonction désactivée par défaut. Modèle chargé en permanence dans le worker (environ 360 Mo), chargé à la demande dans le serveur web et libéré après 10 minutes sans recherche. Calcul en basse priorité, 2 fils par défaut (réglable), seulement quand la file de tâches est vide.
 - **F-62 Re-classification** des documents migrés (étiquette `from:mayan`) : les écarts alimentent l'écran de revue (F-26). Traitement en masse par l'**API Batch** d'Anthropic (asynchrone, coût réduit de moitié).
 - **F-63 Relecture par IA des pages mal reconnues** (tickets thermiques, photos de travers, petites polices ; issue #3) :
   - détection sans IA des lectures douteuses (confiance des mots Tesseract), signalées dans la liste et sur la fiche ;

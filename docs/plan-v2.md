@@ -79,6 +79,7 @@ Les principes de travail de la V1 restent valables : voir [plan-v1.md](plan-v1.m
   - un réglage pour revenir au plein texte seul ;
   - les extraits surlignés restent ceux du plein texte.
 - La similarité entre documents alimente les suggestions de classement de la V1 (F-13).
+- Décisions de l'utilisateur : poids téléchargés depuis `onnx-community/voyage-4-nano-ONNX` à une révision figée et vérifiés par SHA-256, rien n'est publié par le projet ; modèle permanent dans le worker, à la demande dans le serveur web (libéré après 10 minutes), basse priorité, désactivé par défaut. Détails : [exploitation](exploitation.md#recherche-par-le-sens).
 
 ### V2.4 — Classification assistée par IA
 

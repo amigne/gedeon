@@ -216,6 +216,21 @@ export interface BulkResult {
 export interface DocumentPage {
 	total: number;
 	items: DocumentSummary[];
+	/** Recherche par le sens : utilisée (true), écartée (false), absente sans modèle. */
+	semantic?: boolean;
+}
+
+/** Recherche par le sens : avancement (administrateurs). */
+export interface SemanticProgress {
+	enabled: boolean;
+	model: string;
+	state: 'missing' | 'downloading' | 'ready' | 'error' | null;
+	message: string | null;
+	state_at: string | null;
+	documents: number;
+	done: number;
+	failed: number;
+	chunks: number;
 }
 
 export interface UploadResult {

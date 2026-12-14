@@ -87,6 +87,27 @@ keep_daily = 7
 keep_weekly = 4
 keep_monthly = 12
 
+[semantic]
+# Recherche par le sens (en plus du plein texte). Désactivée par défaut. Une fois
+# activée, le worker télécharge le modèle une seule fois (voyage-4-nano, ONNX 4 bits,
+# environ 250 Mo), vérifie son empreinte SHA-256, puis vectorise les documents en tâche
+# de fond. Aucun texte ne sort de la machine. Voir docs/exploitation.md.
+enabled = false
+# Dossier du modèle (par défaut : « models » sous le dossier des données).
+# model_dir = "/data/models"
+# Adresse de téléchargement (miroir possible : les fichiers sont toujours vérifiés).
+# download_url = "https://huggingface.co/onnx-community/voyage-4-nano-ONNX/resolve/<révision>/"
+# Fils de calcul du worker (basse priorité) et du serveur web (questions).
+threads = 2
+server_threads = 1
+# Le serveur web libère le modèle (environ 250 Mo) après ce nombre de minutes sans recherche.
+idle_minutes = 10
+# Morceaux de texte : taille en tokens, nombre maximal par document.
+chunk_tokens = 512
+max_chunks = 16
+# Similarité minimale d'un document trouvé seulement par le sens (de 0 à 1).
+min_similarity = 0.45
+
 [log]
 # "text" ou "json".
 format = "text"

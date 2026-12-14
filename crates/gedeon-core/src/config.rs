@@ -39,6 +39,79 @@ pub struct Config {
     pub backup: BackupConfig,
     #[serde(default)]
     pub smtp: SmtpConfig,
+    #[serde(default)]
+    pub semantic: SemanticConfig,
+}
+
+/// Recherche par le sens (F-34, F-61) : modèle d'embeddings local.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SemanticConfig {
+    /// Désactivée par défaut : le modèle (≈ 250 Mo) n'est téléchargé qu'une fois activée.
+    pub enabled: bool,
+    /// Dossier du modèle. Par défaut : `models/` sous le dossier des données.
+    pub model_dir: Option<PathBuf>,
+    /// Adresse de téléchargement des fichiers du modèle (miroir possible). Les fichiers
+    /// sont toujours vérifiés par leur empreinte SHA-256, quelle que soit leur origine.
+    pub download_url: String,
+    /// Fils de calcul du worker (2 sur la VM cible). Le calcul tourne en basse priorité.
+    pub threads: usize,
+    /// Fils de calcul du serveur web pour encoder les questions.
+    pub server_threads: usize,
+    /// Le serveur web libère le modèle après ce nombre de minutes sans recherche.
+    pub idle_minutes: u64,
+    /// Taille d'un morceau de texte, en tokens.
+    pub chunk_tokens: usize,
+    /// Nombre maximal de morceaux par document (au-delà, la fin n'est pas vectorisée).
+    pub max_chunks: usize,
+    /// Similarité cosinus minimale d'un document trouvé seulement par le sens.
+    pub min_similarity: f32,
+}
+
+impl Default for SemanticConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model_dir: None,
+            download_url: crate::semantic::model::DEFAULT_URL.into(),
+            threads: 2,
+            server_threads: 1,
+            idle_minutes: 10,
+            chunk_tokens: 512,
+            max_chunks: 16,
+            min_similarity: 0.45,
+        }
+    }
+}
+
+impl SemanticConfig {
+    pub fn model_dir(&self, storage: &StorageConfig) -> PathBuf {
+        self.model_dir
+            .clone()
+            .unwrap_or_else(|| storage.data_dir.join("models"))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=16).contains(&self.threads) || !(1..=16).contains(&self.server_threads) {
+            return Err(Error::Config("semantic.threads : de 1 à 16".into()));
+        }
+        if !(64..=8192).contains(&self.chunk_tokens) {
+            return Err(Error::Config("semantic.chunk_tokens : de 64 à 8192".into()));
+        }
+        if !(1..=1000).contains(&self.max_chunks) {
+            return Err(Error::Config("semantic.max_chunks : de 1 à 1000".into()));
+        }
+        if !(-1.0..=1.0).contains(&self.min_similarity) {
+            return Err(Error::Config("semantic.min_similarity : de -1 à 1".into()));
+        }
+        if !(self.download_url.starts_with("https://") || self.download_url.starts_with("http://"))
+        {
+            return Err(Error::Config(
+                "semantic.download_url : adresse http(s)".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Envoi d'e-mails : les réglages du serveur sont saisis dans l'interface
@@ -427,6 +500,7 @@ impl Config {
         config.database.resolve_url()?;
         config.security.secret_box()?;
         config.backup.validate()?;
+        config.semantic.validate()?;
         Ok(config)
     }
 }

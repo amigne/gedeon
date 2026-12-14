@@ -24,6 +24,7 @@ pub mod qrbill;
 pub mod rebuild;
 pub mod restore;
 pub mod saved;
+pub mod semantic;
 pub mod sessions;
 pub mod sources;
 pub mod storage;

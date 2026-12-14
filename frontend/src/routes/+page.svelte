@@ -14,6 +14,7 @@
 		type DocumentPage,
 		type FailedJob,
 		type JobStats,
+		type SemanticProgress,
 		type Version
 	} from '#lib';
 
@@ -69,6 +70,15 @@
 			})
 			.catch(() => {});
 	});
+	// Administrateurs : avancement de la recherche par le sens (reprise du fonds).
+	let semantic = $state<SemanticProgress | null>(null);
+	$effect(() => {
+		if (session.user?.role !== 'admin') return;
+		api
+			.get<SemanticProgress>('/semantic')
+			.then((p) => (semantic = p))
+			.catch(() => {});
+	});
 	let stats = $state<JobStats | null>(null);
 	let failed = $state<FailedJob[]>([]);
 	let jobError = $state('');
@@ -116,6 +126,15 @@
 {#if backupWarning}
 	<p class="card backup-warning">
 		{backupWarning} <a href="/parametres">Paramètres › Sauvegardes</a>
+	</p>
+{/if}
+
+{#if semantic?.enabled && semantic.done < semantic.documents}
+	<p class="muted small">
+		Recherche par le sens : {semantic.done.toLocaleString('fr-CH')} documents pris en compte sur
+		{semantic.documents.toLocaleString('fr-CH')}
+		{#if semantic.state === 'error'}<span class="error">(modèle indisponible)</span>{/if}.
+		<a href="/parametres">Détails</a>
 	</p>
 {/if}
 
