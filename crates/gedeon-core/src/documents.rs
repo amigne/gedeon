@@ -367,26 +367,41 @@ impl Search {
 }
 
 /// `WITH s AS (…)` : requête plein texte et texte sans accents, une seule fois.
-fn push_search_cte(qb: &mut QueryBuilder<'_, Postgres>, s: &Search, v: Option<&QueryVector>) {
+/// Avec `v` (recherche hybride), `v` : documents des morceaux les plus proches.
+fn push_search_cte(
+    qb: &mut QueryBuilder<'_, Postgres>,
+    s: &Search,
+    v: Option<(&QueryVector, &ListFilter)>,
+) {
     qb.push("WITH s AS (SELECT websearch_to_tsquery('gedeon_fr', ")
         .push_bind(s.q.clone())
         .push(") AS tsq, gedeon_unaccent(lower(")
         .push_bind(s.q.clone())
         .push(")) AS uq) ");
-    if let Some(v) = v {
-        // Documents des morceaux les plus proches (index HNSW), modèle courant seulement.
+    if let Some((v, f)) = v {
+        // Documents des morceaux les plus proches (index HNSW, parcours itératif) :
+        // filtres de la liste appliqués pendant le parcours, sinon les candidats
+        // seraient pris parmi tous les documents (corbeille comprise) et un filtre
+        // n'en laisserait parfois aucun. Vecteurs du modèle courant et du texte
+        // actuel seulement (pas ceux d'un texte modifié depuis).
         qb.push(
             ", v AS (SELECT c.document_id, max(1 - c.dist)::real AS sim FROM (
-                 SELECT document_id, embedding <=> ",
+                 SELECT ch.document_id, ch.embedding <=> ",
         )
         .push_bind(v.literal.clone())
-        .push("::halfvec AS dist FROM document_chunks ORDER BY embedding <=> ")
-        .push_bind(v.literal.clone())
-        .push("::halfvec LIMIT ")
-        .push_bind(VECTOR_CANDIDATES)
-        .push(") c JOIN embedding_state e ON e.document_id = c.document_id AND e.model = ")
+        .push(
+            "::halfvec AS dist FROM document_chunks ch
+             JOIN documents d ON d.id = ch.document_id
+             JOIN embedding_state e ON e.document_id = d.id AND e.model = ",
+        )
         .push_bind(crate::semantic::model::MODEL_ID)
-        .push(" GROUP BY c.document_id) ");
+        .push(" AND e.input_sha = d.embed_sha");
+        push_filters(qb, f, None, None);
+        qb.push(" ORDER BY ch.embedding <=> ")
+            .push_bind(v.literal.clone())
+            .push("::halfvec LIMIT ")
+            .push_bind(VECTOR_CANDIDATES)
+            .push(") c GROUP BY c.document_id) ");
     }
 }
 
@@ -568,8 +583,13 @@ pub async fn list_with(
             .await?;
     }
     if vector.is_some() {
-        // Assez de candidats pour la limite de la sous-requête vectorielle (40 par défaut).
+        // Assez de candidats pour la limite de la sous-requête vectorielle (40 par
+        // défaut) ; parcours itératif (pgvector 0.8) : l'index continue tant que les
+        // filtres n'ont pas laissé assez de morceaux.
         sqlx::query("SET LOCAL hnsw.ef_search = 200")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL hnsw.iterative_scan = relaxed_order")
             .execute(&mut *tx)
             .await?;
     }
@@ -594,7 +614,7 @@ pub async fn list_with(
         (Some(s), Some(v)) => {
             // Candidats : plein texte ou proches par le sens, filtres appliqués.
             let cand = |qb: &mut QueryBuilder<'_, Postgres>| {
-                push_search_cte(qb, s, Some(v));
+                push_search_cte(qb, s, Some((v, f)));
                 qb.push(", cand AS (SELECT d.id, ");
                 push_text_match(qb, s);
                 qb.push(" AS ft, ");
@@ -1466,6 +1486,29 @@ pub async fn sync_metadata_where(pool: &PgPool, storage: &Storage, ids: &[Uuid])
         sync_metadata(pool, storage, *id).await?;
     }
     Ok(())
+}
+
+/// Remplace les suggestions d'un document non classé si elles valent encore
+/// `expected` (lecture puis écriture conditionnelle). Renvoie `false` si elles ont
+/// changé entre-temps ou si le document a été classé : à relire et recommencer.
+pub async fn replace_suggestions(
+    pool: &PgPool,
+    id: Uuid,
+    expected: &Value,
+    new: &crate::suggest::Suggestions,
+) -> Result<bool> {
+    let done = sqlx::query(
+        "UPDATE documents SET suggestions = $2
+         WHERE id = $1 AND status <> 'filed' AND deleted_at IS NULL
+           AND coalesce(suggestions, '{}'::jsonb) = $3",
+    )
+    .bind(id)
+    .bind(serde_json::to_value(new).unwrap_or_default())
+    .bind(expected)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(done == 1)
 }
 
 #[cfg(test)]

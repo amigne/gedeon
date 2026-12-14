@@ -51,6 +51,10 @@ pub struct AppState {
     pub semantic: Option<Arc<gedeon_core::semantic::QueryEncoder>>,
     /// Classification par l'IA (réglages lus en base à chaque appel).
     pub ai: gedeon_core::ai::Ai,
+    /// Opérations coûteuses en cours, une par compte et par nature.
+    pub busy: crate::busy::Busy,
+    /// Envois d'e-mails simultanés, tous comptes confondus (pièces jointes en mémoire).
+    pub mail_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -68,6 +72,8 @@ impl AppState {
             max_file_bytes: config.storage.max_file_mb * 1024 * 1024,
             tools: Tools::new(&config.processing)?,
             render_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            busy: crate::busy::Busy::default(),
+            mail_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             backup: Arc::new(config.backup.clone()),
             mailer: Mailer::new(config.security.secret_box()?, config.smtp.ca_file.clone()),
             ai: gedeon_core::ai::Ai::new(config.security.secret_box()?, &config.ai)?,
@@ -202,6 +208,8 @@ pub mod tests {
             max_file_bytes: 1024 * 1024,
             tools: Tools::new(&Default::default()).unwrap(),
             render_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            busy: crate::busy::Busy::default(),
+            mail_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             backup: Arc::new(Default::default()),
             mailer: Mailer::new(SecretBox::from_bytes([7; 32]), None),
             semantic: None,

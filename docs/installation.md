@@ -33,7 +33,7 @@ Créez un utilisateur dédié, propriétaire des fichiers, puis récupérez la v
 
 ```bash
 sudo useradd --system --create-home --home-dir /opt/gedeon --shell /usr/sbin/nologin gedeon
-sudo -u gedeon git clone --branch v0.0.1 --depth 1 https://github.com/amigne/gedeon.git /opt/gedeon/app
+sudo -u gedeon git clone --branch v0.1.0 --depth 1 https://github.com/amigne/gedeon.git /opt/gedeon/app
 sudo mkdir -p /srv/gedeon/data /srv/gedeon/inbox /srv/gedeon/backups
 sudo chown -R gedeon:gedeon /srv/gedeon
 ```
@@ -57,7 +57,7 @@ Le script crée trois fichiers dans `secrets/`, lisibles uniquement par l'utilis
 - le mot de passe de la base ;
 - l'URL de connexion à la base ;
 - la **clé maîtresse**, qui chiffre les secrets stockés en base (double authentification,
-  mots de passe IMAP).
+  mots de passe IMAP et SMTP, clé d'API du fournisseur d'IA).
 
 Copiez `secrets/secret_key` en lieu sûr. Elle figure aussi dans chaque sauvegarde, mais
 il vous la faudra si vous restaurez sur une autre machine.
@@ -68,7 +68,7 @@ Créez le fichier `.env` à côté de `compose.yaml` :
 
 ```bash
 # Image publiée (sinon : construite localement avec --build)
-GEDEON_IMAGE=ghcr.io/amigne/gedeon:0.0.1
+GEDEON_IMAGE=ghcr.io/amigne/gedeon:0.1.0
 GEDEON_UID=…            # id -u gedeon
 GEDEON_GID=…            # id -g gedeon
 GEDEON_DATA_DIR=/srv/gedeon/data

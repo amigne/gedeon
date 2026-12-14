@@ -4,6 +4,7 @@
 mod api_tests;
 mod app;
 mod auth;
+mod busy;
 mod cli;
 mod error;
 mod frontend;

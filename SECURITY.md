@@ -75,13 +75,20 @@ Il ne protège pas contre :
   ou un caractère de contrôle ; noms de pièces jointes assainis. Pas d'injection
   d'en-tête.
 - 10 destinataires, 50 documents et une taille totale configurable au plus par envoi ;
-  20 envois par heure et par compte. Chaque envoi est journalisé (destinataires,
-  documents, taille).
+  20 envois par heure et par compte, un seul à la fois par compte et deux en tout (des
+  requêtes simultanées ne contournent pas la limite). Chaque envoi est journalisé
+  (destinataires, documents, taille).
+- Mot de passe SMTP chiffré, jamais réaffiché ; il doit être ressaisi si le serveur, le
+  port ou l'identifiant change : un administrateur (ou une session volée) ne peut pas
+  l'envoyer vers un autre serveur.
+- Rappels d'échéances envoyés seulement à l'adresse du compte concerné ; alertes aux
+  seuls administrateurs actifs. Un seul worker envoie à la fois (verrou en base).
 
 **Recherche par le sens** (désactivée par défaut)
 
 - Modèle exécuté localement : aucun texte de document ni question ne sort de la machine.
-- Fichiers du modèle téléchargés une fois en HTTPS, à une révision figée, puis vérifiés
+- Fichiers du modèle téléchargés une fois en HTTPS (redirections vers HTTPS seulement ;
+  HTTP accepté uniquement vers la machine locale), à une révision figée, puis vérifiés
   par leur taille et leur empreinte SHA-256 inscrites dans le code. Un fichier différent
   (miroir compromis, copie altérée) est refusé et supprimé, quelle que soit sa source.
 - ONNX Runtime est lié statiquement au binaire ; ses binaires officiels sont vérifiés
@@ -106,14 +113,22 @@ Il ne protège pas contre :
   les documents migrés) ; proposition manuelle réservée aux éditeurs, 60 par heure et
   par compte.
 - HTTPS obligatoire vers le fournisseur (HTTP refusé, sauf vers la machine locale pour
-  les essais) ; racines de confiance intégrées.
+  les essais) ; racines de confiance intégrées ; aucune redirection suivie (la clé ne
+  peut pas être renvoyée vers un autre hôte).
 - Clé d'API chiffrée en base par la clé maîtresse ; jamais renvoyée par l'API, ni écrite
   dans les journaux ou les messages d'erreur.
-- Plafond de dépense mensuel jamais dépassé (coût maximal réservé avant chaque appel).
+- Plafond de dépense mensuel (coût maximal réservé avant chaque appel, majoré d'un token
+  par octet du texte envoyé). Une requête restée sans réponse (délai dépassé) n'est pas
+  renvoyée automatiquement : elle a pu être facturée, son coût maximal est compté. Une
+  réservation jamais régularisée (arrêt pendant l'appel) est comptée comme dépensée. Un
+  lot dont la création n'est pas confirmée est retrouvé chez le fournisseur plutôt que
+  renvoyé ; un lot introuvable est compté à son coût réservé.
+- Un appel à la fois par compte pour les propositions et les relectures manuelles ;
+  refus d'une proposition sur un document classé ou en cours de traitement.
 - Chaque envoi est journalisé (document, fournisseur, modèle, tokens, coût), sans le
   texte envoyé ni la réponse.
 - Le texte du document est encadré et signalé au modèle comme une donnée, jamais une
-  instruction. La réponse est validée strictement (schéma JSON, références au catalogue
+  instruction ; toute balise fermante qu'il contiendrait est neutralisée. La réponse est validée strictement (schéma JSON, références au catalogue
   existant, valeurs des champs) et ne fait que pré-remplir la fiche : un document piégé
   ne peut au pire que fausser une proposition, que l'utilisateur voit avant de valider.
 
@@ -142,7 +157,8 @@ Il ne protège pas contre :
 **Développement**
 
 - `unsafe` interdit dans le code Rust.
-- Dépendances auditées à chaque modification (`cargo audit`, `pnpm audit`).
+- Dépendances auditées à chaque modification (`cargo audit`, `pnpm audit`). Exceptions
+  et avis « non maintenu » justifiés dans `.cargo/audit.toml`.
 - Tests de bout en bout dans un navigateur.
 
 ## Limites connues

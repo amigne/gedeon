@@ -219,8 +219,12 @@ fn key() -> String {
 
 fn client() -> anthropic::Anthropic {
     anthropic::Anthropic {
-        http: crate::http::client(Duration::from_secs(120), Some(Duration::from_secs(120)))
-            .unwrap(),
+        http: crate::http::client(
+            Duration::from_secs(120),
+            Some(Duration::from_secs(120)),
+            crate::http::Redirects::None,
+        )
+        .unwrap(),
         base_url: "https://api.anthropic.com".into(),
         retry_base: Duration::from_secs(2),
     }

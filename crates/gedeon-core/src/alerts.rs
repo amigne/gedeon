@@ -96,8 +96,10 @@ pub async fn current(pool: &PgPool, backup_enabled: bool) -> Result<Vec<Incident
             key: format!("ai:budget:{}", crate::ai::current_month()),
             subject: "Plafond de dépense de l'IA atteint".into(),
             detail: format!(
-                "Le plafond mensuel de la classification par l'IA ({:.2} $) est atteint :                  plus aucune proposition automatique ni manuelle jusqu'au 1er du mois                  prochain.
-Un administrateur peut relever le plafond dans Paramètres,                  Classification par l'IA.",
+                "Le plafond mensuel de l'IA ({:.2} $) est atteint : plus aucun appel \
+                 (propositions, relectures, reprise du fonds) jusqu'au 1er du mois \
+                 prochain.\nUn administrateur peut relever le plafond dans Paramètres, \
+                 Classification par l'IA.",
                 f64::from(cents) / 100.0
             ),
         });
@@ -151,7 +153,7 @@ pub async fn check(
     instance: &str,
     backup_enabled: bool,
 ) -> Result<Checked> {
-    let mut done = Checked::default();
+    let done = Checked::default();
     if !mailer.configured(pool).await? {
         return Ok(done);
     }
@@ -159,6 +161,24 @@ pub async fn check(
     if to.is_empty() {
         return Ok(done);
     }
+    // Un seul worker à la fois : sinon, alertes en double.
+    Ok(crate::lock::exclusive(
+        pool,
+        crate::lock::ALERTS,
+        notify(pool, mailer, instance, backup_enabled, &to),
+    )
+    .await?
+    .unwrap_or_default())
+}
+
+async fn notify(
+    pool: &PgPool,
+    mailer: &Mailer,
+    instance: &str,
+    backup_enabled: bool,
+    to: &[lettre::Address],
+) -> Result<Checked> {
+    let mut done = Checked::default();
     let incidents = current(pool, backup_enabled).await?;
     let known: HashMap<String, (String, Option<DateTime<Utc>>)> =
         sqlx::query_as::<_, (String, String, Option<DateTime<Utc>>)>(
@@ -177,11 +197,13 @@ pub async fn check(
             // Signalement précédent en échec : nouvel essai.
             Some((_, None)) => {}
             None => {
-                sqlx::query("INSERT INTO alerts (key, subject) VALUES ($1, $2)")
-                    .bind(&inc.key)
-                    .bind(&inc.subject)
-                    .execute(pool)
-                    .await?;
+                sqlx::query(
+                    "INSERT INTO alerts (key, subject) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                )
+                .bind(&inc.key)
+                .bind(&inc.subject)
+                .execute(pool)
+                .await?;
             }
         }
         let text = format!(
@@ -189,7 +211,7 @@ pub async fn check(
              à sa résolution.\nDétails : Gedeon, Paramètres.\n\n-- \n{instance}\n",
             inc.detail
         );
-        match send(pool, mailer, &to, instance, &inc.subject, text).await {
+        match send(pool, mailer, to, instance, &inc.subject, text).await {
             Ok(()) => {
                 sqlx::query("UPDATE alerts SET notified_at = now() WHERE key = $1")
                     .bind(&inc.key)
@@ -212,7 +234,7 @@ pub async fn check(
                 "Incident résolu : {subject}.\n\nAucune action n'est nécessaire.\n\n-- \n{instance}\n"
             );
             let title = format!("Résolu : {subject}");
-            match send(pool, mailer, &to, instance, &title, text).await {
+            match send(pool, mailer, to, instance, &title, text).await {
                 Ok(()) => done.resolved += 1,
                 Err(e) => {
                     // Un seul essai : l'incident est clos de toute façon.
@@ -238,20 +260,24 @@ async fn send(
 ) -> Result<()> {
     let subject = format!("[{}] {subject}", clip_line(instance));
     let subject: String = subject.chars().take(mail::MAX_SUBJECT).collect();
-    mailer
-        .send(
-            pool,
-            Outgoing {
-                to: to.to_vec(),
-                reply_to: None,
-                subject,
-                text,
-                attachments: Vec::new(),
-            },
-        )
-        .await
-        .map_err(|e| match e {
-            Error::Validation(m) => Error::Mail(m),
-            other => other,
-        })
+    // Par groupes de MAX_RECIPIENTS administrateurs (limite d'un message).
+    for group in to.chunks(mail::MAX_RECIPIENTS) {
+        mailer
+            .send(
+                pool,
+                Outgoing {
+                    to: group.to_vec(),
+                    reply_to: None,
+                    subject: subject.clone(),
+                    text: text.clone(),
+                    attachments: Vec::new(),
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                Error::Validation(m) => Error::Mail(m),
+                other => other,
+            })?;
+    }
+    Ok(())
 }

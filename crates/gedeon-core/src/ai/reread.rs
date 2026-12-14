@@ -43,6 +43,8 @@ const TOKENS_PER_PAGE: u32 = 2500;
 const TOKENS_BASE: u32 = 1500;
 /// Relectures demandées au plus par compte et par heure.
 pub const PER_HOUR: i64 = 20;
+/// Essais du worker au plus pour une relecture (erreurs passagères : 529, 5xx…).
+const MAX_TRIES: i16 = 3;
 /// Délai d'un appel de relecture (réponse longue).
 pub(super) const TIMEOUT: Duration = Duration::from_secs(600);
 /// Texte relu au plus par page.
@@ -344,10 +346,11 @@ pub(super) fn max_tokens(pages: usize) -> u32 {
     TOKENS_BASE + TOKENS_PER_PAGE * u32::try_from(pages).unwrap_or(u32::MAX / TOKENS_PER_PAGE)
 }
 
-/// Coût maximal (réservé) et probable d'une relecture.
-fn costs(m: &super::Model, images: &[PageImage], prompt_chars: usize) -> (i64, i64) {
+/// Coût maximal (réservé) et probable d'une relecture. `prompt_bytes` : taille en
+/// octets du texte envoyé (un token par octet au plus, voir `Model::max_cost_micros`).
+fn costs(m: &super::Model, images: &[PageImage], prompt_bytes: usize) -> (i64, i64) {
     let image_tokens: u64 = images.iter().map(|i| image_tokens(&i.jpeg)).sum();
-    let text_tokens = (prompt_chars as u64).div_ceil(2) + 50;
+    let text_tokens = prompt_bytes as u64 + 50;
     let max = m.cost_micros(&Usage {
         cache_write_tokens: text_tokens + image_tokens,
         output_tokens: u64::from(max_tokens(images.len())),
@@ -356,7 +359,7 @@ fn costs(m: &super::Model, images: &[PageImage], prompt_chars: usize) -> (i64, i
     // Probable : texte à 4 caractères par token, une page de texte relu (600 tokens)
     // par image, proposition comprise.
     let likely = m.cost_micros(&Usage {
-        input_tokens: (prompt_chars as u64).div_ceil(4) + image_tokens,
+        input_tokens: (prompt_bytes as u64).div_ceil(4) + image_tokens,
         output_tokens: 600 * images.len() as u64 + 300,
         ..Default::default()
     });
@@ -464,6 +467,16 @@ impl super::Ai {
                 "le document est dans la corbeille".into(),
             ));
         }
+        // Relecture restée en file plus d'une heure (worker arrêté, tâche abandonnée) :
+        // close, une nouvelle demande peut la remplacer.
+        sqlx::query(
+            "UPDATE ai_rereads SET status = 'failed', finished_at = now(),
+                error = 'relecture restée sans réponse : demandez-la de nouveau'
+             WHERE document_id = $1 AND status = 'queued' AND created_at < now() - interval '1 hour'",
+        )
+        .bind(id)
+        .execute(pool)
+        .await?;
         let pending: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM ai_rereads WHERE document_id = $1 AND status = 'queued')",
         )
@@ -487,15 +500,21 @@ impl super::Ai {
             })
             .collect();
         let rid = Uuid::now_v7();
+        // Index unique : de deux demandes simultanées, une seule passe.
         sqlx::query(
-            "INSERT INTO ai_rereads (id, document_id, user_id, pages) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO ai_rereads (id, document_id, user_id, pages) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (document_id) WHERE status = 'queued' DO NOTHING",
         )
         .bind(rid)
         .bind(id)
         .bind(actor.user_id)
         .bind(serde_json::to_value(&pages).unwrap_or_default())
         .execute(pool)
-        .await?;
+        .await?
+        .rows_affected()
+        .eq(&1)
+        .then_some(())
+        .ok_or_else(|| Error::Conflict("une relecture de ce document est déjà en cours".into()))?;
         audit::record(
             pool,
             actor,
@@ -516,14 +535,16 @@ impl super::Ai {
         tools: &impl PageRenderer,
         id: Uuid,
     ) -> Result<()> {
-        let queued: Option<(Uuid, Value, Option<Uuid>)> = sqlx::query_as(
-            "SELECT id, pages, user_id FROM ai_rereads WHERE document_id = $1 AND status = 'queued'
-             ORDER BY created_at LIMIT 1",
+        let queued: Option<(Uuid, Value, Option<Uuid>, i16)> = sqlx::query_as(
+            "UPDATE ai_rereads SET tries = tries + 1
+             WHERE id = (SELECT id FROM ai_rereads WHERE document_id = $1 AND status = 'queued'
+                         ORDER BY created_at LIMIT 1)
+             RETURNING id, pages, user_id, tries",
         )
         .bind(id)
         .fetch_optional(pool)
         .await?;
-        let Some((rid, pages, user)) = queued else {
+        let Some((rid, pages, user, tries)) = queued else {
             return Ok(());
         };
         let pages: Vec<RereadPage> = serde_json::from_value(pages).unwrap_or_default();
@@ -537,7 +558,8 @@ impl super::Ai {
             .await
         {
             Ok(()) => Ok(()),
-            Err((e, transient)) if transient => Err(e),
+            // Nouvel essai par la file des tâches, au plus MAX_TRIES fois en tout.
+            Err((e, transient)) if transient && tries < MAX_TRIES => Err(e),
             Err((e, _)) => {
                 sqlx::query(
                     "UPDATE ai_rereads SET status = 'failed', error = $2, finished_at = now()
@@ -619,9 +641,9 @@ impl super::Ai {
             effort: EFFORT,
             images: &images,
         };
-        let chars = INSTRUCTIONS.chars().count()
-            + catalog.text.chars().count()
-            + document.chars().count()
+        let chars = INSTRUCTIONS.len()
+            + catalog.text.len()
+            + document.len()
             + schema.to_string().len()
             + images.iter().map(|i| i.label.len()).sum::<usize>();
         let (max, _) = costs(m, &images, chars);
@@ -669,8 +691,13 @@ impl super::Ai {
             Err(Failure::Auth(_)) => (None, "auth_error"),
             Err(Failure::Rejected(_)) => (None, "rejected"),
             Err(Failure::Unavailable(_)) => (None, "unavailable"),
+            Err(Failure::Uncertain(_)) => (None, "uncertain"),
         };
-        let cost = usage.as_ref().map_or(0, |u| m.cost_micros(u));
+        // Issue incertaine : le coût maximal réservé est compté, par prudence.
+        let cost = match &result {
+            Err(Failure::Uncertain(_)) => max,
+            _ => usage.as_ref().map_or(0, |u| m.cost_micros(u)),
+        };
         record(
             pool,
             &month,
@@ -785,10 +812,12 @@ impl super::Ai {
 }
 
 async fn prompt_chars(s: &super::Row, doc: &documents::Detail) -> Result<usize> {
-    Ok(INSTRUCTIONS.chars().count()
+    // En octets (voir `Model::max_cost_micros`).
+    let max_chars = usize::try_from(s.max_chars).unwrap_or(12_000);
+    Ok(INSTRUCTIONS.len()
         + 20_000 // catalogue (estimation large)
-        + REREAD.chars().count()
-        + doc.content.chars().count().min(usize::try_from(s.max_chars).unwrap_or(12_000))
+        + REREAD.len()
+        + doc.content.len().min(max_chars.saturating_mul(4))
         + 500)
 }
 
@@ -816,6 +845,11 @@ pub async fn apply(
             "cette relecture n'est pas à valider".into(),
         ));
     }
+    if documents::get(pool, id).await?.summary.deleted_at.is_some() {
+        return Err(Error::Validation(
+            "le document est dans la corbeille".into(),
+        ));
+    }
     let mut applied = Vec::new();
     let mut tx = pool.begin().await?;
     for p in r.result.unwrap_or_default() {
@@ -823,7 +857,7 @@ pub async fn apply(
             continue;
         }
         let Some(text) = p.text else { continue };
-        sqlx::query(
+        let n = sqlx::query(
             "UPDATE document_files SET reread = reread || jsonb_build_object($3::text, $4::text)
              WHERE id = $1 AND document_id = $2",
         )
@@ -832,11 +866,18 @@ pub async fn apply(
         .bind(p.page.to_string())
         .bind(&text)
         .execute(&mut *tx)
-        .await?;
-        applied.push(p.number);
+        .await?
+        .rows_affected();
+        // Fichier détaché ou déplacé vers un autre document depuis la relecture :
+        // la page n'est pas appliquée.
+        if n == 1 {
+            applied.push(p.number);
+        }
     }
     if applied.is_empty() {
-        return Err(Error::Validation("aucune page à appliquer".into()));
+        return Err(Error::Validation(
+            "aucune page à appliquer (fichiers détachés ou déplacés depuis la relecture ?)".into(),
+        ));
     }
     sqlx::query("UPDATE ai_rereads SET status = 'applied' WHERE id = $1")
         .bind(rid)
@@ -857,9 +898,11 @@ pub async fn apply(
 
 /// Écarte une relecture prête sans l'appliquer.
 pub async fn discard(pool: &PgPool, id: Uuid, rid: Uuid) -> Result<()> {
+    // Une relecture en file depuis plus d'une heure peut aussi être écartée.
     let n = sqlx::query(
         "UPDATE ai_rereads SET status = 'discarded' WHERE id = $1 AND document_id = $2
-         AND status IN ('ready', 'failed')",
+         AND (status IN ('ready', 'failed')
+              OR (status = 'queued' AND created_at < now() - interval '1 hour'))",
     )
     .bind(rid)
     .bind(id)

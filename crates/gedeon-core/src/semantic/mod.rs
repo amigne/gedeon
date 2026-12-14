@@ -526,27 +526,32 @@ async fn refresh_neighbors(pool: &PgPool) -> Result<()> {
 /// Applique [`neighbor_suggestions`] aux suggestions enregistrées d'un document non
 /// classé (sans effet s'il n'a pas encore de vecteurs).
 pub async fn apply_neighbor_suggestions(pool: &PgPool, id: Uuid) -> Result<()> {
-    let row: Option<(serde_json::Value,)> = sqlx::query_as(
-        "SELECT coalesce(suggestions, '{}'::jsonb) FROM documents
-         WHERE id = $1 AND status <> 'filed' AND deleted_at IS NULL",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
     sqlx::query("UPDATE embedding_state SET neighbors_at = now() WHERE document_id = $1")
         .bind(id)
         .execute(pool)
         .await?;
-    let Some((json,)) = row else {
-        return Ok(());
-    };
-    let mut s: Suggestions = serde_json::from_value(json).unwrap_or_default();
-    if neighbor_suggestions(pool, id, &mut s).await? {
-        sqlx::query("UPDATE documents SET suggestions = $2 WHERE id = $1")
-            .bind(id)
-            .bind(serde_json::to_value(&s).unwrap_or_default())
-            .execute(pool)
-            .await?;
+    // Lecture puis écriture conditionnelle : si les suggestions ont changé entre-temps
+    // (proposition de l'IA, retraitement), on recommence sur la nouvelle valeur au
+    // lieu de l'écraser.
+    for _ in 0..5 {
+        let row: Option<(serde_json::Value,)> = sqlx::query_as(
+            "SELECT coalesce(suggestions, '{}'::jsonb) FROM documents
+             WHERE id = $1 AND status <> 'filed' AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+        let Some((json,)) = row else {
+            return Ok(());
+        };
+        let mut s: Suggestions = serde_json::from_value(json.clone()).unwrap_or_default();
+        if !neighbor_suggestions(pool, id, &mut s).await? {
+            return Ok(());
+        }
+        let done = crate::documents::replace_suggestions(pool, id, &json, &s).await?;
+        if done {
+            return Ok(());
+        }
     }
     Ok(())
 }

@@ -47,8 +47,10 @@ pub const EFFORT: &str = "low";
 pub const MAX_TOKENS: u32 = 4096;
 /// Propositions manuelles au plus par compte et par heure.
 pub const MANUAL_PER_HOUR: i64 = 60;
-/// Une réservation plus ancienne est ignorée (processus interrompu pendant l'appel).
-const RESERVATION_TTL_MINUTES: i32 = 10;
+/// Durée de vie d'une réservation : plus longue que l'appel le plus long (relecture :
+/// 10 minutes, nouveaux essais compris). Au-delà, le processus a été interrompu
+/// pendant l'appel : la réservation est comptée comme dépensée (voir `settle_expired`).
+const RESERVATION_TTL_MINUTES: i32 = 60;
 
 // --- Fournisseurs et modèles -------------------------------------------------------
 
@@ -187,10 +189,12 @@ impl Model {
         micros
     }
 
-    /// Coût maximal d'un appel : entrée estimée largement (2 caractères par token,
-    /// tout en écriture de cache) et sortie au plafond.
-    pub fn max_cost_micros(&self, prompt_chars: usize) -> i64 {
-        let input = (prompt_chars as u64).div_ceil(2) + 50;
+    /// Coût maximal d'un appel : entrée majorée (un token par octet UTF-8 du
+    /// prompt : un token couvre toujours au moins un octet, même pour un texte OCR
+    /// bruité, des chiffres ou une écriture non latine ; tout en écriture de cache)
+    /// et sortie au plafond.
+    pub fn max_cost_micros(&self, prompt_bytes: usize) -> i64 {
+        let input = prompt_bytes as u64 + 50;
         self.cost_micros(&Usage {
             cache_write_tokens: input,
             output_tokens: u64::from(MAX_TOKENS),
@@ -249,6 +253,9 @@ pub enum Failure {
     Unavailable(String),
     /// Réponse illisible (tokens consommés s'ils sont connus).
     Malformed(Option<Usage>, String),
+    /// Requête partie sans réponse (délai dépassé) : elle a pu être traitée et
+    /// facturée. Pas de nouvel essai automatique ; le coût maximal est compté.
+    Uncertain(String),
 }
 
 impl Failure {
@@ -257,6 +264,7 @@ impl Failure {
             Failure::Auth(m)
             | Failure::Rejected(m)
             | Failure::Unavailable(m)
+            | Failure::Uncertain(m)
             | Failure::Malformed(_, m) => m,
         }
     }
@@ -507,13 +515,47 @@ pub async fn capped(pool: &PgPool) -> Result<bool> {
     .await?)
 }
 
+/// Réservations expirées : le processus s'est arrêté pendant l'appel, qui a pu être
+/// facturé. Leur coût maximal est compté comme dépensé (prudence) au lieu d'être
+/// oublié. À appeler sous le verrou du budget.
+pub(super) async fn settle_expired(tx: &mut sqlx::PgConnection) -> Result<()> {
+    let expired: Vec<(String, i64)> = sqlx::query_as(
+        "DELETE FROM ai_reservations WHERE created_at < now() - make_interval(mins => $1)
+         RETURNING month, cost_micros",
+    )
+    .bind(RESERVATION_TTL_MINUTES)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (month, cost) in expired {
+        tracing::warn!(
+            mois = month,
+            cout_micros = cost,
+            "réservation de l'IA jamais régularisée (arrêt pendant un appel) : comptée comme dépensée"
+        );
+        sqlx::query(
+            "INSERT INTO ai_usage (month, calls, failures, cost_micros) VALUES ($1, 1, 1, $2)
+             ON CONFLICT (month) DO UPDATE SET calls = ai_usage.calls + 1,
+                failures = ai_usage.failures + 1,
+                cost_micros = ai_usage.cost_micros + EXCLUDED.cost_micros",
+        )
+        .bind(&month)
+        .bind(cost)
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Réserve le coût maximal d'un appel. `None` : plafond atteint (le mois est alors
-/// marqué comme suspendu).
+/// marqué comme suspendu). Si seules les réservations en cours (appels, lots non
+/// relevés) empêchent l'appel, erreur passagère sans suspendre le mois : elles
+/// seront régularisées au coût réel, souvent bien plus bas.
 async fn reserve(pool: &PgPool, month: &str, cost: i64, budget: i64) -> Result<Option<Uuid>> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('gedeon:ai_budget'))")
         .execute(&mut *tx)
         .await?;
+    settle_expired(&mut tx).await?;
     let (spent, capped): (i64, bool) = sqlx::query_as(
         "SELECT coalesce(max(cost_micros), 0), bool_or(capped_at IS NOT NULL) IS TRUE
          FROM ai_usage WHERE month = $1",
@@ -539,6 +581,14 @@ async fn reserve(pool: &PgPool, month: &str, cost: i64, budget: i64) -> Result<O
     .fetch_one(&mut *tx)
     .await?;
     let reserved = reserved + batches;
+    if !capped && spent + cost <= budget && spent + reserved + cost > budget {
+        tx.commit().await?;
+        return Err(Error::RateLimited(
+            "budget de l'IA momentanément réservé par des appels ou des lots en cours : \
+             réessayez plus tard"
+                .into(),
+        ));
+    }
     if capped || spent + reserved + cost > budget {
         sqlx::query(
             "INSERT INTO ai_usage (month, capped_at) VALUES ($1, now())
@@ -573,12 +623,10 @@ async fn record(
     let u = usage.copied().unwrap_or_default();
     let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        "DELETE FROM ai_reservations WHERE id = $1 OR created_at < now() - interval '1 day'",
-    )
-    .bind(reservation)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("DELETE FROM ai_reservations WHERE id = $1")
+        .bind(reservation)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "INSERT INTO ai_usage (month, calls, failures, input_tokens, output_tokens,
                                cache_write_tokens, cache_read_tokens, cost_micros)
@@ -659,6 +707,7 @@ impl Ai {
                 http: crate::http::client(
                     Duration::from_secs(cfg.timeout_secs),
                     Some(Duration::from_secs(cfg.timeout_secs)),
+                    crate::http::Redirects::None,
                 )?,
                 base_url: cfg.anthropic_url.clone(),
                 retry_base: Duration::from_secs(2),
@@ -802,14 +851,11 @@ impl Ai {
         };
 
         let month = current_month();
-        let prompt_chars = INSTRUCTIONS.chars().count()
-            + catalog.text.chars().count()
-            + document.chars().count()
-            + schema.to_string().len();
+        let prompt_bytes =
+            INSTRUCTIONS.len() + catalog.text.len() + document.len() + schema.to_string().len();
         let budget = i64::from(s.monthly_budget_cents) * 10_000;
-        let Some(reservation) =
-            reserve(pool, &month, m.max_cost_micros(prompt_chars), budget).await?
-        else {
+        let max_cost = m.max_cost_micros(prompt_bytes);
+        let Some(reservation) = reserve(pool, &month, max_cost, budget).await? else {
             return Err(permanent(Error::RateLimited(
                 "plafond mensuel de dépense de l'IA atteint : plus de proposition jusqu'au \
                  mois prochain (un administrateur peut relever le plafond dans Paramètres)"
@@ -848,8 +894,13 @@ impl Ai {
             Err(Failure::Auth(_)) => (None, "auth_error"),
             Err(Failure::Rejected(_)) => (None, "rejected"),
             Err(Failure::Unavailable(_)) => (None, "unavailable"),
+            Err(Failure::Uncertain(_)) => (None, "uncertain"),
         };
-        let cost = usage.as_ref().map_or(0, |u| m.cost_micros(u));
+        // Issue incertaine : le coût maximal réservé est compté, par prudence.
+        let cost = match &result {
+            Err(Failure::Uncertain(_)) => max_cost,
+            _ => usage.as_ref().map_or(0, |u| m.cost_micros(u)),
+        };
         record(
             pool,
             &month,
@@ -918,7 +969,7 @@ impl Ai {
             Err(Failure::Malformed(_, msg)) => {
                 return Err(permanent(note_failure(pool, id, msg, true).await?));
             }
-            Err(f @ (Failure::Auth(_) | Failure::Rejected(_))) => {
+            Err(f @ (Failure::Auth(_) | Failure::Rejected(_) | Failure::Uncertain(_))) => {
                 return Err(permanent(
                     note_failure(pool, id, f.message().to_owned(), false).await?,
                 ));
@@ -1062,27 +1113,29 @@ pub fn merge(s: &mut Suggestions, p: &Proposal) {
 /// Fusionne la proposition enregistrée dans les suggestions du document (après la
 /// proposition, ou après un retraitement qui a recalculé les suggestions).
 pub async fn apply_to_suggestions(pool: &PgPool, id: Uuid) -> Result<()> {
-    let row: Option<(serde_json::Value, serde_json::Value)> = sqlx::query_as(
-        "SELECT coalesce(suggestions, '{}'::jsonb), ai_suggestions FROM documents
-         WHERE id = $1 AND ai_suggestions IS NOT NULL AND status <> 'filed'
-           AND deleted_at IS NULL",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    let Some((current, ai)) = row else {
-        return Ok(());
-    };
-    let mut s: Suggestions = serde_json::from_value(current).unwrap_or_default();
-    let Ok(p) = serde_json::from_value::<Proposal>(ai) else {
-        return Ok(());
-    };
-    merge(&mut s, &p);
-    sqlx::query("UPDATE documents SET suggestions = $2 WHERE id = $1")
+    // Écriture conditionnelle (voir `documents::replace_suggestions`) : une mise à
+    // jour concurrente (voisins de la recherche par le sens) n'est pas écrasée.
+    for _ in 0..5 {
+        let row: Option<(serde_json::Value, serde_json::Value)> = sqlx::query_as(
+            "SELECT coalesce(suggestions, '{}'::jsonb), ai_suggestions FROM documents
+             WHERE id = $1 AND ai_suggestions IS NOT NULL AND status <> 'filed'
+               AND deleted_at IS NULL",
+        )
         .bind(id)
-        .bind(serde_json::to_value(&s).unwrap_or_default())
-        .execute(pool)
+        .fetch_optional(pool)
         .await?;
+        let Some((current, ai)) = row else {
+            return Ok(());
+        };
+        let mut s: Suggestions = serde_json::from_value(current.clone()).unwrap_or_default();
+        let Ok(p) = serde_json::from_value::<Proposal>(ai) else {
+            return Ok(());
+        };
+        merge(&mut s, &p);
+        if documents::replace_suggestions(pool, id, &current, &s).await? {
+            return Ok(());
+        }
+    }
     Ok(())
 }
 

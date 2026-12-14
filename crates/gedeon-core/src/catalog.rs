@@ -1,6 +1,6 @@
 //! Catalogue de classement : catégories, champs personnalisés, correspondants, étiquettes.
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
@@ -182,9 +182,12 @@ pub fn validate_value(field: &Field, value: &Value) -> Result<Value> {
             if s.is_empty() {
                 return Ok(Value::Null);
             }
-            NaiveDate::parse_from_str(s, "%Y-%m-%d")
-                .map_err(|_| err("date invalide (AAAA-MM-JJ)"))?;
-            Ok(json!(s))
+            // Quatre chiffres pour l'année, et pas d'an 0 (refusé par PostgreSQL).
+            let d = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .ok()
+                .filter(|d| (1..=9999).contains(&d.year()) && s.len() == 10)
+                .ok_or_else(|| err("date invalide (AAAA-MM-JJ)"))?;
+            Ok(json!(d.format("%Y-%m-%d").to_string()))
         }
         FieldKind::Select => {
             let s = value.as_str().ok_or_else(|| err("choix attendu"))?;

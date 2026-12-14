@@ -272,13 +272,23 @@ pub async fn save(pool: &PgPool, secrets: &SecretBox, input: &SettingsInput) -> 
                 }
                 Some(secrets.seal(p.as_bytes())?)
             }
-            None => current.secret,
+            // Le mot de passe enregistré ne suit pas un changement de serveur ou
+            // d'identifiant : sinon, il partirait vers un serveur qu'il ne vise pas.
+            None if current.host == host
+                && current.port == i32::from(input.port)
+                && current.username == username =>
+            {
+                current.secret.clone()
+            }
+            None => None,
         }
     };
     if !username.is_empty() && secret.is_none() {
-        return Err(Error::Validation(
-            "mot de passe SMTP requis avec un identifiant".into(),
-        ));
+        return Err(Error::Validation(if current.secret.is_some() {
+            "serveur ou identifiant modifié : ressaisissez le mot de passe SMTP".into()
+        } else {
+            "mot de passe SMTP requis avec un identifiant".into()
+        }));
     }
     sqlx::query(
         "UPDATE smtp_settings SET host = $1, port = $2, tls = $3, from_address = $4,
@@ -394,9 +404,19 @@ impl Mailer {
     }
 }
 
+const PERMANENT: &str = "refus définitif du serveur";
+
+/// Refus définitif du serveur SMTP (code 5xx) : renvoyer le même message échouerait
+/// de nouveau.
+pub fn is_permanent(e: &Error) -> bool {
+    matches!(e, Error::Mail(m) if m.starts_with(PERMANENT))
+}
+
 fn smtp_error(e: lettre::transport::smtp::Error) -> Error {
     // Les erreurs de lettre ne contiennent ni identifiant ni mot de passe.
-    let detail = if e.is_permanent() || e.is_transient() {
+    let detail = if e.is_permanent() {
+        format!("{PERMANENT} ({e})")
+    } else if e.is_transient() {
         format!("refus du serveur ({e})")
     } else if e.is_timeout() {
         "délai dépassé".into()

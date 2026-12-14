@@ -143,7 +143,12 @@ async fn send_documents(
     auth: Auth,
     Json(req): Json<SendRequest>,
 ) -> ApiResult<Json<SendReport>> {
-    // Limitation de débit avant tout travail.
+    // Limitation de débit avant tout travail : un envoi à la fois par compte
+    // (le compteur ne voit que les envois terminés), deux en tout.
+    let _busy = s.busy.acquire("email", auth.user.id)?;
+    let _slot = s.mail_slots.clone().try_acquire_owned().map_err(|_| {
+        Error::RateLimited("d'autres envois sont en cours : réessayez dans un instant".into())
+    })?;
     let recent = mail::recent_sends(&s.pool, auth.user.id, chrono::Duration::hours(1)).await?;
     if recent >= MAX_SENDS_PER_HOUR {
         return Err(Error::RateLimited(format!(
@@ -253,14 +258,19 @@ async fn send_documents(
         .await;
     match result {
         Ok(()) => {
-            audit::record(
+            // Le message est parti : un échec du journal ne doit pas faire croire
+            // à un échec de l'envoi (l'utilisateur renverrait le message).
+            if let Err(e) = audit::record(
                 &s.pool,
                 &auth.actor(),
                 "documents.email",
                 target.as_deref(),
                 details,
             )
-            .await?;
+            .await
+            {
+                tracing::error!(erreur = %e, "envoi par e-mail réussi mais non journalisé");
+            }
             Ok(Json(SendReport {
                 recipients,
                 documents: unique.len(),

@@ -67,12 +67,18 @@ impl Default for AiConfig {
     }
 }
 
+/// Adresse HTTP vers la machine locale (relais, miroir ou tests), seule exception
+/// à HTTPS.
+fn local_http(u: &str) -> bool {
+    ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
+        .iter()
+        .any(|p| u.starts_with(p))
+}
+
 impl AiConfig {
     pub fn validate(&self) -> Result<()> {
         let u = self.anthropic_url.as_str();
-        let local = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
-            .iter()
-            .any(|p| u.starts_with(p));
+        let local = local_http(u);
         if !(u.starts_with("https://") || local) || u.chars().any(char::is_whitespace) {
             return Err(Error::Config(
                 "ai.anthropic_url : adresse https:// (http:// seulement vers la machine locale)"
@@ -147,10 +153,10 @@ impl SemanticConfig {
         if !(-1.0..=1.0).contains(&self.min_similarity) {
             return Err(Error::Config("semantic.min_similarity : de -1 à 1".into()));
         }
-        if !(self.download_url.starts_with("https://") || self.download_url.starts_with("http://"))
-        {
+        if !(self.download_url.starts_with("https://") || local_http(&self.download_url)) {
             return Err(Error::Config(
-                "semantic.download_url : adresse http(s)".into(),
+                "semantic.download_url : adresse https:// (http:// seulement vers la machine locale)"
+                    .into(),
             ));
         }
         Ok(())

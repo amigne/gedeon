@@ -7,9 +7,23 @@ use std::time::Duration;
 
 use crate::{Error, Result};
 
+/// Redirections suivies par un client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Redirects {
+    /// Aucune : le client envoie une clé d'API (`x-api-key`), que reqwest ne retire
+    /// pas lors d'un changement d'hôte.
+    None,
+    /// Dix au plus, vers des adresses HTTPS seulement (téléchargement public).
+    HttpsOnly,
+}
+
 /// Client HTTPS. `read` : délai maximal entre deux lectures ; `total` : délai
 /// maximal d'une requête complète.
-pub(crate) fn client(read: Duration, total: Option<Duration>) -> Result<reqwest::Client> {
+pub(crate) fn client(
+    read: Duration,
+    total: Option<Duration>,
+    redirects: Redirects,
+) -> Result<reqwest::Client> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     #[allow(deprecated)]
@@ -23,7 +37,19 @@ pub(crate) fn client(read: Duration, total: Option<Duration>) -> Result<reqwest:
         .use_preconfigured_tls(tls)
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(read)
-        .user_agent(concat!("gedeon/", env!("CARGO_PKG_VERSION")));
+        .user_agent(concat!("gedeon/", env!("CARGO_PKG_VERSION")))
+        .redirect(match redirects {
+            Redirects::None => reqwest::redirect::Policy::none(),
+            Redirects::HttpsOnly => reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    attempt.error("trop de redirections")
+                } else if attempt.url().scheme() != "https" {
+                    attempt.error("redirection hors HTTPS refusée")
+                } else {
+                    attempt.follow()
+                }
+            }),
+        });
     if let Some(t) = total {
         b = b.timeout(t);
     }

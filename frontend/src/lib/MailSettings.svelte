@@ -53,6 +53,14 @@
 			.catch((e) => (error = errorMessage(e)));
 	});
 
+	// Le mot de passe enregistré n'est gardé que pour le même serveur et le même identifiant.
+	let keepPassword = $derived(
+		!!data?.has_password &&
+			form.host.trim().toLowerCase() === data.host &&
+			Number(form.port) === data.port &&
+			form.username.trim() === data.username
+	);
+
 	// Port usuel du mode choisi, tant que l'administrateur n'en a pas saisi un autre.
 	function setTls(mode: TlsMode) {
 		if (form.port === 465 || form.port === 587) form.port = mode === 'implicit' ? 465 : 587;
@@ -129,15 +137,15 @@
 				<input bind:value={form.username} maxlength="200" autocomplete="off" />
 			</label>
 			<label
-				>Mot de passe {data.has_password ? '(laisser vide pour le conserver)' : ''}
+				>Mot de passe {keepPassword ? '(laisser vide pour le conserver)' : ''}
 				<input
 					type="password"
 					bind:value={form.password}
-					required={!!form.username && !data.has_password}
+					required={!!form.username && !keepPassword}
 					disabled={!form.username}
 					maxlength="1000"
 					autocomplete="new-password"
-					placeholder={data.has_password ? '••••••••' : 'mot de passe d’application conseillé'}
+					placeholder={keepPassword ? '••••••••' : 'mot de passe d’application conseillé'}
 				/>
 			</label>
 		</div>

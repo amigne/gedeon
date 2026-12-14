@@ -157,6 +157,15 @@ pub struct BatchInfo {
     pub processing_status: String,
     #[serde(default)]
     pub request_counts: BatchCounts,
+    #[serde(default)]
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl BatchCounts {
+    /// Nombre total de requêtes du lot.
+    pub fn total(&self) -> u64 {
+        self.processing + self.succeeded + self.errored + self.canceled + self.expired
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -201,6 +210,10 @@ impl Anthropic {
         timeout: Option<Duration>,
     ) -> Result<String, Failure> {
         let body = body.map(Value::to_string);
+        // Un POST (message, création de lot) parti sans réponse a pu être traité et
+        // facturé : il n'est pas renvoyé (sinon, facture en double et lot en double).
+        // Les lectures et l'annulation d'un lot peuvent l'être sans risque.
+        let replayable = method != Method::POST || path.ends_with("/cancel");
         let mut delay = self.retry_base;
         let mut last = String::new();
         for attempt in 1..=ATTEMPTS {
@@ -224,6 +237,7 @@ impl Anthropic {
             let resp = match rb.send().await {
                 Ok(r) => r,
                 Err(e) => {
+                    let connect = e.is_connect();
                     // Erreur réseau ou délai dépassé : sans la clé (jamais dans l'URL).
                     last = if e.is_timeout() {
                         "délai dépassé".into()
@@ -231,6 +245,11 @@ impl Anthropic {
                         "connexion impossible".into()
                     };
                     tracing::warn!(essai = attempt, erreur = %e.without_url(), "API Anthropic");
+                    if !replayable && !connect {
+                        return Err(Failure::Uncertain(format!(
+                            "{last} sans réponse : l'appel a pu être traité et facturé"
+                        )));
+                    }
                     continue;
                 }
             };
@@ -314,6 +333,31 @@ impl Anthropic {
             )
             .await?;
         batch_info(&text)
+    }
+
+    /// Lots les plus récents du compte (pour retrouver un lot créé dont la réponse
+    /// s'est perdue).
+    pub(super) async fn batch_list(&self, key: &str) -> Result<Vec<BatchInfo>, Failure> {
+        #[derive(Deserialize)]
+        struct List {
+            data: Vec<BatchInfo>,
+        }
+        let text = self
+            .send(
+                key,
+                Method::GET,
+                "/v1/messages/batches?limit=100",
+                None,
+                None,
+            )
+            .await?;
+        let list: List = serde_json::from_str(&text)
+            .map_err(|_| Failure::Malformed(None, "liste de lots illisible".into()))?;
+        Ok(list
+            .data
+            .into_iter()
+            .filter(|b| valid_batch_id(&b.id))
+            .collect())
     }
 
     pub(super) async fn batch_get(&self, key: &str, id: &str) -> Result<BatchInfo, Failure> {

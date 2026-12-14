@@ -18,6 +18,7 @@ pub mod extract;
 pub mod folders;
 pub(crate) mod http;
 pub mod jobs;
+pub mod lock;
 pub mod mail;
 pub mod organize;
 pub mod password;

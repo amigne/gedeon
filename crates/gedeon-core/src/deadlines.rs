@@ -314,7 +314,22 @@ pub async fn send_digests(
     if !mailer.configured(pool).await? {
         return Ok(0);
     }
-    let today = now.date();
+    // Un seul worker à la fois : sinon, deux récapitulatifs identiques.
+    Ok(crate::lock::exclusive(
+        pool,
+        crate::lock::DEADLINES,
+        all_digests(pool, mailer, instance, now),
+    )
+    .await?
+    .unwrap_or(0))
+}
+
+async fn all_digests(
+    pool: &PgPool,
+    mailer: &Mailer,
+    instance: &str,
+    now: NaiveDateTime,
+) -> Result<usize> {
     let users: Vec<(Uuid, String, String, Option<NaiveDate>)> = sqlx::query_as(
         "SELECT id, email, deadline_digest, deadline_digest_at FROM users
          WHERE NOT disabled AND deadline_digest <> 'off'
@@ -324,73 +339,108 @@ pub async fn send_digests(
     .await?;
     let mut sent = 0;
     for (user, email, kind, last) in users {
-        let Some(lookahead) = due_now(Digest::parse(&kind), last, now) else {
-            continue;
-        };
-        let Ok(to) = mail::parse_address(&email) else {
-            tracing::warn!("adresse e-mail invalide : récapitulatif des échéances ignoré");
-            continue;
-        };
-        let items = due_for(pool, user, today, lookahead).await?;
-        if !items.is_empty() {
-            let mut text = String::from("Échéances à suivre :\n\n");
-            for it in &items {
-                text.push_str(&describe(it, today));
-                text.push('\n');
-            }
-            text.push_str(
-                "\nChaque échéance n'est rappelée qu'une fois. Sur la fiche du document, \
-                 marquez-la « traitée » ou reportez-la.\nLa liste complète est sur l'accueil \
-                 de Gedeon ; le rythme de ces messages se règle dans Mon compte.\n",
-            );
-            text.push_str(&format!("\n-- \n{instance}\n"));
-            let subject = format!(
-                "[{}] {} échéance{} à suivre",
-                instance
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(80)
-                    .collect::<String>(),
-                items.len(),
-                if items.len() > 1 { "s" } else { "" }
-            );
-            let result = mailer
-                .send(
-                    pool,
-                    Outgoing {
-                        to: vec![to],
-                        reply_to: None,
-                        subject,
-                        text,
-                        attachments: Vec::new(),
-                    },
-                )
-                .await;
-            if let Err(e) = result {
-                // Nouvel essai au passage suivant du worker.
-                tracing::warn!(erreur = %e, "récapitulatif des échéances non envoyé");
-                continue;
-            }
-            for it in &items {
-                sqlx::query(
-                    "INSERT INTO deadline_reminders (user_id, document_id, field_id, effective_date)
-                     VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-                )
-                .bind(user)
-                .bind(it.document_id)
-                .bind(it.field_id)
-                .bind(it.effective_date)
-                .execute(pool)
-                .await?;
-            }
-            sent += 1;
+        // Une erreur de base sur un compte n'empêche pas les rappels des suivants.
+        match digest_for(pool, mailer, instance, now, user, &email, &kind, last).await {
+            Ok(true) => sent += 1,
+            Ok(false) => {}
+            Err(e) => tracing::warn!(erreur = %e, "récapitulatif des échéances non traité"),
         }
-        sqlx::query("UPDATE users SET deadline_digest_at = $2 WHERE id = $1")
-            .bind(user)
-            .bind(today)
-            .execute(pool)
-            .await?;
     }
+    Ok(sent)
+}
+
+/// Récapitulatif d'un compte : `true` s'il a été envoyé.
+#[allow(clippy::too_many_arguments)]
+async fn digest_for(
+    pool: &PgPool,
+    mailer: &Mailer,
+    instance: &str,
+    now: NaiveDateTime,
+    user: Uuid,
+    email: &str,
+    kind: &str,
+    last: Option<NaiveDate>,
+) -> Result<bool> {
+    let today = now.date();
+    let Some(lookahead) = due_now(Digest::parse(kind), last, now) else {
+        return Ok(false);
+    };
+    let Ok(to) = mail::parse_address(email) else {
+        tracing::warn!("adresse e-mail invalide : récapitulatif des échéances ignoré");
+        return Ok(false);
+    };
+    let items = due_for(pool, user, today, lookahead).await?;
+    let mut sent = false;
+    if !items.is_empty() {
+        let mut text = String::from("Échéances à suivre :\n\n");
+        for it in &items {
+            text.push_str(&describe(it, today));
+            text.push('\n');
+        }
+        text.push_str(
+            "\nChaque échéance n'est rappelée qu'une fois. Sur la fiche du document, \
+             marquez-la « traitée » ou reportez-la.\nLa liste complète est sur l'accueil \
+             de Gedeon ; le rythme de ces messages se règle dans Mon compte.\n",
+        );
+        text.push_str(&format!("\n-- \n{instance}\n"));
+        let subject = format!(
+            "[{}] {} échéance{} à suivre",
+            instance
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>(),
+            items.len(),
+            if items.len() > 1 { "s" } else { "" }
+        );
+        let result = mailer
+            .send(
+                pool,
+                Outgoing {
+                    to: vec![to],
+                    reply_to: None,
+                    subject,
+                    text,
+                    attachments: Vec::new(),
+                },
+            )
+            .await;
+        match result {
+            Ok(()) => sent = true,
+            // Adresse refusée par le serveur : pas de nouvel essai avant le prochain
+            // récapitulatif (le jour est marqué comme traité, sans rappel enregistré).
+            Err(e) if mail::is_permanent(&e) => {
+                tracing::warn!(erreur = %e, "récapitulatif des échéances refusé par le serveur");
+            }
+            // Nouvel essai au passage suivant du worker.
+            Err(e) => {
+                tracing::warn!(erreur = %e, "récapitulatif des échéances non envoyé");
+                return Ok(false);
+            }
+        }
+    }
+    // Rappels et date du récapitulatif ensemble : tout ou rien.
+    let mut tx = pool.begin().await?;
+    if sent {
+        for it in &items {
+            sqlx::query(
+                "INSERT INTO deadline_reminders (user_id, document_id, field_id, effective_date)
+                 VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            )
+            .bind(user)
+            .bind(it.document_id)
+            .bind(it.field_id)
+            .bind(it.effective_date)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    sqlx::query("UPDATE users SET deadline_digest_at = $2 WHERE id = $1")
+        .bind(user)
+        .bind(today)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(sent)
 }
 

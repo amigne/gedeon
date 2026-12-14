@@ -115,7 +115,11 @@ pub async fn verify(dir: &Path) -> Result<Vec<&'static ModelFile>> {
 
 fn client() -> Result<reqwest::Client> {
     // Lecture : pas de délai global (fichier de 243 Mo), mais pas de blocage.
-    crate::http::client(Duration::from_secs(120), None)
+    crate::http::client(
+        Duration::from_secs(120),
+        None,
+        crate::http::Redirects::HttpsOnly,
+    )
 }
 
 async fn download(http: &reqwest::Client, base_url: &str, dir: &Path, f: &ModelFile) -> Result<()> {

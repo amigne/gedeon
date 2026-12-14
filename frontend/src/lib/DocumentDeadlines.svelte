@@ -1,6 +1,6 @@
 <script lang="ts">
 	// Fiche : échéances du document, traitées ou reportées (F-50).
-	import { api, dueLabel, errorMessage, formatDate, formatDay, type Deadline } from './api';
+	import { api, daysUntil, dueLabel, errorMessage, formatDate, formatDay, type Deadline } from './api';
 
 	interface Props {
 		documentId: string;
@@ -39,7 +39,7 @@
 	}
 </script>
 
-{#if items.length}
+{#if items.length || error}
 	<section class="card deadlines">
 		<h2>Échéances</h2>
 		{#if error}<p class="error">{error}</p>{/if}
@@ -51,7 +51,7 @@
 						{#if d.done_at}
 							<span class="badge">traitée le {formatDate(d.done_at)}</span>
 						{:else}
-							<span class:late={d.effective_date < new Date().toISOString().slice(0, 10)}
+							<span class:late={daysUntil(d.effective_date) < 0}
 								>({dueLabel(d.effective_date)})</span
 							>
 						{/if}

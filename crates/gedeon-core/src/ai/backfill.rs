@@ -132,7 +132,8 @@ pub async fn preview(pool: &PgPool, filters: &Filters) -> Result<Preview> {
         max += batch_cost(
             m,
             &Usage {
-                cache_write_tokens: (text + prefix).div_ceil(2) + 2_000,
+                // Majorant : un token par octet, jusqu'à 4 octets par caractère.
+                cache_write_tokens: (text + prefix) * 4 + 2_000,
                 output_tokens: u64::from(MAX_TOKENS),
                 ..Default::default()
             },
@@ -359,6 +360,19 @@ async fn reserve_batch(
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('gedeon:ai_budget'))")
         .execute(&mut *tx)
         .await?;
+    super::settle_expired(&mut tx).await?;
+    // Annulation ou pause demandée pendant ce passage du worker : pas de nouveau lot
+    // (la ligne reste verrouillée jusqu'à l'enregistrement du lot).
+    let running: bool =
+        sqlx::query_scalar("SELECT status = 'running' FROM ai_backfills WHERE id = $1 FOR UPDATE")
+            .bind(backfill)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(false);
+    if !running {
+        tx.commit().await?;
+        return Ok(0);
+    }
     let (spent, capped): (i64, bool) = sqlx::query_as(
         "SELECT coalesce(max(cost_micros), 0), bool_or(capped_at IS NOT NULL) IS TRUE
          FROM ai_usage WHERE month = $1",
@@ -377,6 +391,7 @@ async fn reserve_batch(
     .fetch_one(&mut *tx)
     .await?;
     if capped {
+        tx.commit().await?;
         return Ok(0);
     }
     let mut room = budget - spent - reserved;
@@ -391,6 +406,14 @@ async fn reserve_batch(
         n += 1;
     }
     if n == 0 {
+        tx.commit().await?;
+        // Place prise seulement par des appels ou des lots en cours : nouvel essai
+        // au passage suivant, sans mettre la reprise en pause.
+        if costs.first().is_some_and(|c| spent + c <= budget) {
+            return Err(Error::RateLimited(
+                "budget de l'IA momentanément réservé par des appels en cours".into(),
+            ));
+        }
         return Ok(0);
     }
     sqlx::query(
@@ -410,6 +433,26 @@ async fn reserve_batch(
     Ok(n)
 }
 
+/// Lot jamais créé chez le fournisseur : réservation libérée, documents remis en
+/// attente (sans compter cet envoi comme un essai).
+async fn abandon_batch(pool: &PgPool, batch: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE ai_backfill_items SET state = 'pending', batch_id = NULL,
+            attempts = greatest(attempts - 1, 0)
+         WHERE batch_id = $1 AND state = 'submitted'",
+    )
+    .bind(batch)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM ai_batches WHERE id = $1 AND status = 'preparing'")
+        .bind(batch)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Consommation de plusieurs appels d'un coup (lot relevé).
 async fn record_batch(
     pool: &PgPool,
@@ -427,7 +470,7 @@ async fn record_batch(
         .bind(cost)
         .execute(&mut *tx)
         .await?;
-    if calls > 0 {
+    if calls > 0 || cost > 0 {
         sqlx::query(
             "INSERT INTO ai_usage (month, calls, failures, input_tokens, output_tokens,
                                    cache_write_tokens, cache_read_tokens, cost_micros)
@@ -508,24 +551,9 @@ impl super::Ai {
             }
         };
 
-        // Lot préparé puis perdu (arrêt pendant l'envoi) : abandonné, documents renvoyés.
-        let stale: Vec<Uuid> = sqlx::query_scalar(
-            "DELETE FROM ai_batches WHERE backfill_id = $1 AND status = 'preparing'
-             AND created_at < now() - make_interval(mins => $2) RETURNING id",
-        )
-        .bind(bid)
-        .bind(STALE_PREPARING_MINUTES)
-        .fetch_all(pool)
-        .await?;
-        if !stale.is_empty() {
-            sqlx::query(
-                "UPDATE ai_backfill_items SET state = 'pending', batch_id = NULL
-                 WHERE backfill_id = $1 AND state = 'submitted' AND batch_id IS NULL",
-            )
-            .bind(bid)
-            .execute(pool)
-            .await?;
-        }
+        // Lot dont la création n'a pas été confirmée (arrêt ou délai dépassé pendant
+        // l'envoi) : retrouvé chez le fournisseur, ou abandonné s'il n'existe pas.
+        self.recover_preparing(pool, &key, bid).await?;
 
         let open: Vec<OpenBatch> = sqlx::query_as(
             "SELECT id, backfill_id, provider_batch_id, status, month, model, catalog_sha,
@@ -556,12 +584,19 @@ impl super::Ai {
             let due = b
                 .checked_at
                 .is_none_or(|t| (Utc::now() - t).num_seconds() >= POLL_SECS);
-            if b.status == "submitted" && !due {
+            if !due {
                 continue;
             }
             if b.status == "submitted" {
                 let info = match self.anthropic.batch_get(&key, pid).await {
                     Ok(i) => i,
+                    Err(Failure::Rejected(msg)) => {
+                        // Lot inconnu du fournisseur (supprimé) : abandonné.
+                        if let Err(e) = self.give_up(pool, b, &msg).await {
+                            tracing::warn!(lot = pid, erreur = %e, "abandon d'un lot");
+                        }
+                        continue;
+                    }
                     Err(f) => {
                         tracing::warn!(lot = pid, erreur = f.message(), "suivi d'un lot");
                         if matches!(f, Failure::Auth(_)) {
@@ -581,7 +616,14 @@ impl super::Ai {
             }
             match self.collect(pool, &key, &s, b).await {
                 Ok(()) => tick.collected += 1,
-                Err(e) => tracing::warn!(lot = pid, erreur = %e, "relevé des résultats d'un lot"),
+                Err(e) => {
+                    tracing::warn!(lot = pid, erreur = %e, "relevé des résultats d'un lot");
+                    // Nouvel essai au rythme du suivi, pas à chaque passage.
+                    sqlx::query("UPDATE ai_batches SET checked_at = now() WHERE id = $1")
+                        .bind(b.id)
+                        .execute(pool)
+                        .await?;
+                }
             }
         }
 
@@ -645,6 +687,70 @@ impl super::Ai {
         Ok(())
     }
 
+    /// Lots `preparing` de plus de 2 minutes : leur création n'a pas été confirmée.
+    /// Un lot du fournisseur créé au même moment, avec le même nombre de requêtes et
+    /// encore inconnu, leur est rattaché ; sans lot correspondant après
+    /// `STALE_PREPARING_MINUTES`, le lot est abandonné et ses documents renvoyés.
+    async fn recover_preparing(&self, pool: &PgPool, key: &str, bid: Uuid) -> Result<()> {
+        let rows: Vec<(Uuid, DateTime<Utc>, i32)> = sqlx::query_as(
+            "SELECT id, created_at, requests FROM ai_batches
+             WHERE backfill_id = $1 AND status = 'preparing'
+               AND created_at < now() - interval '2 minutes'
+             ORDER BY created_at",
+        )
+        .bind(bid)
+        .fetch_all(pool)
+        .await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let list = match self.anthropic.batch_list(key).await {
+            Ok(l) => l,
+            Err(f) => {
+                tracing::warn!(
+                    erreur = f.message(),
+                    "liste des lots : nouvel essai plus tard"
+                );
+                return Ok(());
+            }
+        };
+        let mut known: Vec<String> = sqlx::query_scalar(
+            "SELECT provider_batch_id FROM ai_batches WHERE provider_batch_id IS NOT NULL",
+        )
+        .fetch_all(pool)
+        .await?;
+        for (id, created, requests) in rows {
+            let found = list.iter().find(|b| {
+                !known.contains(&b.id)
+                    && b.request_counts.total() == u64::try_from(requests).unwrap_or(0)
+                    && b.created_at.is_some_and(|t| {
+                        t >= created - chrono::Duration::minutes(2)
+                            && t <= created
+                                + chrono::Duration::minutes(STALE_PREPARING_MINUTES.into())
+                    })
+            });
+            if let Some(b) = found {
+                sqlx::query(
+                    "UPDATE ai_batches SET provider_batch_id = $2, status = 'submitted' WHERE id = $1",
+                )
+                .bind(id)
+                .bind(&b.id)
+                .execute(pool)
+                .await?;
+                tracing::info!(lot = %b.id, "lot non confirmé retrouvé chez le fournisseur");
+                known.push(b.id.clone());
+            } else if created
+                < Utc::now() - chrono::Duration::minutes(STALE_PREPARING_MINUTES.into())
+            {
+                abandon_batch(pool, id).await?;
+                tracing::info!(
+                    "lot non confirmé introuvable chez le fournisseur : documents renvoyés"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Prépare et envoie le lot suivant. `false` : rien envoyé.
     async fn submit(&self, pool: &PgPool, key: &str, s: &super::Row, bid: Uuid) -> Result<bool> {
         let Some(m) = model(&s.model) else {
@@ -701,10 +807,8 @@ impl super::Ai {
                 effort: EFFORT,
                 images: &[],
             };
-            let chars = INSTRUCTIONS.chars().count()
-                + catalog.text.chars().count()
-                + document.chars().count()
-                + schema.to_string().len();
+            let chars =
+                INSTRUCTIONS.len() + catalog.text.len() + document.len() + schema.to_string().len();
             costs.push((m.max_cost_micros(chars) + 1) / 2);
             requests.push((id.to_string(), super::anthropic::body(&req)));
         }
@@ -730,14 +834,31 @@ impl super::Ai {
             .iter()
             .filter_map(|(id, _)| id.parse().ok())
             .collect();
+        // Documents rattachés au lot avant l'envoi : si la réponse se perd (arrêt,
+        // délai dépassé), ils ne repartent pas dans un second lot facturé.
+        sqlx::query(
+            "UPDATE ai_backfill_items SET state = 'submitted', batch_id = $3, attempts = attempts + 1
+             WHERE backfill_id = $1 AND document_id = ANY($2)",
+        )
+        .bind(bid)
+        .bind(&doc_ids)
+        .bind(batch)
+        .execute(pool)
+        .await?;
         let created = self.anthropic.batch_create(key, &requests).await;
         let info = match created {
             Ok(i) => i,
+            // Lot peut-être créé : retrouvé ou abandonné par `recover_preparing`.
+            Err(Failure::Uncertain(msg)) => {
+                tracing::warn!(
+                    erreur = msg,
+                    "envoi d'un lot sans confirmation : vérification plus tard"
+                );
+                return Ok(false);
+            }
+            // Refus ou service indisponible : aucun lot n'a été créé.
             Err(f) => {
-                sqlx::query("DELETE FROM ai_batches WHERE id = $1")
-                    .bind(batch)
-                    .execute(pool)
-                    .await?;
+                abandon_batch(pool, batch).await?;
                 match f {
                     Failure::Unavailable(msg) => {
                         tracing::warn!(erreur = msg, "envoi d'un lot : nouvel essai plus tard");
@@ -747,25 +868,14 @@ impl super::Ai {
                 return Ok(false);
             }
         };
-        let mut tx = pool.begin().await?;
         sqlx::query(
             "UPDATE ai_batches SET provider_batch_id = $2, status = 'submitted', checked_at = now()
              WHERE id = $1",
         )
         .bind(batch)
         .bind(&info.id)
-        .execute(&mut *tx)
+        .execute(pool)
         .await?;
-        sqlx::query(
-            "UPDATE ai_backfill_items SET state = 'submitted', batch_id = $3, attempts = attempts + 1
-             WHERE backfill_id = $1 AND document_id = ANY($2)",
-        )
-        .bind(bid)
-        .bind(&doc_ids)
-        .bind(batch)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
         audit::record(
             pool,
             &Actor {
@@ -791,11 +901,21 @@ impl super::Ai {
     #[allow(clippy::too_many_lines)]
     async fn collect(&self, pool: &PgPool, key: &str, s: &super::Row, b: &OpenBatch) -> Result<()> {
         let pid = b.provider_batch_id.as_deref().unwrap_or_default();
-        let results = self
-            .anthropic
-            .batch_results(key, pid)
-            .await
-            .map_err(|f| Error::Ai(f.message().to_owned()))?;
+        let results = match self.anthropic.batch_results(key, pid).await {
+            Ok(r) => r,
+            // Résultats introuvables (lot supprimé, résultats expirés après 29 jours) :
+            // le lot est abandonné au lieu de bloquer la reprise et sa réservation.
+            Err(Failure::Rejected(msg)) => {
+                return self.give_up(pool, b, &msg).await;
+            }
+            Err(f) => return Err(Error::Ai(f.message().to_owned())),
+        };
+        let canceling: bool =
+            sqlx::query_scalar("SELECT status = 'canceling' FROM ai_backfills WHERE id = $1")
+                .bind(b.backfill_id)
+                .fetch_optional(pool)
+                .await?
+                .unwrap_or(false);
         let m = model(&b.model).or_else(|| model(&s.model));
         let catalog = catalog_now(pool, &s.instructions).await?;
         let same_catalog = sha(&catalog.text) == b.catalog_sha;
@@ -816,6 +936,20 @@ impl super::Ai {
                 continue;
             };
             let Some(&tries) = attempts.get(&id) else {
+                // Document purgé depuis l'envoi, ou résultat déjà traité lors d'un
+                // relevé interrompu : la réponse est facturée, elle est comptée.
+                if let BatchResult::Succeeded(r) = &result {
+                    calls += 1;
+                    let u = match r {
+                        Ok(r) => Some(r.usage),
+                        Err(Failure::Malformed(u, _)) => *u,
+                        Err(_) => None,
+                    };
+                    if let Some(u) = u {
+                        add(&mut usage, &u);
+                        cost += m.map_or(0, |m| batch_cost(m, &u));
+                    }
+                }
                 continue;
             };
             seen.push(id);
@@ -902,7 +1036,14 @@ impl super::Ai {
                     failed += 1;
                     ("failed", Some("délai de 24 h dépassé".into()))
                 }
-                BatchResult::Canceled => ("pending", None),
+                // Annulé par Gedeon : la campagne s'arrête, les documents restent à
+                // traiter. Annulé ailleurs (console du fournisseur) : pas de renvoi
+                // sans fin.
+                BatchResult::Canceled if canceling => ("pending", None),
+                BatchResult::Canceled => {
+                    failed += 1;
+                    ("failed", Some("lot annulé chez le fournisseur".into()))
+                }
             };
             self.set_item(pool, b.backfill_id, id, state, error.as_deref())
                 .await?;
@@ -950,6 +1091,43 @@ impl super::Ai {
             renvoyees = retried,
             "résultats d'un lot relevés"
         );
+        Ok(())
+    }
+
+    /// Lot dont les résultats ne peuvent pas être relevés : compté au coût réservé
+    /// (prudence : il a pu être traité), documents renvoyés ou en échec selon leurs
+    /// essais.
+    async fn give_up(&self, pool: &PgPool, b: &OpenBatch, msg: &str) -> Result<()> {
+        tracing::warn!(lot = ?b.provider_batch_id, erreur = msg, "lot abandonné : résultats introuvables");
+        let reserved: i64 =
+            sqlx::query_scalar("SELECT reserved_micros FROM ai_batches WHERE id = $1")
+                .bind(b.id)
+                .fetch_one(pool)
+                .await?;
+        sqlx::query(
+            "UPDATE ai_backfill_items
+             SET state = CASE WHEN attempts < $2 THEN 'pending' ELSE 'failed' END,
+                 error = CASE WHEN attempts < $2 THEN NULL ELSE 'résultats du lot introuvables' END,
+                 batch_id = NULL
+             WHERE batch_id = $1 AND state = 'submitted'",
+        )
+        .bind(b.id)
+        .bind(MAX_ATTEMPTS)
+        .execute(pool)
+        .await?;
+        record_batch(pool, &b.month, b.id, &Usage::default(), reserved, 0, 0).await?;
+        audit::record(
+            pool,
+            &Actor {
+                user_id: None,
+                username: None,
+                ip: None,
+            },
+            "ai.batch_abandoned",
+            Some(&b.backfill_id.to_string()),
+            json!({ "batch": b.provider_batch_id, "error": msg, "cost_usd": format!("{:.6}", reserved as f64 / 1e6) }),
+        )
+        .await?;
         Ok(())
     }
 

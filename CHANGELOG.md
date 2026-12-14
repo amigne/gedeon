@@ -4,16 +4,31 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
-## [Non publié]
+## [0.1.0] - 2026-12-14
+
+Première version de la V2.
 
 ### Remarques de mise à jour
 
+Procédure complète : [mise à jour de la 0.0.1 vers la 0.1.0](docs/exploitation.md#mise-à-jour-de-la-001-vers-la-010).
+
+- **Sauvegardez avant** (`docker compose run --rm worker backup`), et copiez la
+  sauvegarde hors du serveur : un retour à la 0.0.1 passe par sa restauration.
 - **Image de la base** : `postgres:18-alpine` est remplacée par
-  `pgvector/pgvector:pg18-trixie` (même PostgreSQL 18, extension `vector` en plus). Le
-  volume de données est repris tel quel. Les migrations installent l'extension et
-  reconstruisent les index, car l'ordre de tri des textes diffère entre Alpine et Debian.
-  Procédure et détails : [exploitation](docs/exploitation.md#mise-à-jour-depuis-la-001--passage-à-limage-pgvector).
-  Avec l'ancienne image, Gedeon refuse de démarrer sans rien modifier.
+  `pgvector/pgvector:pg18-trixie` (même PostgreSQL 18, extension `vector` en plus).
+  Récupérez le nouveau `compose.yaml` (`git checkout v0.1.0`) ou changez l'image de `db`
+  dans votre propre fichier. Le volume de données est repris tel quel. Les migrations
+  installent l'extension et reconstruisent tous les index, car l'ordre de tri des textes
+  diffère entre Alpine et Debian. Avec l'ancienne image, Gedeon refuse de démarrer sans
+  rien modifier.
+- Neuf migrations s'appliquent au démarrage, en quelques secondes pour une base
+  personnelle.
+- Nouvelles options facultatives (`smtp.ca_file`, `[semantic]`, `[ai]`) ; une
+  configuration 0.0.1 reste valide. Les nouvelles fonctions (recherche par le sens,
+  classification par l'IA, relecture, reprise du fonds) sont désactivées par défaut.
+- Mémoire : inchangée sans la recherche par le sens ; activée, environ 360 Mo de plus
+  pour le worker et 250 Mo pour le serveur web pendant les recherches.
+- L'OCR allemand est actif par défaut (`fra+deu+eng`) : un peu plus lent.
 
 ### Ajouté
 

@@ -2905,8 +2905,28 @@ async fn envoi_smtp_reglages_et_test(pool: PgPool) {
         "chiffré au repos"
     );
     // Mot de passe absent : inchangé.
-    let res = a.send("PUT", "/settings/smtp", Some(no_pwd), true).await;
+    let res = a
+        .send("PUT", "/settings/smtp", Some(no_pwd.clone()), true)
+        .await;
     assert_eq!(res.body["has_password"], true);
+    // … mais pas s'il change de serveur, de port ou d'identifiant : sinon, il
+    // partirait vers un serveur qu'il ne vise pas.
+    for (key, value) in [
+        ("host", json!("smtp.example.org")),
+        ("port", json!(2525)),
+        ("username", json!("autre")),
+    ] {
+        let mut body = no_pwd.clone();
+        body[key] = value;
+        let res = a.send("PUT", "/settings/smtp", Some(body), true).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{key} : {}", res.body);
+        assert!(
+            res.body.to_string().contains("ressaisissez"),
+            "{}",
+            res.body
+        );
+    }
+    assert_eq!(a.get("/settings/smtp").await.body["host"], "127.0.0.1");
 
     // E-mail de test : vers l'adresse du compte, avec authentification.
     let t = a.post("/settings/smtp/test", json!({})).await;
@@ -3637,6 +3657,35 @@ async fn echeances_liste_actions_et_filtre(pool: PgPool) {
     e.send("DELETE", &format!("/documents/{}", d[4]), None, true)
         .await;
 
+    // Une date impossible (reconstruction, saisie directe en base) est ignorée sans
+    // casser la liste de tous les comptes.
+    let bad = text_docs(&mut e, &["date impossible"]).await;
+    for v in ["2026-02-30", "0000-05-01"] {
+        sqlx::query(
+            "INSERT INTO document_field_values (document_id, field_id, value)
+             VALUES ($1::uuid, $2::uuid, to_jsonb($3::text))
+             ON CONFLICT (document_id, field_id) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(&bad[0])
+        .bind(DEADLINE_FIELD)
+        .bind(v)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let l = r.get("/deadlines").await;
+        assert_eq!(l.status, StatusCode::OK, "{v} : {}", l.body);
+    }
+    // L'API refuse l'an 0, que PostgreSQL ne connaît pas.
+    let res = e
+        .send(
+            "PATCH",
+            &format!("/documents/{}", bad[0]),
+            Some(json!({ "fields": { DEADLINE_FIELD: "0000-05-01" } })),
+            true,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.body);
+
     // Accueil : en retard (30 jours au plus) et à venir ; corbeille exclue.
     let l = r.get("/deadlines").await;
     assert_eq!(l.status, StatusCode::OK, "{}", l.body);
@@ -4146,12 +4195,15 @@ async fn recherche_hybride(pool: PgPool) {
     assert_eq!(r.body["total"], 0);
     assert!(r.body.get("semantic").is_none());
 
-    // Le texte change : le document est revectorisé.
+    // Le texte change : ses anciens vecteurs ne servent plus (pas de résultat d'après
+    // l'ancien texte), puis le document est revectorisé.
     sqlx::query("UPDATE documents SET content = 'Location de skis' WHERE id = $1::uuid")
         .bind(&ids[1])
         .execute(&pool)
         .await
         .unwrap();
+    let r = c.get("/documents?q=transatlantique").await;
+    assert_eq!(titles(&r.body), ["Transport scolaire"]);
     assert_eq!(embed_all(&pool, &cfg).await, 1);
     let r = c.get("/documents?q=transatlantique").await;
     assert_eq!(titles(&r.body), ["Transport scolaire"]);
@@ -4486,7 +4538,7 @@ mod fake_ai {
             let shared = Shared::default();
             let app = Router::new()
                 .route("/v1/messages", post(messages))
-                .route("/v1/messages/batches", post(batches))
+                .route("/v1/messages/batches", post(batches).get(batches))
                 .route("/v1/messages/batches/{id}", get(batches))
                 .route("/v1/messages/batches/{id}/cancel", post(batches))
                 .route("/v1/messages/batches/{id}/results", get(batches))
@@ -4952,6 +5004,67 @@ async fn ia_proposition_manuelle_et_erreurs(pool: PgPool) {
     assert_eq!(a.get("/settings/ai/usage").await.body["capped"], false);
     fake.push(fake_ai::answer(AI_ANSWER));
     assert_eq!(e.post(&path, json!({})).await.status, StatusCode::OK);
+
+    // Budget pris par une réservation en cours (lot non relevé, appel en vol) :
+    // refus passager, sans suspendre le mois.
+    fake.take();
+    let month = gedeon_core::ai::current_month();
+    // Toute la place restante sous le plafond (5 $).
+    sqlx::query(
+        "INSERT INTO ai_reservations (id, month, cost_micros)
+         SELECT $1, $2, 5000000 - cost_micros FROM ai_usage WHERE month = $2",
+    )
+    .bind(uuid::Uuid::now_v7())
+    .bind(&month)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = e.post(&path, json!({})).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("momentanément")
+    );
+    assert_eq!(a.get("/settings/ai/usage").await.body["capped"], false);
+    assert!(fake.take().messages.is_empty());
+    // Réservation jamais régularisée (arrêt pendant l'appel) : comptée comme dépensée
+    // une fois expirée, puis la place est libérée.
+    let before: i64 = sqlx::query_scalar("SELECT cost_micros FROM ai_usage WHERE month = $1")
+        .bind(&month)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE ai_reservations SET cost_micros = 1000, created_at = now() - interval '2 hours'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    fake.push(fake_ai::answer(AI_ANSWER));
+    assert_eq!(e.post(&path, json!({})).await.status, StatusCode::OK);
+    let (after, left): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT cost_micros FROM ai_usage WHERE month = $1),
+                (SELECT count(*) FROM ai_reservations)",
+    )
+    .bind(&month)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(after > before + 1000, "{before} → {after}");
+    assert_eq!(left, 0);
+
+    // Document classé : refusé avant tout appel (la proposition ne serait pas montrée).
+    sqlx::query("UPDATE documents SET status = 'filed' WHERE id = $1::uuid")
+        .bind(&ids[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    fake.take();
+    let r = e.post(&path, json!({})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(fake.take().messages.is_empty());
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -5382,6 +5495,47 @@ async fn ia_relecture_des_pages(pool: PgPool) {
             .contains("plafond")
     );
     assert!(fake.take().messages.is_empty());
+
+    // Une seule relecture en file par document ; une relecture restée en file plus
+    // d'une heure (worker arrêté) est close par une nouvelle demande.
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings_v25(true, false, 500)),
+        true,
+    )
+    .await;
+    let r = e.post(&path, p1.clone()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    let r = e.post(&path, p1.clone()).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    sqlx::query(
+        "UPDATE ai_rereads SET created_at = now() - interval '2 hours' WHERE status = 'queued'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = e.post(&path, p1.clone()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM ai_rereads WHERE status = 'queued'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 1);
+
+    // Erreurs passagères répétées : après trois essais, la relecture passe en échec
+    // au lieu de rester « en cours » pour toujours.
+    for attempt in 1..=3 {
+        for _ in 0..4 {
+            fake.push(fake_ai::error(529, "overloaded_error"));
+        }
+        let res = state
+            .ai
+            .run_reread(&pool, &state.storage, &FakeRenderer, doc_id)
+            .await;
+        assert_eq!(res.is_err(), attempt < 3, "essai {attempt}");
+    }
+    assert_eq!(e.get(&path).await.body["latest"]["status"], "failed");
 }
 
 /// Documents migrés (étiquette `from:mayan`) pour la reprise.
@@ -5428,6 +5582,173 @@ async fn poll_now(pool: &PgPool) {
         .execute(pool)
         .await
         .unwrap();
+}
+
+/// Lot dont la création n'est pas confirmée (refus, arrêt du worker) : jamais
+/// renvoyé à l'aveugle, retrouvé chez le fournisseur ou abandonné.
+#[sqlx::test(migrations = "../../migrations")]
+async fn ia_reprise_lot_non_confirme(pool: PgPool) {
+    use gedeon_core::ai::backfill::Tick;
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    let state = ai_state(&pool, &fake.url);
+    let mut a = Client::with_state(state.clone());
+    a.login("admin", PASSWORD, None).await;
+    ai_catalog(&pool, &mut a).await;
+    migrated_docs(&pool, &mut a, 3).await;
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings_v25(false, true, 500)),
+        true,
+    )
+    .await;
+    let r = a.post("/ai/backfill", json!({ "filters": {} })).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    let items = |pool: &PgPool| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, i16, bool)>(
+                "SELECT state, attempts, batch_id IS NULL FROM ai_backfill_items ORDER BY document_id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let batches = |pool: &PgPool| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT status, provider_batch_id FROM ai_batches",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Service indisponible (réponses 5xx) : aucun lot créé, réservation libérée,
+    // documents en attente sans essai compté.
+    for _ in 0..4 {
+        fake.push(fake_ai::error(500, "api_error"));
+    }
+    let t = state.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(t, Tick::default());
+    assert!(batches(&pool).await.is_empty());
+    assert!(
+        items(&pool)
+            .await
+            .iter()
+            .all(|i| i == &("pending".into(), 0, true))
+    );
+
+    // Lot créé, puis arrêt du worker avant l'enregistrement de son identifiant.
+    fake.take();
+    fake.push(fake_ai::batch("msgbatch_10", "in_progress"));
+    state.ai.backfill_tick(&pool).await.unwrap();
+    fake.take();
+    sqlx::query(
+        "UPDATE ai_batches SET status = 'preparing', provider_batch_id = NULL,
+            created_at = now() - interval '5 minutes'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Les documents restent rattachés au lot : pas de second lot.
+    assert!(
+        items(&pool)
+            .await
+            .iter()
+            .all(|i| i == &("submitted".into(), 1, false))
+    );
+    let created = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    let listed = |id: &str, total: u32| {
+        json!({ "id": id, "type": "message_batch", "processing_status": "in_progress",
+                "request_counts": { "processing": total, "succeeded": 0, "errored": 0,
+                                    "canceled": 0, "expired": 0 },
+                "created_at": created })
+    };
+    fake.push(fake_ai::Scripted {
+        status: 200,
+        headers: vec![],
+        body: json!({ "data": [listed("msgbatch_autre", 2), listed("msgbatch_10", 3)],
+                      "has_more": false })
+        .to_string(),
+    });
+    let t = state.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(t, Tick::default());
+    assert_eq!(
+        batches(&pool).await,
+        [("submitted".to_owned(), Some("msgbatch_10".to_owned()))]
+    );
+    let seen = fake.take();
+    assert_eq!(seen.batches[0].0, "GET /v1/messages/batches");
+    assert!(
+        !seen
+            .batches
+            .iter()
+            .any(|(r, _)| r == "POST /v1/messages/batches")
+    );
+
+    // Lot introuvable chez le fournisseur après 30 minutes : abandonné, documents
+    // renvoyés au passage suivant.
+    sqlx::query(
+        "UPDATE ai_batches SET status = 'preparing', provider_batch_id = NULL,
+            created_at = now() - interval '40 minutes'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    fake.push(fake_ai::Scripted {
+        status: 200,
+        headers: vec![],
+        body: json!({ "data": [], "has_more": false }).to_string(),
+    });
+    fake.push(fake_ai::batch("msgbatch_11", "in_progress"));
+    let t = state.ai.backfill_tick(&pool).await.unwrap();
+    assert_eq!(
+        t,
+        Tick {
+            submitted: 1,
+            collected: 0
+        }
+    );
+    assert_eq!(
+        batches(&pool).await,
+        [("submitted".to_owned(), Some("msgbatch_11".to_owned()))]
+    );
+    assert!(
+        items(&pool)
+            .await
+            .iter()
+            .all(|i| i == &("submitted".into(), 1, false))
+    );
+
+    // Résultats introuvables (lot supprimé chez le fournisseur) : lot abandonné au
+    // coût réservé, la reprise n'est pas bloquée.
+    poll_now(&pool).await;
+    fake.take();
+    fake.push(fake_ai::error(404, "not_found_error"));
+    state.ai.backfill_tick(&pool).await.unwrap();
+    let (status, cost, reserved): (String, i64, i64) =
+        sqlx::query_as("SELECT status, cost_micros, reserved_micros FROM ai_batches")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "collected");
+    assert_eq!(cost, reserved);
+    let spent: i64 = sqlx::query_scalar("SELECT cost_micros FROM ai_usage")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(spent, reserved);
+    assert!(
+        items(&pool)
+            .await
+            .iter()
+            .all(|i| i == &("pending".into(), 1, true))
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]

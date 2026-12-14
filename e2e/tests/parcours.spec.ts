@@ -1,6 +1,8 @@
 // Parcours principaux dans un vrai navigateur, contre une instance complète
 // (serveur, worker avec OCR, PostgreSQL). Données entièrement fictives.
 
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { textPdf, unique } from './fixtures';
 
@@ -211,6 +213,56 @@ test('envoi par e-mail : réglages SMTP et boîte d’envoi', async ({ page }) =
 	const audit = await (await page.request.get('/api/v1/audit')).json();
 	const entry = audit.find((e: { action: string }) => e.action === 'documents.email_failed');
 	expect(entry?.details.to).toEqual(['alice@example.org', 'bob@example.org']);
+
+	// Faux serveur SMTP local (e2e/fake-smtp.py) : STARTTLS avec un certificat
+	// de test, authentification, puis envoi réussi.
+	const maildir = process.env.GEDEON_E2E_MAILDIR;
+	test.skip(!maildir, 'GEDEON_E2E_MAILDIR absent (lancer via scripts/e2e.sh)');
+	const before = readdirSync(maildir!).filter((f) => f.endsWith('.json')).length;
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'E-mail', exact: true }).click();
+	await page.getByLabel('Port', { exact: true }).fill('2525');
+	await page.getByLabel('Nom affiché').fill('GED fictive');
+	await page.getByLabel(/^Identifiant/).fill('ged-e2e');
+	await page.getByLabel(/^Mot de passe/).fill('mot-de-passe-fictif');
+	await page.getByRole('button', { name: 'Enregistrer' }).click();
+	await expect(page.getByText('Réglages enregistrés.')).toBeVisible();
+	await page.getByLabel('Destinataire de l’e-mail de test').fill('admin@example.org');
+	await page.getByRole('button', { name: 'Envoyer un e-mail de test' }).click();
+	await expect(page.getByText('E-mail de test envoyé à admin@example.org.')).toBeVisible();
+
+	await page.goto(`/documents?q=${word}`);
+	await page.getByRole('link', { name: `note ${word}` }).click();
+	await page.getByRole('button', { name: 'Envoyer par e-mail…' }).click();
+	await dialog.getByLabel(/^Destinataires/).fill('carol@example.org');
+	await dialog.getByLabel('Message').fill('Bonjour,\nvoici la note fictive.');
+	await dialog.getByRole('button', { name: 'Envoyer', exact: true }).click();
+	await expect(dialog.getByRole('heading', { name: 'E-mail envoyé' })).toBeVisible();
+	await expect(dialog).toContainText('carol@example.org');
+	await dialog.getByRole('button', { name: 'Fermer' }).click();
+
+	const names = readdirSync(maildir!)
+		.filter((f) => f.endsWith('.json'))
+		.sort();
+	expect(names.length).toBe(before + 2);
+	const read = (n: string) => ({
+		env: JSON.parse(readFileSync(join(maildir!, n), 'utf8')),
+		eml: readFileSync(join(maildir!, n.replace('.json', '.eml')), 'utf8')
+	});
+	const testMail = read(names[before]);
+	expect(testMail.env).toMatchObject({ from: 'ged@example.org', to: ['admin@example.org'], user: 'ged-e2e', tls: true });
+	const docMail = read(names[before + 1]);
+	expect(docMail.env).toMatchObject({ from: 'ged@example.org', to: ['carol@example.org'], user: 'ged-e2e', tls: true });
+	expect(docMail.eml).toMatch(/^From: .*GED fictive.*<ged@example\.org>/m);
+	expect(docMail.eml).toMatch(/^To: .*carol@example\.org/m);
+	expect(docMail.eml).toMatch(/^Subject: .*/m);
+	expect(docMail.eml).not.toMatch(/^Bcc:/im);
+	expect(docMail.eml).toContain(`note ${word}`);
+	expect(docMail.eml).toMatch(/Content-Disposition: attachment/i);
+	const ok = (await (await page.request.get('/api/v1/audit')).json()).find(
+		(e: { action: string }) => e.action === 'documents.email'
+	);
+	expect(ok?.details.to).toEqual(['carol@example.org']);
 });
 
 test('échéances : accueil, fiche, filtre et réglage des rappels', async ({ page }) => {

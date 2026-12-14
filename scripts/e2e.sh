@@ -28,7 +28,7 @@ cleanup() {
     else
         compose down -v --remove-orphans >/dev/null 2>&1 || true
         # Fichiers créés par les conteneurs (autre propriétaire possible).
-        docker run --rm -v "$work:/w" debian:trixie-slim rm -rf /w/data /w/backups /w/inbox >/dev/null 2>&1 || true
+        docker run --rm -v "$work:/w" debian:trixie-slim rm -rf /w/data /w/backups /w/inbox /w/mail >/dev/null 2>&1 || true
         rm -rf "$work"
     fi
     exit $status
@@ -36,8 +36,14 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 umask 077
-mkdir -p "$work/secrets" "$work/data" "$work/inbox" "$work/backups"
-chmod 755 "$work" "$work/data" "$work/inbox" "$work/backups"
+mkdir -p "$work/secrets" "$work/data" "$work/inbox" "$work/backups" "$work/smtp" "$work/mail"
+chmod 755 "$work" "$work/data" "$work/inbox" "$work/backups" "$work/smtp" "$work/mail"
+# Faux serveur SMTP (e2e/fake-smtp.py) : certificat de test pour 127.0.0.1,
+# reconnu par Gedeon via GEDEON_SMTP__CA_FILE.
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=127.0.0.1" \
+    -addext "subjectAltName=IP:127.0.0.1" -addext "basicConstraints=critical,CA:FALSE" \
+    -keyout "$work/smtp/key.pem" -out "$work/smtp/cert.pem" 2>/dev/null
+chmod 644 "$work/smtp/"*
 password=$(head -c 32 /dev/urandom | base64 | tr -d '/+=\n' | cut -c1-32)
 printf '%s' "$password" > "$work/secrets/db_password"
 printf 'postgres://gedeon:%s@db:5432/gedeon' "$password" > "$work/secrets/database_url"
@@ -60,18 +66,35 @@ fi
 
 image=${GEDEON_IMAGE:-gedeon:local}
 cat > "$work/compose.override.yaml" <<YAML
-# HTTP local : cookie sans l'attribut Secure. Classification par l'IA : faux
-# fournisseur (e2e/fake-ai.py) dans l'espace réseau de l'app et du worker, sur
-# 127.0.0.1 ; aucun appel réel.
+# HTTP local : cookie sans l'attribut Secure. Classification par l'IA et
+# e-mail : faux fournisseur (e2e/fake-ai.py) et faux serveur SMTP
+# (e2e/fake-smtp.py) dans l'espace réseau de l'app et du worker, sur
+# 127.0.0.1 ; aucun appel ni envoi réel.
 services:
   app:
     environment:
       GEDEON_SESSION__COOKIE_SECURE: "false"
       GEDEON_AI__ANTHROPIC_URL: "http://127.0.0.1:18080"
+      GEDEON_SMTP__CA_FILE: /smtp/cert.pem
+    volumes: ["$work/smtp:/smtp:ro"]
   worker:
     environment:
       GEDEON_SESSION__COOKIE_SECURE: "false"
       GEDEON_AI__ANTHROPIC_URL: "http://127.0.0.1:18080"
+      GEDEON_SMTP__CA_FILE: /smtp/cert.pem
+    volumes: ["$work/smtp:/smtp:ro"]
+  fake-smtp-app:
+    image: $image
+    user: "$(id -u):$(id -g)"
+    entrypoint: ["python3", "/fake/fake-smtp.py", "2525", "/smtp/cert.pem", "/smtp/key.pem", "/mail"]
+    network_mode: "service:app"
+    volumes: ["$root/e2e/fake-smtp.py:/fake/fake-smtp.py:ro", "$work/smtp:/smtp:ro", "$work/mail:/mail"]
+  fake-smtp-worker:
+    image: $image
+    user: "$(id -u):$(id -g)"
+    entrypoint: ["python3", "/fake/fake-smtp.py", "2525", "/smtp/cert.pem", "/smtp/key.pem", "/mail"]
+    network_mode: "service:worker"
+    volumes: ["$root/e2e/fake-smtp.py:/fake/fake-smtp.py:ro", "$work/smtp:/smtp:ro", "$work/mail:/mail"]
   fake-ai-app:
     image: $image
     entrypoint: ["python3", "/fake/fake-ai.py", "18080"]
@@ -115,6 +138,7 @@ printf '%s\n' "$admin_password" | compose run --rm -T app user create --role adm
 cd "$root/e2e"
 pnpm install --frozen-lockfile >/dev/null
 export GEDEON_E2E_URL="http://127.0.0.1:$port" GEDEON_E2E_USER=e2e GEDEON_E2E_PASSWORD="$admin_password"
+export GEDEON_E2E_MAILDIR="$work/mail"
 if [ "${GEDEON_E2E_RUNNER:-docker}" = local ]; then
     # Navigateur installé sur l'hôte (CI : playwright install --with-deps).
     pnpm exec playwright test "$@"
@@ -123,6 +147,7 @@ else
     version=$(node -p "require('./node_modules/@playwright/test/package.json').version")
     docker run --rm --network host --ipc host -u "$(id -u):$(id -g)" \
         -e HOME=/tmp -e GEDEON_E2E_URL -e GEDEON_E2E_USER -e GEDEON_E2E_PASSWORD \
+        -e GEDEON_E2E_MAILDIR=/mail -v "$work/mail:/mail:ro" \
         -v "$root/e2e:/e2e" -w /e2e "mcr.microsoft.com/playwright:v$version-noble" \
         npx --no-install playwright test "$@"
 fi

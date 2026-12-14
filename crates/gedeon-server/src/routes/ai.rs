@@ -129,6 +129,24 @@ async fn suggest(
     Writer(auth): Writer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Suggested>> {
+    // Une proposition à la fois par compte : le compteur ne voit que les appels
+    // terminés, inscrits au journal.
+    let _busy = s.busy.acquire("ai", auth.user.id)?;
+    // Un document classé ou en cours de traitement ne montrerait pas la proposition :
+    // l'appel serait payé pour rien.
+    let doc = documents::get(&s.pool, id).await?;
+    if doc.summary.status == documents::Status::Filed {
+        return Err(Error::Validation(
+            "le document est classé : rouvrez-le pour demander une proposition".into(),
+        )
+        .into());
+    }
+    if doc.summary.processing_pending {
+        return Err(Error::Validation(
+            "le document est en cours de traitement : réessayez quand il sera terminé".into(),
+        )
+        .into());
+    }
     if ai::manual_count(&s.pool, auth.user.id).await? >= ai::MANUAL_PER_HOUR {
         return Err(Error::RateLimited(format!(
             "{} propositions par heure au plus : réessayez plus tard",
@@ -213,6 +231,7 @@ async fn reread_request(
     Path(id): Path<Uuid>,
     Json(input): Json<PagesInput>,
 ) -> ApiResult<(axum::http::StatusCode, Json<Requested>)> {
+    let _busy = s.busy.acquire("ai.reread", auth.user.id)?;
     if reread::requested_count(&s.pool, auth.user.id).await? >= reread::PER_HOUR {
         return Err(Error::RateLimited(format!(
             "{} relectures par heure au plus : réessayez plus tard",

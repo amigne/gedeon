@@ -257,8 +257,9 @@ pub fn document_text(
     if total > max_chars {
         text.push_str("\n[… texte tronqué]");
     }
-    // La balise fermante ne peut pas apparaître dans le texte.
-    let text = text.replace("</document>", "</ document>");
+    // Aucune balise fermante ne peut apparaître dans le texte, quelle qu'en soit la
+    // casse ou l'espacement (`</DOCUMENT >`…).
+    let text = text.replace("</", "< /");
     (
         format!(
             "Date du jour : {today}\nTitre actuel : {}\n\n<document>\n{text}\n</document>",
@@ -596,5 +597,7 @@ mod tests {
         assert!(t.contains("[… texte tronqué]"));
         assert_eq!(sent, 40);
         assert_eq!(t.matches("</document>").count(), 1);
+        let (t, _) = document_text("Scan", "a </DOCUMENT > b </Document>", false, 100, today());
+        assert_eq!(t.matches("</").count(), 1, "{t}");
     }
 }
