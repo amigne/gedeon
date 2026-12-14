@@ -28,6 +28,7 @@
 
 	const PAGE_SIZE = 50;
 	let canWrite = $derived(session.user?.role !== 'reader');
+	let isAdmin = $derived(session.user?.role === 'admin');
 
 	// Filtres lus depuis l'URL (partageables, conservés au retour arrière).
 	let params = $derived(page.url.searchParams);
@@ -72,6 +73,7 @@
 	let done = $derived(params.get('done'));
 	let loading = $state(true);
 	let error = $state('');
+	let notice = $state('');
 
 	function setFilter(changes: Record<string, string | boolean | number>) {
 		const next: Record<string, string | boolean | number | null> = { ...filters, offset: 0, ...changes };
@@ -122,6 +124,23 @@
 			danger: true
 		});
 		if (ok) await saved.remove(s).catch((e) => (error = errorMessage(e)));
+	}
+
+	async function emptyTrash() {
+		const ok = await ask({
+			title: 'Vider la corbeille ?',
+			message: `Les ${result.total} document(s) de la corbeille et leurs fichiers seront supprimés définitivement. Cette action est irréversible.`,
+			confirmLabel: 'Vider la corbeille',
+			danger: true
+		});
+		if (!ok) return;
+		try {
+			const r = await api.post<{ purged: number }>('/documents/trash/empty', {});
+			notice = `${r.purged} document(s) supprimé(s) définitivement.`;
+			await load();
+		} catch (e) {
+			error = errorMessage(e);
+		}
 	}
 
 	async function load() {
@@ -316,6 +335,9 @@
 </div>
 
 <div class="row filters">
+	{#if isAdmin && filters.trash && result.total}
+		<button class="danger" onclick={emptyTrash}>Vider la corbeille</button>
+	{/if}
 	{#if canWrite && (filters.status === 'inbox' || filters.status === 'review') && !filters.trash && result.total}
 		<button onclick={() => startQueue(filters.status as 'inbox' | 'review')}
 			>{filters.status === 'inbox' ? 'Classer un par un' : 'Revoir un par un'}</button
@@ -585,6 +607,7 @@
 {/if}
 
 {#if error}<p class="error">{error}</p>{/if}
+{#if notice}<p class="success">{notice}</p>{/if}
 
 <div class="card table-wrap">
 	<p class="muted count">

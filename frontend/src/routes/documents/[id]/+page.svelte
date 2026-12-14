@@ -450,8 +450,7 @@
 	);
 	function splitDone(r: SplitResult) {
 		splitting = false;
-		if (r.folder_id) goto(`/dossiers/${r.folder_id}`);
-		else if (r.documents[0]) goto(mode ? queue.queueUrl(mode, r.documents[0]) : `/documents/${r.documents[0]}`);
+		if (r.documents[0]) goto(mode ? queue.queueUrl(mode, r.documents[0]) : `/documents/${r.documents[0]}`);
 	}
 
 	async function detach(fid: string, name: string) {
@@ -1205,6 +1204,29 @@
 					</div>
 				{/if}
 			</div>
+
+			{#if doc.shipment.length}
+				<div class="card">
+					<h2>Même envoi</h2>
+					<p class="muted small">Documents reçus ou expédiés avec celui-ci, quels que soient leurs dossiers.</p>
+					<ul class="plain">
+						{#each doc.shipment as m (m.id)}
+							<li>
+								<a href={mode ? queue.queueUrl(mode, m.id) : `/documents/${m.id}`}>{m.title}</a>
+								{#if m.document_date}<span class="muted small"> · {formatDay(m.document_date)}</span>{/if}
+							</li>
+						{/each}
+					</ul>
+					{#if !readonly}
+						<button
+							type="button"
+							class="secondary small"
+							onclick={() => act(api.delete(`/documents/${id}/shipment`), 'Retiré de l’envoi.')}
+							>Retirer ce document de l’envoi</button
+						>
+					{/if}
+				</div>
+			{/if}
 
 			<div class="card">
 				<h2>Documents liés</h2>

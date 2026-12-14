@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::config::SourcesConfig;
 use crate::crypto::SecretBox;
 use crate::documents::{self, Incoming, IngestOptions};
+use crate::shipments;
 use crate::storage::Storage;
 use crate::{Error, Result};
 
@@ -142,7 +143,7 @@ impl Report {
 
     fn record(&mut self, outcome: Outcome) {
         match outcome {
-            Outcome::Imported => self.imported += 1,
+            Outcome::Imported(_) => self.imported += 1,
             Outcome::Duplicate(why) => {
                 self.duplicates += 1;
                 self.event(why);
@@ -439,7 +440,7 @@ pub async fn forget_tag(pool: &PgPool, tag: Uuid, replacement: Option<Uuid>) -> 
 
 /// Résultat de l'intégration d'un fichier reçu.
 enum Outcome {
-    Imported,
+    Imported(Uuid),
     Duplicate(String),
     Rejected(String),
 }
@@ -594,7 +595,7 @@ impl Runner {
                     .await?;
             }
             documents::sync_metadata(&self.pool, &self.storage, id).await?;
-            return Ok(Outcome::Imported);
+            return Ok(Outcome::Imported(id));
         }
         if let Some(d) = ingested.duplicates.first() {
             return Ok(Outcome::Duplicate(format!(
@@ -676,7 +677,7 @@ impl Runner {
                 )
                 .await?;
             match outcome {
-                Outcome::Imported => {
+                Outcome::Imported(_) => {
                     report.imported += 1;
                     if let Err(e) = tokio::fs::remove_file(&path).await {
                         report.event(format!("{name} : importé mais non retiré du dossier ({e})"));
@@ -863,6 +864,8 @@ impl Runner {
             ));
         }
         let attached_count = items.iter().filter(|i| !i.2).count();
+        // Documents créés depuis ce courriel : un envoi s'il y en a plusieurs.
+        let mut created = Vec::new();
         for (index, (name, data, is_body)) in items.into_iter().enumerate() {
             if data.len() as u64 > self.max_file_bytes {
                 report.rejected += 1;
@@ -895,6 +898,9 @@ impl Runner {
                 )
                 .await?;
             let rejected = matches!(outcome, Outcome::Rejected(_));
+            if let Outcome::Imported(id) = outcome {
+                created.push(id);
+            }
             report.record(outcome);
             // Pièce jointe refusée (type non pris en charge…) : le texte du message
             // est conservé seul plutôt que perdu.
@@ -916,9 +922,13 @@ impl Runner {
                         &notes,
                     )
                     .await?;
+                if let Outcome::Imported(id) = outcome {
+                    created.push(id);
+                }
                 report.record(outcome);
             }
         }
+        shipments::group(&self.pool, &self.storage, &created).await?;
         Ok(true)
     }
 

@@ -3,7 +3,7 @@
 //! sauvegarde exploitable.
 //!
 //! Sont reconstruits : documents, fichiers, catégories, correspondants, étiquettes,
-//! champs et leurs valeurs, dossiers (titre seulement), liens, identifiants d'origine. Sont perdus : comptes
+//! champs et leurs valeurs, dossiers (titre seulement), envois, liens, identifiants d'origine. Sont perdus : comptes
 //! (à recréer), alias, règles, sources, couleurs d'étiquettes, champs requis par
 //! catégorie, dates et notes des dossiers, journal. Le texte est réextrait en tâche
 //! de fond.
@@ -51,6 +51,9 @@ struct Meta {
     notes: String,
     #[serde(default)]
     folders: Vec<MetaFolder>,
+    /// Envoi (issue #4) ; absent des fichiers écrits avant.
+    #[serde(default)]
+    shipment: Option<Uuid>,
     #[serde(default)]
     links: Vec<MetaLink>,
     files: Vec<MetaFile>,
@@ -131,6 +134,7 @@ struct Catalog {
     fields: HashMap<String, (Uuid, String)>,
     choices: HashMap<Uuid, Vec<String>>,
     folders: HashMap<Uuid, ()>,
+    shipments: std::collections::HashSet<Uuid>,
 }
 
 async fn named(
@@ -381,6 +385,19 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
         .execute(&mut *tx)
         .await?;
         report.documents += 1;
+        if let Some(sh) = meta.shipment {
+            if cat.shipments.insert(sh) {
+                sqlx::query("INSERT INTO shipments (id) VALUES ($1)")
+                    .bind(sh)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query("UPDATE documents SET shipment_id = $2 WHERE id = $1")
+                .bind(meta.id)
+                .bind(sh)
+                .execute(&mut *tx)
+                .await?;
+        }
         for r in &meta.external_refs {
             sqlx::query(
                 "INSERT INTO document_external_refs (system, external_id, document_id, imported_at)

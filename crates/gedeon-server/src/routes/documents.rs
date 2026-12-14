@@ -13,7 +13,7 @@ use gedeon_core::documents::{
 };
 use gedeon_core::{archive, audit, organize};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::app::AppState;
@@ -26,6 +26,7 @@ pub fn router(max_request_bytes: usize) -> Router<AppState> {
         .route("/{id}", get(read).patch(update).delete(trash))
         .route("/{id}/restore", post(restore))
         .route("/{id}/purge", delete(purge))
+        .route("/trash/empty", post(empty_trash))
         .route("/{id}/files", post(add_files))
         .route("/{id}/files/{file_id}", delete(remove_file))
         .route("/{id}/files/{file_id}/content", get(content))
@@ -34,6 +35,7 @@ pub fn router(max_request_bytes: usize) -> Router<AppState> {
         .route("/{id}/files/{file_id}/pages/{page}", get(page_thumbnail))
         .route("/{id}/files/{file_id}/detach", post(detach))
         .route("/{id}/split", post(split))
+        .route("/{id}/shipment", delete(leave_shipment))
         .route("/{id}/merge", post(merge))
         .route("/bulk", post(bulk))
         .route("/archive", get(archive_selection))
@@ -268,6 +270,31 @@ async fn restore(
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Retire le document de son envoi (issue #4).
+async fn leave_shipment(
+    State(s): State<AppState>,
+    _: Writer,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    documents::get(&s.pool, id).await?;
+    gedeon_core::shipments::leave(&s.pool, &s.storage, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Vide la corbeille : suppression définitive de tout son contenu (administrateurs).
+async fn empty_trash(State(s): State<AppState>, Admin(auth): Admin) -> ApiResult<Json<Value>> {
+    let purged = documents::empty_trash(&s.pool, &s.storage).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "trash.emptied",
+        None,
+        json!({ "purged": purged }),
+    )
+    .await?;
+    Ok(Json(json!({ "purged": purged })))
 }
 
 /// Suppression définitive (administrateurs uniquement, depuis la corbeille).
@@ -508,7 +535,7 @@ async fn split(
         &auth.actor(),
         "document.split",
         Some(&id.to_string()),
-        json!({ "documents": out.documents, "folder_id": out.folder_id }),
+        json!({ "documents": out.documents }),
     )
     .await?;
     Ok(Json(out))

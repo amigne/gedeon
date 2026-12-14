@@ -25,14 +25,8 @@
 	$effect(() => {
 		cuts = initialCuts.filter((c) => c >= 1 && c < pages);
 	});
-	let grouped = $state(true);
-	let folderTitle = $state('');
 	let busy = $state(false);
 	let error = $state('');
-
-	$effect(() => {
-		folderTitle = title;
-	});
 
 	let parts = $derived.by(() => {
 		const sorted = [...cuts].sort((a, b) => a - b);
@@ -56,10 +50,7 @@
 		busy = true;
 		error = '';
 		try {
-			const r = await api.post<SplitResult>(`/documents/${documentId}/split`, {
-				after_pages: cuts,
-				folder_title: grouped ? folderTitle.trim() || title : null
-			});
+			const r = await api.post<SplitResult>(`/documents/${documentId}/split`, { after_pages: cuts });
 			ondone(r);
 		} catch (e) {
 			error = errorMessage(e);
@@ -76,7 +67,7 @@
 	</div>
 	<p class="muted">
 		Cliquez entre deux pages pour poser une coupure (✂). Chaque morceau deviendra un document distinct ; l’original
-		ira à la corbeille.
+		ira à la corbeille. Les morceaux forment un envoi : chaque fiche montre les autres documents du même envoi.
 	</p>
 	<div class="pages">
 		{#each { length: pages } as _, i (i)}
@@ -104,12 +95,6 @@
 			>{parts.length} document{parts.length > 1 ? 's' : ''} : {parts.map(range).join(' · ')}</span
 		>
 	</div>
-	<label class="inline">
-		<input type="checkbox" bind:checked={grouped} /> Regrouper les morceaux dans un nouveau dossier
-	</label>
-	{#if grouped}
-		<label>Titre du dossier <input bind:value={folderTitle} maxlength="300" /></label>
-	{/if}
 	<div class="row">
 		<button onclick={submit} disabled={busy || cuts.length === 0}
 			>{busy ? 'Découpage…' : `Découper en ${parts.length} documents`}</button
@@ -181,11 +166,5 @@
 		position: relative;
 		background: var(--surface);
 		font-size: 1rem;
-	}
-	.inline {
-		display: inline-flex;
-		align-items: center;
-		gap: 0.4rem;
-		font-weight: normal;
 	}
 </style>

@@ -142,6 +142,9 @@ pub struct Detail {
     pub ai_gap: bool,
     /// Qualité de lecture estimée (F-63), de 0 à 1.
     pub read_quality: Option<f32>,
+    /// Envoi dont fait partie le document (issue #4) et ses autres documents.
+    pub shipment_id: Option<Uuid>,
+    pub shipment: Vec<crate::shipments::Member>,
 }
 
 macro_rules! summary_columns {
@@ -182,14 +185,15 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
     .fetch_one(pool)
     .await?;
     #[allow(clippy::type_complexity)]
-    let (ai_suggested_at, ai_error, ai_proposal, ai_gap, read_quality): (
+    let (ai_suggested_at, ai_error, ai_proposal, ai_gap, read_quality, shipment_id): (
         Option<chrono::DateTime<chrono::Utc>>,
         Option<String>,
         Option<Value>,
         bool,
         Option<f32>,
+        Option<Uuid>,
     ) = sqlx::query_as(
-        "SELECT ai_suggested_at, ai_error, ai_suggestions, ai_gap, read_quality
+        "SELECT ai_suggested_at, ai_error, ai_suggestions, ai_gap, read_quality, shipment_id
          FROM documents WHERE id = $1",
     )
     .bind(id)
@@ -254,6 +258,11 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
         ai_proposal,
         ai_gap,
         read_quality,
+        shipment_id,
+        shipment: match shipment_id {
+            Some(_) => crate::shipments::members(pool, id).await?,
+            None => Vec::new(),
+        },
     })
 }
 
@@ -1281,7 +1290,9 @@ pub async fn purge(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
     for f in file_ids {
         storage.remove_thumbnail(f).await;
     }
-    storage.remove_document_dir(&rel).await
+    storage.remove_document_dir(&rel).await?;
+    // Envoi réduit à un seul document : dissous.
+    crate::shipments::cleanup(pool, storage).await
 }
 
 /// Supprime immédiatement un document et ses fichiers (après une fusion, par exemple).
@@ -1291,6 +1302,24 @@ pub async fn delete_now(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()
         .execute(pool)
         .await?;
     purge(pool, storage, id).await
+}
+
+/// Vide la corbeille : purge tous les documents qui s'y trouvent. Un document restauré
+/// entre-temps est épargné. Retourne le nombre de documents supprimés.
+pub async fn empty_trash(pool: &PgPool, storage: &Storage) -> Result<u64> {
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM documents WHERE deleted_at IS NOT NULL")
+            .fetch_all(pool)
+            .await?;
+    let mut purged = 0;
+    for id in ids {
+        match purge(pool, storage, id).await {
+            Ok(()) => purged += 1,
+            Err(Error::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(purged)
 }
 
 /// Purge les documents restés dans la corbeille plus de `days` jours.
@@ -1408,6 +1437,7 @@ pub async fn export_metadata(pool: &PgPool, id: Uuid) -> Result<Value> {
         "fields": fields.into_iter().map(|(name, kind, value)| json!({ "name": name, "kind": kind, "value": value })).collect::<Vec<_>>(),
         "notes": d.notes,
         "folders": d.folders.iter().map(|f| json!({ "id": f.id, "title": f.title })).collect::<Vec<_>>(),
+        "shipment": d.shipment_id,
         "links": d.links.iter().map(|l| json!({ "document_id": l.document_id, "title": l.title, "note": l.note })).collect::<Vec<_>>(),
         "files": d.files.iter().map(|f| {
             let mut v = json!({

@@ -17,6 +17,8 @@ pub const PROCESS_DOCUMENT: &str = "process_document";
 pub const AI_CLASSIFY: &str = "ai_classify";
 /// Relecture de pages par l'IA (F-63), demandée sur la fiche.
 pub const AI_REREAD: &str = "ai_reread";
+/// Réécriture du `metadata.json` d'un document (après une migration de la base).
+pub const SYNC_METADATA: &str = "sync_metadata";
 
 /// Priorités (plus petit = plus urgent).
 pub const PRIORITY_INTERACTIVE: i16 = 10;

@@ -90,7 +90,8 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
 ### 5.3 Classement (V1)
 
 - **F-20 Écran de classement** : aperçu du document à gauche, formulaire pré-rempli à droite, validation en un clic, passage au document suivant.
-- **F-21 Outil de découpage** : affichage des miniatures des pages ; un clic entre deux pages pose un séparateur ; chaque morceau devient un document distinct, avec proposition de les regrouper dans un dossier.
+- **F-21 Outil de découpage** : affichage des miniatures des pages ; un clic entre deux pages pose un séparateur ; chaque morceau devient un document distinct ; les morceaux forment un **envoi** (voir ci-dessous).
+- **Envois** (issue #4) : documents reçus ou expédiés ensemble (morceaux d'un scan découpé, fichier détaché d'un document, pièces jointes d'un même courriel). Notion distincte du dossier, plus restreinte : un envoi ne place ses documents dans aucun dossier, et chacun peut être classé dans n'importe quel dossier, ou dans aucun. Sans métadonnées propres ; la fiche montre les autres documents du même envoi, et un document peut en être retiré. Un envoi réunit toujours au moins deux documents. Décisions validées par l'utilisateur : pas de métadonnées, dossiers créés par le découpage convertis, pièces jointes d'un même courriel regroupées.
 - **F-22 Fusion** de documents (réunir plusieurs fichiers dans un seul document).
 - **F-23 Dossiers et liens libres** : création, ajout/retrait de documents, navigation.
 - **F-24 Paramétrage** des catégories, champs personnalisés par catégorie, correspondants (avec alias), étiquettes et familles.

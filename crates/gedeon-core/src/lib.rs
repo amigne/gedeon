@@ -30,6 +30,7 @@ pub mod restore;
 pub mod saved;
 pub mod semantic;
 pub mod sessions;
+pub mod shipments;
 pub mod sources;
 pub mod storage;
 pub mod suggest;

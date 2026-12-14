@@ -12,7 +12,11 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   (`pgvector/pgvector:1.0.0-pg18-trixie@sha256:…`, la même image que celle de la 0.0.2).
   Récupérez le nouveau `compose.yaml` ; si vous fixez l'image de `db` vous-même, voir
   [docs/exploitation.md](docs/exploitation.md#image-de-la-base-fixée-par-son-empreinte-mise-à-jour-de-pgvector).
-- Une migration, instantanée (colonne ajoutée).
+- Deux migrations, instantanées. La seconde crée les **envois** et y convertit les
+  dossiers créés par le découpage d'un scan : dossiers sans notes, d'au moins deux
+  documents, tous issus d'un découpage, et absents des recherches enregistrées. Le titre
+  de ces dossiers n'est pas conservé ; les autres dossiers ne changent pas. Le worker
+  réécrit ensuite le `metadata.json` des documents concernés.
 
 ### Ajouté
 
@@ -20,6 +24,13 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   sauvegardes, comme `age-keygen -pq`, sans installer age 1.3 (issue #1). La clé privée va
   dans un fichier (`-o`, mode 600, jamais écrasé) ou sur la sortie standard, la clé
   publique s'affiche sur la sortie d'erreur.
+- **Envois** : documents reçus ou expédiés ensemble, distincts des dossiers (issue #4).
+  Les morceaux d'un scan découpé, un fichier détaché de son document et les documents
+  issus d'un même courriel forment un envoi ; la fiche montre les autres documents du
+  même envoi et permet d'en retirer le document. Repris par `gedeon rebuild`
+  (`metadata.json`).
+- « Vider la corbeille » (administrateurs) : supprime définitivement tout son contenu en
+  une fois, après confirmation ; journalisé (issue #4).
 - Reprise du fonds par l'IA : les documents en échec (refus du filtre de sécurité,
   réponse interrompue, erreur du lot) sont signalés pour un classement à la main
   (issue #7). Motif lisible dans un encadré de la fiche, filtre « Échec de l'IA » dans la
@@ -32,6 +43,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Modifié
 
+- Découpage d'un scan : les morceaux forment un envoi au lieu d'être regroupés dans un
+  nouveau dossier (option retirée ; `folder_title` n'est plus lu par l'API).
 - Reprise du fonds par lots : les références du catalogue sont figées à l'envoi de chaque
   lot. Un catalogue modifié pendant la reprise ne fait plus renvoyer (ni repayer) les
   requêtes ; un élément supprimé entre-temps est écarté de la proposition.

@@ -10,8 +10,9 @@ use uuid::Uuid;
 
 use crate::documents::{self, Incoming, IngestOptions, Status, Update};
 use crate::extract::Tools;
-use crate::folders::{self, FolderInput};
+use crate::folders;
 use crate::jobs;
+use crate::shipments;
 use crate::storage::Storage;
 use crate::{Error, Result};
 
@@ -67,15 +68,11 @@ async fn new_document_from(
 pub struct SplitRequest {
     /// Le document est coupé après chacune de ces pages (base 1).
     pub after_pages: Vec<usize>,
-    /// Si présent, les morceaux sont regroupés dans un nouveau dossier de ce nom.
-    #[serde(default)]
-    pub folder_title: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct SplitResult {
     pub documents: Vec<Uuid>,
-    pub folder_id: Option<Uuid>,
 }
 
 /// Bornes des morceaux à partir des coupures (`after_pages`) et du nombre de pages.
@@ -160,32 +157,15 @@ pub async fn split(
     storage.remove_work_dir(&work).await;
     let created = result?;
 
-    let folder_id = match req
-        .folder_title
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        Some(title) => {
-            let f = folders::create(
-                pool,
-                FolderInput {
-                    title: title.to_owned(),
-                    folder_date: doc.summary.document_date,
-                    notes: String::new(),
-                },
-            )
-            .await?;
-            folders::add_documents(pool, storage, f.folder.id, &created).await?;
-            Some(f.folder.id)
+    // Les morceaux d'un même scan forment un envoi (celui de l'original s'il en a un).
+    match doc.shipment_id {
+        Some(_) => shipments::join(pool, storage, id, &created).await?,
+        None => {
+            shipments::group(pool, storage, &created).await?;
         }
-        None => None,
-    };
+    }
     documents::trash(pool, storage, id).await?;
-    Ok(SplitResult {
-        documents: created,
-        folder_id,
-    })
+    Ok(SplitResult { documents: created })
 }
 
 // --- Détachement d'un fichier --------------------------------------------------------
@@ -230,6 +210,8 @@ pub async fn detach_file(
     )
     .await?;
     documents::remove_file(pool, storage, id, file_id).await?;
+    // Reçu avec le document d'origine : même envoi.
+    shipments::join(pool, storage, id, &[new_id]).await?;
     Ok(new_id)
 }
 

@@ -1241,6 +1241,26 @@ async fn fusion_detachement_lot_et_revue(pool: PgPool) {
     assert_eq!(d.body["files"][0]["original_name"], "verso.png");
     let back = c.get(&format!("/documents/{}", ids[0])).await;
     assert_eq!(back.body["files"].as_array().unwrap().len(), 1);
+    // Fichier détaché : même envoi que le document d'origine (issue #4).
+    let new_doc = d.body["id"].as_str().unwrap();
+    assert!(back.body["shipment_id"].is_string(), "{}", back.body);
+    assert_eq!(back.body["shipment_id"], d.body["shipment_id"]);
+    assert_eq!(back.body["shipment"][0]["id"], new_doc);
+    assert_eq!(d.body["shipment"][0]["id"], ids[0].as_str());
+    // Retiré de l'envoi : l'envoi, réduit à un document, est dissous.
+    let r = c
+        .send(
+            "DELETE",
+            &format!("/documents/{new_doc}/shipment"),
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let back = c.get(&format!("/documents/{}", ids[0])).await;
+    assert_eq!(back.body["shipment_id"], Value::Null);
+    assert_eq!(back.body["shipment"], json!([]));
+    assert_eq!(table_count(&pool, "shipments").await, 0);
     let fid0 = back.body["files"][0]["id"].as_str().unwrap().to_owned();
     let last = c
         .post(
@@ -2569,6 +2589,7 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
         ("DELETE", format!("/documents/{id}"), true),
         ("POST", format!("/documents/{id}/restore"), true),
         ("DELETE", format!("/documents/{id}/purge"), true),
+        ("POST", "/documents/trash/empty".into(), true),
         ("POST", format!("/documents/{id}/files"), true),
         ("DELETE", format!("/documents/{id}/files/{other}"), true),
         ("POST", format!("/documents/{id}/reprocess"), true),
@@ -2578,6 +2599,7 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
             true,
         ),
         ("POST", format!("/documents/{id}/split"), true),
+        ("DELETE", format!("/documents/{id}/shipment"), true),
         ("POST", format!("/documents/{id}/merge"), true),
         ("POST", "/documents/bulk".into(), true),
         ("POST", format!("/documents/{id}/links"), true),
@@ -3553,6 +3575,18 @@ async fn courriel_recu_corps_joint_au_document(pool: PgPool) {
     assert_eq!(files_of("contrat").await, ["contrat.pdf", "message.txt"]);
     assert_eq!(files_of("annexe").await, ["annexe.pdf", "message.txt"]);
     assert_eq!(table_count(&pool, "documents").await, 4);
+    // Les deux documents du même courriel forment un envoi (issue #4) ; un courriel à
+    // un seul document n'en crée pas.
+    let shipments: Vec<(String, Option<uuid::Uuid>)> =
+        sqlx::query_as("SELECT title, shipment_id FROM documents ORDER BY title")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let of = |t: &str| shipments.iter().find(|(x, _)| x == t).unwrap().1;
+    assert!(of("contrat").is_some());
+    assert_eq!(of("contrat"), of("annexe"));
+    assert_eq!(of("facture mars"), None);
+    assert_eq!(table_count(&pool, "shipments").await, 1);
 
     // Sans pièce jointe : le texte seul devient le document.
     let mut report = Report::default();
@@ -6317,4 +6351,52 @@ async fn ia_reprise_echecs_signales_sur_les_documents(pool: PgPool) {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.body["ai_error"], Value::Null);
     assert_eq!(a.get("/documents?ai_failed=true").await.body["total"], 0);
+}
+
+/// « Vider la corbeille » : administrateurs seulement, tout le contenu de la corbeille
+/// et lui seul, journalisé (issue #4).
+#[sqlx::test(migrations = "../../migrations")]
+async fn vider_la_corbeille(pool: PgPool) {
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "eve", Role::Editor).await;
+    let mut a = Client::new(&pool);
+    a.login("admin", PASSWORD, None).await;
+    let mut e = Client::new(&pool);
+    e.login("eve", PASSWORD, None).await;
+    let ids = docs_with_text(
+        &pool,
+        &mut a,
+        &[("Gardé", "a"), ("Jeté 1", "b"), ("Jeté 2", "c")],
+    )
+    .await;
+    for id in &ids[1..] {
+        let r = a
+            .send("DELETE", &format!("/documents/{id}"), None, true)
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(a.get("/documents?trash=true").await.body["total"], 2);
+
+    let r = e.post("/documents/trash/empty", json!({})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = a.post("/documents/trash/empty", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["purged"], 2);
+    assert_eq!(a.get("/documents?trash=true").await.body["total"], 0);
+    assert_eq!(a.get("/documents").await.body["total"], 1);
+    for id in &ids[1..] {
+        assert_eq!(
+            a.get(&format!("/documents/{id}")).await.status,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let (details,): (Value,) =
+        sqlx::query_as("SELECT details FROM audit_log WHERE action = 'trash.emptied'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(details["purged"], 2);
+    // Corbeille vide : rien à faire, sans erreur.
+    let r = a.post("/documents/trash/empty", json!({})).await;
+    assert_eq!(r.body["purged"], 0);
 }

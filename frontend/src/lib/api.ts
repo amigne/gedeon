@@ -259,6 +259,9 @@ export interface DocumentDetail extends DocumentSummary {
 	fields: { field_id: string; value: unknown }[];
 	folders: { id: string; title: string }[];
 	links: { document_id: string; title: string; note: string }[];
+	/** Envoi (documents reçus ou expédiés ensemble) et ses autres documents. */
+	shipment_id: string | null;
+	shipment: { id: string; title: string; document_date: string | null }[];
 	content: string;
 	extracted: { qr_bill?: QrBill | null; dates?: string[] };
 	suggestions: Suggestions;
@@ -286,7 +289,6 @@ export interface ReviewNote {
 
 export interface SplitResult {
 	documents: string[];
-	folder_id: string | null;
 }
 
 export interface BulkResult {

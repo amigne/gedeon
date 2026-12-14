@@ -61,6 +61,12 @@ impl Processor {
                 }
                 None => Ok(()),
             },
+            (jobs::SYNC_METADATA, Some(id)) => {
+                match documents::sync_metadata(&self.pool, &self.storage, id).await {
+                    Err(Error::NotFound) => Ok(()),
+                    r => r,
+                }
+            }
             (kind, _) => Err(Error::Processing(format!("type de tâche inconnu : {kind}"))),
         }
     }
