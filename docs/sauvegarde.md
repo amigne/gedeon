@@ -142,4 +142,5 @@ Sont reconstruits : documents et fichiers (mêmes identifiants), catégories,
 correspondants, étiquettes, champs et leurs valeurs, dossiers, liens, corbeille. Sont
 perdus : comptes, alias de correspondants, règles, sources, couleurs d'étiquettes, champs
 requis par catégorie, dates et notes des dossiers, journal. Le texte des documents est
-réextrait par le worker.
+réextrait par le worker ; le texte relu par l'IA et validé est repris des `metadata.json`
+et reste appliqué.

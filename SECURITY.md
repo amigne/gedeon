@@ -146,7 +146,9 @@ Il ne protège pas contre :
 
 - Utilisateur non privilégié, système de fichiers en lecture seule.
 - Toutes les capacités retirées, `no-new-privileges`.
-- Base de données sur un réseau interne, sans accès extérieur.
+- Base de données sur un réseau interne, sans accès extérieur. Son image est fixée par
+  sa version et son empreinte SHA-256 dans `compose.yaml` et la CI : une étiquette
+  republiée (image compromise) n'est jamais récupérée en silence.
 - Écoute par défaut sur `127.0.0.1` seulement.
 
 **Traçabilité**

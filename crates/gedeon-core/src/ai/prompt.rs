@@ -108,6 +108,17 @@ pub struct Catalog {
     tags: HashMap<String, Uuid>,
 }
 
+/// Références courtes d'un catalogue (`C3` → catégorie…), gardées avec un lot pour
+/// lire ses réponses telles qu'elles ont été écrites, même si le catalogue a changé
+/// entre l'envoi et le relevé.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct Refs {
+    pub categories: BTreeMap<String, Uuid>,
+    pub correspondents: BTreeMap<String, Uuid>,
+    pub fields: BTreeMap<String, Uuid>,
+    pub tags: BTreeMap<String, Uuid>,
+}
+
 fn clean(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -229,6 +240,54 @@ impl Catalog {
         }
         out.text = t;
         out
+    }
+}
+
+impl Catalog {
+    /// Références de ce catalogue.
+    pub fn refs(&self) -> Refs {
+        Refs {
+            categories: self
+                .categories
+                .iter()
+                .map(|(r, id)| (r.clone(), *id))
+                .collect(),
+            correspondents: self
+                .correspondents
+                .iter()
+                .map(|(r, id)| (r.clone(), *id))
+                .collect(),
+            fields: self.fields.iter().map(|(r, f)| (r.clone(), f.id)).collect(),
+            tags: self.tags.iter().map(|(r, id)| (r.clone(), *id)).collect(),
+        }
+    }
+
+    /// Catalogue actuel lu avec des références plus anciennes : chaque référence
+    /// désigne le même élément qu'à l'envoi. Un élément supprimé depuis devient une
+    /// référence inconnue (écartée) ; un champ est validé selon sa définition actuelle.
+    #[must_use]
+    pub fn with_refs(&self, refs: &Refs) -> Catalog {
+        let live = |m: &HashMap<String, Uuid>, old: &BTreeMap<String, Uuid>| {
+            let ids: std::collections::HashSet<Uuid> = m.values().copied().collect();
+            old.iter()
+                .filter(|(_, id)| ids.contains(id))
+                .map(|(r, id)| (r.clone(), *id))
+                .collect::<HashMap<_, _>>()
+        };
+        let fields_by_id: HashMap<Uuid, &Field> = self.fields.values().map(|f| (f.id, f)).collect();
+        Catalog {
+            text: self.text.clone(),
+            categories: live(&self.categories, &refs.categories),
+            correspondents: live(&self.correspondents, &refs.correspondents),
+            names: self.names.clone(),
+            fields: refs
+                .fields
+                .iter()
+                .filter_map(|(r, id)| fields_by_id.get(id).map(|f| (r.clone(), (*f).clone())))
+                .collect(),
+            category_fields: self.category_fields.clone(),
+            tags: live(&self.tags, &refs.tags),
+        }
     }
 }
 
@@ -470,34 +529,57 @@ mod tests {
     }
 
     pub(crate) fn sample() -> Catalog {
+        sample_with(false)
+    }
+
+    /// `changed` : catalogue modifié après coup (une catégorie « Banque » s'intercale,
+    /// l'étiquette est supprimée).
+    fn sample_with(changed: bool) -> Catalog {
         let amount = field(10, "Montant", FieldKind::Monetary);
         let period = field(11, "Période", FieldKind::Select);
+        let mut categories = vec![
+            Category {
+                id: Uuid::from_u128(1),
+                name: "Factures".into(),
+                fields: vec![
+                    CategoryField {
+                        field_id: amount.id,
+                        required: false,
+                        remind_days: None,
+                    },
+                    CategoryField {
+                        field_id: period.id,
+                        required: false,
+                        remind_days: None,
+                    },
+                ],
+                document_count: 0,
+            },
+            Category {
+                id: Uuid::from_u128(2),
+                name: "Assurances".into(),
+                fields: vec![],
+                document_count: 0,
+            },
+        ];
+        let mut tags = vec![Tag {
+            id: Uuid::from_u128(30),
+            name: "logement".into(),
+            color: None,
+            family: None,
+            document_count: 0,
+        }];
+        if changed {
+            categories.push(Category {
+                id: Uuid::from_u128(3),
+                name: "Banque".into(),
+                fields: vec![],
+                document_count: 0,
+            });
+            tags.clear();
+        }
         Catalog::build(
-            vec![
-                Category {
-                    id: Uuid::from_u128(1),
-                    name: "Factures".into(),
-                    fields: vec![
-                        CategoryField {
-                            field_id: amount.id,
-                            required: false,
-                            remind_days: None,
-                        },
-                        CategoryField {
-                            field_id: period.id,
-                            required: false,
-                            remind_days: None,
-                        },
-                    ],
-                    document_count: 0,
-                },
-                Category {
-                    id: Uuid::from_u128(2),
-                    name: "Assurances".into(),
-                    fields: vec![],
-                    document_count: 0,
-                },
-            ],
+            categories,
             vec![period, amount],
             vec![Correspondent {
                 id: Uuid::from_u128(20),
@@ -506,15 +588,34 @@ mod tests {
                 aliases: vec!["EDL SA".into()],
                 document_count: 0,
             }],
-            vec![Tag {
-                id: Uuid::from_u128(30),
-                name: "logement".into(),
-                color: None,
-                family: None,
-                document_count: 0,
-            }],
+            tags,
             "",
         )
+    }
+
+    #[test]
+    fn references_figees_a_l_envoi() {
+        let sent = sample();
+        let refs = sent.refs();
+        // Les références survivent à un aller-retour JSON (gardées en base).
+        let refs: Refs = serde_json::from_value(serde_json::to_value(&refs).unwrap()).unwrap();
+        let now = sample_with(true);
+        // « Banque » s'est intercalée : C2 désigne désormais Banque…
+        assert!(now.text.contains("C2 | Banque\n"));
+        let a = r#"{"category":"C2","correspondent":"K1","new_correspondent":{"name":"","aliases":[]},
+            "document_date":"","fields":[{"field":"F1","value":"12.50"}],
+            "tags":["T1"],"split_after_pages":[]}"#;
+        // … mais la réponse, écrite avec le catalogue envoyé, désigne Factures.
+        let p = parse(&now.with_refs(&refs), a, None, today()).unwrap();
+        assert_eq!(p.category_id, Some(Uuid::from_u128(1)));
+        assert_eq!(p.correspondent_id, Some(Uuid::from_u128(20)));
+        assert_eq!(p.fields.get(&Uuid::from_u128(10)), Some(&json!("12.50")));
+        // Étiquette supprimée depuis l'envoi : écartée, jamais réattribuée.
+        assert!(p.tag_ids.is_empty());
+        assert_eq!(p.discarded, 1);
+        // Sans les références : la même réponse serait mal lue (Banque).
+        let wrong = parse(&now, a, None, today()).unwrap();
+        assert_eq!(wrong.category_id, Some(Uuid::from_u128(3)));
     }
 
     fn today() -> NaiveDate {

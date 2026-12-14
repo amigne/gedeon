@@ -1375,6 +1375,16 @@ pub async fn export_metadata(pool: &PgPool, id: Uuid) -> Result<Value> {
     .bind(id)
     .fetch_all(pool)
     .await?;
+    // Texte relu par l'IA et validé (page → texte) : il n'existe qu'en base, il est
+    // gardé ici pour survivre à une reconstruction depuis les fichiers.
+    let reread: HashMap<Uuid, Value> = sqlx::query_as::<_, (Uuid, Value)>(
+        "SELECT id, reread FROM document_files WHERE document_id = $1 AND reread <> '{}'::jsonb",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
     Ok(json!({
         "format": "gedeon-metadata/1",
         "id": d.summary.id,
@@ -1388,16 +1398,22 @@ pub async fn export_metadata(pool: &PgPool, id: Uuid) -> Result<Value> {
         "notes": d.notes,
         "folders": d.folders.iter().map(|f| json!({ "id": f.id, "title": f.title })).collect::<Vec<_>>(),
         "links": d.links.iter().map(|l| json!({ "document_id": l.document_id, "title": l.title, "note": l.note })).collect::<Vec<_>>(),
-        "files": d.files.iter().map(|f| json!({
-            "id": f.id,
-            "name": f.stored_name,
-            "ocr_name": f.ocr_name,
-            "page_count": f.page_count,
-            "original_name": f.original_name,
-            "mime_type": f.mime_type,
-            "size": f.size,
-            "sha256": f.sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-        })).collect::<Vec<_>>(),
+        "files": d.files.iter().map(|f| {
+            let mut v = json!({
+                "id": f.id,
+                "name": f.stored_name,
+                "ocr_name": f.ocr_name,
+                "page_count": f.page_count,
+                "original_name": f.original_name,
+                "mime_type": f.mime_type,
+                "size": f.size,
+                "sha256": f.sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            });
+            if let Some(r) = reread.get(&f.id) {
+                v["reread"] = r.clone();
+            }
+            v
+        }).collect::<Vec<_>>(),
         "source": d.source,
         "external_refs": d.external_refs,
         "created_at": d.summary.created_at,

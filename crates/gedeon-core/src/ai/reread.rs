@@ -438,6 +438,7 @@ impl super::Ai {
         let s = usable(pool).await?;
         let m = model(&s.model).ok_or_else(|| Error::Validation("modèle inconnu".into()))?;
         let doc = documents::get(pool, id).await?;
+        not_in_trash(&doc)?;
         let sel = select(pool, id, chosen).await?;
         let images = render(storage, tools, &doc.storage_path, &sel).await?;
         let prompt_chars = prompt_chars(&s, &doc).await?;
@@ -461,12 +462,7 @@ impl super::Ai {
         actor: &Actor,
     ) -> Result<Uuid> {
         usable(pool).await?;
-        let doc = documents::get(pool, id).await?;
-        if doc.summary.deleted_at.is_some() {
-            return Err(Error::Validation(
-                "le document est dans la corbeille".into(),
-            ));
-        }
+        not_in_trash(&documents::get(pool, id).await?)?;
         // Relecture restée en file plus d'une heure (worker arrêté, tâche abandonnée) :
         // close, une nouvelle demande peut la remplacer.
         sqlx::query(
@@ -765,26 +761,44 @@ impl super::Ai {
             (Err(f), _) => return Err(permanent(Error::Ai(f.message().to_owned()))),
         };
 
-        // Texte de Tesseract en regard, pour l'aperçu avant validation.
+        // Texte de Tesseract en regard, pour l'aperçu avant validation. Une page
+        // demandée mais absente de la réponse (ou vide) reste dans le résultat, sans
+        // texte : signalée sur la fiche, jamais appliquée.
         let files = file_pages(pool, id).await.map_err(|e| (e, true))?;
         let result: Vec<RereadPage> = sel
             .iter()
-            .filter_map(|(r, n, _)| {
-                let text = texts.get(n)?;
+            .map(|(r, n, _)| {
                 let previous = files
                     .iter()
                     .find(|f| f.id == r.file_id)
                     .and_then(|f| f.text.split('\u{c}').nth(r.page as usize - 1))
                     .map(|t| t.trim().to_owned());
-                Some(RereadPage {
+                RereadPage {
                     number: *n,
                     file_id: r.file_id,
                     page: r.page,
-                    text: Some(text.clone()),
+                    text: texts.get(n).cloned(),
                     previous,
-                })
+                }
             })
             .collect();
+        let missing: Vec<u32> = result
+            .iter()
+            .filter(|p| p.text.is_none())
+            .map(|p| p.number)
+            .collect();
+        if !missing.is_empty() {
+            tracing::warn!(document = %id, pages = ?missing, "pages absentes de la relecture");
+            audit::record(
+                pool,
+                actor,
+                "ai.reread_incomplete",
+                Some(&id.to_string()),
+                json!({ "missing": missing }),
+            )
+            .await
+            .map_err(|e| (e, true))?;
+        }
         sqlx::query(
             "UPDATE ai_rereads SET status = 'ready', result = $2, error = NULL, finished_at = now()
              WHERE id = $1",
@@ -845,11 +859,7 @@ pub async fn apply(
             "cette relecture n'est pas à valider".into(),
         ));
     }
-    if documents::get(pool, id).await?.summary.deleted_at.is_some() {
-        return Err(Error::Validation(
-            "le document est dans la corbeille".into(),
-        ));
-    }
+    not_in_trash(&documents::get(pool, id).await?)?;
     let mut applied = Vec::new();
     let mut tx = pool.begin().await?;
     for p in r.result.unwrap_or_default() {
@@ -915,8 +925,18 @@ pub async fn discard(pool: &PgPool, id: Uuid, rid: Uuid) -> Result<()> {
     Ok(())
 }
 
+fn not_in_trash(doc: &documents::Detail) -> Result<()> {
+    if doc.summary.deleted_at.is_some() {
+        return Err(Error::Validation(
+            "le document est dans la corbeille".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Revient au texte de Tesseract pour toutes les pages relues du document.
 pub async fn revert(pool: &PgPool, storage: &Storage, id: Uuid, actor: &Actor) -> Result<u64> {
+    not_in_trash(&documents::get(pool, id).await?)?;
     let n = sqlx::query(
         "UPDATE document_files SET reread = '{}'::jsonb WHERE document_id = $1 AND reread <> '{}'::jsonb",
     )

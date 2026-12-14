@@ -5,7 +5,8 @@
 #
 # Variables facultatives :
 #   GEDEON_E2E_PORT   port local (par défaut : 8099)
-#   GEDEON_IMAGE      image à tester (par défaut : construite depuis le dépôt)
+#   GEDEON_IMAGE      image à tester (par défaut : construite depuis le dépôt sous le
+#                     nom gedeon:e2e)
 #   GEDEON_E2E_KEEP=1 conserve la pile après les tests (débogage)
 #   GEDEON_E2E_RUNNER docker (par défaut : image officielle de Playwright) ou local
 set -eu
@@ -60,11 +61,10 @@ GEDEON_UID=$(id -u)
 GEDEON_GID=$(id -g)
 TZ=Europe/Zurich
 ENV
-if [ -n "${GEDEON_IMAGE:-}" ]; then
-    echo "GEDEON_IMAGE=$GEDEON_IMAGE" >> "$work/.env"
-fi
-
-image=${GEDEON_IMAGE:-gedeon:local}
+# Sans image fournie, construite sous le nom gedeon:e2e (jamais gedeon:local, nom par
+# défaut de compose.yaml, qui peut désigner une instance de l'utilisateur).
+image=${GEDEON_IMAGE:-gedeon:e2e}
+echo "GEDEON_IMAGE=$image" >> "$work/.env"
 cat > "$work/compose.override.yaml" <<YAML
 # HTTP local : cookie sans l'attribut Secure. Classification par l'IA et
 # e-mail : faux fournisseur (e2e/fake-ai.py) et faux serveur SMTP

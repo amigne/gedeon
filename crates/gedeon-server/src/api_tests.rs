@@ -1057,6 +1057,32 @@ async fn traitement_texte_date_et_suggestions(pool: PgPool) {
         c.get(&format!("/documents/{id}")).await.body["processing"],
         "pending"
     );
+
+    // Texte relu par l'IA et validé : conservé par un nouveau traitement (OCR relancé),
+    // qui ne remplace que le texte de Tesseract.
+    sqlx::query(
+        r#"UPDATE document_files SET reread = '{"1": "Texte relu validé"}' WHERE document_id = $1::uuid"#,
+    )
+    .bind(&lettre)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = c
+        .post(&format!("/documents/{lettre}/reprocess"), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    run_worker_once(&pool, dir.path()).await;
+    let (content, reread): (String, Value) = sqlx::query_as(
+        "SELECT d.content, f.reread FROM documents d JOIN document_files f ON f.document_id = d.id
+         WHERE d.id = $1::uuid",
+    )
+    .bind(&lettre)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reread, json!({ "1": "Texte relu validé" }));
+    assert!(content.contains("Texte relu validé"), "{content}");
+    assert!(!content.contains("Services Industriels"), "{content}");
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -2210,6 +2236,20 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
     drop(c2);
     drop_db(&pool, target, &target_name).await;
 
+    // Texte relu par l'IA et validé : écrit dans metadata.json (seule copie hors de
+    // la base). Une entrée invalide (page 0) est écartée à la reconstruction.
+    let f0_id: uuid::Uuid = f0.parse().unwrap();
+    sqlx::query(
+        r#"UPDATE document_files SET reread = '{"1": "Texte relu", "0": "invalide"}' WHERE id = $1"#,
+    )
+    .bind(f0_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    gedeon_core::documents::sync_metadata(&pool, &storage, d1.parse().unwrap())
+        .await
+        .unwrap();
+
     // Reconstruction depuis les metadata.json seuls (base perdue, aucune sauvegarde).
     let (fresh, fresh_name) = extra_db(&pool).await;
     gedeon_core::db::migrate(&fresh).await.unwrap();
@@ -2220,7 +2260,14 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
         "{:?}",
         r.warnings
     );
-    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings[0].contains("relue"), "{:?}", r.warnings);
+    let reread: Value = sqlx::query_scalar("SELECT reread FROM document_files WHERE id = $1")
+        .bind(f0_id)
+        .fetch_one(&fresh)
+        .await
+        .unwrap();
+    assert_eq!(reread, json!({ "1": "Texte relu" }));
     let (title, cat_name): (String, Option<String>) = sqlx::query_as(
         "SELECT d.title, c.name FROM documents d LEFT JOIN categories c ON c.id = d.category_id WHERE d.id = $1::uuid",
     )
@@ -5536,6 +5583,56 @@ async fn ia_relecture_des_pages(pool: PgPool) {
         assert_eq!(res.is_err(), attempt < 3, "essai {attempt}");
     }
     assert_eq!(e.get(&path).await.body["latest"]["status"], "failed");
+
+    // Page demandée mais absente de la réponse : signalée (sans texte), jamais
+    // appliquée, et notée au journal.
+    let both = json!({ "pages": [{ "file_id": file, "page": 1 }, { "file_id": file, "page": 2 }] });
+    let r = e.post(&path, both).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    fake.push(fake_ai::answer(&reread_answer(&[(1, "Page une relue")])));
+    state
+        .ai
+        .run_reread(&pool, &state.storage, &FakeRenderer, doc_id)
+        .await
+        .unwrap();
+    let st = e.get(&path).await;
+    let latest = &st.body["latest"];
+    assert_eq!(latest["status"], "ready", "{}", st.body);
+    let result = latest["result"].as_array().unwrap();
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0]["text"], "Page une relue");
+    assert_eq!(result[1]["number"], 2);
+    assert!(result[1].get("text").is_none());
+    let (details,): (Value,) =
+        sqlx::query_as("SELECT details FROM audit_log WHERE action = 'ai.reread_incomplete'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(details["missing"], json!([2]));
+    let rid = latest["id"].as_str().unwrap();
+    let r = e
+        .post(
+            &format!("/documents/{id}/reread/{rid}/apply"),
+            json!({ "pages": [1, 2] }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["pages"], json!([1]), "{}", r.body);
+
+    // Document mis à la corbeille : aperçu et retour au texte de Tesseract refusés,
+    // comme la demande et la validation.
+    fake.take();
+    e.send("DELETE", &format!("/documents/{id}"), None, true)
+        .await;
+    let r = e.post(&format!("{path}/preview"), p1.clone()).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body["message"].as_str().unwrap().contains("corbeille"));
+    let r = e
+        .post(&format!("/documents/{id}/reread/revert"), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body["message"].as_str().unwrap().contains("corbeille"));
+    assert!(fake.take().messages.is_empty());
 }
 
 /// Documents migrés (étiquette `from:mayan`) pour la reprise.
@@ -5926,7 +6023,13 @@ async fn ia_reprise_du_fonds_par_lots(pool: PgPool) {
     assert_eq!(details["resent"], 1);
     assert!(!details.to_string().contains("EDL"));
 
-    // Second lot : C réussit, la campagne se termine.
+    // Second lot : C réussit, la campagne se termine. Entre-temps, le catalogue a
+    // changé (« Assurances » devient C1) : la réponse, écrite avec le catalogue
+    // envoyé, reste lue avec ses références (C1 = Factures), sans renvoi ni coût.
+    let r = a
+        .post("/categories", json!({ "name": "Assurances", "fields": [] }))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
     poll_now(&pool).await;
     fake.push(fake_ai::batch("msgbatch_02", "ended"));
     fake.push(fake_ai::results(&[fake_ai::succeeded(
@@ -5941,6 +6044,14 @@ async fn ia_reprise_du_fonds_par_lots(pool: PgPool) {
             collected: 1
         }
     );
+    assert!(
+        fake.take()
+            .batches
+            .iter()
+            .all(|(r, _)| !r.starts_with("POST"))
+    );
+    let d = a.get(&format!("/documents/{}", ids[2])).await;
+    assert_eq!(d.body["ai_proposal"]["category_id"], cat.as_str());
     let bf = a.get("/ai/backfill").await;
     assert_eq!(bf.body["status"], "done", "{}", bf.body);
     assert_eq!(bf.body["progress"]["done"], 2);
@@ -6045,4 +6156,25 @@ async fn ia_reprise_du_fonds_par_lots(pool: PgPool) {
         0
     );
     let _ = corr;
+}
+
+/// Extension pgvector à jour après les migrations ; la mise à jour au démarrage est
+/// sans effet et peut être relancée. (Passage réel d'une version de pgvector à la
+/// suivante : `scripts/test-upgrade-db.sh`.)
+#[sqlx::test(migrations = "../../migrations")]
+async fn extension_vector_a_jour(pool: PgPool) {
+    let version = || async {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT e.extversion, a.default_version FROM pg_extension e
+             JOIN pg_available_extensions a ON a.name = e.extname WHERE e.extname = 'vector'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let (installed, available) = version().await;
+    assert_eq!(installed, available);
+    gedeon_core::db::migrate(&pool).await.unwrap();
+    gedeon_core::db::update_vector(&pool).await.unwrap();
+    assert_eq!(version().await, (available.clone(), available));
 }

@@ -4,6 +4,39 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
+## [Non publié]
+
+### Remarques de mise à jour
+
+- L'image de la base est désormais fixée par sa version et son empreinte
+  (`pgvector/pgvector:1.0.0-pg18-trixie@sha256:…`, la même image que celle de la 0.0.2).
+  Récupérez le nouveau `compose.yaml` ; si vous fixez l'image de `db` vous-même, voir
+  [docs/exploitation.md](docs/exploitation.md#image-de-la-base-fixée-par-son-empreinte-mise-à-jour-de-pgvector).
+- Une migration, instantanée (colonne ajoutée).
+
+### Ajouté
+
+- Mise à jour automatique de l'extension pgvector au démarrage (`ALTER EXTENSION vector
+  UPDATE`) quand l'image de la base en apporte une version plus récente ; testée par
+  `scripts/test-upgrade-db.sh` depuis pgvector 0.8.1.
+
+### Modifié
+
+- Reprise du fonds par lots : les références du catalogue sont figées à l'envoi de chaque
+  lot. Un catalogue modifié pendant la reprise ne fait plus renvoyer (ni repayer) les
+  requêtes ; un élément supprimé entre-temps est écarté de la proposition.
+- `scripts/test-upgrade-db.sh` exige l'image à tester (`GEDEON_IMAGE`) ; `scripts/e2e.sh`
+  construit par défaut l'image `gedeon:e2e`, et non plus `gedeon:local`.
+
+### Corrigé
+
+- Relecture des pages : une page absente de la réponse de l'IA est signalée sur la fiche
+  et dans le journal, au lieu d'être ignorée sans le dire.
+- Relecture des pages : le texte relu validé est écrit dans `metadata.json` et n'est plus
+  perdu par une reconstruction sans sauvegarde (`gedeon rebuild`).
+- Relecture des pages : l'aperçu et le retour au texte de Tesseract refusent un document
+  dans la corbeille.
+
 ## [0.0.2] - 2026-12-14
 
 Première version de la V2.

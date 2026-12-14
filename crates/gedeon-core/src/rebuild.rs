@@ -8,7 +8,7 @@
 //! catégorie, dates et notes des dossiers, journal. Le texte est réextrait en tâche
 //! de fond.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -93,6 +93,30 @@ struct MetaFile {
     mime_type: String,
     size: i64,
     sha256: String,
+    /// Texte relu par l'IA et validé, par numéro de page du fichier.
+    #[serde(default)]
+    reread: BTreeMap<String, Value>,
+}
+
+/// Texte relu restauré : numéros de page valides et textes seulement (au plus la
+/// taille d'une page relue raisonnable), le reste est ignoré.
+fn reread_of(f: &MetaFile) -> (Value, usize) {
+    let mut out = serde_json::Map::new();
+    let mut dropped = 0;
+    for (page, text) in &f.reread {
+        let valid_page = page.parse::<u32>().is_ok_and(|n| {
+            n >= 1
+                && f.page_count.is_none_or(|c| i64::from(n) <= i64::from(c))
+                && *page == n.to_string()
+        });
+        match text.as_str() {
+            Some(t) if valid_page && t.len() <= 200_000 => {
+                out.insert(page.clone(), Value::String(t.to_owned()));
+            }
+            _ => dropped += 1,
+        }
+    }
+    (Value::Object(out), dropped)
 }
 
 const STATUSES: &[&str] = &["inbox", "filed", "review"];
@@ -375,10 +399,17 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
             let thumb = tokio::fs::try_exists(storage.thumbnail_path(id))
                 .await
                 .unwrap_or(false);
+            let (reread, dropped) = reread_of(f);
+            if dropped > 0 {
+                report.warnings.push(format!(
+                    "{rel}/{} : {dropped} page(s) relue(s) illisible(s), ignorée(s)",
+                    f.name
+                ));
+            }
             sqlx::query(
                 "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
-                    mime_type, size, sha256, created_at, ocr_name, page_count, has_thumbnail)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                    mime_type, size, sha256, created_at, ocr_name, page_count, has_thumbnail, reread)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
             )
             .bind(id)
             .bind(meta.id)
@@ -392,6 +423,7 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
             .bind(ocr)
             .bind(f.page_count)
             .bind(thumb)
+            .bind(reread)
             .execute(&mut *tx)
             .await?;
             report.files += 1;

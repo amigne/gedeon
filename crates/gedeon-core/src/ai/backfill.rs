@@ -353,6 +353,7 @@ async fn reserve_batch(
     month: &str,
     model_id: &str,
     catalog_sha: &str,
+    refs: &prompt::Refs,
     costs: &[i64],
     budget: i64,
 ) -> Result<usize> {
@@ -417,14 +418,16 @@ async fn reserve_batch(
         return Ok(0);
     }
     sqlx::query(
-        "INSERT INTO ai_batches (id, backfill_id, month, model, catalog_sha, reserved_micros, requests)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO ai_batches (id, backfill_id, month, model, catalog_sha, catalog_refs,
+                                 reserved_micros, requests)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(batch)
     .bind(backfill)
     .bind(month)
     .bind(model_id)
     .bind(catalog_sha)
+    .bind(sqlx::types::Json(refs))
     .bind(total)
     .bind(i32::try_from(n).unwrap_or(i32::MAX))
     .execute(&mut *tx)
@@ -518,6 +521,7 @@ struct OpenBatch {
     month: String,
     model: String,
     catalog_sha: String,
+    catalog_refs: Option<sqlx::types::Json<prompt::Refs>>,
     checked_at: Option<DateTime<Utc>>,
     cancel_sent_at: Option<DateTime<Utc>>,
 }
@@ -557,7 +561,7 @@ impl super::Ai {
 
         let open: Vec<OpenBatch> = sqlx::query_as(
             "SELECT id, backfill_id, provider_batch_id, status, month, model, catalog_sha,
-                    checked_at, cancel_sent_at
+                    catalog_refs, checked_at, cancel_sent_at
              FROM ai_batches WHERE backfill_id = $1 AND status IN ('submitted', 'ended')
              ORDER BY created_at",
         )
@@ -818,7 +822,19 @@ impl super::Ai {
         let batch = Uuid::now_v7();
         let month = current_month();
         let budget = i64::from(s.monthly_budget_cents) * 10_000;
-        let n = reserve_batch(pool, batch, bid, &month, m.id, &catalog_sha, &costs, budget).await?;
+        let refs = catalog.refs();
+        let n = reserve_batch(
+            pool,
+            batch,
+            bid,
+            &month,
+            m.id,
+            &catalog_sha,
+            &refs,
+            &costs,
+            budget,
+        )
+        .await?;
         if n == 0 {
             pause(
                 pool,
@@ -918,7 +934,16 @@ impl super::Ai {
                 .unwrap_or(false);
         let m = model(&b.model).or_else(|| model(&s.model));
         let catalog = catalog_now(pool, &s.instructions).await?;
-        let same_catalog = sha(&catalog.text) == b.catalog_sha;
+        // Références figées à l'envoi : réponses toujours lisibles, même si le
+        // catalogue a changé (élément supprimé depuis : écarté). Lot d'une version
+        // antérieure, sans références : lisible seulement avec le même catalogue.
+        let (catalog, same_catalog) = match &b.catalog_refs {
+            Some(refs) => (catalog.with_refs(refs), true),
+            None => {
+                let same = sha(&catalog.text) == b.catalog_sha;
+                (catalog, same)
+            }
+        };
         let today = chrono::Local::now().date_naive();
         let items: Vec<(Uuid, i16)> = sqlx::query_as(
             "SELECT document_id, attempts FROM ai_backfill_items WHERE batch_id = $1 AND state = 'submitted'",
@@ -987,8 +1012,8 @@ impl super::Ai {
                                 }
                             }
                         }
-                        // Catalogue modifié entre l'envoi et le relevé : références
-                        // illisibles, la requête est renvoyée.
+                        // Lot sans références figées (version antérieure) et catalogue
+                        // modifié entre l'envoi et le relevé : la requête est renvoyée.
                         Outcome::Answer(_) if tries < MAX_ATTEMPTS => {
                             retried += 1;
                             ("pending", None)
