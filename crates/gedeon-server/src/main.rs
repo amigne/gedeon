@@ -326,7 +326,8 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
             }
         })
     };
-    // Alertes aux administrateurs (sauvegardes, sources) : toutes les 5 minutes.
+    // Alertes aux administrateurs (sauvegardes, sources) et rappels d'échéances :
+    // toutes les 5 minutes.
     let alerts_task = {
         let pool = pool.clone();
         let mailer = gedeon_core::mail::Mailer::new(
@@ -347,6 +348,19 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
                     ),
                     Ok(_) => {}
                     Err(e) => tracing::error!(erreur = %e, "vérification des alertes"),
+                }
+                // Récapitulatifs des échéances (heure locale, variable TZ).
+                match gedeon_core::deadlines::send_digests(
+                    &pool,
+                    &mailer,
+                    &instance,
+                    chrono::Local::now().naive_local(),
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(messages = n, "rappels d'échéances envoyés"),
+                    Err(e) => tracing::error!(erreur = %e, "rappels d'échéances"),
                 }
                 tokio::time::sleep(Duration::from_secs(300)).await;
             }

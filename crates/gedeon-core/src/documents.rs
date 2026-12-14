@@ -264,6 +264,8 @@ pub struct ListFilter {
     pub field_id: Option<Uuid>,
     pub field_op: Option<FieldOp>,
     pub field_value: Option<String>,
+    /// Échéance non traitée au plus tard à cette date (F-51), reports compris.
+    pub deadline_before: Option<NaiveDate>,
     /// Corbeille au lieu des documents actifs.
     #[serde(default)]
     pub trash: bool,
@@ -421,6 +423,14 @@ fn push_filters(qb: &mut QueryBuilder<'_, Postgres>, f: &ListFilter, search: Opt
             }
         }
         qb.push(")");
+    }
+    if let Some(v) = f.deadline_before {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM deadline_items x WHERE x.document_id = d.id
+               AND x.done_at IS NULL AND x.effective_date <= ",
+        )
+        .push_bind(v)
+        .push(")");
     }
     if let Some(s) = search {
         qb.push(" AND (d.search_vector @@ s.tsq");

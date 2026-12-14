@@ -2550,6 +2550,8 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
         ("PUT", "/settings/smtp".into(), true),
         ("POST", "/settings/smtp/test".into(), true),
         ("POST", "/email".into(), false),
+        ("POST", format!("/deadlines/{id}/{other}"), true),
+        ("PUT", "/account/reminders".into(), false),
         ("POST", "/sources".into(), true),
         ("PUT", format!("/sources/{id}"), true),
         ("DELETE", format!("/sources/{id}"), true),
@@ -2587,6 +2589,8 @@ async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
         "/saved-searches",
         "/documents/archive?ids=",
         "/settings/smtp",
+        "/deadlines",
+        "/account/reminders",
     ] {
         let r = anon.get(path).await;
         assert_eq!(
@@ -3507,4 +3511,469 @@ async fn courriel_recu_corps_joint_au_document(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(files_of("facture mai").await, ["facture-mai.pdf"]);
+}
+
+// --- V2.2 : échéances --------------------------------------------------------------
+
+const DEADLINE_FIELD: &str = "00000000-0000-7000-8000-000000000205";
+const CONTRACT: &str = "00000000-0000-7000-8000-000000000102";
+
+fn day(offset: i64) -> chrono::NaiveDate {
+    gedeon_core::deadlines::today() + chrono::Duration::days(offset)
+}
+
+async fn set_due(pool: &PgPool, doc: &str, field: &str, offset: i64) {
+    sqlx::query(
+        "INSERT INTO document_field_values (document_id, field_id, value)
+         VALUES ($1::uuid, $2::uuid, to_jsonb($3::text))
+         ON CONFLICT (document_id, field_id) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(doc)
+    .bind(field)
+    .bind(day(offset).to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Dépose des documents texte distincts et renvoie leurs identifiants.
+async fn text_docs(c: &mut Client, names: &[&str]) -> Vec<String> {
+    let files: Vec<(String, Vec<u8>)> = names
+        .iter()
+        .map(|n| {
+            (
+                format!("{n}.txt"),
+                format!("Document fictif {n}").into_bytes(),
+            )
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    let r = c.upload("/documents", &refs, &[]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    r.body["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn ids(list: &Value) -> Vec<String> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["document_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn echeances_liste_actions_et_filtre(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    user(&pool, "lea", Role::Reader).await;
+    let mut e = Client::with_storage(&pool, dir.path());
+    e.login("alice", PASSWORD, None).await;
+    let mut r = Client::with_storage(&pool, dir.path());
+    r.login("lea", PASSWORD, None).await;
+
+    // Le champ « Échéance » d'origine est marqué par la migration.
+    let fields = e.get("/fields").await.body;
+    let f = fields
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == DEADLINE_FIELD)
+        .unwrap();
+    assert_eq!(f["options"], json!({ "deadline": true, "remind_days": 7 }));
+
+    let d = text_docs(
+        &mut e,
+        &["bail", "retard", "ancien", "lointain", "corbeille"],
+    )
+    .await;
+    set_due(&pool, &d[0], DEADLINE_FIELD, 10).await;
+    set_due(&pool, &d[1], DEADLINE_FIELD, -3).await;
+    set_due(&pool, &d[2], DEADLINE_FIELD, -60).await;
+    set_due(&pool, &d[3], DEADLINE_FIELD, 100).await;
+    set_due(&pool, &d[4], DEADLINE_FIELD, 5).await;
+    e.send("DELETE", &format!("/documents/{}", d[4]), None, true)
+        .await;
+
+    // Accueil : en retard (30 jours au plus) et à venir ; corbeille exclue.
+    let l = r.get("/deadlines").await;
+    assert_eq!(l.status, StatusCode::OK, "{}", l.body);
+    assert_eq!(ids(&l.body["overdue"]), [d[1].clone()]);
+    assert_eq!(ids(&l.body["upcoming"]), [d[0].clone()]);
+    assert_eq!(l.body["upcoming"][0]["field_name"], "Échéance");
+    let l = r.get("/deadlines?days=120").await;
+    assert_eq!(ids(&l.body["upcoming"]), [d[0].clone(), d[3].clone()]);
+
+    // Filtre « échéance avant le… » (anciennes échéances comprises).
+    let q = r
+        .get(&format!(
+            "/documents?deadline_before={}&sort=title",
+            day(15)
+        ))
+        .await;
+    assert_eq!(q.body["total"], 3, "{}", q.body);
+    // Dans une recherche enregistrée.
+    let s = r
+        .post(
+            "/saved-searches",
+            json!({ "name": "Échéances du mois", "query": format!("deadline_before={}", day(30)) }),
+        )
+        .await;
+    assert_eq!(s.status, StatusCode::CREATED, "{}", s.body);
+
+    // Suite donnée : éditeurs seulement, journalisée.
+    let path = format!("/deadlines/{}/{DEADLINE_FIELD}", d[1]);
+    let res = r.post(&path, json!({ "action": "done" })).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    let res = e.post(&path, json!({ "action": "done" })).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(res.body["done_at"].is_string());
+    assert!(
+        r.get("/deadlines").await.body["overdue"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let q = r
+        .get(&format!("/documents?deadline_before={}", day(15)))
+        .await;
+    assert_eq!(q.body["total"], 2);
+    let res = e.post(&path, json!({ "action": "reopen" })).await;
+    assert!(res.body["done_at"].is_null());
+    assert_eq!(
+        ids(&r.get("/deadlines").await.body["overdue"]),
+        [d[1].clone()]
+    );
+
+    // Report : la date effective change ; refusé dans le passé.
+    let path0 = format!("/deadlines/{}/{DEADLINE_FIELD}", d[0]);
+    let res = e
+        .post(&path0, json!({ "action": "postpone", "to": day(-1) }))
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    let res = e
+        .post(&path0, json!({ "action": "postpone", "to": day(40) }))
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(res.body["effective_date"], json!(day(40)));
+    assert_eq!(res.body["due_date"], json!(day(10)));
+    assert!(
+        r.get("/deadlines").await.body["upcoming"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let res = e.post(&path0, json!({ "action": "maybe" })).await;
+    assert!(res.status.is_client_error());
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE action LIKE 'deadline.%' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit,
+        ["deadline.done", "deadline.reopened", "deadline.postponed"]
+    );
+
+    // Nouvelle date dans le champ : nouvelle échéance, le report ne s'applique plus.
+    set_due(&pool, &d[0], DEADLINE_FIELD, 12).await;
+    let items = r.get(&format!("/deadlines/{}", d[0])).await.body;
+    assert_eq!(items[0]["effective_date"], json!(day(12)));
+    assert!(items[0]["postponed_to"].is_null());
+    // Échéance inexistante.
+    let res = e
+        .post(
+            &format!("/deadlines/{}/{DEADLINE_FIELD}", d[4]),
+            json!({ "action": "done" }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+
+    // Délai propre à une catégorie (60 jours avant une résiliation de contrat).
+    let res = e
+        .send(
+            "PUT",
+            &format!("/categories/{CONTRACT}"),
+            Some(json!({ "name": "Contrat", "fields": [{ "field_id": DEADLINE_FIELD, "remind_days": 60 }] })),
+            true,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(res.body["fields"][0]["remind_days"], 60);
+    let res = e
+        .send(
+            "PUT",
+            &format!("/categories/{CONTRACT}"),
+            Some(json!({ "name": "Contrat", "fields": [{ "field_id": DEADLINE_FIELD, "remind_days": 366 }] })),
+            true,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST);
+    e.send(
+        "PATCH",
+        &format!("/documents/{}", d[3]),
+        Some(json!({ "category_id": CONTRACT })),
+        true,
+    )
+    .await;
+    let items = r.get(&format!("/deadlines/{}", d[3])).await.body;
+    assert_eq!(items[0]["remind_days"], 60);
+    // Champ retiré de la catégorie : la valeur reste, avec le délai du champ.
+    e.send(
+        "PUT",
+        &format!("/categories/{CONTRACT}"),
+        Some(json!({ "name": "Contrat", "fields": [] })),
+        true,
+    )
+    .await;
+    let items = r.get(&format!("/deadlines/{}", d[3])).await.body;
+    assert_eq!(items[0]["remind_days"], 7);
+
+    // Champ date ordinaire : pas une échéance tant qu'il n'est pas marqué.
+    let nf = e
+        .post("/fields", json!({ "name": "Résiliation", "kind": "date" }))
+        .await;
+    let nf_id = nf.body["id"].as_str().unwrap().to_owned();
+    set_due(&pool, &d[2], &nf_id, 20).await;
+    assert_eq!(
+        r.get(&format!("/deadlines/{}", d[2]))
+            .await
+            .body
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let res = e
+        .send(
+            "PUT",
+            &format!("/fields/{nf_id}"),
+            Some(json!({ "name": "Résiliation", "kind": "date", "options": { "deadline": true, "remind_days": 30 } })),
+            true,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(
+        r.get(&format!("/deadlines/{}", d[2]))
+            .await
+            .body
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Réglage du récapitulatif : propre à chaque compte, hebdomadaire par défaut.
+    assert_eq!(
+        r.get("/account/reminders").await.body,
+        json!({ "digest": "weekly" })
+    );
+    let res = r
+        .send(
+            "PUT",
+            "/account/reminders",
+            Some(json!({ "digest": "daily" })),
+            true,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(r.get("/account/reminders").await.body["digest"], "daily");
+    assert_eq!(e.get("/account/reminders").await.body["digest"], "weekly");
+    let res = r
+        .send(
+            "PUT",
+            "/account/reminders",
+            Some(json!({ "digest": "hourly" })),
+            true,
+        )
+        .await;
+    assert!(res.status.is_client_error());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rappels_d_echeances_par_e_mail(pool: PgPool) {
+    use gedeon_core::deadlines::send_digests;
+    let dir = tempfile::tempdir().unwrap();
+    let smtp = FakeSmtp::start(Mode::Implicit, None).await;
+    let mailer = gedeon_core::mail::Mailer::new(
+        gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        Some(smtp.ca_file.clone()),
+    );
+    user_with_email(&pool, "admin", Role::Admin, "admin@example.org").await;
+    user_with_email(&pool, "lea", Role::Reader, "lea@example.org").await;
+    user(&pool, "sans-adresse", Role::Editor).await;
+    user_with_email(&pool, "inactif", Role::Editor, "inactif@example.org").await;
+    user_with_email(&pool, "muet", Role::Editor, "muet@example.org").await;
+    sqlx::query("UPDATE users SET disabled = true WHERE username = 'inactif'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET deadline_digest = 'off' WHERE username = 'muet'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET deadline_digest = 'daily' WHERE username = 'admin'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("admin", PASSWORD, None).await;
+    let d = text_docs(
+        &mut c,
+        &["proche", "plus-tard", "recent", "migre", "jete", "semaine"],
+    )
+    .await;
+    set_due(&pool, &d[0], DEADLINE_FIELD, 5).await; // dans le délai (7 jours)
+    set_due(&pool, &d[1], DEADLINE_FIELD, 20).await; // pas encore
+    set_due(&pool, &d[2], DEADLINE_FIELD, -3).await; // dépassée récemment
+    set_due(&pool, &d[3], DEADLINE_FIELD, -400).await; // fonds migré : jamais rappelée
+    set_due(&pool, &d[4], DEADLINE_FIELD, 2).await; // corbeille : jamais
+    set_due(&pool, &d[5], DEADLINE_FIELD, 12).await; // entre dans le délai cette semaine
+    c.send("DELETE", &format!("/documents/{}", d[4]), None, true)
+        .await;
+
+    let today = gedeon_core::deadlines::today();
+    let at = |h: u32| today.and_hms_opt(h, 0, 0).unwrap();
+    let mail_for = |who: &str| {
+        smtp.messages()
+            .into_iter()
+            .filter(|m| m.to == [format!("<{who}@example.org>")])
+            .collect::<Vec<_>>()
+    };
+
+    // Sans SMTP : rien, et rien n'est marqué (l'accueil fonctionne quand même).
+    assert_eq!(
+        send_digests(&pool, &mailer, "Gedeon", at(8)).await.unwrap(),
+        0
+    );
+    let marked: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM users WHERE deadline_digest_at IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(marked, 0);
+    assert_eq!(c.get("/deadlines").await.status, StatusCode::OK);
+    let input: gedeon_core::mail::SettingsInput =
+        serde_json::from_value(smtp_settings(&smtp, "implicit")).unwrap();
+    gedeon_core::mail::save(
+        &pool,
+        &gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        &input,
+    )
+    .await
+    .unwrap();
+
+    // Avant 7 h : rien.
+    assert_eq!(
+        send_digests(&pool, &mailer, "Gedeon", at(6)).await.unwrap(),
+        0
+    );
+    // Premier passage : quotidien (admin) et hebdomadaire (lea, semaine à venir).
+    assert_eq!(
+        send_digests(&pool, &mailer, "Gedeon", at(8)).await.unwrap(),
+        2
+    );
+    let a = mail_for("admin");
+    assert_eq!(a.len(), 1);
+    let text = a[0].text();
+    assert!(text.contains("proche") && text.contains("recent"), "{text}");
+    assert!(!text.contains("plus tard") && !text.contains("migre") && !text.contains("jete"));
+    assert!(!text.contains("semaine"), "quotidien : pas d'anticipation");
+    assert_eq!(a[0].subject(), "[Gedeon] 2 échéances à suivre");
+    let l = mail_for("lea");
+    assert!(
+        l[0].text().contains("semaine"),
+        "hebdomadaire : semaine à venir"
+    );
+    assert_eq!(
+        smtp.messages().len(),
+        2,
+        "ni sans adresse, ni inactif, ni désactivé"
+    );
+
+    // Même jour : plus rien.
+    assert_eq!(
+        send_digests(&pool, &mailer, "Gedeon", at(18))
+            .await
+            .unwrap(),
+        0
+    );
+    // Lendemain : rien de nouveau pour l'admin (déjà rappelé), donc pas de message.
+    let tomorrow = (today + chrono::Duration::days(1))
+        .and_hms_opt(8, 0, 0)
+        .unwrap();
+    assert_eq!(
+        send_digests(&pool, &mailer, "Gedeon", tomorrow)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Échéance modifiée après rappel : nouveau rappel. Traitée : plus de rappel.
+    set_due(&pool, &d[0], DEADLINE_FIELD, 6).await;
+    let res = c
+        .post(
+            &format!("/deadlines/{}/{DEADLINE_FIELD}", d[2]),
+            json!({ "action": "done" }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK);
+    let day2 = (today + chrono::Duration::days(2))
+        .and_hms_opt(8, 0, 0)
+        .unwrap();
+    assert_eq!(
+        send_digests(&pool, &mailer, "Gedeon", day2).await.unwrap(),
+        1
+    );
+    let a = mail_for("admin");
+    assert_eq!(a.len(), 2);
+    assert!(a[1].text().contains("proche") && !a[1].text().contains("recent"));
+
+    // Échec d'envoi : rien n'est marqué, nouvel essai au passage suivant.
+    let down = FakeSmtp::start(Mode::Implicit, Some(451)).await;
+    let down_mailer = gedeon_core::mail::Mailer::new(
+        gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        Some(down.ca_file.clone()),
+    );
+    let mut input = input.clone();
+    input.port = down.port;
+    gedeon_core::mail::save(
+        &pool,
+        &gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        &input,
+    )
+    .await
+    .unwrap();
+    set_due(&pool, &d[1], DEADLINE_FIELD, 4).await;
+    let day3 = (today + chrono::Duration::days(3))
+        .and_hms_opt(8, 0, 0)
+        .unwrap();
+    assert_eq!(
+        send_digests(&pool, &down_mailer, "Gedeon", day3)
+            .await
+            .unwrap(),
+        0
+    );
+    input.port = smtp.port;
+    gedeon_core::mail::save(
+        &pool,
+        &gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        &input,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        send_digests(&pool, &mailer, "Gedeon", day3).await.unwrap(),
+        1
+    );
+    assert!(mail_for("admin")[2].text().contains("plus tard"));
 }

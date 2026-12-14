@@ -43,6 +43,7 @@
 		date_to: params.get('date_to') ?? '',
 		added_from: params.get('added_from') ?? '',
 		added_to: params.get('added_to') ?? '',
+		deadline_before: params.get('deadline_before') ?? '',
 		field_id: params.get('field_id') ?? '',
 		field_op: params.get('field_op') ?? '',
 		field_value: params.get('field_value') ?? '',
@@ -52,7 +53,7 @@
 	});
 	let selectedTags = $derived(filters.tags ? filters.tags.split(',').filter(Boolean) : []);
 	let advancedCount = $derived(
-		[filters.folder_id, filters.date_from, filters.date_to, filters.added_from, filters.added_to, filters.field_id].filter(
+		[filters.folder_id, filters.date_from, filters.date_to, filters.added_from, filters.added_to, filters.deadline_before, filters.field_id].filter(
 			Boolean
 		).length + (selectedTags.length > 1 ? 1 : 0)
 	);
@@ -409,6 +410,19 @@
 						aria-label="Au"
 						value={filters.added_to}
 						onchange={(e) => setFilter({ added_to: e.currentTarget.value })}
+					/>
+				</div>
+			</fieldset>
+			<fieldset>
+				<legend>Échéance</legend>
+				<div class="row nowrap">
+					<span>avant le</span>
+					<input
+						type="date"
+						aria-label="Échéance avant le"
+						title="Échéance non traitée à cette date au plus tard (reports compris)"
+						value={filters.deadline_before}
+						onchange={(e) => setFilter({ deadline_before: e.currentTarget.value })}
 					/>
 				</div>
 			</fieldset>

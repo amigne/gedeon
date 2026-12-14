@@ -114,7 +114,12 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
 ### 5.6 Échéances et rappels (V2)
 
 - **F-50** Champ d'échéance (fin de garantie, résiliation de contrat, durée de conservation).
+  - Tout champ de type date peut être marqué « échéance », avec un délai de rappel (7 jours par défaut), précisable par catégorie.
+  - Une échéance se marque « traitée » ou « reportée » (nouvelle date). Si la date du champ change, c'est une nouvelle échéance.
 - **F-51** Rappel par e-mail et liste « échéances à venir » sur l'accueil.
+  - Décision : récapitulatif hebdomadaire (lundi matin) activé par défaut pour tous les comptes actifs ayant une adresse e-mail, lecteurs compris ; chaque compte le règle dans Mon compte (quotidien, hebdomadaire ou désactivé).
+  - Une échéance n'est rappelée qu'une fois par compte, sauf si sa date change (modification ou report).
+  - Décision : aucun rappel pour une échéance dépassée de plus de 7 jours (fonds importé) ; elle reste visible « en retard » sur l'accueil (retards des 30 derniers jours ; le filtre « échéance avant le… » les retrouve toutes).
 
 ### 5.7 Intelligence artificielle (V2)
 

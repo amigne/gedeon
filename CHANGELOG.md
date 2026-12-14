@@ -17,6 +17,13 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Ajouté
 
+- **Échéances** (F-50) : un champ de type date peut être marqué « échéance », avec un
+  délai de rappel réglable par champ et par catégorie. Le champ « Échéance » d'origine
+  l'est d'office (7 jours). Sur la fiche, une échéance se marque traitée ou se reporte.
+- **Échéances à venir** (F-51) sur l'accueil, filtre « échéance avant le… » dans la
+  liste et les recherches enregistrées, récapitulatif par e-mail quotidien ou
+  hebdomadaire au choix de chaque compte (**Mon compte**). Une échéance n'est rappelée
+  qu'une fois par compte ; celles dépassées depuis plus de 7 jours ne le sont jamais.
 - **Envoi de documents par e-mail** (F-42) depuis la liste, la fiche ou un dossier :
   destinataires, objet, message, originaux ou PDF avec texte. Ouvert aux lecteurs.
   Plafonds : 10 destinataires, 50 documents, taille totale réglable, 20 envois par heure

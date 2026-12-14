@@ -52,12 +52,14 @@ export interface Field {
 	id: string;
 	name: string;
 	kind: FieldKind;
-	options: { choices?: string[]; currency?: string };
+	options: { choices?: string[]; currency?: string; deadline?: boolean; remind_days?: number };
 }
 
 export interface CategoryField {
 	field_id: string;
 	required: boolean;
+	/** Délai de rappel propre à la catégorie (champ « échéance »). */
+	remind_days?: number | null;
 }
 
 export interface Category {
@@ -371,4 +373,35 @@ export const roleLabels: Record<Role, string> = {
 
 export function formatDate(iso: string): string {
 	return new Date(iso).toLocaleString('fr-CH', { dateStyle: 'short', timeStyle: 'short' });
+}
+
+/** Échéance d'un document (F-50). */
+export interface Deadline {
+	document_id: string;
+	title: string;
+	field_id: string;
+	field_name: string;
+	due_date: string;
+	effective_date: string;
+	postponed_to: string | null;
+	done_at: string | null;
+	remind_days: number;
+}
+
+/** Jours entre aujourd'hui (local) et une date AAAA-MM-JJ. */
+export function daysUntil(day: string): number {
+	const [y, m, d] = day.split('-').map(Number);
+	const target = Date.UTC(y, m - 1, d);
+	const now = new Date();
+	const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+	return Math.round((target - today) / 86400_000);
+}
+
+export function dueLabel(day: string): string {
+	const n = daysUntil(day);
+	if (n === 0) return 'aujourd’hui';
+	if (n === 1) return 'demain';
+	if (n > 1) return `dans ${n} jours`;
+	if (n === -1) return 'hier';
+	return `dépassée de ${-n} jours`;
 }

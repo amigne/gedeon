@@ -10,6 +10,7 @@
 		session,
 		statusLabels,
 		Thumb,
+		DeadlinesCard,
 		type DocumentPage,
 		type FailedJob,
 		type JobStats,
@@ -169,6 +170,8 @@
 		</table>
 	</div>
 {/if}
+
+<DeadlinesCard />
 
 <div class="card">
 	<h2>Derniers documents ajoutés</h2>

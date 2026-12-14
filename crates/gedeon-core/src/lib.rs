@@ -10,6 +10,7 @@ pub mod config;
 pub mod crypto;
 pub mod dates;
 pub mod db;
+pub mod deadlines;
 pub mod documents;
 pub mod error;
 pub mod extract;

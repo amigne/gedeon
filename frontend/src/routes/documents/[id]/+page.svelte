@@ -26,7 +26,8 @@
 		type Status,
 		type Tag,
 		type UploadResult,
-		EmailDialog
+		EmailDialog,
+		DocumentDeadlines
 	} from '#lib';
 
 	let id = $derived(page.params.id as string);
@@ -826,6 +827,10 @@
 					<p class="muted">État : {statusLabels[doc.status]}</p>
 				{/if}
 			</form>
+
+			{#if !doc.deleted_at}
+				<DocumentDeadlines documentId={doc.id} {canWrite} version={doc.updated_at} />
+			{/if}
 
 			{#if qr}
 				<div class="card">

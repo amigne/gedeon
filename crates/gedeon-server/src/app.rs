@@ -88,6 +88,7 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         .merge(routes::sources::router())
         .merge(routes::backups::router())
         .merge(routes::mail::router())
+        .merge(routes::deadlines::router())
         .fallback(api_not_found)
         // Les réponses de l'API contiennent des données personnelles : jamais en cache.
         .layer(SetResponseHeaderLayer::overriding(

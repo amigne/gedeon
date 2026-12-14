@@ -212,3 +212,56 @@ test('envoi par e-mail : réglages SMTP et boîte d’envoi', async ({ page }) =
 	const entry = audit.find((e: { action: string }) => e.action === 'documents.email_failed');
 	expect(entry?.details.to).toEqual(['alice@example.org', 'bob@example.org']);
 });
+
+test('échéances : accueil, fiche, filtre et réglage des rappels', async ({ page }) => {
+	await login(page, ADMIN, PASSWORD);
+	const word = unique('Bail');
+	await page.goto('/');
+	await page.locator('input[type="file"]').setInputFiles({
+		name: `bail ${word}.txt`,
+		mimeType: 'text/plain',
+		buffer: Buffer.from(`Contrat de bail fictif ${word}`)
+	});
+	await expect(page.getByText('1 document ajouté')).toBeVisible();
+
+	// Échéance dans 10 jours, posée par l'API (champ « Échéance » d'origine).
+	const list = await (await page.request.get(`/api/v1/documents?q=${word}`)).json();
+	const id = list.items[0].id;
+	const due = new Date(Date.now() + 10 * 86400_000);
+	const iso = `${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, '0')}-${String(due.getDate()).padStart(2, '0')}`;
+	const me = await (await page.request.get('/api/v1/auth/me')).json();
+	const patched = await page.request.patch(`/api/v1/documents/${id}`, {
+		data: { fields: { '00000000-0000-7000-8000-000000000205': iso } },
+		headers: { 'x-csrf-token': me.csrf_token }
+	});
+	expect(patched.status()).toBe(200);
+
+	// Accueil : l'échéance apparaît.
+	await page.goto('/');
+	const card = page.locator('.card').filter({ has: page.getByRole('heading', { name: 'Échéances à venir' }) });
+	await expect(card.getByRole('link', { name: `bail ${word}` })).toBeVisible();
+	await expect(card).toContainText('dans 10 jours');
+
+	// Filtre de la liste.
+	await page.goto(`/documents?deadline_before=${iso}&q=${word}`);
+	await expect(page.getByRole('link', { name: `bail ${word}` })).toBeVisible();
+	await expect(page.getByLabel('Échéance avant le')).toHaveValue(iso);
+
+	// Fiche : marquer traitée, puis rouvrir.
+	await page.goto(`/documents/${id}`);
+	const section = page.locator('section.deadlines');
+	await section.getByRole('button', { name: 'Marquer traitée' }).click();
+	await expect(section).toContainText('traitée le');
+	await page.goto('/');
+	await expect(card.getByRole('link', { name: `bail ${word}` })).toHaveCount(0);
+	await page.goto(`/documents/${id}`);
+	await section.getByRole('button', { name: 'Rouvrir' }).click();
+	await expect(section.getByRole('button', { name: 'Marquer traitée' })).toBeVisible();
+
+	// Mon compte : fréquence du récapitulatif.
+	await page.goto('/compte');
+	await page.getByLabel('Fréquence').selectOption('daily');
+	await expect(page.getByText('Réglage enregistré.')).toBeVisible();
+	const r = await (await page.request.get('/api/v1/account/reminders')).json();
+	expect(r.digest).toBe('daily');
+});
