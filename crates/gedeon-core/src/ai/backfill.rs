@@ -1008,7 +1008,7 @@ impl super::Ai {
                                 Err(e) => {
                                     failures += 1;
                                     failed += 1;
-                                    ("failed", Some(e))
+                                    ("failed", Some(format!("réponse non conforme ({e})")))
                                 }
                             }
                         }
@@ -1032,15 +1032,22 @@ impl super::Ai {
                             (
                                 "failed",
                                 Some(format!(
-                                    "refus du modèle{}",
-                                    c.map(|c| format!(" ({c})")).unwrap_or_default()
+                                    "refusé par le filtre de sécurité du fournisseur{}",
+                                    c.map(|c| format!(" (catégorie : {c})")).unwrap_or_default()
                                 )),
                             )
                         }
                         Outcome::MaxTokens => {
                             failures += 1;
                             failed += 1;
-                            ("failed", Some("réponse incomplète".into()))
+                            // Souvent une réponse qui boucle : de quoi ajuster la consigne.
+                            tracing::warn!(
+                                document = %id,
+                                output_tokens = reply.usage.output_tokens,
+                                input_tokens = reply.usage.input_tokens,
+                                "reprise : réponse de l'IA interrompue à la limite de longueur"
+                            );
+                            ("failed", Some("réponse trop longue, interrompue".into()))
                         }
                     }
                 }
@@ -1073,17 +1080,24 @@ impl super::Ai {
             self.set_item(pool, b.backfill_id, id, state, error.as_deref())
                 .await?;
         }
-        // Requêtes sans résultat : renvoyées.
-        sqlx::query(
+        // Requêtes sans résultat : renvoyées, ou en échec après trop d'essais.
+        let given_up: Vec<Uuid> = sqlx::query_scalar::<_, Option<Uuid>>(
             "UPDATE ai_backfill_items SET state = CASE WHEN attempts < $3 THEN 'pending' ELSE 'failed' END,
                     error = CASE WHEN attempts < $3 THEN NULL ELSE 'sans résultat' END
-             WHERE batch_id = $1 AND state = 'submitted' AND NOT (document_id = ANY($2))",
+             WHERE batch_id = $1 AND state = 'submitted' AND NOT (document_id = ANY($2))
+             RETURNING CASE WHEN state = 'failed' THEN document_id END",
         )
         .bind(b.id)
         .bind(&seen)
         .bind(MAX_ATTEMPTS)
-        .execute(pool)
-        .await?;
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
+        for id in given_up {
+            note_failure(pool, id, "sans résultat").await?;
+        }
         record_batch(pool, &b.month, b.id, &usage, cost, calls, failures).await?;
         audit::record(
             pool,
@@ -1175,6 +1189,9 @@ impl super::Ai {
         .bind(error)
         .execute(pool)
         .await?;
+        if state == "failed" {
+            note_failure(pool, id, error.unwrap_or("erreur inconnue")).await?;
+        }
         Ok(())
     }
 
@@ -1202,6 +1219,17 @@ fn add(total: &mut Usage, u: &Usage) {
     total.output_tokens += u.output_tokens;
     total.cache_write_tokens += u.cache_write_tokens;
     total.cache_read_tokens += u.cache_read_tokens;
+}
+
+/// Échec définitif de la reprise : noté sur le document (fiche, filtre « Échec de
+/// l'IA ») pour un classement à la main ; effacé par la prochaine proposition réussie.
+async fn note_failure(pool: &PgPool, id: Uuid, reason: &str) -> Result<()> {
+    sqlx::query("UPDATE documents SET ai_error = $2 WHERE id = $1")
+        .bind(id)
+        .bind(format!("reprise du fonds : {reason}"))
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Écart examiné : le document quitte la liste « écart IA ».

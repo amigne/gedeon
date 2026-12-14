@@ -6196,3 +6196,95 @@ async fn extension_vector_a_jour(pool: PgPool) {
     gedeon_core::db::update_vector(&pool).await.unwrap();
     assert_eq!(version().await, (available.clone(), available));
 }
+
+/// Reprise du fonds : un refus et une réponse interrompue sont notés sur les documents
+/// (fiche, filtre « Échec de l'IA ») jusqu'à une proposition réussie ou au classement.
+#[sqlx::test(migrations = "../../migrations")]
+async fn ia_reprise_echecs_signales_sur_les_documents(pool: PgPool) {
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    let state = ai_state(&pool, &fake.url);
+    let mut a = Client::with_state(state.clone());
+    a.login("admin", PASSWORD, None).await;
+    let (cat, _, _, _) = ai_catalog(&pool, &mut a).await;
+    let ids = migrated_docs(&pool, &mut a, 2).await;
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings_v25(false, true, 500)),
+        true,
+    )
+    .await;
+    let r = a.post("/ai/backfill", json!({ "filters": {} })).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    fake.push(fake_ai::batch("msgbatch_01", "in_progress"));
+    state.ai.backfill_tick(&pool).await.unwrap();
+    fake.take();
+
+    let message = |reason: &str| -> Value {
+        serde_json::from_str(&fake_ai::stop(reason, "{\"titre\": \"").body).unwrap()
+    };
+    poll_now(&pool).await;
+    fake.push(fake_ai::batch("msgbatch_01", "ended"));
+    fake.push(fake_ai::results(&[
+        json!({ "custom_id": ids[0], "result": { "type": "succeeded", "message": message("refusal") } }),
+        json!({ "custom_id": ids[1], "result": { "type": "succeeded", "message": message("max_tokens") } }),
+    ]));
+    state.ai.backfill_tick(&pool).await.unwrap();
+
+    let bf = a.get("/ai/backfill").await;
+    assert_eq!(bf.body["progress"]["failed"], 2, "{}", bf.body);
+    let d0 = a.get(&format!("/documents/{}", ids[0])).await;
+    let err0 = d0.body["ai_error"].as_str().unwrap_or_default();
+    assert!(err0.contains("filtre de sécurité"), "{err0}");
+    assert!(err0.contains("cyber"), "{err0}");
+    let d1 = a.get(&format!("/documents/{}", ids[1])).await;
+    let err1 = d1.body["ai_error"].as_str().unwrap_or_default();
+    assert!(err1.contains("interrompue"), "{err1}");
+    let failed = a.get("/documents?ai_failed=true").await;
+    assert_eq!(failed.body["total"], 2, "{}", failed.body);
+    // Combinable avec les autres filtres.
+    let none = a
+        .get(&format!("/documents?ai_failed=true&category_id={cat}"))
+        .await;
+    assert_eq!(none.body["total"], 0, "{}", none.body);
+
+    // Rouvert (l'échec reste), puis nouvelle proposition réussie : l'échec est effacé.
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings(true, Some(AI_KEY), 500)),
+        true,
+    )
+    .await;
+    let r = a
+        .send(
+            "PATCH",
+            &format!("/documents/{}", ids[0]),
+            Some(json!({ "status": "review" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body["ai_error"].is_string());
+    fake.push(fake_ai::answer(AI_ANSWER));
+    let r = a
+        .post(&format!("/documents/{}/ai-suggest", ids[0]), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let d0 = a.get(&format!("/documents/{}", ids[0])).await;
+    assert_eq!(d0.body["ai_error"], Value::Null);
+
+    // Classé à la main : l'échec est traité.
+    let r = a
+        .send(
+            "PATCH",
+            &format!("/documents/{}", ids[1]),
+            Some(json!({ "status": "filed", "category_id": cat })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["ai_error"], Value::Null);
+    assert_eq!(a.get("/documents?ai_failed=true").await.body["total"], 0);
+}

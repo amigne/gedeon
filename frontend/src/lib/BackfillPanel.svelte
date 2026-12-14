@@ -154,9 +154,15 @@
 					<button class="secondary" disabled={busy} onclick={() => act('/ai/backfill/cancel')}>Annuler la reprise</button>
 				{/if}
 				<a href="/documents?ai_gap=true">Voir les écarts</a>
+				{#if current.progress.failed}<a href="/documents?ai_failed=true">Voir les échecs</a>{/if}
 			</div>
-		{:else if current.gaps > 0}
-			<p><a href="/documents?ai_gap=true">Voir les documents avec un écart</a></p>
+		{:else if current.gaps > 0 || current.progress.failed}
+			<p class="row">
+				{#if current.gaps > 0}<a href="/documents?ai_gap=true">Voir les documents avec un écart</a>{/if}
+				{#if current.progress.failed}<a href="/documents?ai_failed=true"
+						>Voir les {current.progress.failed} échec(s), à classer à la main</a
+					>{/if}
+			</p>
 		{/if}
 		{#if current.batches.length}
 			<details>

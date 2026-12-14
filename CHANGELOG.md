@@ -20,6 +20,12 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   sauvegardes, comme `age-keygen -pq`, sans installer age 1.3 (issue #1). La clé privée va
   dans un fichier (`-o`, mode 600, jamais écrasé) ou sur la sortie standard, la clé
   publique s'affiche sur la sortie d'erreur.
+- Reprise du fonds par l'IA : les documents en échec (refus du filtre de sécurité,
+  réponse interrompue, erreur du lot) sont signalés pour un classement à la main
+  (issue #7). Motif lisible dans un encadré de la fiche, filtre « Échec de l'IA » dans la
+  liste, nombre d'échecs et lien « Voir les échecs » dans la carte de la reprise. L'échec
+  s'efface à la proposition réussie suivante ou au classement du document ; il reste
+  visible sur un document déjà classé.
 - Mise à jour automatique de l'extension pgvector au démarrage (`ALTER EXTENSION vector
   UPDATE`) quand l'image de la base en apporte une version plus récente ; testée par
   `scripts/test-upgrade-db.sh` depuis pgvector 0.8.1.

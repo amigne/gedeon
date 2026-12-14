@@ -300,6 +300,10 @@ pub struct ListFilter {
     /// Écart entre la proposition de la reprise par l'IA et le classement (F-62).
     #[serde(default)]
     pub ai_gap: bool,
+    /// Dernière proposition de l'IA en échec (refus, réponse interrompue…), reprise
+    /// du fonds comme classification automatique ou manuelle.
+    #[serde(default)]
+    pub ai_failed: bool,
     /// Corbeille au lieu des documents actifs.
     #[serde(default)]
     pub trash: bool,
@@ -538,6 +542,9 @@ fn push_filters(
     }
     if f.ai_gap {
         qb.push(" AND d.ai_gap");
+    }
+    if f.ai_failed {
+        qb.push(" AND d.ai_error IS NOT NULL");
     }
     if let Some(v) = f.deadline_before {
         qb.push(
@@ -1167,8 +1174,10 @@ pub async fn update(pool: &PgPool, storage: &Storage, id: Uuid, upd: Update) -> 
         "UPDATE documents SET title = $2, category_id = $3, correspondent_id = $4,
          document_date = $5, notes = $6, status = $7, updated_at = now(),
          review_notes = CASE WHEN $7 = 'review' THEN review_notes ELSE '[]'::jsonb END,
-         -- Classer le document vaut examen de l'écart avec la proposition de l'IA.
-         ai_gap = ai_gap AND $7 <> 'filed'
+         -- Classer le document vaut examen de l'écart avec la proposition de l'IA, et
+         -- traitement à la main d'une proposition en échec.
+         ai_gap = ai_gap AND $7 <> 'filed',
+         ai_error = CASE WHEN $7 = 'filed' THEN NULL ELSE ai_error END
          WHERE id = $1",
     )
     .bind(id)

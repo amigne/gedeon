@@ -808,8 +808,26 @@
 					>
 				</div>
 			{/if}
-			{#if doc.ai_error && doc.status !== 'filed' && canWrite}
-				<p class="muted small">Dernière proposition de l’IA sans résultat : {doc.ai_error}.</p>
+			{#if doc.ai_error && canWrite}
+				<div class="card warn">
+					<p>
+						<strong>Proposition de l’IA impossible</strong> : {doc.ai_error}. À classer à la main.
+					</p>
+					{#if doc.status === 'filed'}
+						<p class="small">
+							Vérifiez le classement puis enregistrez : l’échec est alors considéré comme traité. Pour redemander une
+							proposition, passez d’abord le document à l’état « À vérifier ».
+						</p>
+					{:else if ai?.enabled && !readonly}
+						<button
+							type="button"
+							class="secondary small"
+							onclick={aiSuggest}
+							disabled={aiBusy || doc.processing === 'pending'}
+							>{aiBusy ? 'Proposition en cours…' : 'Proposer un classement par l’IA'}</button
+						>
+					{/if}
+				</div>
 			{/if}
 			{#if Object.keys(suggested).length}
 				<p class="sugg-note">

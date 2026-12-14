@@ -46,6 +46,7 @@
 		deadline_before: params.get('deadline_before') ?? '',
 		doubtful: params.get('doubtful') === 'true',
 		ai_gap: params.get('ai_gap') === 'true',
+		ai_failed: params.get('ai_failed') === 'true',
 		field_id: params.get('field_id') ?? '',
 		field_op: params.get('field_op') ?? '',
 		field_value: params.get('field_value') ?? '',
@@ -56,7 +57,7 @@
 	});
 	let selectedTags = $derived(filters.tags ? filters.tags.split(',').filter(Boolean) : []);
 	let advancedCount = $derived(
-		[filters.folder_id, filters.date_from, filters.date_to, filters.added_from, filters.added_to, filters.deadline_before, filters.field_id, filters.doubtful, filters.ai_gap].filter(
+		[filters.folder_id, filters.date_from, filters.date_to, filters.added_from, filters.added_to, filters.deadline_before, filters.field_id, filters.doubtful, filters.ai_gap, filters.ai_failed].filter(
 			Boolean
 		).length + (selectedTags.length > 1 ? 1 : 0)
 	);
@@ -455,6 +456,13 @@
 						checked={filters.ai_gap}
 						onchange={(e) => setFilter({ ai_gap: e.currentTarget.checked })}
 					/> Écart avec l’IA</label
+				>
+				<label class="row nowrap"
+					><input
+						type="checkbox"
+						checked={filters.ai_failed}
+						onchange={(e) => setFilter({ ai_failed: e.currentTarget.checked })}
+					/> Échec de l’IA</label
 				>
 			</fieldset>
 		</div>
