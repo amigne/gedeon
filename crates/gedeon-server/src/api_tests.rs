@@ -5228,8 +5228,14 @@ async fn ia_proposition_automatique_apres_traitement(pool: PgPool) {
 
 // --- V2.5 : relecture des pages (F-63) et reprise par lots (F-62) -------------------
 
-/// Rendu factice des pages (pas de `pdftoppm` dans les tests) : petit JPEG de 1109 × 1568.
+/// Rendu factice des pages (pas de `pdftoppm` dans les tests) : petite page presque
+/// entièrement couverte de texte (ni recadrée ni réduite).
 struct FakeRenderer;
+
+fn fake_page() -> &'static [u8] {
+    static PAGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    PAGE.get_or_init(|| gedeon_core::ai::crop::test_page(277, 392, 250, 30, &[(10, 10, 257, 372)]))
+}
 
 impl gedeon_core::ai::reread::PageRenderer for FakeRenderer {
     async fn render_jpeg(
@@ -5240,12 +5246,8 @@ impl gedeon_core::ai::reread::PageRenderer for FakeRenderer {
         _size: u32,
         _quality: u8,
     ) -> gedeon_core::Result<std::path::PathBuf> {
-        let mut b = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00];
-        b.extend([
-            0xff, 0xc0, 0x00, 0x11, 0x08, 0x06, 0x20, 0x04, 0x55, 0x03, 0, 0, 0, 0,
-        ]);
         let path = work.join(format!("page-{page}.jpg"));
-        tokio::fs::write(&path, b).await?;
+        tokio::fs::write(&path, fake_page()).await?;
         Ok(path)
     }
 }
@@ -5498,6 +5500,34 @@ async fn ia_relecture_des_pages(pool: PgPool) {
             .unwrap()
             .contains("requête refusée")
     );
+    let rid = st.body["latest"]["id"].as_str().unwrap();
+    let r = e
+        .post(&format!("/documents/{id}/reread/{rid}/discard"), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+
+    // Réponse conforme sans texte : l'IA n'a rien pu lire, ce n'est pas une erreur de
+    // format (issue #5).
+    let r = e.post(&path, p1.clone()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    fake.push(fake_ai::answer(&reread_answer(&[])));
+    state
+        .ai
+        .run_reread(&pool, &state.storage, &FakeRenderer, doc_id)
+        .await
+        .unwrap();
+    let st = e.get(&path).await;
+    assert_eq!(st.body["latest"]["status"], "failed");
+    let err = st.body["latest"]["error"].as_str().unwrap();
+    assert!(err.contains("aucun texte"), "{err}");
+    assert!(!err.contains("non conforme"), "{err}");
+    let (outcome,): (String,) = sqlx::query_as(
+        "SELECT details->>'outcome' FROM audit_log WHERE action = 'ai.reread' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(outcome, "nothing_read");
     let rid = st.body["latest"]["id"].as_str().unwrap();
     let r = e
         .post(&format!("/documents/{id}/reread/{rid}/discard"), json!({}))

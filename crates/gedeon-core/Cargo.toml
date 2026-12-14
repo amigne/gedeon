@@ -15,7 +15,7 @@ chacha20poly1305 = "0.11.0"
 chrono = { version = "0.4.46", features = ["serde"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
-image = { version = "0.25.9", default-features = false, features = ["png"] }
+image = { version = "0.25.9", default-features = false, features = ["png", "jpeg"] }
 infer = "0.22.0"
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "rustls-tls"] }
 mail-parser = "0.11.9"

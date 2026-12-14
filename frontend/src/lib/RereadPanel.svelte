@@ -230,6 +230,16 @@
 							Coût probable : {dollars(preview.estimated_cost_micros)} ; au plus {dollars(preview.max_cost_micros)}
 							(réservé sur le plafond mensuel).
 						</p>
+						{#if preview.notes.length}
+							<ul class="small">
+								{#each preview.notes as n (n.number)}
+									<li>
+										Page {n.number} : {n.notes.join(', ')}{#if n.notes.length && n.warnings.length}&nbsp;; {/if}
+										{#if n.warnings.length}<strong class="low">{n.warnings.join(' ; ')}</strong>{/if}
+									</li>
+								{/each}
+							</ul>
+						{/if}
 						<div class="row">
 							<button disabled={busy} onclick={send}>Envoyer pour relecture</button>
 							<button class="secondary" onclick={() => (preview = null)}>Annuler</button>

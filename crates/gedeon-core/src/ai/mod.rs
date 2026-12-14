@@ -19,6 +19,7 @@
 
 mod anthropic;
 pub mod backfill;
+pub mod crop;
 mod prompt;
 #[cfg(test)]
 mod real_test;

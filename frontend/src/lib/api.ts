@@ -214,6 +214,8 @@ export interface RereadPreview {
 	estimated_cost_micros: number;
 	provider: string;
 	model: string;
+	/** Préparation des pages (recadrage, contraste) et risques d'échec. */
+	notes: { number: number; notes: string[]; warnings: string[] }[];
 }
 
 /** En dessous : lecture douteuse (même seuil que le serveur). */

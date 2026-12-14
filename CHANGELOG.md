@@ -40,6 +40,15 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Corrigé
 
+- Relecture des pages par l'IA : chaque page est rendue plus finement, recadrée sur son
+  contenu et, si l'impression est pâle, son contraste est renforcé avant la réduction à
+  1568 pixels. Un petit ticket scanné sur une page entière n'est plus illisible pour le
+  modèle (issue #5). L'aperçu indique ce qui a été fait et signale une page blanche, un
+  contenu très petit ou très pâle.
+- Relecture des pages : une réponse sans texte affiche « L'IA n'a pu lire aucun texte
+  sur ces pages (image trop petite ou trop pâle ?) » au lieu de « réponse non conforme
+  au format attendu ». Elle est journalisée à part (`nothing_read`) et n'est plus
+  comptée comme une erreur de format.
 - Fiche d'un document en écart avec l'IA : « Marquer comme examiné » enregistre d'abord
   les modifications en cours, dont les propositions appliquées, au lieu de les perdre sans
   avertissement (issue #6).
