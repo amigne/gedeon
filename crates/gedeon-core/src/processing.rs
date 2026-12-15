@@ -65,6 +65,12 @@ impl Processor {
                 }
                 None => Ok(()),
             },
+            (jobs::REAPPLY_RULES, Some(id)) => {
+                if suggest::refresh(&self.pool, id).await? {
+                    candidates::recompute(&self.pool, &self.storage, id).await?;
+                }
+                Ok(())
+            }
             (jobs::RECOMPUTE, Some(id)) => {
                 candidates::recompute(&self.pool, &self.storage, id).await
             }
@@ -130,8 +136,6 @@ impl Processor {
 
         let today = Utc::now().date_naive();
         let found_dates = dates::find_dates(&content, today);
-        let date = dates::document_date(&content, today);
-        let suggestions = suggest::compute(&self.pool, &content, qr.as_ref(), date).await?;
         let extracted = json!({
             "qr_bill": qr,
             "dates": found_dates.iter().take(5).map(|f| f.date).collect::<Vec<_>>(),
@@ -146,23 +150,7 @@ impl Processor {
         .execute(&self.pool)
         .await?;
         // Candidats de Gedeon (F-64) ; un document confirmé n'en reçoit plus.
-        if doc.summary.status != documents::Status::Confirmed {
-            let monetary: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM custom_fields WHERE kind = 'monetary' ORDER BY created_at",
-            )
-            .fetch_all(&self.pool)
-            .await?;
-            let new = suggest::to_candidates(&suggestions, &monetary);
-            let mut conn = self.pool.acquire().await?;
-            candidates::replace(
-                &mut conn,
-                id,
-                candidates::Source::Gedeon,
-                candidates::Scope::Except(&["similar"]),
-                &new,
-            )
-            .await?;
-            drop(conn);
+        if suggest::refresh(&self.pool, id).await? {
             // Documents semblables (vecteurs déjà calculés, texte inchangé).
             semantic::apply_neighbor_suggestions(&self.pool, id).await?;
         }

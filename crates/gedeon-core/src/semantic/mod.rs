@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 pub use engine::{DIM, Engine, Kind, Options};
 
+use crate::candidates;
 use crate::config::SemanticConfig;
-use crate::suggest::Suggestions;
 use crate::{Result, jobs};
 
 /// Vecteur au format texte de pgvector (`[0.1,0.2,…]`), à convertir en `halfvec`.
@@ -445,9 +445,10 @@ fn vote(values: impl Iterator<Item = Uuid>, voters: usize) -> Option<(Uuid, usiz
         .filter(|(_, n)| *n >= VOTES_MIN && n * 10 >= voters * 6)
 }
 
-/// Complète les suggestions d'après les documents classés les plus semblables (début
-/// du document). Ne remplace jamais une suggestion existante.
-pub async fn neighbor_suggestions(pool: &PgPool, id: Uuid, s: &mut Suggestions) -> Result<bool> {
+/// Candidats « documents semblables » (méthode `similar`) : valeurs de la majorité des
+/// documents confirmés les plus proches (début du document), jamais des auto-confirmés.
+pub async fn neighbor_candidates(pool: &PgPool, id: Uuid) -> Result<Vec<candidates::New>> {
+    use candidates::{Key, New, Source, Val};
     let neighbors: Vec<Neighbor> = sqlx::query_as(
         "SELECT d.category_id, d.correspondent_id,
                 ARRAY(SELECT dt.tag_id FROM document_tags dt WHERE dt.document_id = d.id) AS tag_ids
@@ -467,39 +468,36 @@ pub async fn neighbor_suggestions(pool: &PgPool, id: Uuid, s: &mut Suggestions) 
     .fetch_all(pool)
     .await?;
     let n = neighbors.len();
+    let mut out = Vec::new();
     if n < VOTES_MIN {
-        return Ok(false);
+        return Ok(out);
     }
-    let why = |k: usize| format!("{k} documents semblables sur {n}");
-    let mut changed = false;
-    if s.category_id.is_none()
-        && let Some((c, k)) = vote(neighbors.iter().filter_map(|x| x.category_id), n)
-    {
-        s.category_id = Some(c);
-        s.reasons.insert("category_id".into(), why(k));
-        changed = true;
+    let new = |key, value, k: usize| {
+        New::new(
+            key,
+            value,
+            Source::Gedeon,
+            "similar",
+            crate::suggest::confidence::TEXT,
+        )
+        .because(format!("{k} documents semblables sur {n}"))
+    };
+    if let Some((c, k)) = vote(neighbors.iter().filter_map(|x| x.category_id), n) {
+        out.push(new(Key::Category, Val::Id(c), k));
     }
-    if s.correspondent_id.is_none()
-        && let Some((c, k)) = vote(neighbors.iter().filter_map(|x| x.correspondent_id), n)
-    {
-        s.correspondent_id = Some(c);
-        s.reasons.insert("correspondent_id".into(), why(k));
-        changed = true;
+    if let Some((c, k)) = vote(neighbors.iter().filter_map(|x| x.correspondent_id), n) {
+        out.push(new(Key::Correspondent, Val::Id(c), k));
     }
-    if s.tag_ids.is_empty() {
-        let mut all: Vec<Uuid> = neighbors.iter().flat_map(|x| x.tag_ids.clone()).collect();
-        all.sort();
-        all.dedup();
-        for t in all {
-            let k = neighbors.iter().filter(|x| x.tag_ids.contains(&t)).count();
-            if k >= VOTES_MIN && k * 10 >= n * 6 {
-                s.tag_ids.push(t);
-                s.reasons.entry("tag_ids".into()).or_insert_with(|| why(k));
-                changed = true;
-            }
+    let mut all: Vec<Uuid> = neighbors.iter().flat_map(|x| x.tag_ids.clone()).collect();
+    all.sort();
+    all.dedup();
+    for t in all {
+        let k = neighbors.iter().filter(|x| x.tag_ids.contains(&t)).count();
+        if k >= VOTES_MIN && k * 10 >= n * 6 {
+            out.push(new(Key::Tag(t), Val::Tag(true), k));
         }
     }
-    Ok(changed)
+    Ok(out)
 }
 
 /// Rattrapage : documents non classés vectorisés avant leurs voisins (reprise du
@@ -541,15 +539,7 @@ pub async fn apply_neighbor_suggestions(pool: &PgPool, id: Uuid) -> Result<bool>
     if !open {
         return Ok(false);
     }
-    let mut s = Suggestions::default();
-    neighbor_suggestions(pool, id, &mut s).await?;
-    let new: Vec<_> = crate::suggest::to_candidates(&s, &[])
-        .into_iter()
-        .map(|mut c| {
-            c.method = "similar".into();
-            c
-        })
-        .collect();
+    let new = neighbor_candidates(pool, id).await?;
     let mut conn = pool.acquire().await?;
     crate::candidates::replace(
         &mut conn,

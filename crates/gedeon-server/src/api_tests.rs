@@ -6828,3 +6828,155 @@ async fn f64_reglage_auto_confirmation(pool: PgPool) {
 async fn c_status(c: &mut Client, path: &str) -> i64 {
     c.get(path).await.body["total"].as_i64().unwrap()
 }
+
+/// Candidats de Gedeon (F-13, F-64) : confiance par règle, QR-facture comparée à
+/// l'identique (correspondant créé sinon), réapplication des règles.
+#[sqlx::test(migrations = "../../migrations")]
+async fn f64_candidats_de_gedeon(pool: PgPool) {
+    const FACTURE: &str = "00000000-0000-7000-8000-000000000101";
+    const MONTANT: &str = "00000000-0000-7000-8000-000000000201";
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "eve", Role::Editor).await;
+    let mut a = Client::with_storage(&pool, dir.path());
+    a.login("admin", PASSWORD, None).await;
+    let mut e = Client::with_storage(&pool, dir.path());
+    e.login("eve", PASSWORD, None).await;
+
+    let edl = a
+        .post(
+            "/correspondents",
+            json!({ "name": "Électricité du Lac SA", "aliases": ["EDL"] }),
+        )
+        .await;
+    let edl = edl.body["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        a.post("/rules", json!({ "name": "x", "kind": "keyword", "pattern": "kWh", "category_id": FACTURE, "confidence": 49 }))
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    let r = a
+        .post("/rules", json!({ "name": "Énergie", "kind": "keyword", "pattern": "kWh", "category_id": FACTURE, "confidence": 90 }))
+        .await;
+    assert_eq!(r.body["confidence"], 90);
+    let r = a
+        .post("/rules", json!({ "name": "Défaut", "kind": "keyword", "pattern": "kWh", "category_id": FACTURE }))
+        .await;
+    assert_eq!(r.body["confidence"], 75);
+
+    let mut ids = Vec::new();
+    for (name, text) in [
+        ("a.txt", "Consommation 1234 kWh"),
+        ("b.txt", "Rappel de paiement"),
+        ("c.txt", "Autre texte"),
+    ] {
+        let up = a
+            .upload("/documents", &[(name, text.as_bytes())], &[])
+            .await;
+        ids.push(up.body["documents"][0]["id"].as_str().unwrap().to_owned());
+    }
+    run_worker_once(&pool, dir.path()).await;
+    let d = a.get(&format!("/documents/{}", ids[0])).await.body;
+    // Deux règles d'accord : Gedeon garde la meilleure, sans combiner.
+    let f = d["candidates"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["field"] == "category")
+        .unwrap();
+    assert!(
+        (f["options"][0]["score"].as_f64().unwrap() - 0.9).abs() < 1e-6,
+        "{f}"
+    );
+
+    // QR-factures enregistrées (lues à l'arrivée) : créancier identique sans accents,
+    // casse ni espaces, puis créancier inconnu (plus de « contenu dans »).
+    let qr = |creditor: &str| {
+        json!({ "qr_bill": {
+            "iban": "CH4431999123000889012", "currency": "CHF", "amount": "84.20",
+            "creditor": { "name": creditor, "address": [], "country": "CH" },
+            "debtor": null, "reference_type": "NON", "reference": null, "message": null,
+            "billing_info": null,
+        }})
+    };
+    for (id, creditor) in [
+        (&ids[1], "ELECTRICITE DULAC  sa"),
+        (&ids[2], "Électricité du Lac SA, Lausanne"),
+    ] {
+        sqlx::query("UPDATE documents SET extracted = $2 WHERE id = $1::uuid")
+            .bind(id)
+            .bind(qr(creditor))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    // Un document confirmé n'est pas touché.
+    confirm(&mut a, &ids[0]).await;
+    assert_eq!(e.get("/rules/reapply").await.status, StatusCode::FORBIDDEN);
+    let r = a.get("/rules/reapply").await;
+    assert_eq!(r.body["documents"], 2, "{}", r.body);
+    let r = a.send("POST", "/rules/reapply", None, true).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    assert_eq!(run_worker_once(&pool, dir.path()).await, 2);
+
+    let d = a.get(&format!("/documents/{}", ids[1])).await.body;
+    let corr = active_candidates(&d, "correspondent");
+    assert_eq!(corr.len(), 1, "{}", d["candidates"]);
+    assert_eq!(corr[0]["value"], edl.as_str());
+    assert_eq!(corr[0]["method"], "qr");
+    assert_eq!(corr[0]["confidence"], 1.0);
+    assert_eq!(d["correspondent_id"], edl.as_str());
+    assert_eq!(proposed(&d, "custom", Some(MONTANT)), "84.20");
+
+    let d = a.get(&format!("/documents/{}", ids[2])).await.body;
+    let created = active_candidates(&d, "correspondent")[0]["value"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(created, edl);
+    let list = a.get("/correspondents").await.body;
+    let c = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == created.as_str())
+        .unwrap();
+    assert_eq!(c["name"], "Électricité du Lac SA, Lausanne");
+    assert_eq!(c["auto_created"], true);
+    let audit: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT action, details FROM audit_log
+         WHERE action IN ('correspondent.auto_created', 'rules.reapplied') ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit[0].0, "rules.reapplied");
+    assert_eq!(audit[0].1["documents"], 2);
+    assert_eq!(audit[1].0, "correspondent.auto_created");
+    assert_eq!(audit[1].1["origin"], "qr");
+    assert_eq!(audit.len(), 2);
+    // Revu par un rédacteur : la marque disparaît.
+    let r = e
+        .send(
+            "PUT",
+            &format!("/correspondents/{created}"),
+            Some(json!({ "name": "Électricité du Lac SA, Lausanne" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.body["auto_created"], false, "{}", r.body);
+
+    // Réappliquer une seconde fois ne recrée rien.
+    a.send("POST", "/rules/reapply", None, true).await;
+    run_worker_once(&pool, dir.path()).await;
+    assert_eq!(
+        a.get("/correspondents")
+            .await
+            .body
+            .as_array()
+            .unwrap()
+            .len(),
+        list.as_array().unwrap().len()
+    );
+}

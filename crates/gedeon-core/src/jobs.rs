@@ -20,6 +20,9 @@ pub const AI_REREAD: &str = "ai_reread";
 /// Recalcul de la valeur retenue et de l'état d'un document (F-64), après un
 /// changement des réglages ou du catalogue.
 pub const RECOMPUTE: &str = "recompute";
+/// Réapplication des règles de Gedeon à un document non confirmé (F-13), lancée par
+/// un administrateur.
+pub const REAPPLY_RULES: &str = "reapply_rules";
 /// Réécriture du `metadata.json` d'un document (après une migration de la base).
 pub const SYNC_METADATA: &str = "sync_metadata";
 

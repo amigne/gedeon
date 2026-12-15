@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::text::fold;
 use crate::{Error, Result};
 
 fn unique_violation(e: sqlx::Error, what: &str, name: &str) -> Error {
@@ -459,6 +460,8 @@ pub struct Correspondent {
     pub notes: String,
     pub aliases: Vec<String>,
     pub document_count: i64,
+    /// Créé par Gedeon (QR-facture, IA) et pas encore revu par un rédacteur.
+    pub auto_created: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -471,9 +474,10 @@ pub struct CorrespondentInput {
 }
 
 pub async fn list_correspondents(pool: &PgPool) -> Result<Vec<Correspondent>> {
-    let rows: Vec<(Uuid, String, String, i64)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, String, i64, bool)> = sqlx::query_as(
         "SELECT c.id, c.name, c.notes,
-                (SELECT count(*) FROM documents d WHERE d.correspondent_id = c.id AND d.deleted_at IS NULL)
+                (SELECT count(*) FROM documents d WHERE d.correspondent_id = c.id AND d.deleted_at IS NULL),
+                c.auto_created
          FROM correspondents c ORDER BY lower(c.name)",
     )
     .fetch_all(pool)
@@ -485,17 +489,20 @@ pub async fn list_correspondents(pool: &PgPool) -> Result<Vec<Correspondent>> {
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, name, notes, document_count)| Correspondent {
-            aliases: aliases
-                .iter()
-                .filter(|(c, _)| *c == id)
-                .map(|(_, a)| a.clone())
-                .collect(),
-            id,
-            name,
-            notes,
-            document_count,
-        })
+        .map(
+            |(id, name, notes, document_count, auto_created)| Correspondent {
+                aliases: aliases
+                    .iter()
+                    .filter(|(c, _)| *c == id)
+                    .map(|(_, a)| a.clone())
+                    .collect(),
+                id,
+                name,
+                notes,
+                document_count,
+                auto_created,
+            },
+        )
         .collect())
 }
 
@@ -550,6 +557,89 @@ pub async fn create_correspondent(
     get_correspondent(pool, id).await
 }
 
+/// Clé de comparaison « à l'identique » d'un nom : sans accents, casse ni espaces.
+pub fn name_key(name: &str) -> String {
+    fold(name).chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Correspondant dont le nom ou un alias est identique à `name` (sans accents,
+/// casse ni espaces).
+pub async fn find_correspondent_by_name(pool: &PgPool, name: &str) -> Result<Option<Uuid>> {
+    let key = name_key(name);
+    if key.is_empty() {
+        return Ok(None);
+    }
+    Ok(list_correspondents(pool)
+        .await?
+        .into_iter()
+        .find(|c| {
+            std::iter::once(&c.name)
+                .chain(&c.aliases)
+                .any(|n| name_key(n) == key)
+        })
+        .map(|c| c.id))
+}
+
+/// Retrouve ou crée le correspondant `name` (QR-facture, IA) : un correspondant
+/// créé porte la marque « créé automatiquement » et la création est journalisée.
+pub async fn ensure_correspondent(
+    pool: &PgPool,
+    name: &str,
+    aliases: &[String],
+    origin: &str,
+) -> Result<Uuid> {
+    if let Some(id) = find_correspondent_by_name(pool, name).await? {
+        return Ok(id);
+    }
+    let name = clean_name(name, 200, "nom du correspondant")?;
+    let id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+    let created = sqlx::query(
+        "INSERT INTO correspondents (id, name, auto_created) VALUES ($1, $2, true)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(&name)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if !created {
+        // Créé entre-temps (même nom à la casse près).
+        tx.rollback().await?;
+        return sqlx::query_scalar("SELECT id FROM correspondents WHERE lower(name) = lower($1)")
+            .bind(&name)
+            .fetch_one(pool)
+            .await
+            .map_err(Into::into);
+    }
+    // Alias déjà pris par un autre correspondant : ignorés.
+    for raw in aliases {
+        let Ok(alias) = clean_name(raw, 200, "alias") else {
+            continue;
+        };
+        sqlx::query(
+            "INSERT INTO correspondent_aliases (id, correspondent_id, alias) VALUES ($1, $2, $3)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(Uuid::now_v7())
+        .bind(id)
+        .bind(&alias)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    crate::audit::record(
+        pool,
+        &crate::audit::Actor::default(),
+        "correspondent.auto_created",
+        Some(&id.to_string()),
+        serde_json::json!({ "name": name, "origin": origin }),
+    )
+    .await?;
+    Ok(id)
+}
+
 pub async fn update_correspondent(
     pool: &PgPool,
     id: Uuid,
@@ -557,14 +647,16 @@ pub async fn update_correspondent(
 ) -> Result<Correspondent> {
     let name = clean_name(&input.name, 200, "nom du correspondant")?;
     let mut tx = pool.begin().await?;
-    let n = sqlx::query("UPDATE correspondents SET name = $2, notes = $3 WHERE id = $1")
-        .bind(id)
-        .bind(&name)
-        .bind(input.notes.trim())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| unique_violation(e, "le correspondant", &name))?
-        .rows_affected();
+    let n = sqlx::query(
+        "UPDATE correspondents SET name = $2, notes = $3, auto_created = false WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&name)
+    .bind(input.notes.trim())
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| unique_violation(e, "le correspondant", &name))?
+    .rows_affected();
     if n == 0 {
         return Err(Error::NotFound);
     }

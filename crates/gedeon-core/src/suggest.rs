@@ -1,7 +1,6 @@
-//! Suggestions de classement (F-13) : règles configurables, correspondants
-//! reconnus dans le texte, similarité avec les documents déjà classés.
-//!
-//! Les suggestions deviennent des valeurs candidates de Gedeon (F-64).
+//! Candidats de Gedeon (F-13, F-64) : règles configurables, QR-facture,
+//! correspondants reconnus dans le texte, date extraite, catégorie habituelle du
+//! correspondant. Les documents semblables sont dans `semantic`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
@@ -42,6 +41,8 @@ pub struct Rule {
     pub tag_ids: Vec<Uuid>,
     pub enabled: bool,
     pub position: i32,
+    /// Confiance des candidats de la règle, en pour cent (50 à 100).
+    pub confidence: i16,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -57,10 +58,19 @@ pub struct RuleInput {
     pub tag_ids: Vec<Uuid>,
     #[serde(default = "yes")]
     pub enabled: bool,
+    #[serde(default = "default_rule_confidence")]
+    pub confidence: i16,
 }
 
 fn yes() -> bool {
     true
+}
+
+/// Confiance par défaut d'une règle (F-64).
+pub const RULE_CONFIDENCE: i16 = 75;
+
+fn default_rule_confidence() -> i16 {
+    RULE_CONFIDENCE
 }
 
 fn build_regex(pattern: &str) -> Result<Regex> {
@@ -102,6 +112,11 @@ fn validate(input: &RuleInput) -> Result<(String, String)> {
         }
         RuleKind::Keyword => {}
     }
+    if !(50..=100).contains(&input.confidence) {
+        return Err(Error::Validation(
+            "confiance de la règle : de 50 à 100 %".into(),
+        ));
+    }
     if input.category_id.is_none() && input.correspondent_id.is_none() && input.tag_ids.is_empty() {
         return Err(Error::Validation(
             "la règle doit proposer une catégorie, un correspondant ou des étiquettes".into(),
@@ -132,7 +147,7 @@ async fn check_tags(pool: &PgPool, tags: &[Uuid]) -> Result<()> {
 
 pub async fn list_rules(pool: &PgPool) -> Result<Vec<Rule>> {
     Ok(sqlx::query_as::<_, Rule>(
-        "SELECT id, name, kind, pattern, category_id, correspondent_id, tag_ids, enabled, position
+        "SELECT id, name, kind, pattern, category_id, correspondent_id, tag_ids, enabled, position, confidence
          FROM rules ORDER BY position, lower(name)",
     )
     .fetch_all(pool)
@@ -143,9 +158,10 @@ pub async fn create_rule(pool: &PgPool, input: RuleInput) -> Result<Rule> {
     let (name, pattern) = validate(&input)?;
     check_tags(pool, &input.tag_ids).await?;
     sqlx::query_as::<_, Rule>(
-        "INSERT INTO rules (id, name, kind, pattern, category_id, correspondent_id, tag_ids, enabled, position)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, (SELECT COALESCE(max(position) + 1, 0) FROM rules))
-         RETURNING id, name, kind, pattern, category_id, correspondent_id, tag_ids, enabled, position",
+        "INSERT INTO rules (id, name, kind, pattern, category_id, correspondent_id, tag_ids, enabled,
+                            confidence, position)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT COALESCE(max(position) + 1, 0) FROM rules))
+         RETURNING id, name, kind, pattern, category_id, correspondent_id, tag_ids, enabled, position, confidence",
     )
     .bind(Uuid::now_v7())
     .bind(name)
@@ -155,6 +171,7 @@ pub async fn create_rule(pool: &PgPool, input: RuleInput) -> Result<Rule> {
     .bind(input.correspondent_id)
     .bind(&input.tag_ids)
     .bind(input.enabled)
+    .bind(input.confidence)
     .fetch_one(pool)
     .await
     .map_err(fk_error)
@@ -165,9 +182,9 @@ pub async fn update_rule(pool: &PgPool, id: Uuid, input: RuleInput) -> Result<Ru
     check_tags(pool, &input.tag_ids).await?;
     sqlx::query_as::<_, Rule>(
         "UPDATE rules SET name = $2, kind = $3, pattern = $4, category_id = $5,
-                correspondent_id = $6, tag_ids = $7, enabled = $8
+                correspondent_id = $6, tag_ids = $7, enabled = $8, confidence = $9
          WHERE id = $1
-         RETURNING id, name, kind, pattern, category_id, correspondent_id, tag_ids, enabled, position",
+         RETURNING id, name, kind, pattern, category_id, correspondent_id, tag_ids, enabled, position, confidence",
     )
     .bind(id)
     .bind(name)
@@ -177,6 +194,7 @@ pub async fn update_rule(pool: &PgPool, id: Uuid, input: RuleInput) -> Result<Ru
     .bind(input.correspondent_id)
     .bind(&input.tag_ids)
     .bind(input.enabled)
+    .bind(input.confidence)
     .fetch_optional(pool)
     .await
     .map_err(fk_error)?
@@ -248,25 +266,72 @@ static IBAN_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:CH|LI)\d{2}(?: ?[0-9A-Z]{4}){4} ?[0-9A-Z]\b").expect("regex")
 });
 
-/// Calcule les suggestions à partir du texte et de la QR-facture éventuelle.
-pub async fn compute(
+/// Confiances des méthodes de Gedeon (F-64), sauf les règles (réglées une à une).
+pub mod confidence {
+    /// QR-facture : montant, et correspondant au nom identique ou créé.
+    pub const QR: f32 = 1.0;
+    /// Nom reconnu dans le texte, date extraite, documents semblables, catégorie
+    /// habituelle du correspondant.
+    pub const TEXT: f32 = 0.5;
+}
+
+/// Candidats de Gedeon d'un document, d'après son texte, sa QR-facture et la date
+/// extraite. Un créancier de QR-facture absent du catalogue y est créé (« créé
+/// automatiquement »).
+pub async fn candidates(
     pool: &PgPool,
     text: &str,
     qr: Option<&QrBill>,
     date: Option<NaiveDate>,
-) -> Result<Suggestions> {
-    let mut s = Suggestions {
-        document_date: date,
-        amount: qr.and_then(|q| q.amount.clone()),
-        ..Default::default()
+) -> Result<Vec<candidates::New>> {
+    use candidates::{Key, New, Source, Val};
+    let gedeon = |key, value, method: &str, p: f32, why: String| {
+        New::new(key, value, Source::Gedeon, method, p).because(why)
     };
-    if date.is_some() {
-        s.reasons
-            .insert("document_date".into(), "date trouvée dans le texte".into());
+    let mut out: Vec<New> = Vec::new();
+    if let Some(d) = date {
+        out.push(gedeon(
+            Key::Date,
+            Val::Date(d),
+            "date",
+            confidence::TEXT,
+            "date trouvée dans le texte".into(),
+        ));
     }
-    if s.amount.is_some() {
-        s.reasons.insert("amount".into(), "QR-facture".into());
+
+    // 1. QR-facture : montant pour chaque champ « montant » (seuls ceux de la
+    //    catégorie retenue sont écrits) et créancier, comparé à l'identique.
+    if let Some(q) = qr {
+        if let Some(a) = &q.amount {
+            let monetary: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM custom_fields WHERE kind = 'monetary' ORDER BY created_at",
+            )
+            .fetch_all(pool)
+            .await?;
+            for f in monetary {
+                out.push(gedeon(
+                    Key::Custom(f),
+                    Val::Json(serde_json::Value::String(a.clone())),
+                    "qr",
+                    confidence::QR,
+                    "QR-facture".into(),
+                ));
+            }
+        }
+        let creditor = q.creditor.name.trim();
+        if !catalog::name_key(creditor).is_empty() {
+            let id = catalog::ensure_correspondent(pool, creditor, &[], "qr").await?;
+            out.push(gedeon(
+                Key::Correspondent,
+                Val::Id(id),
+                "qr",
+                confidence::QR,
+                "créancier de la QR-facture".into(),
+            ));
+        }
     }
+
+    // 2. Règles : toutes celles qui s'appliquent proposent leurs valeurs.
     let folded = fold(text);
     let mut ibans: Vec<String> = IBAN_IN_TEXT
         .find_iter(&text.to_uppercase())
@@ -275,9 +340,6 @@ pub async fn compute(
     if let Some(q) = qr {
         ibans.push(q.iban.clone());
     }
-
-    // 1. Règles, dans l'ordre : la première qui propose une catégorie (ou un
-    //    correspondant) l'emporte ; les étiquettes s'additionnent.
     for rule in list_rules(pool).await?.into_iter().filter(|r| r.enabled) {
         let matched = match rule.kind {
             RuleKind::Keyword => count_words(&folded, &fold(rule.pattern.trim())) > 0,
@@ -287,141 +349,196 @@ pub async fn compute(
         if !matched {
             continue;
         }
+        let p = f32::from(rule.confidence) / 100.0;
         let why = format!("règle « {} »", rule.name);
-        if s.category_id.is_none() && rule.category_id.is_some() {
-            s.category_id = rule.category_id;
-            s.reasons.insert("category_id".into(), why.clone());
+        if let Some(c) = rule.category_id {
+            out.push(gedeon(Key::Category, Val::Id(c), "rule", p, why.clone()));
         }
-        if s.correspondent_id.is_none() && rule.correspondent_id.is_some() {
-            s.correspondent_id = rule.correspondent_id;
-            s.reasons.insert("correspondent_id".into(), why.clone());
+        if let Some(c) = rule.correspondent_id {
+            out.push(gedeon(
+                Key::Correspondent,
+                Val::Id(c),
+                "rule",
+                p,
+                why.clone(),
+            ));
         }
-        if !rule.tag_ids.is_empty() {
-            for t in rule.tag_ids {
-                if !s.tag_ids.contains(&t) {
-                    s.tag_ids.push(t);
-                }
-            }
-            s.reasons.entry("tag_ids".into()).or_insert(why);
-        }
-    }
-
-    // 2. Correspondant reconnu par son nom ou un alias (créancier de la QR-facture
-    //    en priorité, puis occurrences dans le texte, le début du document compte double).
-    if s.correspondent_id.is_none() {
-        let head: String = folded.chars().take(3000).collect();
-        let creditor = qr.map(|q| fold(&q.creditor.name));
-        let mut best: Option<(Uuid, usize, &'static str)> = None;
-        for c in catalog::list_correspondents(pool).await? {
-            let mut score = 0;
-            let mut why = "nom trouvé dans le texte";
-            for name in std::iter::once(&c.name).chain(c.aliases.iter()) {
-                let n = fold(name.trim());
-                if n.chars().count() < 3 {
-                    continue;
-                }
-                if creditor
-                    .as_deref()
-                    .is_some_and(|cr| cr == n || count_words(cr, &n) > 0)
-                {
-                    score += 100;
-                    why = "créancier de la QR-facture";
-                }
-                score += count_words(&folded, &n) + count_words(&head, &n);
-            }
-            if score > 0 && best.is_none_or(|(_, b, _)| score > b) {
-                best = Some((c.id, score, why));
-            }
-        }
-        if let Some((id, _, why)) = best {
-            s.correspondent_id = Some(id);
-            s.reasons.insert("correspondent_id".into(), why.into());
+        for t in rule.tag_ids {
+            out.push(gedeon(Key::Tag(t), Val::Tag(true), "rule", p, why.clone()));
         }
     }
 
-    // 3. Similarité : catégorie la plus fréquente des documents déjà classés de ce correspondant.
-    if s.category_id.is_none()
-        && let Some(corr) = s.correspondent_id
+    // 3. Correspondant dont le nom ou un alias figure dans le texte (le début du
+    //    document compte double).
+    if let Some(id) = name_in_text(pool, &folded).await? {
+        out.push(gedeon(
+            Key::Correspondent,
+            Val::Id(id),
+            "name",
+            confidence::TEXT,
+            "nom trouvé dans le texte".into(),
+        ));
+    }
+
+    // 4. Catégorie habituelle du correspondant le plus sûr, d'après ses documents
+    //    confirmés.
+    let best = out
+        .iter()
+        .filter(|c| c.key == Key::Correspondent)
+        .max_by(|a, b| a.confidence.total_cmp(&b.confidence))
+        .and_then(|c| match c.value {
+            Val::Id(id) => Some(id),
+            _ => None,
+        });
+    if let Some(corr) = best
+        && let Some((cat, why)) = habitual_category(pool, corr).await?
     {
-        let rows: Vec<(Uuid, i64)> = sqlx::query_as(
-            "SELECT category_id, count(*) FROM documents
-                 WHERE correspondent_id = $1 AND status = 'confirmed' AND deleted_at IS NULL
-                   AND category_id IS NOT NULL
-                 GROUP BY category_id ORDER BY count(*) DESC",
-        )
-        .bind(corr)
-        .fetch_all(pool)
-        .await?;
-        let total: i64 = rows.iter().map(|r| r.1).sum();
-        if let Some((cat, n)) = rows.first()
-            && *n >= 2
-            && n * 10 >= total * 6
-        {
-            s.category_id = Some(*cat);
-            s.reasons.insert(
-                "category_id".into(),
-                format!("{n} documents classés de ce correspondant sur {total}"),
-            );
+        out.push(gedeon(
+            Key::Category,
+            Val::Id(cat),
+            "habit",
+            confidence::TEXT,
+            why,
+        ));
+    }
+    Ok(out)
+}
+
+/// Correspondant le plus cité dans le texte (nom ou alias, sans accents ni casse).
+async fn name_in_text(pool: &PgPool, folded: &str) -> Result<Option<Uuid>> {
+    let head: String = folded.chars().take(3000).collect();
+    let mut best: Option<(Uuid, usize)> = None;
+    for c in catalog::list_correspondents(pool).await? {
+        let mut score = 0;
+        for name in std::iter::once(&c.name).chain(c.aliases.iter()) {
+            let n = fold(name.trim());
+            if n.chars().count() < 3 {
+                continue;
+            }
+            score += count_words(folded, &n) + count_words(&head, &n);
+        }
+        if score > 0 && best.is_none_or(|(_, b)| score > b) {
+            best = Some((c.id, score));
+        }
+    }
+    Ok(best.map(|b| b.0))
+}
+
+/// Catégorie de la majorité (60 %, au moins deux) des documents confirmés du
+/// correspondant ; jamais les auto-confirmés (pas d'auto-renforcement).
+async fn habitual_category(pool: &PgPool, corr: Uuid) -> Result<Option<(Uuid, String)>> {
+    let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT category_id, count(*) FROM documents
+         WHERE correspondent_id = $1 AND status = 'confirmed' AND deleted_at IS NULL
+           AND category_id IS NOT NULL
+         GROUP BY category_id ORDER BY count(*) DESC",
+    )
+    .bind(corr)
+    .fetch_all(pool)
+    .await?;
+    let total: i64 = rows.iter().map(|r| r.1).sum();
+    Ok(rows.first().and_then(|(cat, n)| {
+        (*n >= 2 && n * 10 >= total * 6).then(|| {
+            (
+                *cat,
+                format!("{n} documents confirmés de ce correspondant sur {total}"),
+            )
+        })
+    }))
+}
+
+/// Calcule (ou recalcule) les candidats de Gedeon d'un document non confirmé, à
+/// partir du texte et de la QR-facture enregistrés ; les documents semblables
+/// (`similar`) sont mis à jour à part. Retourne `false` pour un document confirmé,
+/// supprimé ou absent.
+pub async fn refresh(pool: &PgPool, id: Uuid) -> Result<bool> {
+    let row: Option<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT content, extracted FROM documents
+         WHERE id = $1 AND status <> 'confirmed' AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((content, extracted)) = row else {
+        return Ok(false);
+    };
+    let qr: Option<QrBill> = extracted
+        .get("qr_bill")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok());
+    let date = crate::dates::document_date(&content, chrono::Utc::now().date_naive());
+    let new = candidates(pool, &content, qr.as_ref(), date).await?;
+    let mut conn = pool.acquire().await?;
+    candidates::replace(
+        &mut conn,
+        id,
+        candidates::Source::Gedeon,
+        candidates::Scope::Except(&["similar"]),
+        &new,
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Documents touchés par « réappliquer les règles » : non confirmés et lus.
+const REAPPLY_FILTER: &str = "d.status <> 'confirmed' AND d.deleted_at IS NULL
+     AND NOT EXISTS (SELECT 1 FROM document_files f
+                     WHERE f.document_id = d.id AND f.processed_at IS NULL)";
+
+/// Aperçu de « réappliquer les règles aux documents non confirmés ».
+pub async fn reapply_count(pool: &PgPool) -> Result<i64> {
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM documents d WHERE {REAPPLY_FILTER}"
+    ))
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Réapplique les règles (et les autres méthodes de Gedeon) aux documents non
+/// confirmés, en tâche de fond. Retourne le nombre de documents mis en file.
+pub async fn reapply(pool: &PgPool) -> Result<u64> {
+    Ok(sqlx::query(&format!(
+        "INSERT INTO jobs (kind, document_id, priority)
+         SELECT $1, d.id, $2 FROM documents d WHERE {REAPPLY_FILTER}
+         ON CONFLICT (kind, document_id) WHERE status = 'queued' DO NOTHING"
+    ))
+    .bind(crate::jobs::REAPPLY_RULES)
+    .bind(crate::jobs::PRIORITY_BACKGROUND)
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
+/// Suggestions de la migration depuis Mayan : meilleur candidat de chaque champ.
+/// Sans QR-facture, rien n'est créé.
+pub async fn compute(pool: &PgPool, text: &str, date: Option<NaiveDate>) -> Result<Suggestions> {
+    use candidates::{Key, Val};
+    let mut all = candidates(pool, text, None, date).await?;
+    // Plus sûr d'abord ; à égalité, l'ordre des règles.
+    all.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+    let mut s = Suggestions::default();
+    for c in all {
+        match (c.key, &c.value) {
+            (Key::Category, Val::Id(id)) if s.category_id.is_none() => {
+                s.category_id = Some(*id);
+                s.reasons.insert("category_id".into(), c.reason);
+            }
+            (Key::Correspondent, Val::Id(id)) if s.correspondent_id.is_none() => {
+                s.correspondent_id = Some(*id);
+                s.reasons.insert("correspondent_id".into(), c.reason);
+            }
+            (Key::Date, Val::Date(d)) if s.document_date.is_none() => {
+                s.document_date = Some(*d);
+                s.reasons.insert("document_date".into(), c.reason);
+            }
+            (Key::Tag(t), _) if !s.tag_ids.contains(&t) => {
+                s.tag_ids.push(t);
+                s.reasons.entry("tag_ids".into()).or_insert(c.reason);
+            }
+            _ => {}
         }
     }
     Ok(s)
-}
-
-/// Méthode de Gedeon d'après le motif d'une suggestion.
-fn method_of(reason: &str) -> &'static str {
-    if reason.starts_with("règle") {
-        "rule"
-    } else if reason.starts_with("créancier") || reason == "QR-facture" {
-        "qr"
-    } else if reason.starts_with("nom trouvé") {
-        "name"
-    } else if reason.starts_with("date trouvée") {
-        "date"
-    } else if reason.contains("documents semblables") {
-        "similar"
-    } else if reason.contains("documents classés") {
-        "habit"
-    } else {
-        "gedeon"
-    }
-}
-
-/// Confiance des méthodes de Gedeon.
-pub const GEDEON_CONFIDENCE: f32 = 0.5;
-
-/// Candidats de Gedeon tirés des suggestions. Le montant de la QR-facture est
-/// proposé pour chaque champ « montant » (`monetary`) : seuls ceux de la catégorie
-/// retenue sont écrits sur le document.
-pub fn to_candidates(s: &Suggestions, monetary: &[Uuid]) -> Vec<candidates::New> {
-    use candidates::{Key, New, Source, Val};
-    let reason = |k: &str| s.reasons.get(k).cloned().unwrap_or_default();
-    let new = |key: Key, value: Val, k: &str| {
-        let r = reason(k);
-        New::new(key, value, Source::Gedeon, method_of(&r), GEDEON_CONFIDENCE).because(r)
-    };
-    let mut out = Vec::new();
-    if let Some(c) = s.category_id {
-        out.push(new(Key::Category, Val::Id(c), "category_id"));
-    }
-    if let Some(c) = s.correspondent_id {
-        out.push(new(Key::Correspondent, Val::Id(c), "correspondent_id"));
-    }
-    if let Some(d) = s.document_date {
-        out.push(new(Key::Date, Val::Date(d), "document_date"));
-    }
-    for t in &s.tag_ids {
-        out.push(new(Key::Tag(*t), Val::Tag(true), "tag_ids"));
-    }
-    if let Some(a) = &s.amount {
-        for f in monetary {
-            out.push(new(
-                Key::Custom(*f),
-                Val::Json(serde_json::Value::String(a.clone())),
-                "amount",
-            ));
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -438,6 +555,7 @@ mod tests {
             correspondent_id: None,
             tag_ids: vec![],
             enabled: true,
+            confidence: RULE_CONFIDENCE,
         };
         assert!(validate(&base).is_ok());
         assert!(
@@ -459,6 +577,20 @@ mod tests {
             validate(&RuleInput {
                 kind: RuleKind::Iban,
                 pattern: "CH12".into(),
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate(&RuleInput {
+                confidence: 49,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate(&RuleInput {
+                confidence: 101,
                 ..base.clone()
             })
             .is_err()

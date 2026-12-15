@@ -324,7 +324,7 @@ pub async fn check(
     }
     let found = dates::find_dates(text, today);
     let text_date = dates::document_date(text, today);
-    let s = suggest::compute(pool, text, None, text_date).await?;
+    let s = suggest::compute(pool, text, text_date).await?;
 
     if cfg.category
         && let (Some(current), Some(id)) = (&p.category, s.category_id)

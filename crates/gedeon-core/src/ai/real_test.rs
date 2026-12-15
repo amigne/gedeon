@@ -81,6 +81,7 @@ fn catalog() -> Catalog {
         notes: String::new(),
         aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
         document_count: 0,
+        auto_created: false,
     };
     let correspondents = vec![
         corr(301, "Électricité du Lac", &["EDL SA"]),
