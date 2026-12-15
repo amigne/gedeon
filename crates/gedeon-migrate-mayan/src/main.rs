@@ -50,7 +50,8 @@ enum Command {
         /// Rapport détaillé (JSON).
         #[arg(short, long)]
         report: Option<PathBuf>,
-        /// Lit aussi le texte OCR pour le contrôle de cohérence (plus lent).
+        /// Lit aussi le texte OCR de Mayan pour affiner l'estimation du coût de l'IA
+        /// (plus lent).
         #[arg(long)]
         with_text: bool,
     },
@@ -62,6 +63,10 @@ enum Command {
         /// Nombre maximal de documents à créer lors de cette exécution.
         #[arg(long)]
         limit: Option<usize>,
+        /// Attend la lecture des documents importés par le worker (OCR, règles) avant
+        /// le rapport final, pour en donner les états calculés.
+        #[arg(long)]
+        wait: bool,
     },
 }
 
@@ -87,7 +92,7 @@ async fn main() -> anyhow::Result<()> {
     let mapping = MappingConfig::load(&cli.mapping)?;
     let client = Client::new(&mapping.mayan)?;
 
-    let (report_path, dry_run, limit, with_text) = match cli.command {
+    let (report_path, dry_run, limit, with_text, wait) = match cli.command {
         Command::Inventory { output } => {
             let s = inventory::skeleton(&client, &mapping.mayan).await?;
             match output {
@@ -99,8 +104,12 @@ async fn main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        Command::Plan { report, with_text } => (report, true, None, with_text),
-        Command::Import { report, limit } => (report, false, limit, false),
+        Command::Plan { report, with_text } => (report, true, None, with_text, false),
+        Command::Import {
+            report,
+            limit,
+            wait,
+        } => (report, false, limit, false, wait),
     };
 
     let config = Config::load(&cli.config).context("chargement de la configuration de Gedeon")?;
@@ -151,6 +160,7 @@ async fn main() -> anyhow::Result<()> {
             dry_run,
             limit,
             with_text,
+            wait,
             stop,
             progress: true,
         },

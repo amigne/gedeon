@@ -1,17 +1,13 @@
-//! Planification : regroupement des doublons, choix des valeurs, conflits,
-//! contrôle de cohérence avec le texte et statut final.
+//! Planification : regroupement des doublons, choix des valeurs et conflits. Les
+//! valeurs retenues deviennent des candidats `import` (F-64) ; l'état du document est
+//! calculé par Gedeon après sa lecture (OCR, règles, IA).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
-use gedeon_core::documents::Status;
 use gedeon_core::text::{count_words, fold};
-use gedeon_core::{dates, suggest};
 use serde::Serialize;
-use sqlx::PgPool;
-use uuid::Uuid;
 
-use crate::config::CheckConfig;
 use crate::mapping::{Candidate, FieldValue, Folder, Mapped, Origin, Rules};
 use crate::mayan::MayanDoc;
 
@@ -29,7 +25,8 @@ pub enum NoteField {
     Info,
 }
 
-/// Écart à vérifier (alimente l'écran de revue).
+/// Conflit entre valeurs de Mayan (la valeur écartée devient aussi un candidat
+/// `import`) ou remarque sans valeur (gardée dans les notes du document).
 #[derive(Debug, Clone, Serialize)]
 pub struct Note {
     pub field: NoteField,
@@ -74,7 +71,6 @@ pub struct Planned {
     pub tags: BTreeSet<String>,
     pub folders: BTreeSet<Folder>,
     pub review: Vec<Note>,
-    pub status: Status,
     #[serde(skip)]
     pub primary: MayanDoc,
 }
@@ -246,7 +242,7 @@ fn merge(checksum: String, group: Vec<Item>, rules: &Rules<'_>) -> Planned {
             others.join(", ")
         ));
     }
-    let mut p = Planned {
+    Planned {
         mayan_ids: group.iter().map(|i| i.doc.id).collect(),
         checksum,
         title,
@@ -259,130 +255,8 @@ fn merge(checksum: String, group: Vec<Item>, rules: &Rules<'_>) -> Planned {
         tags,
         folders,
         review,
-        status: Status::Unconfirmed,
         primary: group[0].doc.clone(),
-    };
-    p.status = status(&p);
-    p
-}
-
-/// Confirmé si Mayan fournit une catégorie ou un correspondant sans écart ; non
-/// confirmé sinon (règle revue par l'issue #13).
-pub fn status(p: &Planned) -> Status {
-    if (p.category.is_none() && p.correspondent.is_none()) || !p.review.is_empty() {
-        Status::Unconfirmed
-    } else {
-        Status::Confirmed
     }
-}
-
-/// Noms du catalogue Gedeon, pour comparer les suggestions aux valeurs Mayan.
-#[derive(Default)]
-pub struct Names {
-    pub categories: HashMap<Uuid, String>,
-    pub correspondents: HashMap<Uuid, String>,
-    /// Nom replié d'un correspondant → ses noms et variantes repliés.
-    pub variants: HashMap<String, Vec<String>>,
-}
-
-impl Names {
-    pub async fn load(pool: &PgPool) -> anyhow::Result<Self> {
-        let mut n = Self::default();
-        let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, name FROM categories")
-            .fetch_all(pool)
-            .await?;
-        n.categories.extend(rows);
-        let rows: Vec<(Uuid, String, Vec<String>)> = sqlx::query_as(
-            "SELECT c.id, c.name, ARRAY(SELECT a.alias FROM correspondent_aliases a
-                                         WHERE a.correspondent_id = c.id)
-             FROM correspondents c",
-        )
-        .fetch_all(pool)
-        .await?;
-        for (id, name, aliases) in rows {
-            let mut v: Vec<String> = aliases.iter().map(|a| fold(a)).collect();
-            v.push(fold(&name));
-            n.variants.insert(fold(&name), v);
-            n.correspondents.insert(id, name);
-        }
-        Ok(n)
-    }
-}
-
-/// Compare les valeurs retenues à l'analyse du texte (règles, correspondants
-/// reconnus, dates) et ajoute les écarts ; recalcule le statut.
-pub async fn check(
-    pool: &PgPool,
-    names: &Names,
-    cfg: &CheckConfig,
-    p: &mut Planned,
-    text: &str,
-    today: NaiveDate,
-) -> anyhow::Result<()> {
-    if text.trim().is_empty() {
-        return Ok(());
-    }
-    let found = dates::find_dates(text, today);
-    let text_date = dates::document_date(text, today);
-    let s = suggest::compute(pool, text, text_date).await?;
-
-    if cfg.category
-        && let (Some(current), Some(id)) = (&p.category, s.category_id)
-        && s.reasons
-            .get("category_id")
-            .is_some_and(|r| r.starts_with("règle"))
-        && let Some(name) = names.categories.get(&id)
-        && fold(name) != fold(current)
-    {
-        p.review.push(Note {
-            field: NoteField::Category,
-            current: Some(current.clone()),
-            proposed: Some(name.clone()),
-            message: format!(
-                "catégorie différente selon le texte ({})",
-                s.reasons["category_id"]
-            ),
-        });
-    }
-
-    if cfg.correspondent
-        && let (Some(current), Some(id)) = (&p.correspondent, s.correspondent_id)
-        && let Some(name) = names.correspondents.get(&id)
-        && fold(name) != fold(current)
-    {
-        let folded = fold(text);
-        let variants = names
-            .variants
-            .get(&fold(current))
-            .cloned()
-            .unwrap_or_else(|| vec![fold(current)]);
-        if !variants.iter().any(|v| count_words(&folded, v) > 0) {
-            p.review.push(Note {
-                field: NoteField::Correspondent,
-                current: Some(current.clone()),
-                proposed: Some(name.clone()),
-                message: "correspondant absent du texte, un autre y est reconnu".into(),
-            });
-        }
-    }
-
-    if cfg.date
-        && let Some(d) = p.date
-        && matches!(p.date_origin, Some(Origin::Metadata | Origin::Title))
-        && !found.is_empty()
-        && !found.iter().any(|f| f.date == d)
-    {
-        p.review.push(Note {
-            field: NoteField::Date,
-            current: Some(d.to_string()),
-            proposed: text_date
-                .or(found.first().map(|f| f.date))
-                .map(|d| d.to_string()),
-            message: "date absente du texte".into(),
-        });
-    }
-    p.status = status(p);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -474,13 +348,12 @@ pattern = '^(?P<correspondent>[^:]+?) : .+$'
         assert!(p.tags.contains("t1") && p.tags.contains("t2") && p.tags.contains("t3"));
         let fields: Vec<NoteField> = p.review.iter().map(|n| n.field).collect();
         assert_eq!(fields, vec![NoteField::Category, NoteField::Date]);
-        assert_eq!(p.status, Status::Unconfirmed);
         assert!(
             p.notes
                 .contains("Doublons Mayan fusionnés : n° 2 (conservé), 3, 1")
         );
 
         assert_eq!(plans[1].mayan_ids, vec![4]);
-        assert_eq!(plans[1].status, Status::Confirmed);
+        assert!(plans[1].review.is_empty());
     }
 }

@@ -47,7 +47,6 @@
 		added_to: params.get('added_to') ?? '',
 		deadline_before: params.get('deadline_before') ?? '',
 		doubtful: params.get('doubtful') === 'true',
-		ai_gap: params.get('ai_gap') === 'true',
 		ai_failed: params.get('ai_failed') === 'true',
 		missing_required: params.get('missing_required') === 'true',
 		field_id: params.get('field_id') ?? '',
@@ -60,7 +59,7 @@
 	});
 	let selectedTags = $derived(filters.tags ? filters.tags.split(',').filter(Boolean) : []);
 	let advancedCount = $derived(
-		[filters.folder_id, filters.date_from, filters.date_to, filters.added_from, filters.added_to, filters.deadline_before, filters.field_id, filters.doubtful, filters.ai_gap, filters.ai_failed, filters.missing_required].filter(
+		[filters.folder_id, filters.date_from, filters.date_to, filters.added_from, filters.added_to, filters.deadline_before, filters.field_id, filters.doubtful, filters.ai_failed, filters.missing_required].filter(
 			Boolean
 		).length + (selectedTags.length > 1 ? 1 : 0)
 	);
@@ -501,13 +500,6 @@
 						checked={filters.doubtful}
 						onchange={(e) => setFilter({ doubtful: e.currentTarget.checked })}
 					/> Lecture douteuse</label
-				>
-				<label class="row nowrap"
-					><input
-						type="checkbox"
-						checked={filters.ai_gap}
-						onchange={(e) => setFilter({ ai_gap: e.currentTarget.checked })}
-					/> Écart avec l’IA</label
 				>
 				<label class="row nowrap"
 					><input

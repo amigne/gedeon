@@ -147,10 +147,8 @@ pub struct Detail {
     /// Dernière proposition de l'IA (F-60) et son éventuel échec.
     pub ai_suggested_at: Option<chrono::DateTime<chrono::Utc>>,
     pub ai_error: Option<String>,
-    /// Proposition de l'IA (candidats actifs de l'IA), pour l'affichage des écarts.
+    /// Proposition de l'IA (candidats actifs de l'IA).
     pub ai_proposal: Option<Value>,
-    /// La reprise du fonds migré (F-62) a trouvé un écart avec le classement.
-    pub ai_gap: bool,
     /// Qualité de lecture estimée (F-63), de 0 à 1.
     pub read_quality: Option<f32>,
     /// Envoi dont fait partie le document (issue #4) et ses autres documents.
@@ -194,14 +192,13 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
     .fetch_one(pool)
     .await?;
     #[allow(clippy::type_complexity)]
-    let (ai_suggested_at, ai_error, ai_gap, read_quality, shipment_id): (
+    let (ai_suggested_at, ai_error, read_quality, shipment_id): (
         Option<chrono::DateTime<chrono::Utc>>,
         Option<String>,
-        bool,
         Option<f32>,
         Option<Uuid>,
     ) = sqlx::query_as(
-        "SELECT ai_suggested_at, ai_error, ai_gap, read_quality, shipment_id
+        "SELECT ai_suggested_at, ai_error, read_quality, shipment_id
          FROM documents WHERE id = $1",
     )
     .bind(id)
@@ -284,7 +281,6 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
         ai_suggested_at,
         ai_error,
         ai_proposal,
-        ai_gap,
         read_quality,
         shipment_id,
         shipment: match shipment_id {
@@ -381,9 +377,6 @@ pub struct ListFilter {
     /// Lecture douteuse (F-63) : qualité de lecture estimée sous le seuil.
     #[serde(default)]
     pub doubtful: bool,
-    /// Écart entre la proposition de la reprise par l'IA et le classement (F-62).
-    #[serde(default)]
-    pub ai_gap: bool,
     /// Champs obligatoires de la catégorie sans valeur (documents confirmés avant
     /// l'ajout d'un champ obligatoire, F-64).
     #[serde(default)]
@@ -627,9 +620,6 @@ fn push_filters(
     if f.doubtful {
         qb.push(" AND d.read_quality < ")
             .push_bind(crate::quality::DOUBTFUL_BELOW);
-    }
-    if f.ai_gap {
-        qb.push(" AND d.ai_gap");
     }
     if f.missing_required {
         qb.push(
@@ -1491,9 +1481,8 @@ pub async fn confirm(
     sqlx::query(
         "UPDATE documents SET status = 'confirmed', confirmed_at = now(), confirmed_by = $2,
              confirmed_by_name = $3, returned = false, updated_at = now(),
-             -- Valider vaut examen de l'écart avec la proposition de l'IA, et
-             -- traitement à la main d'une proposition en échec.
-             ai_gap = false, ai_error = NULL
+             -- Valider vaut traitement à la main d'une proposition en échec.
+             ai_error = NULL
          WHERE id = $1",
     )
     .bind(id)

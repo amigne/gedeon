@@ -499,38 +499,6 @@ pub async fn reapply(pool: &PgPool) -> Result<u64> {
     .rows_affected())
 }
 
-/// Suggestions de la migration depuis Mayan : meilleur candidat de chaque champ.
-/// Sans QR-facture, rien n'est créé.
-pub async fn compute(pool: &PgPool, text: &str, date: Option<NaiveDate>) -> Result<Suggestions> {
-    use candidates::{Key, Val};
-    let mut all = candidates(pool, text, None, date).await?;
-    // Plus sûr d'abord ; à égalité, l'ordre des règles.
-    all.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
-    let mut s = Suggestions::default();
-    for c in all {
-        match (c.key, &c.value) {
-            (Key::Category, Val::Id(id)) if s.category_id.is_none() => {
-                s.category_id = Some(*id);
-                s.reasons.insert("category_id".into(), c.reason);
-            }
-            (Key::Correspondent, Val::Id(id)) if s.correspondent_id.is_none() => {
-                s.correspondent_id = Some(*id);
-                s.reasons.insert("correspondent_id".into(), c.reason);
-            }
-            (Key::Date, Val::Date(d)) if s.document_date.is_none() => {
-                s.document_date = Some(*d);
-                s.reasons.insert("document_date".into(), c.reason);
-            }
-            (Key::Tag(t), _) if !s.tag_ids.contains(&t) => {
-                s.tag_ids.push(t);
-                s.reasons.entry("tag_ids".into()).or_insert(c.reason);
-            }
-            _ => {}
-        }
-    }
-    Ok(s)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

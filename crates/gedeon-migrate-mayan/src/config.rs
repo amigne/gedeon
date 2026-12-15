@@ -137,7 +137,9 @@ impl Default for ImportConfig {
     }
 }
 
-/// Contrôle de cohérence : valeurs issues de Mayan comparées à l'analyse du texte.
+/// Ancien contrôle de cohérence avec le texte : accepté pour ne pas invalider les
+/// fichiers existants, mais **ignoré** depuis F-64 (Gedeon compare lui-même ses
+/// propres candidats à ceux de l'import).
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CheckConfig {

@@ -305,8 +305,6 @@ export interface DocumentDetail extends DocumentSummary {
 	ai_suggested_at: string | null;
 	ai_error: string | null;
 	ai_proposal: AiProposal | null;
-	/** La reprise du fonds migré a trouvé un écart avec le classement. */
-	ai_gap: boolean;
 	/** Qualité de lecture estimée, de 0 à 1. */
 	read_quality: number | null;
 	/** Identifiants d'origine (document importé d'un autre logiciel). */

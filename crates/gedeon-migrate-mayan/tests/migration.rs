@@ -304,6 +304,7 @@ async fn go(env: &Env, pool: &PgPool, dry_run: bool) -> Report {
             dry_run,
             limit: None,
             with_text: true,
+            wait: false,
             stop: Arc::new(AtomicBool::new(false)),
             progress: false,
         },
@@ -379,6 +380,13 @@ async fn migration_complete(pool: PgPool) {
     assert_eq!(count(&pool, "document_external_refs").await, 0);
     let unrecognized = &r.unrecognized["cabinets"];
     assert_eq!(unrecognized["Maison/Travaux"], 1);
+    // Estimation du coût de l'IA (désactivée ici : aucun appel prévu).
+    let ai = r.ai.as_ref().unwrap();
+    assert_eq!(ai.documents, 4);
+    assert!(!ai.enabled);
+    assert!(ai.max_micros >= ai.likely_micros && ai.likely_micros > 0);
+    assert!(r.summary().contains("aucun appel"), "{}", r.summary());
+    assert!(r.states.is_empty());
 
     // 2. Import.
     let r = go(&env, &pool, false).await;
@@ -388,6 +396,13 @@ async fn migration_complete(pool: PgPool) {
     assert!(r.errors[0].message.contains("empreinte"));
     assert_eq!(count(&pool, "documents").await, 3);
     assert_eq!(count(&pool, "document_external_refs").await, 4);
+    // Rapport final : états calculés après la lecture par Gedeon (ici, pas encore lus).
+    assert_eq!(
+        r.states.get("en cours de lecture"),
+        Some(&3),
+        "{:?}",
+        r.states
+    );
 
     // Document fusionné (Mayan 1 + 2).
     let d1 = doc_by_ref(&pool, 1).await;
@@ -407,7 +422,23 @@ async fn migration_complete(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(title, "Facture électricité février");
-    assert_eq!(status, "confirmed");
+    // Plus de statut décidé par l'outil : non confirmé, l'état est calculé par Gedeon
+    // après la lecture du document (F-64).
+    assert_eq!(status, "unconfirmed");
+    let cands: Vec<(String, String, String, f32)> = sqlx::query_as(
+        "SELECT field, source::text, method, confidence FROM document_candidates
+         WHERE document_id = $1 AND field IN ('category', 'correspondent', 'date')
+         ORDER BY field",
+    )
+    .bind(d1)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cands.len(), 3, "{cands:?}");
+    for (_, source, method, confidence) in &cands {
+        assert_eq!((source.as_str(), method.as_str()), ("import", "migration"));
+        assert!((confidence - 0.75).abs() < 1e-6);
+    }
     assert_eq!(source, "mayan");
     assert_eq!(date, chrono::NaiveDate::from_ymd_opt(2024, 2, 1));
     assert_eq!(
