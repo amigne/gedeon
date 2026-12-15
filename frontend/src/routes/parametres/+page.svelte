@@ -15,6 +15,7 @@
 		MailSettings,
 		SemanticSettings,
 		AiSettings,
+		ClassificationSettings,
 		type Field,
 		type FieldKind,
 		type Rule,
@@ -32,6 +33,7 @@
 		| 'backups'
 		| 'mail'
 		| 'semantic'
+		| 'classification'
 		| 'ai';
 	let tabs = $derived<[Tab, string][]>([
 		['categories', 'Catégories'],
@@ -45,6 +47,7 @@
 					['backups', 'Sauvegardes'],
 					['mail', 'E-mail'],
 					['semantic', 'Recherche par le sens'],
+					['classification', 'Classement automatique'],
 					['ai', 'Classification par l’IA']
 				] as [Tab, string][])
 			: [])
@@ -586,6 +589,8 @@
 	<MailSettings />
 {:else if tab === 'semantic'}
 	<SemanticSettings />
+{:else if tab === 'classification'}
+	<ClassificationSettings />
 {:else if tab === 'ai'}
 	<AiSettings />
 {:else if tab === 'rules'}

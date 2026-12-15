@@ -317,7 +317,7 @@ test('échéances : accueil, fiche, filtre et réglage des rappels', async ({ pa
 	expect(r.digest).toBe('daily');
 });
 
-test('recherche par le sens : désactivée par défaut, plein texte inchangé', async ({ page }) => {
+test('recherche par le sens désactivée par défaut ; réglages du classement automatique', async ({ page }) => {
 	await login(page, ADMIN, PASSWORD);
 	await page.goto('/parametres');
 	await page.getByRole('button', { name: 'Recherche par le sens' }).click();
@@ -330,6 +330,25 @@ test('recherche par le sens : désactivée par défaut, plein texte inchangé', 
 	await expect(page.getByLabel('Par le sens')).toHaveCount(0);
 	const list = await (await page.request.get('/api/v1/documents?q=facture')).json();
 	expect(list.semantic).toBeUndefined();
+
+	// Classement automatique : réglages, échantillon et mesures.
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'Classement automatique' }).click();
+	await expect(page.getByRole('heading', { name: 'Mesures' })).toBeVisible();
+	await expect(page.getByText(/Palier en cours : tous les documents/)).toBeVisible();
+	const field = page.getByLabel('Garde-fou : erreurs tolérées (%)');
+	await expect(field).toHaveValue('5');
+	await field.fill('6');
+	await page.getByRole('button', { name: 'Enregistrer' }).click();
+	await expect(page.getByText('Réglages enregistrés.')).toBeVisible();
+	const saved = await (await page.request.get('/api/v1/settings/classification')).json();
+	expect(saved.guard_errors).toBe(6);
+	const me = await (await page.request.get('/api/v1/auth/me')).json();
+	const back = await page.request.put('/api/v1/settings/classification', {
+		data: { ...saved, guard_errors: 5 },
+		headers: { 'x-csrf-token': me.csrf_token }
+	});
+	expect(back.status()).toBe(200);
 });
 
 test('classification par l’IA : réglages, proposition automatique et manuelle (faux fournisseur)', async ({

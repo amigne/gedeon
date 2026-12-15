@@ -83,6 +83,24 @@ pub async fn current(pool: &PgPool, backup_enabled: bool) -> Result<Vec<Incident
             ),
         });
     }
+    // Auto-confirmation suspendue par le garde-fou de l'échantillon (F-64).
+    let suspended: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT suspended_at FROM classification_settings")
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+    if let Some(at) = suspended {
+        out.push(Incident {
+            key: format!("classification:suspended:{}", at.timestamp()),
+            subject: "Auto-confirmation suspendue".into(),
+            detail: format!(
+                "Trop d'erreurs parmi les {} derniers documents contrôlés :                  l'auto-confirmation est suspendue depuis le {} et tous les documents                  attendent une validation humaine.
+Un administrateur peut la reprendre                  dans Paramètres, Classement automatique, après examen des mesures.",
+                crate::sampling::GUARD_WINDOW,
+                at.format("%Y-%m-%d %H:%M UTC")
+            ),
+        });
+    }
     // Plafond de dépense de l'IA atteint pour le mois en cours.
     let ai_cap: Option<i32> = sqlx::query_scalar(
         "SELECT s.monthly_budget_cents FROM ai_usage u, ai_settings s

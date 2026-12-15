@@ -28,6 +28,7 @@ pub mod qrbill;
 pub mod quality;
 pub mod rebuild;
 pub mod restore;
+pub mod sampling;
 pub mod saved;
 pub mod semantic;
 pub mod sessions;
