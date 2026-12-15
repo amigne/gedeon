@@ -4,7 +4,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
-import { textPdf, unique } from './fixtures';
+import { dayInZone, textPdf, unique } from './fixtures';
 
 const ADMIN = process.env.GEDEON_E2E_USER ?? 'e2e';
 const PASSWORD = process.env.GEDEON_E2E_PASSWORD ?? '';
@@ -279,8 +279,7 @@ test('échéances : accueil, fiche, filtre et réglage des rappels', async ({ pa
 	// Échéance dans 10 jours, posée par l'API (champ « Échéance » d'origine).
 	const list = await (await page.request.get(`/api/v1/documents?q=${word}`)).json();
 	const id = list.items[0].id;
-	const due = new Date(Date.now() + 10 * 86400_000);
-	const iso = `${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, '0')}-${String(due.getDate()).padStart(2, '0')}`;
+	const iso = dayInZone(10, test.info().project.use.timezoneId ?? 'UTC');
 	const me = await (await page.request.get('/api/v1/auth/me')).json();
 	const patched = await page.request.patch(`/api/v1/documents/${id}`, {
 		data: { fields: { '00000000-0000-7000-8000-000000000205': iso } },

@@ -35,3 +35,15 @@ export function textPdf(lines: string[]): Buffer {
 export function unique(prefix: string): string {
 	return `${prefix}${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
 }
+
+/**
+ * Date `days` jours après aujourd'hui (AAAA-MM-JJ), « aujourd'hui » étant pris dans le
+ * fuseau `timeZone` de l'application et du navigateur, et non dans celui du lanceur de
+ * tests (UTC dans le conteneur) : autour de minuit, les deux ne sont pas le même jour.
+ */
+export function dayInZone(days: number, timeZone: string): string {
+	const today = new Intl.DateTimeFormat('en-CA', { timeZone }).format(new Date());
+	const d = new Date(`${today}T00:00:00Z`);
+	d.setUTCDate(d.getUTCDate() + days);
+	return d.toISOString().slice(0, 10);
+}
