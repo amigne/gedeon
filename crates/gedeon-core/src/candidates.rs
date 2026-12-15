@@ -455,6 +455,12 @@ pub struct Settings {
     pub sampling_since: DateTime<Utc>,
     /// Auto-confirmation suspendue par le garde-fou.
     pub suspended_at: Option<DateTime<Utc>>,
+    /// Confiances des sources (en %) : étiquette fixée par la source d'arrivée,
+    /// QR-facture, import, méthodes de Gedeon qui lisent le texte.
+    pub conf_arrival: i16,
+    pub conf_qr: i16,
+    pub conf_import: i16,
+    pub conf_text: i16,
 }
 
 impl Default for Settings {
@@ -474,8 +480,17 @@ impl Default for Settings {
             guard_errors: 5,
             sampling_since: DateTime::<Utc>::MIN_UTC,
             suspended_at: None,
+            conf_arrival: 100,
+            conf_qr: 100,
+            conf_import: 75,
+            conf_text: 50,
         }
     }
+}
+
+/// Confiance (de 0 à 1) d'un réglage en %.
+pub fn pct(v: i16) -> f32 {
+    f32::from(v) / 100.0
 }
 
 impl Settings {
@@ -506,7 +521,7 @@ pub async fn settings(db: impl sqlx::PgExecutor<'_>) -> Result<Settings> {
     Ok(sqlx::query_as(
         "SELECT auto_confirm, auto_confirm_changed_at, threshold, gap, ai_high, ai_medium, ai_low,
                 sample_full, sample_mid_until, sample_mid_rate, sample_rate, guard_errors,
-                sampling_since, suspended_at
+                sampling_since, suspended_at, conf_arrival, conf_qr, conf_import, conf_text
          FROM classification_settings",
     )
     .fetch_optional(db)
@@ -963,6 +978,15 @@ pub struct SettingsInput {
     pub sample_rate: Option<i16>,
     #[serde(default)]
     pub guard_errors: Option<i16>,
+    /// Confiances des sources ; absentes : inchangées.
+    #[serde(default)]
+    pub conf_arrival: Option<i16>,
+    #[serde(default)]
+    pub conf_qr: Option<i16>,
+    #[serde(default)]
+    pub conf_import: Option<i16>,
+    #[serde(default)]
+    pub conf_text: Option<i16>,
 }
 
 /// Enregistre les réglages ; journalise l'activation ou la désactivation et
@@ -1002,11 +1026,26 @@ pub async fn save_settings(
             "échantillon : nombres de contrôles positifs, parts et seuil de 0 à 100 %".into(),
         ));
     }
+    let sources = (
+        input.conf_arrival.unwrap_or(before.conf_arrival),
+        input.conf_qr.unwrap_or(before.conf_qr),
+        input.conf_import.unwrap_or(before.conf_import),
+        input.conf_text.unwrap_or(before.conf_text),
+    );
+    if ![sources.0, sources.1, sources.2, sources.3]
+        .iter()
+        .all(|p| (0..=100).contains(p))
+    {
+        return Err(Error::Validation(
+            "confiances des sources : de 0 à 100 %".into(),
+        ));
+    }
     sqlx::query(
         "UPDATE classification_settings SET auto_confirm = $1, threshold = $2, gap = $3,
              ai_high = $4, ai_medium = $5, ai_low = $6,
              sample_full = $7, sample_mid_until = $8, sample_mid_rate = $9, sample_rate = $10,
-             guard_errors = $11,
+             guard_errors = $11, conf_arrival = $12, conf_qr = $13, conf_import = $14,
+             conf_text = $15,
              -- Paliers repris du début à chaque activation.
              sampling_since = CASE WHEN $1 AND NOT auto_confirm THEN now()
                                    ELSE sampling_since END,
@@ -1025,10 +1064,50 @@ pub async fn save_settings(
     .bind(mid_rate)
     .bind(rate)
     .bind(guard)
+    .bind(sources.0)
+    .bind(sources.1)
+    .bind(sources.2)
+    .bind(sources.3)
     .execute(pool)
     .await?;
-    let levels_changed = (high, medium, low) != (before.ai_high, before.ai_medium, before.ai_low);
-    if levels_changed {
+    let sources_changed = sources
+        != (
+            before.conf_arrival,
+            before.conf_qr,
+            before.conf_import,
+            before.conf_text,
+        );
+    if sources_changed {
+        // Candidats des documents non confirmés : nouvelle confiance par source.
+        sqlx::query(
+            "UPDATE document_candidates c SET confidence = CASE
+                 WHEN c.source = 'import' AND c.method = 'arrival' THEN $1
+                 WHEN c.source = 'gedeon' AND c.method = 'qr' THEN $2
+                 WHEN c.source = 'import' THEN $3
+                 ELSE $4 END / 100.0
+             FROM documents d
+             WHERE d.id = c.document_id AND d.status <> 'confirmed'
+               AND (c.source = 'import'
+                    OR (c.source = 'gedeon' AND c.method IN ('qr', 'name', 'date', 'similar', 'habit')))",
+        )
+        .bind(f32::from(sources.0))
+        .bind(f32::from(sources.1))
+        .bind(f32::from(sources.2))
+        .bind(f32::from(sources.3))
+        .execute(pool)
+        .await?;
+        audit::record(
+            pool,
+            actor,
+            "classification.source_confidences_changed",
+            None,
+            json!({ "arrival": sources.0, "qr": sources.1, "import": sources.2, "text": sources.3 }),
+        )
+        .await?;
+    }
+    let levels_changed =
+        sources_changed || (high, medium, low) != (before.ai_high, before.ai_medium, before.ai_low);
+    if (high, medium, low) != (before.ai_high, before.ai_medium, before.ai_low) {
         // Candidats de l'IA des documents non confirmés : nouvelle confiance.
         sqlx::query(
             "UPDATE document_candidates c SET confidence = CASE c.method

@@ -19,6 +19,10 @@
 		guard_errors: number;
 		sampling_since: string;
 		suspended_at: string | null;
+		conf_arrival: number;
+		conf_qr: number;
+		conf_import: number;
+		conf_text: number;
 	}
 	interface Rate {
 		key: string;
@@ -162,6 +166,26 @@
 				<input type="number" min="0" max="100" bind:value={form.gap} required />
 			</label>
 		</div>
+		<h2>Confiances des sources</h2>
+		<div class="grid3">
+			<label
+				>Étiquette de la source d’arrivée (%)
+				<input type="number" min="0" max="100" bind:value={form.conf_arrival} required />
+			</label>
+			<label>QR-facture (%) <input type="number" min="0" max="100" bind:value={form.conf_qr} required /></label>
+			<label
+				>Import et migration (%)
+				<input type="number" min="0" max="100" bind:value={form.conf_import} required />
+			</label>
+			<label
+				>Gedeon : nom, date, semblables, habitude (%)
+				<input type="number" min="0" max="100" bind:value={form.conf_text} required />
+			</label>
+		</div>
+		<p class="muted small">
+			Une valeur saisie ou validée par un humain est toujours à 100 % et finale. La confiance d’une règle se règle sur
+			la règle elle-même. Un changement s’applique aux candidats des documents non confirmés, puis l’état est recalculé.
+		</p>
 		<h2>Niveaux de l’IA</h2>
 		<div class="grid3">
 			<label>Élevé (%) <input type="number" min="0" max="100" bind:value={form.ai_high} required /></label>

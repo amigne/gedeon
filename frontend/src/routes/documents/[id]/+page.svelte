@@ -16,8 +16,9 @@
 		session,
 		SplitTool,
 		statusLabels,
-		suggestionsOf,
+		texts,
 		type AiStatus,
+		type Candidate,
 		type DocumentDetail,
 		type DocumentPage,
 		type Field,
@@ -105,52 +106,80 @@
 			fields: Object.fromEntries(d.fields.map((f) => [f.field_id, f.value]))
 		};
 		if (!d.files.some((f) => f.id === selectedFile)) selectedFile = d.files[0]?.id ?? null;
-		applySuggestions();
 		baseline = JSON.stringify(form);
 	}
 
-	// --- Suggestions (pré-remplissage des champs vides, jamais enregistré sans validation) ---
-	let suggested = $state<Record<string, string>>({});
+	// --- Valeurs candidates (F-64) : la valeur retenue est déjà celle du document ;
+	// les autres candidats se choisissent d'un clic, l'enregistrement les rend finals. ---
 	let baseline = '';
 	let dirty = $derived(doc !== null && JSON.stringify(form) !== baseline);
-	let sugg = $derived(suggestionsOf(doc));
-
-	function applySuggestions() {
-		suggested = {};
-		const d = doc;
-		if (!d || !canWrite || d.deleted_at || d.status === 'confirmed') return;
-		const s = suggestionsOf(d);
-		const why = (k: string) => s.reasons?.[k] ?? 'suggestion';
-		if (!form.category_id && s.category_id && catalog.category(s.category_id)) {
-			form.category_id = s.category_id;
-			suggested.category_id = why('category_id');
-		}
-		if (!form.correspondent_id && s.correspondent_id && catalog.correspondent(s.correspondent_id)) {
-			form.correspondent_id = s.correspondent_id;
-			suggested.correspondent_id = why('correspondent_id');
-		}
-		if (!form.document_date && s.document_date) {
-			form.document_date = s.document_date;
-			suggested.document_date = why('document_date');
-		}
-		const newTags = (s.tag_ids ?? []).filter((t) => catalog.tag(t) && !form.tag_ids.includes(t));
-		if (newTags.length) {
-			form.tag_ids = [...form.tag_ids, ...newTags];
-			suggested.tag_ids = why('tag_ids');
-		}
-		// Champs proposés : seulement ceux de la catégorie retenue.
-		const catFields = catalog.category(form.category_id || null)?.fields.map((cf) => cf.field_id) ?? [];
-		for (const [fid, v] of Object.entries(s.fields ?? {})) {
-			if (catFields.includes(fid) && (form.fields[fid] ?? '') === '' && v !== null) {
-				form.fields[fid] = v;
-				suggested[`field:${fid}`] = why(`field:${fid}`);
-			}
-		}
+	type FieldView = DocumentDetail['candidates']['fields'][number];
+	type Option = FieldView['options'][number];
+	function viewOf(field: Candidate['field'], fid?: string): FieldView | undefined {
+		return doc?.candidates.fields.find((f) => f.field === field && (f.field_id ?? null) === (fid ?? null));
 	}
-
-	/** Valeur suggérée d'un champ. */
-	function suggestedField(fid: string): unknown {
-		return sugg.fields?.[fid];
+	function optionLabel(field: Candidate['field'], fid: string | undefined, o: Option): string {
+		if (o.new_correspondent) return texts.candidates.newCorrespondent(o.new_correspondent.name);
+		const v = o.value;
+		if (v === null || v === undefined || v === '') return texts.candidates.none;
+		if (field === 'category') return catalog.category(String(v))?.name ?? '?';
+		if (field === 'correspondent') return catalog.correspondent(String(v))?.name ?? '?';
+		if (field === 'date') return formatDay(String(v));
+		if (field === 'tag') return (fid && catalog.tag(fid)?.name) || '?';
+		if (typeof v === 'boolean') return v ? 'Oui' : 'Non';
+		return String(v);
+	}
+	const percent = (score: number) => `${Math.round(score * 100)} %`;
+	const sourcesOf = (o: Option) => o.sources.map((x) => texts.sources[x] ?? x).join(' + ');
+	/** Le candidat est la valeur actuelle du formulaire. */
+	function isCurrent(field: Candidate['field'], fid: string | undefined, o: Option): boolean {
+		if (o.new_correspondent) return false;
+		const v = o.value ?? null;
+		if (field === 'category') return (form.category_id || null) === v;
+		if (field === 'correspondent') return (form.correspondent_id || null) === v;
+		if (field === 'date') return (form.document_date || null) === v;
+		if (field === 'custom' && fid) return JSON.stringify(form.fields[fid] ?? null) === JSON.stringify(v);
+		return false;
+	}
+	async function choose(field: Candidate['field'], fid: string | undefined, o: Option) {
+		if (o.new_correspondent) {
+			await createCorrespondent(o.new_correspondent);
+			return;
+		}
+		const v = o.value ?? null;
+		if (field === 'category') form.category_id = (v as string) ?? '';
+		else if (field === 'correspondent') form.correspondent_id = (v as string) ?? '';
+		else if (field === 'date') form.document_date = (v as string) ?? '';
+		else if (field === 'custom' && fid) form.fields = { ...form.fields, [fid]: v };
+	}
+	/** Étiquettes proposées sous 50 % (ou retirées du formulaire), à ajouter d'un clic. */
+	let proposedTags = $derived.by(() =>
+		(doc?.candidates.fields ?? [])
+			.filter((f) => f.field === 'tag' && f.field_id && !form.tag_ids.includes(f.field_id) && catalog.tag(f.field_id))
+			.map((f) => ({ id: f.field_id!, option: f.options.find((o) => o.value === true) }))
+			.filter((t): t is { id: string; option: Option } => !!t.option)
+	);
+	/** Champs du minimum qui empêchent l'auto-confirmation. */
+	let blocking = $derived(
+		(doc?.candidates.blocking ?? []).map((b) =>
+			b.field === 'custom' && b.field_id
+				? (catalog.field(b.field_id)?.name ?? texts.fields.custom)
+				: (texts.fields[b.field] ?? b.field)
+		)
+	);
+	/** Propositions remplacées (candidats caducs), de la plus récente à la plus ancienne. */
+	let history = $derived(
+		(doc?.candidates.candidates ?? [])
+			.filter((c) => c.stale_at)
+			.sort((a, b) => (b.stale_at ?? '').localeCompare(a.stale_at ?? ''))
+	);
+	function candidateLabel(c: Candidate): string {
+		return optionLabel(c.field, c.field_id, {
+			value: c.value,
+			new_correspondent: c.new_correspondent,
+			score: c.confidence,
+			sources: [c.source]
+		});
 	}
 
 	async function load() {
@@ -177,7 +206,6 @@
 					notice = 'Traitement terminé : de nouvelles suggestions sont disponibles.';
 				} else {
 					fill(d);
-					if (Object.keys(suggested).length) notice = 'Traitement terminé : champs pré-remplis.';
 				}
 			} catch {
 				/* nouvel essai au prochain passage */
@@ -374,7 +402,7 @@
 	async function gapReviewed() {
 		// Modifications en cours (propositions appliquées, champs pré-remplis non encore
 		// enregistrés) : enregistrées d'abord, jamais perdues.
-		const pending = dirty || Object.keys(suggested).length > 0;
+		const pending = dirty;
 		if (pending && !(await save())) return;
 		await act(
 			api.delete(`/documents/${id}/ai-gap`),
@@ -412,9 +440,7 @@
 			aiBusy = false;
 		}
 	}
-	async function createSuggestedCorrespondent() {
-		const n = sugg.new_correspondent;
-		if (!n) return;
+	async function createCorrespondent(n: { name: string; aliases: string[] }) {
 		try {
 			const c = await api.post<{ id: string }>('/correspondents', { name: n.name, aliases: n.aliases });
 			await catalog.load(true);
@@ -816,11 +842,13 @@
 					{/if}
 				</div>
 			{/if}
-			{#if Object.keys(suggested).length}
-				<p class="sugg-note">
-					<span class="sugg">suggéré</span> Champs pré-remplis automatiquement : vérifiez-les avant d’enregistrer.
-				</p>
-			{/if}
+			<div class="state row">
+				<span class="badge state-{doc.status}">{statusLabels[doc.status]}</span>
+				{#if doc.ai_pending}<span class="badge" title={texts.aiPendingHelp}>{texts.aiPending}</span>{/if}
+				{#if doc.status === 'unconfirmed' && blocking.length && !doc.deleted_at}
+					<span class="muted small">{texts.candidates.blocking} {blocking.join(', ')}</span>
+				{/if}
+			</div>
 			{#if doc.ai_gap && doc.ai_proposal}
 				<div class="card warn review">
 					<h2>Écart avec la proposition de l’IA</h2>
@@ -867,19 +895,21 @@
 				</label>
 				<div class="grid2">
 					<label
-						>Catégorie {@render badge('category_id', form.category_id === sugg.category_id)}
+						>Catégorie
 						<select bind:value={form.category_id} disabled={readonly}>
 							<option value="">—</option>
 							{#each catalog.categories as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
 						</select>
+						{@render cands('category')}
 					</label>
 					<label
-						>Date du document {@render badge('document_date', form.document_date === sugg.document_date)}
+						>Date du document
 						<input type="date" bind:value={form.document_date} disabled={readonly} />
+						{@render cands('date')}
 					</label>
 				</div>
 				<label
-					>Correspondant {@render badge('correspondent_id', form.correspondent_id === sugg.correspondent_id)}
+					>Correspondant
 					<div class="row nowrap">
 						<select bind:value={form.correspondent_id} disabled={readonly}>
 							<option value="">—</option>
@@ -889,16 +919,7 @@
 							<button type="button" class="secondary small" onclick={newCorrespondent}>Nouveau</button>
 						{/if}
 					</div>
-					{#if !readonly && !form.correspondent_id && sugg.new_correspondent}
-						<span class="new-corr">
-							<span class="sugg">suggéré · {sugg.reasons?.new_correspondent ?? 'suggestion'}</span>
-							« {sugg.new_correspondent.name} », absent de la liste
-							{#if sugg.new_correspondent.aliases.length}(alias : {sugg.new_correspondent.aliases.join(
-									', '
-								)}){/if}
-							<button type="button" class="secondary small" onclick={createSuggestedCorrespondent}>Créer et choisir</button>
-						</span>
-					{/if}
+					{@render cands('correspondent')}
 				</label>
 
 				{#if shownFields.length}
@@ -906,7 +927,6 @@
 						{#each shownFields as { field, required } (field.id)}
 							<label>
 								{field.name}{required ? ' *' : ''}
-								{@render badge(`field:${field.id}`, form.fields[field.id] === suggestedField(field.id))}
 								{#if field.kind === 'select'}
 									<select bind:value={form.fields[field.id]} disabled={readonly}>
 										<option value={null}>—</option>
@@ -932,13 +952,14 @@
 								{:else}
 									<input bind:value={form.fields[field.id]} maxlength="1000" disabled={readonly} />
 								{/if}
+								{@render cands('custom', field.id)}
 							</label>
 						{/each}
 					</div>
 				{/if}
 
 				<div class="field-block">
-					<span class="label">Étiquettes {@render badge('tag_ids', true)}</span>
+					<span class="label">Étiquettes</span>
 					<div class="row tags">
 						{#each form.tag_ids as tid (tid)}
 							{@const t = catalog.tag(tid)}
@@ -956,6 +977,20 @@
 							{/if}
 						{/each}
 					</div>
+					{#if !readonly && proposedTags.length}
+						<div class="cands">
+							<span class="muted small">{texts.candidates.proposedTags}</span>
+							{#each proposedTags as t (t.id)}
+								<button
+									type="button"
+									class="cand"
+									title={texts.candidates.addTagHint}
+									onclick={() => (form.tag_ids = [...form.tag_ids, t.id])}
+									>+ {catalog.tag(t.id)?.name} · {sourcesOf(t.option)} · {percent(t.option.score)}</button
+								>
+							{/each}
+						</div>
+					{/if}
 					{#if !readonly}
 						<div class="suggest">
 							<input
@@ -981,30 +1016,56 @@
 
 				{#if !readonly}
 					<div class="row">
-						<span class="muted">État : {statusLabels[doc.status]}</span>
 						{#if mode}
 							<button type="button" disabled={saving} onclick={fileAndNext} title="Ctrl+Entrée"
-								>Valider et suivant</button
+								>{texts.actions.validateNext}</button
 							>
-							<button class="secondary" disabled={saving}>Enregistrer</button>
+							<button class="secondary" disabled={saving}>{texts.actions.save}</button>
 						{:else}
-							<button disabled={saving}>Enregistrer</button>
 							{#if doc.status !== 'confirmed'}
-								<button type="button" class="secondary" disabled={saving} onclick={() => save(true)}
-									>Enregistrer et valider</button
-								>
+								<button type="button" disabled={saving} onclick={() => save(true)}>{texts.actions.validate}</button>
 							{/if}
-							{#if doc.status === 'confirmed' || doc.status === 'auto'}
+							<button class={doc.status === 'confirmed' ? '' : 'secondary'} disabled={saving}
+								>{texts.actions.save}</button
+							>
+							{#if doc.status !== 'unconfirmed'}
 								<button type="button" class="secondary" disabled={saving} onclick={unconfirm}
-									>Renvoyer à classer</button
+									>{texts.actions.returnToFile}</button
 								>
 							{/if}
 						{/if}
 					</div>
-				{:else}
-					<p class="muted">État : {statusLabels[doc.status]}</p>
 				{/if}
 			</form>
+
+			{#if history.length}
+				<details class="card history">
+					<summary>{texts.candidates.history(history.length)}</summary>
+					<div class="table-wrap">
+						<table>
+							<thead><tr>{#each texts.candidates.historyHead as h (h)}<th>{h}</th>{/each}</tr></thead>
+							<tbody>
+								{#each history as c (c.id)}
+									<tr>
+										<td
+											>{c.field === 'custom' && c.field_id
+												? (catalog.field(c.field_id)?.name ?? texts.fields.custom)
+												: texts.fields[c.field]}</td
+										>
+										<td>{candidateLabel(c)}</td>
+										<td title={c.reason}
+											>{texts.sources[c.source] ?? c.source}{c.method ? ` · ${texts.methods[c.method] ?? c.method}` : ''}</td
+										>
+										<td class="num">{percent(c.confidence)}</td>
+										<td>{formatDate(c.created_at)}</td>
+										<td>{formatDate(c.stale_at!)}</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					</div>
+				</details>
+			{/if}
 
 			{#if !doc.deleted_at}
 				<DocumentDeadlines documentId={doc.id} {canWrite} version={doc.updated_at} />
@@ -1232,9 +1293,26 @@
 	<p class="muted">Chargement…</p>
 {/if}
 
-{#snippet badge(key: string, still: boolean)}
-	{#if suggested[key] && still}
-		<span class="sugg" title={suggested[key]}>suggéré · {suggested[key]}</span>
+{#snippet cands(field: Candidate['field'], fid?: string)}
+	{@const v = viewOf(field, fid)}
+	{#if v && v.options.length && !(v.human && v.options.length === 1)}
+		<span class="cands">
+			{#each v.options as o, i (i)}
+				{@const text = `${optionLabel(field, fid, o)} · ${sourcesOf(o)} · ${percent(o.score)}`}
+				{#if isCurrent(field, fid, o)}
+					<span class="cand current" title={texts.candidates.retainedHint}>{text}</span>
+				{:else if readonly}
+					<span class="cand">{text}</span>
+				{:else}
+					<button
+						type="button"
+						class="cand"
+						title={o.new_correspondent ? texts.candidates.createAndChoose : texts.candidates.chooseHint}
+						onclick={() => choose(field, fid, o)}>{text}</button
+					>
+				{/if}
+			{/each}
+		</span>
 	{/if}
 {/snippet}
 
@@ -1319,31 +1397,49 @@
 	.info {
 		border-color: var(--accent);
 	}
-	.sugg {
-		display: inline-block;
-		margin-left: 0.3rem;
-		padding: 0 0.4rem;
-		border-radius: 4px;
-		font-size: 0.75rem;
-		font-weight: normal;
-		background: color-mix(in srgb, var(--accent) 15%, transparent);
-		color: var(--accent);
-	}
-	.new-corr {
+	.cands {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
-		gap: 0.4rem;
+		gap: 0.3rem;
 		margin-top: 0.3rem;
 		font-weight: normal;
-		font-size: 0.9rem;
 	}
-	.sugg-note {
-		font-size: 0.85rem;
-		color: var(--muted);
+	.cand {
+		padding: 0.05rem 0.45rem;
+		border: 1px solid var(--border);
+		border-radius: 4px;
+		background: transparent;
+		color: inherit;
+		font-size: 0.78rem;
+		font-weight: normal;
 	}
-	.sugg-note .sugg {
-		margin: 0 0.3rem 0 0;
+	button.cand {
+		cursor: pointer;
+		color: var(--accent);
+	}
+	button.cand:hover {
+		background: color-mix(in srgb, var(--accent) 12%, transparent);
+	}
+	.cand.current {
+		border-color: var(--accent);
+		background: color-mix(in srgb, var(--accent) 15%, transparent);
+	}
+	.state {
+		margin-bottom: 0.5rem;
+		gap: 0.4rem;
+	}
+	.state-sample {
+		border-color: var(--warning, #c80);
+	}
+	.state-confirmed {
+		border-color: var(--success, #2a7);
+	}
+	.history summary {
+		cursor: pointer;
+	}
+	.num {
+		text-align: right;
 	}
 	.badge.err {
 		border-color: var(--danger);

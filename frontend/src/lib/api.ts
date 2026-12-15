@@ -1,3 +1,4 @@
+import { texts } from './texts';
 /** Client de l'API Gedeon. */
 
 export type Role = 'admin' | 'editor' | 'reader';
@@ -163,71 +164,18 @@ export interface CandidatesView {
 	fields: {
 		field: Candidate['field'];
 		field_id?: string;
-		options: { value: unknown; score: number; sources: Candidate['source'][] }[];
+		options: {
+			value: unknown;
+			new_correspondent?: { name: string; aliases: string[] };
+			score: number;
+			sources: Candidate['source'][];
+		}[];
 		retained: boolean;
 		confirmable: boolean;
 		human: boolean;
 	}[];
 	/** Champs du minimum qui empêchent l'auto-confirmation. */
 	blocking: { field: Candidate['field']; field_id?: string }[];
-}
-
-/** Propositions les plus sûres des champs sans valeur humaine : en attendant
- * l'affichage complet des candidats sur la fiche. */
-export function suggestionsOf(d: DocumentDetail | null): Suggestions {
-	const s: Suggestions = { reasons: {} };
-	if (!d) return s;
-	const key = (c: Candidate) => `${c.field}:${c.field_id ?? ''}`;
-	// Une valeur humaine est finale : rien à suggérer pour ce champ.
-	const human = new Set(d.candidates.candidates.filter((c) => c.source === 'human' && !c.stale_at).map(key));
-	const best = new Map<string, Candidate>();
-	for (const c of d.candidates.candidates) {
-		if (c.source === 'human' || c.stale_at || human.has(key(c))) continue;
-		const k = key(c);
-		const b = best.get(k);
-		if (!b || c.confidence > b.confidence) best.set(k, c);
-	}
-	const why = (key: string, c: Candidate) => (s.reasons![key] = c.reason || 'suggestion');
-	for (const c of best.values()) {
-		if (c.field === 'category' && typeof c.value === 'string') {
-			s.category_id = c.value;
-			why('category_id', c);
-		} else if (c.field === 'correspondent') {
-			if (typeof c.value === 'string') {
-				s.correspondent_id = c.value;
-				why('correspondent_id', c);
-			} else if (c.new_correspondent) {
-				s.new_correspondent = c.new_correspondent;
-				why('new_correspondent', c);
-			}
-		} else if (c.field === 'date' && typeof c.value === 'string') {
-			s.document_date = c.value;
-			why('document_date', c);
-		} else if (c.field === 'tag' && c.value === true && c.field_id) {
-			s.tag_ids = [...(s.tag_ids ?? []), c.field_id];
-			why('tag_ids', c);
-		} else if (c.field === 'custom' && c.field_id && c.value !== null) {
-			s.fields = { ...s.fields, [c.field_id]: c.value };
-			why(`field:${c.field_id}`, c);
-		}
-	}
-	if (d.split_after.length) s.split_after = d.split_after;
-	return s;
-}
-
-export interface Suggestions {
-	category_id?: string;
-	correspondent_id?: string;
-	document_date?: string;
-	tag_ids?: string[];
-	amount?: string;
-	/** Valeurs de champs proposées par l'IA, par identifiant de champ. */
-	fields?: Record<string, unknown>;
-	/** Correspondant absent du catalogue, proposé par l'IA. */
-	new_correspondent?: { name: string; aliases: string[] };
-	/** Pages après lesquelles découper le document (IA). */
-	split_after?: number[];
-	reasons?: Record<string, string>;
 }
 
 export interface AiStatus {
@@ -499,12 +447,7 @@ export function query(params: Record<string, string | number | boolean | null | 
 	return s ? `?${s}` : '';
 }
 
-export const statusLabels: Record<Status, string> = {
-	unconfirmed: 'Non confirmé',
-	auto: 'Auto-confirmé',
-	sample: 'À contrôler',
-	confirmed: 'Confirmé'
-};
+export const statusLabels: Record<Status, string> = texts.status;
 
 export const fieldKindLabels: Record<FieldKind, string> = {
 	text: 'Texte',

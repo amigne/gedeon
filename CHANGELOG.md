@@ -38,6 +38,13 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   75 % par défaut) ; QR-facture à 100 %, créancier comparé à l'identique et créé s'il est
   absent (marque « créé automatiquement », filtre dans la liste des correspondants) ;
   action d'administration « réappliquer les règles aux documents non confirmés ».
+- **Candidats à l'écran** (F-64, issue #12) : sur la fiche, badge d'état, champs qui
+  bloquent l'auto-confirmation, valeurs candidates de chaque champ avec sources et
+  score, choix d'un clic, étiquettes proposées à ajouter, historique des propositions ;
+  boutons **Valider**, **Enregistrer** et **Renvoyer à classer** (aussi pour un document
+  à contrôler). Dans la liste, filtre « champs obligatoires manquants » et documents à
+  contrôler mis en avant. Confiances des sources réglables. Textes du classement
+  regroupés dans `frontend/src/lib/texts.ts`.
 - **Échantillon « à contrôler »** (F-64, issue #11) : tirage au hasard parmi les
   documents qui seraient auto-confirmés (100 %, puis 10 %, puis 2 %, réglables, repris à
   chaque activation) ; taux d'erreur mesuré à la validation, par champ et par niveau de

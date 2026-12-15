@@ -25,8 +25,6 @@ use crate::{Error, Result};
 const PRIORITY_SOURCE: i16 = 50;
 /// Nombre maximal d'éléments (fichiers, messages) traités par relève.
 const MAX_PER_RUN: usize = 100;
-/// Confiance d'une étiquette fixée par la source d'arrivée (F-64).
-const ARRIVAL_TAG_CONFIDENCE: f32 = 1.0;
 /// Images plus petites ignorées dans les courriels (logos de signature).
 const MIN_INLINE_IMAGE: usize = 15 * 1024;
 
@@ -588,7 +586,11 @@ impl Runner {
                 .bind(&src.tag_ids)
                 .execute(&self.pool)
                 .await?;
-                // Étiquettes fixées par la source d'arrivée : candidats (F-06, F-64).
+                // Étiquettes fixées par la source d'arrivée : candidats (F-06, F-64),
+                // à la confiance réglée.
+                let arrival = crate::candidates::pct(
+                    crate::candidates::settings(&self.pool).await?.conf_arrival,
+                );
                 let new: Vec<_> = src
                     .tag_ids
                     .iter()
@@ -598,7 +600,7 @@ impl Runner {
                             crate::candidates::Val::Tag(true),
                             crate::candidates::Source::Import,
                             "arrival",
-                            ARRIVAL_TAG_CONFIDENCE,
+                            arrival,
                         )
                         .because(format!("source « {} »", src.name))
                     })

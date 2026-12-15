@@ -266,15 +266,6 @@ static IBAN_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:CH|LI)\d{2}(?: ?[0-9A-Z]{4}){4} ?[0-9A-Z]\b").expect("regex")
 });
 
-/// Confiances des méthodes de Gedeon (F-64), sauf les règles (réglées une à une).
-pub mod confidence {
-    /// QR-facture : montant, et correspondant au nom identique ou créé.
-    pub const QR: f32 = 1.0;
-    /// Nom reconnu dans le texte, date extraite, documents semblables, catégorie
-    /// habituelle du correspondant.
-    pub const TEXT: f32 = 0.5;
-}
-
 /// Candidats de Gedeon d'un document, d'après son texte, sa QR-facture et la date
 /// extraite. Un créancier de QR-facture absent du catalogue y est créé (« créé
 /// automatiquement »).
@@ -285,6 +276,11 @@ pub async fn candidates(
     date: Option<NaiveDate>,
 ) -> Result<Vec<candidates::New>> {
     use candidates::{Key, New, Source, Val};
+    // Confiances réglables : QR-facture (montant, correspondant au nom identique ou
+    // créé) ; nom reconnu, date extraite et catégorie habituelle (texte).
+    let settings = candidates::settings(pool).await?;
+    let qr_conf = candidates::pct(settings.conf_qr);
+    let text_conf = candidates::pct(settings.conf_text);
     let gedeon = |key, value, method: &str, p: f32, why: String| {
         New::new(key, value, Source::Gedeon, method, p).because(why)
     };
@@ -294,7 +290,7 @@ pub async fn candidates(
             Key::Date,
             Val::Date(d),
             "date",
-            confidence::TEXT,
+            text_conf,
             "date trouvée dans le texte".into(),
         ));
     }
@@ -313,7 +309,7 @@ pub async fn candidates(
                     Key::Custom(f),
                     Val::Json(serde_json::Value::String(a.clone())),
                     "qr",
-                    confidence::QR,
+                    qr_conf,
                     "QR-facture".into(),
                 ));
             }
@@ -325,7 +321,7 @@ pub async fn candidates(
                 Key::Correspondent,
                 Val::Id(id),
                 "qr",
-                confidence::QR,
+                qr_conf,
                 "créancier de la QR-facture".into(),
             ));
         }
@@ -375,7 +371,7 @@ pub async fn candidates(
             Key::Correspondent,
             Val::Id(id),
             "name",
-            confidence::TEXT,
+            text_conf,
             "nom trouvé dans le texte".into(),
         ));
     }
@@ -393,13 +389,7 @@ pub async fn candidates(
     if let Some(corr) = best
         && let Some((cat, why)) = habitual_category(pool, corr).await?
     {
-        out.push(gedeon(
-            Key::Category,
-            Val::Id(cat),
-            "habit",
-            confidence::TEXT,
-            why,
-        ));
+        out.push(gedeon(Key::Category, Val::Id(cat), "habit", text_conf, why));
     }
     Ok(out)
 }

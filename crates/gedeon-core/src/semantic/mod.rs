@@ -472,15 +472,10 @@ pub async fn neighbor_candidates(pool: &PgPool, id: Uuid) -> Result<Vec<candidat
     if n < VOTES_MIN {
         return Ok(out);
     }
+    let p = crate::candidates::pct(crate::candidates::settings(pool).await?.conf_text);
     let new = |key, value, k: usize| {
-        New::new(
-            key,
-            value,
-            Source::Gedeon,
-            "similar",
-            crate::suggest::confidence::TEXT,
-        )
-        .because(format!("{k} documents semblables sur {n}"))
+        New::new(key, value, Source::Gedeon, "similar", p)
+            .because(format!("{k} documents semblables sur {n}"))
     };
     if let Some((c, k)) = vote(neighbors.iter().filter_map(|x| x.category_id), n) {
         out.push(new(Key::Category, Val::Id(c), k));

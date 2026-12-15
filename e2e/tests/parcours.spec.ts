@@ -96,6 +96,38 @@ test('dépôt, traitement, classement, recherche, téléchargement et corbeille'
 	expect(res.headers()['x-content-type-options']).toBe('nosniff');
 	expect((await res.body()).subarray(0, 5).toString()).toBe('%PDF-');
 
+	// Renvoyer à classer, puis Valider depuis la fiche (F-64).
+	await expect(page.locator('.state .badge').first()).toHaveText('Confirmé');
+	await page.getByRole('button', { name: 'Renvoyer à classer' }).click();
+	await expect(page.getByText('Document renvoyé à classer.')).toBeVisible();
+	await expect(page.locator('.state .badge').first()).toHaveText('Non confirmé');
+	let state = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(state.status).toBe('unconfirmed');
+	expect(state.returned).toBe(true);
+	// Propositions remplacées par la validation : historique replié.
+	await expect(page.getByText(/^Historique des propositions \(\d+\)/)).toBeVisible();
+	const confirmed = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/confirm'));
+	await page.getByRole('button', { name: 'Valider', exact: true }).click();
+	expect((await confirmed).status()).toBe(200);
+	await expect(page.locator('.state .badge').first()).toHaveText('Confirmé');
+
+	// Valider en lot depuis la liste.
+	const me = await (await page.request.get('/api/v1/auth/me')).json();
+	const back = await page.request.post(`/api/v1/documents/${docId}/unconfirm`, {
+		headers: { 'x-csrf-token': me.csrf_token }
+	});
+	expect(back.status()).toBe(200);
+	await page.goto(`/documents?q=${word}`);
+	await page.getByLabel(`Sélectionner Facture garage ${word}`).check();
+	await page.getByLabel('État', { exact: true }).selectOption('confirm');
+	await page.getByRole('button', { name: 'Appliquer' }).click();
+	await expect
+		.poll(async () => (await (await page.request.get(`/api/v1/documents/${docId}`)).json()).status)
+		.toBe('confirmed');
+	state = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(state.returned).toBe(false);
+	await page.goto(`/documents/${docId}`);
+
 	// Corbeille puis restauration.
 	await page.getByRole('button', { name: 'Mettre à la corbeille' }).click();
 	await page.getByRole('dialog').getByRole('button', { name: 'Mettre à la corbeille' }).click();

@@ -18,6 +18,7 @@
 		queue,
 		session,
 		statusLabels,
+		texts,
 		Thumb,
 		type BulkResult,
 		type DocumentDetail,
@@ -48,6 +49,7 @@
 		doubtful: params.get('doubtful') === 'true',
 		ai_gap: params.get('ai_gap') === 'true',
 		ai_failed: params.get('ai_failed') === 'true',
+		missing_required: params.get('missing_required') === 'true',
 		field_id: params.get('field_id') ?? '',
 		field_op: params.get('field_op') ?? '',
 		field_value: params.get('field_value') ?? '',
@@ -58,7 +60,7 @@
 	});
 	let selectedTags = $derived(filters.tags ? filters.tags.split(',').filter(Boolean) : []);
 	let advancedCount = $derived(
-		[filters.folder_id, filters.date_from, filters.date_to, filters.added_from, filters.added_to, filters.deadline_before, filters.field_id, filters.doubtful, filters.ai_gap, filters.ai_failed].filter(
+		[filters.folder_id, filters.date_from, filters.date_to, filters.added_from, filters.added_to, filters.deadline_before, filters.field_id, filters.doubtful, filters.ai_gap, filters.ai_failed, filters.missing_required].filter(
 			Boolean
 		).length + (selectedTags.length > 1 ? 1 : 0)
 	);
@@ -143,12 +145,17 @@
 		}
 	}
 
+	// Documents tirés au sort pour contrôle : mis en avant hors de leur onglet.
+	let toCheck = $state(0);
 	async function load() {
 		loading = true;
 		try {
-			result = await api.get<DocumentPage>(
-				`/documents${query({ ...filters, limit: PAGE_SIZE })}`
-			);
+			const [r, s] = await Promise.all([
+				api.get<DocumentPage>(`/documents${query({ ...filters, limit: PAGE_SIZE })}`),
+				api.get<DocumentPage>('/documents?status=sample&limit=1').catch(() => null)
+			]);
+			result = r;
+			toCheck = s?.total ?? 0;
 			error = '';
 		} catch (e) {
 			error = errorMessage(e);
@@ -298,6 +305,13 @@
 
 {#if canWrite && !filters.trash}
 	<Dropzone onuploaded={() => load()} />
+{/if}
+
+{#if toCheck && filters.status !== 'sample' && !filters.trash && canWrite}
+	<p class="card to-check row">
+		<span>{texts.list.toCheck(toCheck)}</span>
+		<button class="small" onclick={() => startQueue('sample')}>{texts.list.startCheck}</button>
+	</p>
 {/if}
 
 {#if done === 'unconfirmed' || done === 'sample'}
@@ -474,6 +488,13 @@
 			</fieldset>
 			<fieldset>
 				<legend>Lecture et IA</legend>
+				<label class="row nowrap"
+					><input
+						type="checkbox"
+						checked={filters.missing_required}
+						onchange={(e) => setFilter({ missing_required: e.currentTarget.checked })}
+					/> {texts.list.missingRequired}</label
+				>
 				<label class="row nowrap"
 					><input
 						type="checkbox"
@@ -659,7 +680,9 @@
 						<td>
 							<a href="/documents/{d.id}">{d.title}</a>
 							{#if d.processing_pending}<span class="badge">Traitement…</span>{/if}
-							{#if d.status !== 'confirmed'}<span class="badge">{statusLabels[d.status]}</span>{/if}
+							{#if d.status !== 'confirmed'}<span class="badge" class:sample={d.status === 'sample'}
+									>{statusLabels[d.status]}</span
+								>{/if}
 							{#if d.file_count > 1}<span class="muted"> · {d.file_count} fichiers</span>{/if}
 							{#if d.snippet?.trim()}
 								<p class="snippet">
@@ -828,5 +851,13 @@
 	.pager {
 		justify-content: center;
 		margin-top: 0.75rem;
+	}
+	.to-check {
+		justify-content: space-between;
+		border-left: 4px solid var(--warning, #c80);
+	}
+	.badge.sample {
+		border-color: var(--warning, #c80);
+		font-weight: 600;
 	}
 </style>
