@@ -351,6 +351,8 @@ export interface DocumentDetail extends DocumentSummary {
 	returned: boolean;
 	/** Pages après lesquelles l'IA propose de découper le document. */
 	split_after: number[];
+	/** Proposition de l'IA attendue : l'état est calculé après sa réponse. */
+	ai_pending: boolean;
 	processing: 'idle' | 'pending' | 'failed';
 	ai_suggested_at: string | null;
 	ai_error: string | null;

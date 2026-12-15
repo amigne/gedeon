@@ -52,7 +52,18 @@ impl Processor {
             (jobs::PROCESS_DOCUMENT, Some(id)) => self.process_document(id).await,
             (jobs::AI_CLASSIFY, Some(id)) => match &self.ai {
                 Some(ai) => {
-                    ai.run_job(&self.pool, id).await?;
+                    if let Err(e) = ai.run_job(&self.pool, id).await {
+                        // Dernier essai échoué : échec définitif, l'état se calcule
+                        // sans l'IA.
+                        if job.attempts >= job.max_attempts {
+                            sqlx::query("UPDATE documents SET ai_pending = false WHERE id = $1")
+                                .bind(id)
+                                .execute(&self.pool)
+                                .await?;
+                            candidates::recompute(&self.pool, &self.storage, id).await?;
+                        }
+                        return Err(e);
+                    }
                     candidates::recompute(&self.pool, &self.storage, id).await
                 }
                 None => Ok(()),

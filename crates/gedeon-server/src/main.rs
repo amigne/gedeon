@@ -348,11 +348,19 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
             }
         })
     };
-    // Reprise du fonds migré par l'IA (F-62) : suivi des lots et envoi du suivant.
+    // Reprise du fonds migré par l'IA (F-62) : suivi des lots et envoi du suivant ;
+    // rattrapage des documents en attente de l'IA quand le plafond se libère (F-64).
     let backfill_task = {
         let pool = pool.clone();
         tokio::spawn(async move {
             loop {
+                match gedeon_core::ai::catch_up(&pool).await {
+                    Ok(n) if n > 0 => {
+                        tracing::info!(documents = n, "rattrapage des propositions de l'IA");
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::error!(erreur = %e, "rattrapage des propositions de l'IA"),
+                }
                 match ai.backfill_tick(&pool).await {
                     Ok(t) if t.submitted + t.collected > 0 => tracing::info!(
                         envoyes = t.submitted,
