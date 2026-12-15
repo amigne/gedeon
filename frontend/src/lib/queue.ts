@@ -1,11 +1,11 @@
-// File de classement (F-20) et de revue (F-26) : enchaînement des documents
-// « à classer » ou « à vérifier », du plus ancien au plus récent.
+// File de classement (F-20) et de contrôle (F-26) : enchaînement des documents
+// « non confirmés » ou « à contrôler », du plus ancien au plus récent.
 import { api, query, type DocumentPage } from './api';
 
-export type QueueMode = 'inbox' | 'review';
+export type QueueMode = 'unconfirmed' | 'sample';
 
 export function isQueueMode(v: string | null): v is QueueMode {
-	return v === 'inbox' || v === 'review';
+	return v === 'unconfirmed' || v === 'sample';
 }
 
 const key = (mode: QueueMode) => `gedeon.skipped.${mode}`;

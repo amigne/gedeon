@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, anyhow, bail};
 use chrono::Utc;
+use gedeon_core::candidates::{self, Key, New, Source, Val};
 use gedeon_core::catalog::{self, Field, FieldKind};
 use gedeon_core::storage::{self, StagedFile, Storage};
 use gedeon_core::text::fold;
@@ -379,9 +380,65 @@ pub async fn complete(
     let mut tx = pool.begin().await?;
     add_refs(&mut tx, document_id, &p.mayan_ids).await?;
     add_tags_and_folders(&mut tx, cat, document_id, p).await?;
+    let status: documents::Status =
+        sqlx::query_scalar("SELECT status FROM documents WHERE id = $1")
+            .bind(document_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if status != documents::Status::Confirmed {
+        let (source, confidence) = origin(documents::Status::Unconfirmed);
+        candidates::add(
+            &mut tx,
+            document_id,
+            &tag_candidates(cat, p, source, confidence),
+        )
+        .await?;
+    }
     tx.commit().await?;
     documents::sync_metadata(pool, storage, document_id).await?;
     Ok(())
+}
+
+/// Source et confiance des valeurs de Mayan : humaines (finales) pour un document
+/// confirmé, importées (75 %) sinon.
+fn origin(status: documents::Status) -> (Source, f32) {
+    if status == documents::Status::Confirmed {
+        (Source::Human, 1.0)
+    } else {
+        (Source::Import, 0.75)
+    }
+}
+
+fn tag_candidates(cat: &Catalog, p: &Planned, source: Source, confidence: f32) -> Vec<New> {
+    p.tags
+        .iter()
+        .filter_map(|t| cat.tags.get(&fold(t)))
+        .map(|tag| {
+            New::new(
+                Key::Tag(*tag),
+                Val::Tag(true),
+                source,
+                "migration",
+                confidence,
+            )
+        })
+        .collect()
+}
+
+/// Valeur proposée d'un écart : candidat importé.
+fn review_candidate(note: &Value) -> Option<New> {
+    let proposed = note.get("proposed")?;
+    let message = note.get("message").and_then(Value::as_str).unwrap_or("");
+    let (key, value) = match note.get("field")?.as_str()? {
+        "category_id" => (Key::Category, Val::Id(proposed.as_str()?.parse().ok()?)),
+        "correspondent_id" => (
+            Key::Correspondent,
+            Val::Id(proposed.as_str()?.parse().ok()?),
+        ),
+        "document_date" => (Key::Date, Val::Date(proposed.as_str()?.parse().ok()?)),
+        _ => return None,
+    };
+    Some(New::new(key, value, Source::Import, "migration", 0.75).because(message))
 }
 
 /// Écart au format de l'écran de revue (identifiants plutôt que noms).
@@ -462,6 +519,23 @@ pub async fn create(
     }
     p.status = crate::plan::status(p);
     let review: Vec<Value> = p.review.iter().map(|n| review_json(cat, n)).collect();
+    // Remarques sans valeur proposée (date aberrante, valeur refusée…) : gardées dans
+    // les notes du document (plus d'écran des écarts, F-64).
+    let info: Vec<&str> = p
+        .review
+        .iter()
+        .filter(|n| n.field == NoteField::Info)
+        .map(|n| n.message.as_str())
+        .collect();
+    let notes = if info.is_empty() {
+        p.notes.clone()
+    } else {
+        [p.notes.trim(), &format!("Migration : {}", info.join(" ; "))]
+            .into_iter()
+            .filter(|n| !n.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
 
     let id = Uuid::now_v7();
     let created = p.primary.created;
@@ -483,22 +557,22 @@ pub async fn create(
         let mut tx = pool.begin().await?;
         sqlx::query(
             "INSERT INTO documents (id, title, category_id, correspondent_id, document_date, notes,
-                status, content, storage_path, source, created_at, updated_at, review_notes)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                status, content, storage_path, source, created_at, updated_at, confirmed_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+                     CASE WHEN $7 = 'confirmed'::document_status THEN $12 END)",
         )
         .bind(id)
         .bind(&p.title)
         .bind(category)
         .bind(correspondent)
         .bind(p.date)
-        .bind(&p.notes)
+        .bind(&notes)
         .bind(p.status)
         .bind(text)
         .bind(&rel)
         .bind(SOURCE)
         .bind(created)
         .bind(Utc::now())
-        .bind(Value::Array(review))
         .execute(&mut *tx)
         .await?;
         sqlx::query(
@@ -527,6 +601,32 @@ pub async fn create(
         }
         add_tags_and_folders(&mut tx, cat, id, p).await?;
         add_refs(&mut tx, id, &p.mayan_ids).await?;
+        // Valeurs de Mayan : candidats (F-64), plus les valeurs proposées des écarts.
+        let (source, confidence) = origin(p.status);
+        let mut found = Vec::new();
+        if let Some(c) = category {
+            found.push(New::new(Key::Category, Val::Id(*c), source, "migration", confidence));
+        }
+        if let Some(c) = correspondent {
+            found.push(New::new(Key::Correspondent, Val::Id(*c), source, "migration", confidence));
+        }
+        if let Some(d) = p.date {
+            found.push(New::new(Key::Date, Val::Date(d), source, "migration", confidence));
+        }
+        for (field_id, value) in &values {
+            found.push(New::new(
+                Key::Custom(*field_id),
+                Val::Json(value.clone()),
+                source,
+                "migration",
+                confidence,
+            ));
+        }
+        found.extend(tag_candidates(cat, p, source, confidence));
+        if p.status != documents::Status::Confirmed {
+            found.extend(review.iter().filter_map(review_candidate));
+        }
+        candidates::add(&mut tx, id, &found).await?;
         // Ré-OCR en tâche de fond : le texte de Gedeon remplacera celui de Mayan.
         jobs::enqueue(&mut *tx, jobs::PROCESS_DOCUMENT, id, jobs::PRIORITY_BACKGROUND).await?;
         tx.commit().await?;

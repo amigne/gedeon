@@ -45,7 +45,7 @@ export interface TotpSetup {
 	qr_svg: string;
 }
 
-export type Status = 'inbox' | 'filed' | 'review';
+export type Status = 'unconfirmed' | 'auto' | 'sample' | 'confirmed';
 export type FieldKind = 'text' | 'number' | 'monetary' | 'date' | 'select' | 'boolean';
 
 export interface Field {
@@ -136,6 +136,81 @@ export interface QrBill {
 	reference: string | null;
 	message: string | null;
 	billing_info: string | null;
+}
+
+/** Valeur candidate d'un champ (F-64). */
+export interface Candidate {
+	id: string;
+	field: 'category' | 'correspondent' | 'date' | 'tag' | 'custom';
+	/** Étiquette ou champ personnalisé concerné. */
+	field_id?: string;
+	/** Identifiant, date, booléen (étiquette) ou valeur ; `null` : « aucune valeur ». */
+	value: unknown;
+	new_correspondent?: { name: string; aliases: string[] };
+	source: 'human' | 'import' | 'gedeon' | 'ai';
+	method: string;
+	reason: string;
+	confidence: number;
+	created_at: string;
+	stale_at: string | null;
+}
+
+/** Candidats d'un document et évaluation de chaque champ. */
+export interface CandidatesView {
+	candidates: Candidate[];
+	fields: {
+		field: Candidate['field'];
+		field_id?: string;
+		options: { value: unknown; score: number; sources: Candidate['source'][] }[];
+		retained: boolean;
+		confirmable: boolean;
+		human: boolean;
+	}[];
+	/** Champs du minimum qui empêchent l'auto-confirmation. */
+	blocking: { field: Candidate['field']; field_id?: string }[];
+}
+
+/** Propositions les plus sûres des champs sans valeur humaine : en attendant
+ * l'affichage complet des candidats sur la fiche. */
+export function suggestionsOf(d: DocumentDetail | null): Suggestions {
+	const s: Suggestions = { reasons: {} };
+	if (!d) return s;
+	const key = (c: Candidate) => `${c.field}:${c.field_id ?? ''}`;
+	// Une valeur humaine est finale : rien à suggérer pour ce champ.
+	const human = new Set(d.candidates.candidates.filter((c) => c.source === 'human' && !c.stale_at).map(key));
+	const best = new Map<string, Candidate>();
+	for (const c of d.candidates.candidates) {
+		if (c.source === 'human' || c.stale_at || human.has(key(c))) continue;
+		const k = key(c);
+		const b = best.get(k);
+		if (!b || c.confidence > b.confidence) best.set(k, c);
+	}
+	const why = (key: string, c: Candidate) => (s.reasons![key] = c.reason || 'suggestion');
+	for (const c of best.values()) {
+		if (c.field === 'category' && typeof c.value === 'string') {
+			s.category_id = c.value;
+			why('category_id', c);
+		} else if (c.field === 'correspondent') {
+			if (typeof c.value === 'string') {
+				s.correspondent_id = c.value;
+				why('correspondent_id', c);
+			} else if (c.new_correspondent) {
+				s.new_correspondent = c.new_correspondent;
+				why('new_correspondent', c);
+			}
+		} else if (c.field === 'date' && typeof c.value === 'string') {
+			s.document_date = c.value;
+			why('document_date', c);
+		} else if (c.field === 'tag' && c.value === true && c.field_id) {
+			s.tag_ids = [...(s.tag_ids ?? []), c.field_id];
+			why('tag_ids', c);
+		} else if (c.field === 'custom' && c.field_id && c.value !== null) {
+			s.fields = { ...s.fields, [c.field_id]: c.value };
+			why(`field:${c.field_id}`, c);
+		}
+	}
+	if (d.split_after.length) s.split_after = d.split_after;
+	return s;
 }
 
 export interface Suggestions {
@@ -264,9 +339,15 @@ export interface DocumentDetail extends DocumentSummary {
 	shipment: { id: string; title: string; document_date: string | null }[];
 	content: string;
 	extracted: { qr_bill?: QrBill | null; dates?: string[] };
-	suggestions: Suggestions;
+	candidates: CandidatesView;
+	/** Confirmation humaine (F-64). */
+	confirmed_at: string | null;
+	confirmed_by: string | null;
+	/** Renvoyé à classer : pas d'auto-confirmation avant la prochaine validation. */
+	returned: boolean;
+	/** Pages après lesquelles l'IA propose de découper le document. */
+	split_after: number[];
 	processing: 'idle' | 'pending' | 'failed';
-	review_notes: ReviewNote[];
 	ai_suggested_at: string | null;
 	ai_error: string | null;
 	ai_proposal: AiProposal | null;
@@ -276,15 +357,6 @@ export interface DocumentDetail extends DocumentSummary {
 	read_quality: number | null;
 	/** Identifiants d'origine (document importé d'un autre logiciel). */
 	external_refs: { system: string; external_id: string }[];
-}
-
-/** Écart à vérifier : `field` vaut title, category_id, correspondent_id, document_date ou tag_ids
- * (valeur applicable directement), ou un autre libellé (information seule). */
-export interface ReviewNote {
-	field: string;
-	current?: unknown;
-	proposed?: unknown;
-	message?: string;
 }
 
 export interface SplitResult {
@@ -422,9 +494,10 @@ export function query(params: Record<string, string | number | boolean | null | 
 }
 
 export const statusLabels: Record<Status, string> = {
-	inbox: 'À classer',
-	filed: 'Classé',
-	review: 'À vérifier'
+	unconfirmed: 'Non confirmé',
+	auto: 'Auto-confirmé',
+	sample: 'À contrôler',
+	confirmed: 'Confirmé'
 };
 
 export const fieldKindLabels: Record<FieldKind, string> = {

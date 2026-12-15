@@ -85,7 +85,7 @@ fn push_selection(qb: &mut sqlx::QueryBuilder<'_, sqlx::Postgres>, f: &Filters) 
             .push_bind(v);
     }
     if !f.include_proposed {
-        qb.push(" AND d.ai_suggestions IS NULL");
+        qb.push(" AND d.ai_suggested_at IS NULL");
     }
 }
 
@@ -1200,17 +1200,21 @@ impl super::Ai {
         let Ok(doc) = documents::get(pool, id).await else {
             return Ok(());
         };
-        sqlx::query(
-            "UPDATE documents SET ai_suggestions = $2, ai_suggested_at = now(), ai_error = NULL,
-                    ai_gap = $3 WHERE id = $1",
+        sqlx::query("UPDATE documents SET ai_gap = $2 WHERE id = $1")
+            .bind(id)
+            .bind(has_gap(&doc, p))
+            .execute(pool)
+            .await?;
+        // La proposition devient des candidats de l'IA (sauf document confirmé) ;
+        // l'état est recalculé par le worker.
+        super::store_proposal(pool, id, p).await?;
+        crate::jobs::enqueue(
+            pool,
+            crate::jobs::RECOMPUTE,
+            id,
+            crate::jobs::PRIORITY_BACKGROUND,
         )
-        .bind(id)
-        .bind(serde_json::to_value(p).unwrap_or_default())
-        .bind(has_gap(&doc, p))
-        .execute(pool)
-        .await?;
-        // Document migré encore à classer : la proposition complète ses suggestions.
-        super::apply_to_suggestions(pool, id).await
+        .await
     }
 }
 

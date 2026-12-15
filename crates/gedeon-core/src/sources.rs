@@ -25,6 +25,8 @@ use crate::{Error, Result};
 const PRIORITY_SOURCE: i16 = 50;
 /// Nombre maximal d'éléments (fichiers, messages) traités par relève.
 const MAX_PER_RUN: usize = 100;
+/// Confiance d'une étiquette fixée par la source d'arrivée (F-64).
+const ARRIVAL_TAG_CONFIDENCE: f32 = 1.0;
 /// Images plus petites ignorées dans les courriels (logos de signature).
 const MIN_INLINE_IMAGE: usize = 15 * 1024;
 
@@ -586,6 +588,23 @@ impl Runner {
                 .bind(&src.tag_ids)
                 .execute(&self.pool)
                 .await?;
+                // Étiquettes fixées par la source d'arrivée : candidats (F-06, F-64).
+                let new: Vec<_> = src
+                    .tag_ids
+                    .iter()
+                    .map(|t| {
+                        crate::candidates::New::new(
+                            crate::candidates::Key::Tag(*t),
+                            crate::candidates::Val::Tag(true),
+                            crate::candidates::Source::Import,
+                            "arrival",
+                            ARRIVAL_TAG_CONFIDENCE,
+                        )
+                        .because(format!("source « {} »", src.name))
+                    })
+                    .collect();
+                let mut conn = self.pool.acquire().await?;
+                crate::candidates::add(&mut conn, id, &new).await?;
             }
             if !notes.is_empty() {
                 sqlx::query("UPDATE documents SET notes = $2 WHERE id = $1")

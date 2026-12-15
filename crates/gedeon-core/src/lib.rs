@@ -6,6 +6,7 @@ pub mod alerts;
 pub mod archive;
 pub mod audit;
 pub mod backup;
+pub mod candidates;
 pub mod catalog;
 pub mod config;
 pub mod crypto;

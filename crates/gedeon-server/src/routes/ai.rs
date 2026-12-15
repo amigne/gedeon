@@ -20,6 +20,10 @@ use crate::error::ApiResult;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/settings/ai", get(read_settings).put(save_settings))
+        .route(
+            "/settings/classification",
+            get(read_classification).put(save_classification),
+        )
         .route("/settings/ai/test", post(test))
         .route("/settings/ai/usage", get(usage))
         .route("/ai/status", get(status))
@@ -37,6 +41,24 @@ pub fn router() -> Router<AppState> {
         .route("/ai/backfill/preview", post(backfill_preview))
         .route("/ai/backfill/cancel", post(backfill_cancel))
         .route("/ai/backfill/resume", post(backfill_resume))
+}
+
+/// Réglages du classement (F-64) : auto-confirmation, seuil et écart.
+async fn read_classification(
+    State(s): State<AppState>,
+    _: Admin,
+) -> ApiResult<Json<gedeon_core::candidates::Settings>> {
+    Ok(Json(gedeon_core::candidates::settings(&s.pool).await?))
+}
+
+async fn save_classification(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+    Json(input): Json<gedeon_core::candidates::SettingsInput>,
+) -> ApiResult<Json<gedeon_core::candidates::Settings>> {
+    Ok(Json(
+        gedeon_core::candidates::save_settings(&s.pool, &input, &auth.actor()).await?,
+    ))
 }
 
 async fn read_settings(State(s): State<AppState>, _: Admin) -> ApiResult<Json<Settings>> {
@@ -118,8 +140,9 @@ async fn status(State(s): State<AppState>, _: Auth) -> ApiResult<Json<Status>> {
 struct Suggested {
     #[serde(flatten)]
     classified: Classified,
-    /// Suggestions du document après fusion (règles d'abord, puis l'IA).
-    suggestions: serde_json::Value,
+    /// Document après la proposition : candidats de l'IA, valeur retenue et état
+    /// recalculés (F-64).
+    document: documents::Detail,
 }
 
 /// « Proposer un classement par l'IA » : même proposition que l'automatique, à la
@@ -135,9 +158,9 @@ async fn suggest(
     // Un document classé ou en cours de traitement ne montrerait pas la proposition :
     // l'appel serait payé pour rien.
     let doc = documents::get(&s.pool, id).await?;
-    if doc.summary.status == documents::Status::Filed {
+    if doc.summary.status == documents::Status::Confirmed {
         return Err(Error::Validation(
-            "le document est classé : rouvrez-le pour demander une proposition".into(),
+            "le document est confirmé : renvoyez-le à classer pour demander une proposition".into(),
         )
         .into());
     }
@@ -157,10 +180,10 @@ async fn suggest(
     let classified =
         s.ai.classify(&s.pool, id, Trigger::Manual, &auth.actor())
             .await?;
-    let doc = documents::get(&s.pool, id).await?;
+    gedeon_core::candidates::recompute(&s.pool, &s.storage, id).await?;
     Ok(Json(Suggested {
         classified,
-        suggestions: doc.suggestions,
+        document: documents::get(&s.pool, id).await?,
     }))
 }
 

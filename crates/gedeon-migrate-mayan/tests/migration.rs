@@ -407,7 +407,7 @@ async fn migration_complete(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(title, "Facture électricité février");
-    assert_eq!(status, "filed");
+    assert_eq!(status, "confirmed");
     assert_eq!(source, "mayan");
     assert_eq!(date, chrono::NaiveDate::from_ymd_opt(2024, 2, 1));
     assert_eq!(
@@ -466,14 +466,14 @@ async fn migration_complete(pool: PgPool) {
     .unwrap();
     assert_eq!(meta["external_refs"].as_array().unwrap().len(), 2);
 
-    // Non classé dans Mayan → à classer ; tag d'événement et cabinet → dossiers.
+    // Non classé dans Mayan → non confirmé ; tag d'événement et cabinet → dossiers.
     let d3 = doc_by_ref(&pool, 3).await;
     let status: String = sqlx::query_scalar("SELECT status::text FROM documents WHERE id = $1")
         .bind(d3)
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(status, "inbox");
+    assert_eq!(status, "unconfirmed");
     let folders: Vec<(String, Option<chrono::NaiveDate>)> = sqlx::query_as(
         "SELECT f.title, f.folder_date FROM folders f JOIN folder_documents fd ON fd.folder_id = f.id
          WHERE fd.document_id = $1 ORDER BY f.title",
@@ -493,17 +493,16 @@ async fn migration_complete(pool: PgPool) {
         ]
     );
 
-    // Date aberrante → à vérifier, avec l'écart pour l'écran de revue.
+    // Date aberrante → non confirmé, la remarque reste dans les notes.
     let d4 = doc_by_ref(&pool, 4).await;
-    let (status, review): (String, Value) =
-        sqlx::query_as("SELECT status::text, review_notes FROM documents WHERE id = $1")
+    let (status, notes): (String, String) =
+        sqlx::query_as("SELECT status::text, notes FROM documents WHERE id = $1")
             .bind(d4)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(status, "review");
-    assert_eq!(review[0]["field"], "migration");
-    assert!(review[0]["message"].as_str().unwrap().contains("aberrante"));
+    assert_eq!(status, "unconfirmed");
+    assert!(notes.contains("aberrante"), "{notes}");
 
     // 3. Nouvelle exécution : rien de nouveau (idempotence).
     let r = go(&env, &pool, false).await;
