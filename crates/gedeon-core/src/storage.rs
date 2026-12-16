@@ -198,6 +198,7 @@ impl Storage {
             size: 0,
             max_size,
             head: Vec::with_capacity(SNIFF_LEN),
+            text: Some(crate::plaintext::TextScan::default()),
         })
     }
 
@@ -291,6 +292,9 @@ pub struct Upload {
     size: u64,
     max_size: u64,
     head: Vec<u8>,
+    /// Examen du contenu comme texte, tant que la taille permise pour un fichier texte
+    /// n'est pas dépassée.
+    text: Option<crate::plaintext::TextScan>,
 }
 
 impl Upload {
@@ -305,6 +309,11 @@ impl Upload {
         if self.head.len() < SNIFF_LEN {
             let n = (SNIFF_LEN - self.head.len()).min(chunk.len());
             self.head.extend_from_slice(&chunk[..n]);
+        }
+        if self.size > crate::plaintext::MAX_BYTES as u64 {
+            self.text = None;
+        } else if let Some(t) = self.text.as_mut() {
+            t.update(chunk);
         }
         self.hasher.update(chunk);
         self.file
@@ -324,6 +333,13 @@ impl Upload {
             sha256: std::mem::take(&mut self.hasher).finalize().into(),
             size: self.size,
             head: std::mem::take(&mut self.head),
+            // Au-delà de la taille d'un fichier texte, le début seul en décide : le
+            // fichier est alors refusé comme texte trop volumineux (message plus clair
+            // que « type non pris en charge »).
+            text: match self.text.take() {
+                Some(t) => t.finish(),
+                None => crate::plaintext::charset(&self.head),
+            },
         })
     }
 }
@@ -344,6 +360,9 @@ pub struct StagedFile {
     pub sha256: [u8; 32],
     pub size: u64,
     pub head: Vec<u8>,
+    /// Encodage du fichier entier s'il peut être du texte ; au-delà de 5 Mo, de son
+    /// début seulement (le fichier sera refusé comme trop volumineux).
+    pub text: Option<crate::plaintext::Charset>,
 }
 
 impl StagedFile {
@@ -364,8 +383,13 @@ impl Drop for StagedFile {
 }
 
 /// Types de fichiers acceptés, identifiés par leur contenu (et non leur extension).
-/// Retourne le type MIME et l'extension normalisée.
-pub fn detect_mime(head: &[u8], original_name: &str) -> Option<(&'static str, &'static str)> {
+/// `head` : début du fichier ; `text` : encodage du fichier **entier** s'il est du
+/// texte (voir [`StagedFile::text`]). Retourne le type MIME et l'extension normalisée.
+pub fn detect_mime(
+    head: &[u8],
+    text: Option<crate::plaintext::Charset>,
+    original_name: &str,
+) -> Option<(&'static str, &'static str)> {
     const ALLOWED: &[(&str, &str)] = &[
         ("application/pdf", "pdf"),
         ("image/jpeg", "jpg"),
@@ -388,8 +412,7 @@ pub fn detect_mime(head: &[u8], original_name: &str) -> Option<(&'static str, &'
     // Texte brut (Markdown compris, jamais interprété) : extension, puis contenu en
     // UTF-8 ou Windows-1252 / Latin-1 (voir `plaintext`). Le HTML n'est pas accepté.
     let lower = original_name.to_lowercase();
-    let is_text = (lower.ends_with(".txt") || lower.ends_with(".md"))
-        && crate::plaintext::charset(head).is_some();
+    let is_text = (lower.ends_with(".txt") || lower.ends_with(".md")) && text.is_some();
     is_text.then_some(("text/plain", "txt"))
 }
 
@@ -439,6 +462,10 @@ pub fn stored_name(position: usize, original_name: &str, ext: &str) -> String {
 mod tests {
     use super::*;
 
+    fn sniff(bytes: &[u8], name: &str) -> Option<(&'static str, &'static str)> {
+        detect_mime(bytes, crate::plaintext::charset(bytes), name)
+    }
+
     #[test]
     fn noms_de_fichiers_surs() {
         assert_eq!(
@@ -463,41 +490,35 @@ mod tests {
     #[test]
     fn detection_du_type_par_le_contenu() {
         assert_eq!(
-            detect_mime(b"%PDF-1.7\n...", "x.bin"),
+            sniff(b"%PDF-1.7\n...", "x.bin"),
             Some(("application/pdf", "pdf"))
         );
         assert_eq!(
-            detect_mime(b"\x89PNG\r\n\x1a\n....", "x.pdf").map(|m| m.0),
+            sniff(b"\x89PNG\r\n\x1a\n....", "x.pdf").map(|m| m.0),
             Some("image/png")
         );
         assert_eq!(
-            detect_mime("Bonjour, été".as_bytes(), "note.txt").map(|m| m.0),
+            sniff("Bonjour, été".as_bytes(), "note.txt").map(|m| m.0),
             Some("text/plain")
         );
         // Exécutable renommé : refusé.
-        assert_eq!(
-            detect_mime(b"MZ\x90\x00\x03\x00\x00\x00", "facture.pdf"),
-            None
-        );
-        assert_eq!(detect_mime(b"<html><script>", "page.html"), None);
+        assert_eq!(sniff(b"MZ\x90\x00\x03\x00\x00\x00", "facture.pdf"), None);
+        assert_eq!(sniff(b"<html><script>", "page.html"), None);
         // Texte en Latin-1 / Windows-1252 (corps de courriel, ancien fichier) : accepté.
         assert_eq!(
-            detect_mime(b"Re\xE7u le 3 ao\xFBt : 12 \x80", "message.txt").map(|m| m.0),
+            sniff(b"Re\xE7u le 3 ao\xFBt : 12 \x80", "message.txt").map(|m| m.0),
             Some("text/plain")
         );
         assert_eq!(
-            detect_mime(b"\xEF\xBB\xBF# Notes", "notes.md").map(|m| m.0),
+            sniff(b"\xEF\xBB\xBF# Notes", "notes.md").map(|m| m.0),
             Some("text/plain")
         );
         // Binaire renommé en .txt, ou texte sans extension reconnue : refusé.
-        assert_eq!(detect_mime(b"\x01\x02\xFF\xFE", "x.txt"), None);
-        assert_eq!(detect_mime(b"abc\0def", "x.txt"), None);
-        assert_eq!(detect_mime(b"Bonjour", "x.csv"), None);
+        assert_eq!(sniff(b"\x01\x02\xFF\xFE", "x.txt"), None);
+        assert_eq!(sniff(b"abc\0def", "x.txt"), None);
+        assert_eq!(sniff(b"Bonjour", "x.csv"), None);
         // Fichier vide : reconnu (le refus « fichier vide » vient ensuite).
-        assert_eq!(
-            detect_mime(b"", "vide.txt").map(|m| m.0),
-            Some("text/plain")
-        );
+        assert_eq!(sniff(b"", "vide.txt").map(|m| m.0), Some("text/plain"));
     }
 
     #[test]

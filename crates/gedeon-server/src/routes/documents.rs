@@ -417,13 +417,13 @@ async fn content(
 ) -> ApiResult<Response> {
     // `version=ocr` : PDF avec couche texte produit par l'OCR. Le chemin est construit
     // par `Storage::file_path`, qui refuse un nom lu en base contenant `/` ou `..`.
-    let (path, mime, name) = if q.version.as_deref() == Some("ocr") {
+    let (path, mime, name, charset) = if q.version.as_deref() == Some("ocr") {
         let (file, path) = documents::ocr_file(&s.pool, &s.storage, id, file_id).await?;
         let ocr = file.ocr_name.unwrap_or_default();
-        (path, "application/pdf".to_owned(), ocr)
+        (path, "application/pdf".to_owned(), ocr, None)
     } else {
         let (file, original) = documents::file(&s.pool, &s.storage, id, file_id).await?;
-        (original, file.mime_type, file.stored_name)
+        (original, file.mime_type, file.stored_name, file.charset)
     };
     let handle = tokio::fs::File::open(&path).await.map_err(|e| {
         tracing::error!(chemin = %path.display(), erreur = %e, "fichier introuvable sur disque");
@@ -438,10 +438,15 @@ async fn content(
         mime == "application/pdf" || mime.starts_with("image/") || mime == "text/plain";
     let inline = previewable && !q.download;
     let content_type = if mime == "text/plain" {
-        // Encodage de l'original (UTF-8 ou Windows-1252), lu en entier : un fichier
-        // texte accepté fait 5 Mo au plus. Au-delà (fichier déposé avant cette limite) :
-        // UTF-8, seul encodage accepté alors.
-        let charset = if size <= gedeon_core::plaintext::MAX_BYTES as u64 {
+        // Encodage de l'original (UTF-8 ou Windows-1252), trouvé au dépôt (issue #74).
+        // Fichier déposé avant son enregistrement : recalculé sur le fichier entier (5 Mo
+        // au plus ; au-delà, UTF-8, seul encodage accepté alors).
+        let charset = if let Some(c) = charset
+            .as_deref()
+            .and_then(gedeon_core::plaintext::Charset::parse)
+        {
+            c
+        } else if size <= gedeon_core::plaintext::MAX_BYTES as u64 {
             let bytes = tokio::fs::read(&path)
                 .await
                 .map_err(gedeon_core::Error::from)?;

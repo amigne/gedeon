@@ -1268,6 +1268,9 @@ async fn fichiers_texte(pool: PgPool) {
     let utf8 = "\u{feff}Note d’été\n\tdétail (tabulation)\n".as_bytes();
     let max = gedeon_core::plaintext::MAX_BYTES;
     let big = vec![b'x'; max + 1];
+    // 8 Kio de texte, puis des données binaires : jugé sur le fichier entier (#74).
+    let mut mixed = "Texte ordinaire. ".repeat(600).into_bytes();
+    mixed.extend_from_slice(b"PK\x03\x04\0\0binaire");
     let r = c
         .upload(
             "/documents",
@@ -1276,13 +1279,15 @@ async fn fichiers_texte(pool: PgPool) {
                 ("note.md", utf8),
                 ("vide.txt", b""),
                 ("journal.txt", &big),
+                ("faux.txt", &mixed),
             ],
             &[],
         )
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
     let rejected = r.body["rejected"].as_array().unwrap();
-    assert_eq!(rejected.len(), 2, "{}", r.body);
+    assert_eq!(rejected.len(), 3, "{}", r.body);
+    assert_eq!(rejected[2]["name"], "faux.txt");
     assert_eq!(rejected[0]["name"], "vide.txt");
     assert_eq!(rejected[0]["reason"], "fichier vide");
     assert_eq!(rejected[1]["name"], "journal.txt");
@@ -1307,6 +1312,14 @@ async fn fichiers_texte(pool: PgPool) {
     assert_eq!(d["content"], "Reçu le 3 août 2025 : 12 €\r\nMerci.");
     assert_eq!(f["page_count"], 1);
     let fid = f["id"].as_str().unwrap();
+    // Encodage trouvé au dépôt, enregistré en base : servi sans relire le fichier.
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT charset FROM document_files WHERE id = $1::uuid")
+            .bind(fid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.as_deref(), Some("windows-1252"));
     let res = c
         .raw_get(&format!("/documents/{id}/files/{fid}/content"))
         .await;

@@ -244,8 +244,13 @@ Il ne protège pas contre :
   512 processus au plus par conteneur (`pids_limit`).
 - Outils externes (OCR, rendu PDF, HEIC) lancés sous `prlimit` : 2 Gio de mémoire par
   processus (RLIMIT_DATA) et temps de calcul égal au délai. Images de plus de 100 Mpx
-  refusées d'après leur en-tête, avant tout décodage ; rendu des pages pour la
-  QR-facture limité à 16 Mpx quelle que soit la taille déclarée de la page.
+  refusées d'après leur en-tête, avant tout décodage (pour un TIFF, chaque page est
+  mesurée, et une page aux dimensions illisibles fait refuser le fichier) ; rendu des
+  pages pour la QR-facture limité à 16 Mpx quelle que soit la taille déclarée de la page
+  (la boîte rendue est celle qui est mesurée, la `CropBox`), et décodage de ce rendu
+  borné à 64 Mio.
+- Fichiers texte jugés sur leur contenu entier : un octet nul ou un caractère de
+  contrôle, n'importe où dans le fichier, le fait refuser.
 
 **Traçabilité**
 

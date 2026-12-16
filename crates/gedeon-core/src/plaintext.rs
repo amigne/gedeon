@@ -1,7 +1,9 @@
 //! Fichiers texte (`text/plain`) : reconnaissance, encodage et rendu PDF.
 //!
-//! - **Reconnaissance** : extension `.txt` ou `.md`, aucun octet nul ; contenu en UTF-8
-//!   (avec ou sans BOM), sinon en Windows-1252 / Latin-1 sans caractère de contrôle.
+//! - **Reconnaissance** : extension `.txt` ou `.md`, fichier entier en UTF-8 (avec ou
+//!   sans BOM), sinon en Windows-1252 / Latin-1, sans octet nul ni caractère de contrôle
+//!   (hors tabulation, saut de ligne, retour chariot et saut de page). L'encodage trouvé
+//!   est enregistré en base et sert à afficher l'original.
 //! - **Encodage** : le texte est normalisé en UTF-8 (NFC) pour l'extraction et le rendu ;
 //!   l'original est conservé tel quel.
 //! - **Rendu** : PDF A4 écrit directement par Gedeon (aucun outil externe, aucune
@@ -87,32 +89,100 @@ impl Charset {
             Self::Windows1252 => "windows-1252",
         }
     }
+
+    /// Encodage enregistré en base (voir [`Charset::name`]).
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "utf-8" => Some(Self::Utf8),
+            "windows-1252" => Some(Self::Windows1252),
+            _ => None,
+        }
+    }
 }
 
-/// Encodage d'un texte (ou de son début : un caractère UTF-8 coupé en fin de tampon
-/// est toléré). `None` : pas du texte (octet nul, caractère de contrôle, octet non
-/// attribué en Windows-1252).
+/// Encodage d'un texte entier. `None` : pas du texte (octet nul, caractère de
+/// contrôle autre que tabulation, saut de ligne, retour chariot et saut de page,
+/// octet non attribué en Windows-1252). Un caractère UTF-8 coupé en toute fin est
+/// toléré (début d'un fichier, fichier tronqué).
 pub fn charset(bytes: &[u8]) -> Option<Charset> {
-    if bytes.contains(&0) {
-        return None;
+    let mut scan = TextScan::default();
+    scan.update(bytes);
+    scan.finish()
+}
+
+/// Examen d'un fichier texte morceau par morceau, au fil du dépôt : le fichier est
+/// jugé en entier, et non sur son seul début (issue #74).
+#[derive(Debug, Clone)]
+pub struct TextScan {
+    /// Caractère de contrôle rencontré (octet nul compris).
+    control: bool,
+    /// Octet non attribué en Windows-1252 rencontré.
+    cp1252_unassigned: bool,
+    /// UTF-8 valide jusqu'ici.
+    utf8: bool,
+    /// Début d'un caractère UTF-8 coupé à la fin du morceau précédent.
+    pending: Vec<u8>,
+}
+
+impl Default for TextScan {
+    fn default() -> Self {
+        Self {
+            control: false,
+            cp1252_unassigned: false,
+            utf8: true,
+            pending: Vec::new(),
+        }
     }
-    let body = bytes.strip_prefix(BOM).unwrap_or(bytes);
-    let utf8 = match std::str::from_utf8(body) {
-        Ok(_) => true,
-        Err(e) => e.error_len().is_none() && body.len() - e.valid_up_to() < 4,
-    };
-    if utf8 {
-        return Some(Charset::Utf8);
+}
+
+impl TextScan {
+    /// Examine le morceau suivant.
+    pub fn update(&mut self, chunk: &[u8]) {
+        for &b in chunk {
+            match b {
+                b'\t' | b'\n' | b'\r' | 0x0c => {}
+                0..0x20 | 0x7f => self.control = true,
+                0x80..0xa0 if CP1252_HIGH[usize::from(b - 0x80)].is_none() => {
+                    self.cp1252_unassigned = true;
+                }
+                _ => {}
+            }
+        }
+        if !self.utf8 {
+            return;
+        }
+        let joined;
+        let bytes = if self.pending.is_empty() {
+            chunk
+        } else {
+            let mut v = std::mem::take(&mut self.pending);
+            v.extend_from_slice(chunk);
+            joined = v;
+            &joined
+        };
+        if let Err(e) = std::str::from_utf8(bytes) {
+            if e.error_len().is_none() && bytes.len() - e.valid_up_to() < 4 {
+                self.pending = bytes[e.valid_up_to()..].to_vec();
+            } else {
+                self.utf8 = false;
+            }
+        }
     }
-    // Repli sur Windows-1252 (sur-ensemble de Latin-1 pour le texte) : un fichier
-    // binaire contient presque toujours des octets de contrôle.
-    let text = body.iter().all(|&b| match b {
-        b'\t' | b'\n' | b'\r' | 0x0c => true,
-        0..0x20 | 0x7f => false,
-        0x80..0xa0 => CP1252_HIGH[usize::from(b - 0x80)].is_some(),
-        _ => true,
-    });
-    text.then_some(Charset::Windows1252)
+
+    /// Encodage reconnu (voir [`charset`]). Le BOM UTF-8 est valide dans les deux
+    /// encodages : il ne change pas le verdict.
+    pub fn finish(&self) -> Option<Charset> {
+        if self.control {
+            None
+        } else if self.utf8 {
+            Some(Charset::Utf8)
+        } else if !self.cp1252_unassigned {
+            // Repli sur Windows-1252 (sur-ensemble de Latin-1 pour le texte).
+            Some(Charset::Windows1252)
+        } else {
+            None
+        }
+    }
 }
 
 /// Texte UTF-8 normalisé (NFC) d'un fichier texte : BOM retiré, Windows-1252 converti,
@@ -174,12 +244,17 @@ fn paginate(text: &str) -> (Vec<Vec<String>>, bool) {
     let rows = ((PAGE_HEIGHT - 2.0 * MARGIN) / LEADING).floor() as usize;
     let mut pages: Vec<Vec<String>> = vec![Vec::new()];
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    // Lignes encore permises (une de plus, pour constater la troncature).
+    let budget = |pages: &Vec<Vec<String>>| {
+        (MAX_PAGES * rows + 1)
+            .saturating_sub((pages.len() - 1) * rows + pages.last().map_or(0, Vec::len))
+    };
     for (i, block) in text.split('\u{c}').enumerate() {
         if i > 0 {
             pages.push(Vec::new());
         }
         for line in block.split('\n') {
-            for row in wrap(line, columns) {
+            for row in wrap(line, columns, budget(&pages)) {
                 if pages.last().is_some_and(|p| p.len() >= rows) {
                     pages.push(Vec::new());
                 }
@@ -196,10 +271,16 @@ fn paginate(text: &str) -> (Vec<Vec<String>>, bool) {
     (pages, false)
 }
 
-/// Coupe une ligne en morceaux de `columns` caractères au plus.
-fn wrap(line: &str, columns: usize) -> Vec<String> {
-    let mut chars: Vec<char> = Vec::with_capacity(line.len());
+/// Coupe une ligne en morceaux de `columns` caractères au plus, `max_rows` morceaux au
+/// plus : au-delà, le rendu serait tronqué, inutile de produire la suite (une ligne de
+/// tabulations occuperait sinon huit fois sa taille en mémoire).
+fn wrap(line: &str, columns: usize, max_rows: usize) -> Vec<String> {
+    let max_chars = max_rows.saturating_mul(columns + 1);
+    let mut chars: Vec<char> = Vec::with_capacity(line.len().min(max_chars));
     for c in line.chars() {
+        if chars.len() >= max_chars {
+            break;
+        }
         match c {
             '\t' => {
                 let n = TAB - chars.len() % TAB;
@@ -211,7 +292,7 @@ fn wrap(line: &str, columns: usize) -> Vec<String> {
     }
     let mut out = Vec::new();
     let mut rest: &[char] = &chars;
-    while rest.len() > columns {
+    while rest.len() > columns && out.len() < max_rows {
         // Dernière espace de la ligne ; à défaut, coupure au milieu du mot.
         let cut = rest[..=columns]
             .iter()
@@ -224,7 +305,9 @@ fn wrap(line: &str, columns: usize) -> Vec<String> {
             rest = &rest[1..];
         }
     }
-    out.push(rest.iter().collect::<String>().trim_end().to_owned());
+    if out.len() < max_rows {
+        out.push(rest.iter().collect::<String>().trim_end().to_owned());
+    }
     out
 }
 
@@ -350,6 +433,38 @@ mod tests {
         assert_eq!(charset(b"\xC9t\xE9\x01"), None);
         assert_eq!(charset(b"\xC9t\xE9\x81"), None);
         assert_eq!(charset(b""), Some(Charset::Utf8));
+        // Caractères de contrôle refusés aussi en UTF-8 (issue #74), sauf tabulation,
+        // sauts de ligne et de page.
+        assert_eq!(charset("été\x1b[31m".as_bytes()), None);
+        assert_eq!(charset(b"a\x07b"), None);
+        assert_eq!(charset(b"a\x7fb"), None);
+        assert_eq!(charset(b"a\tb\r\nc\x0cd"), Some(Charset::Utf8));
+    }
+
+    #[test]
+    fn fichier_juge_en_entier() {
+        // 8 Kio de texte puis des données binaires : refusé (issue #74).
+        let mut bytes = "Texte ordinaire. ".repeat(600).into_bytes();
+        bytes.extend_from_slice(b"PK\x03\x04\0\0binaire");
+        assert_eq!(charset(&bytes), None);
+        // Analyse par morceaux, un caractère UTF-8 coupé entre deux morceaux.
+        let text = "Reçu le 3 août, 12 € ".repeat(500);
+        for size in [1, 2, 3, 7, 4096] {
+            let mut scan = TextScan::default();
+            for chunk in text.as_bytes().chunks(size) {
+                scan.update(chunk);
+            }
+            assert_eq!(scan.finish(), Some(Charset::Utf8), "morceaux de {size}");
+        }
+        // UTF-8 au début, Windows-1252 plus loin : Windows-1252.
+        let mut scan = TextScan::default();
+        scan.update("début été ".as_bytes());
+        scan.update(b"suite \xE9t\xE9");
+        assert_eq!(scan.finish(), Some(Charset::Windows1252));
+        let mut scan = TextScan::default();
+        scan.update(b"x");
+        scan.update(b"\0");
+        assert_eq!(scan.finish(), None);
     }
 
     #[test]
@@ -379,13 +494,20 @@ mod tests {
 
     #[test]
     fn retour_a_la_ligne() {
-        assert_eq!(wrap("", 10), [""]);
-        assert_eq!(wrap("a\tb", 20), ["a       b"]);
+        assert_eq!(wrap("", 10, usize::MAX), [""]);
+        assert_eq!(wrap("a\tb", 20, usize::MAX), ["a       b"]);
         assert_eq!(
-            wrap("un deux trois quatre", 10),
+            wrap("un deux trois quatre", 10, usize::MAX),
             ["un deux", "trois", "quatre"]
         );
-        assert_eq!(wrap("abcdefghijklmnop", 10), ["abcdefghij", "klmnop"]);
+        assert_eq!(
+            wrap("abcdefghijklmnop", 10, usize::MAX),
+            ["abcdefghij", "klmnop"]
+        );
+        // Nombre de morceaux borné : la suite n'est pas produite.
+        assert_eq!(wrap("abcdefghijklmnop", 10, 1), ["abcdefghij"]);
+        assert!(wrap(&"\t".repeat(1_000_000), 80, 3).len() == 3);
+        assert!(wrap("abc", 10, 0).is_empty());
     }
 
     #[test]
