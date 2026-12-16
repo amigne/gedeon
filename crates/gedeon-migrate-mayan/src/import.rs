@@ -570,6 +570,10 @@ pub async fn create(
         staged.discard().await;
         bail!("type de fichier non pris en charge ({})", file.mimetype);
     };
+    if let Err(reason) = storage::check_type_size(mime, staged.size) {
+        staged.discard().await;
+        bail!("{reason}");
+    }
 
     // Champs : valeurs validées avant toute écriture (les refus deviennent des écarts).
     let mut values = Vec::new();

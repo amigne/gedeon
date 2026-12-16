@@ -8,6 +8,8 @@ GED (gestion électronique des documents) **personnelle**, pensée pour un foyer
 
 - Arrivée des documents par glisser-déposer, dossier surveillé (scanner) et boîte e-mail.
 - OCR automatique et recherche plein texte performante.
+- Formats : PDF, images (JPEG, PNG, TIFF, WebP, HEIC), texte brut, DOCX et ODT (détails
+  dans [exploitation](docs/exploitation.md#formats-acceptés)).
 - Classement simple : catégories, correspondants, étiquettes, dossiers, champs personnalisés.
 - Fichiers lisibles sur disque, sauvegardes chiffrées.
 - Auto-hébergé, léger (2 vCPU / 3 Go de RAM), sécurité au premier plan.

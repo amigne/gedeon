@@ -142,7 +142,12 @@ async fn file_pages(pool: &PgPool, id: Uuid) -> Result<Vec<FilePages>> {
         .into_iter()
         .map(|(id, mime, stored, ocr, count, text, reread)| FilePages {
             id,
-            pdf: ocr.or_else(|| (mime == "application/pdf").then_some(stored)),
+            // Rendu d'un fichier texte : rien à relire, le texte est exact.
+            pdf: if mime == "text/plain" {
+                None
+            } else {
+                ocr.or_else(|| (mime == "application/pdf").then_some(stored))
+            },
             count: count
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(1)

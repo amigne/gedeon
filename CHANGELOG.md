@@ -145,6 +145,17 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   liste, nombre d'échecs et lien « Voir les échecs » dans la carte de la reprise. L'échec
   s'efface à la proposition réussie suivante ou au classement du document ; il reste
   visible sur un document déjà classé.
+- **Fichiers texte** (`text/plain`, issue #2) : un `.txt` (ou `.md`, affiché tel quel)
+  en UTF-8, avec ou sans BOM, ou en Windows-1252 / Latin-1, est accepté par le dépôt, les
+  dossiers surveillés, les boîtes e-mail et `gedeon-migrate-mayan` (corps de courriels
+  enregistrés par Mayan). L'original est conservé ; le texte, converti en UTF-8, est lu
+  sans OCR ; Gedeon écrit lui-même, sans outil externe, un rendu PDF (A4, Courier,
+  lignes coupées, pagination) pour l'aperçu, la vignette, le ZIP et l'envoi par e-mail.
+  5 Mo au plus par fichier texte (« fichier texte trop volumineux »), soit le texte
+  conservé par fichier. Le HTML reste refusé. Les fichiers texte déjà stockés reçoivent
+  leur rendu au prochain retraitement. Relancer `gedeon-migrate-mayan` importe les
+  fichiers texte qui avaient échoué. Voir
+  [docs/exploitation.md](docs/exploitation.md#formats-acceptés).
 - Mise à jour automatique de l'extension pgvector au démarrage (`ALTER EXTENSION vector
   UPDATE`) quand l'image de la base en apporte une version plus récente ; testée par
   `scripts/test-upgrade-db.sh` depuis pgvector 0.8.1.

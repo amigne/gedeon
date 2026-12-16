@@ -26,7 +26,8 @@ pub struct Processor {
     ai: Option<Ai>,
 }
 
-/// Nom de la version OCR : `01-facture.pdf` → `01-facture.ocr.pdf`.
+/// Nom de la version OCR (ou du rendu PDF d'un fichier texte) :
+/// `01-facture.pdf` → `01-facture.ocr.pdf`.
 pub fn ocr_name(stored_name: &str) -> String {
     let stem = stored_name.rsplit_once('.').map_or(stored_name, |(s, _)| s);
     format!("{stem}.ocr.pdf")
@@ -135,6 +136,8 @@ impl Processor {
         let mut qr: Option<QrBill> = None;
         for (text, mime, stored, ocr) in &files {
             let pdf = match (ocr, mime.as_str()) {
+                // Rendu d'un fichier texte : aucune image où lire un QR-code.
+                (_, "text/plain") => continue,
                 (Some(o), _) => o,
                 (None, "application/pdf") => stored,
                 _ => continue,
@@ -194,7 +197,8 @@ impl Processor {
         let source = self.storage.file_path(rel, &f.stored_name)?;
         let ex = self.tools.extract(work, &source, &f.mime_type).await?;
 
-        // Version OCR rangée à côté de l'original (l'original n'est jamais modifié).
+        // Version OCR (ou rendu PDF d'un texte) rangée à côté de l'original (l'original
+        // n'est jamais modifié).
         let mut render = ex.render_pdf.clone();
         let new_ocr = match &ex.ocr_pdf {
             Some(tmp) => {

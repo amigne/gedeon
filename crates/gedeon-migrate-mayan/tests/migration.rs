@@ -653,3 +653,63 @@ async fn section_categories(pool: PgPool) {
     assert_eq!(r.catalog.categories, 0, "{}", r.summary());
     assert_eq!(r.catalog.descriptions, 0, "{}", r.summary());
 }
+
+/// Corps de courriel enregistré par Mayan en texte brut Latin-1 (issue #2) : importé
+/// comme fichier texte. Un document en échec ne laisse aucune trace : la relance le
+/// reprend.
+#[sqlx::test(migrations = "../../migrations")]
+async fn corps_de_courriel_en_latin1_repris_a_la_relance(pool: PgPool) {
+    let env = setup().await;
+    let body = b"Bonjour,\r\nVeuillez trouver le re\xE7u d'ao\xFBt : 12 \x80.\r\n".to_vec();
+    let checksum = sha256_hex(&env.storage, &body).await;
+    {
+        let mut docs = env.docs.lock().unwrap();
+        docs.retain(|d| d.id == 4);
+        docs.push(Doc {
+            id: 7,
+            label: "Message du 3 août",
+            doc_type: "Unsorted",
+            filename: "email_message.txt",
+            checksum,
+            data: body.clone(),
+            metadata: vec![],
+            tags: vec![],
+            cabinets: vec![],
+            pages: vec![],
+        });
+    }
+    let options = |max_file_size| Options {
+        mapping: &env.mapping,
+        pool: &pool,
+        storage: &env.storage,
+        max_file_size,
+        dry_run: false,
+        limit: None,
+        with_text: false,
+        wait: false,
+        stop: Arc::new(AtomicBool::new(false)),
+        progress: false,
+    };
+
+    // 1. Échec (ici, fichier plus grand que la limite) : rien n'est créé.
+    let r = run(&env.client, options(40)).await.unwrap();
+    assert_eq!(r.created, 1, "{}", r.summary());
+    assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+    assert_eq!(r.errors[0].mayan_ids, vec![7]);
+    assert_eq!(count(&pool, "documents").await, 1);
+
+    // 2. Relance : le document en échec est importé, l'autre n'est pas dupliqué.
+    let r = run(&env.client, options(10 << 20)).await.unwrap();
+    assert_eq!(r.created, 1, "{}", r.summary());
+    assert_eq!(r.already_imported, 1);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    let id = doc_by_ref(&pool, 7).await;
+    let (mime, size): (String, i64) =
+        sqlx::query_as("SELECT mime_type, size FROM document_files WHERE document_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(mime, "text/plain");
+    assert_eq!(size, i64::try_from(body.len()).unwrap());
+}

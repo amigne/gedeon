@@ -48,7 +48,7 @@ test('connexion : refus, puis accès et déconnexion', async ({ page }) => {
 	expect(me.status()).toBe(401);
 });
 
-test('dépôt, traitement, classement, recherche, téléchargement et corbeille', async ({ page }) => {
+test('dépôt, traitement, classement, recherche, téléchargement, corbeille et fichier texte', async ({ page }) => {
 	const word = unique('Zorglub');
 	const title = `facture ${word}`;
 	await login(page, ADMIN, PASSWORD);
@@ -141,6 +141,8 @@ test('dépôt, traitement, classement, recherche, téléchargement et corbeille'
 	await expect(page.getByRole('button', { name: 'Restaurer' })).toBeVisible();
 	await page.getByRole('button', { name: 'Restaurer' }).click();
 	await expect(page.getByRole('button', { name: 'Mettre à la corbeille' })).toBeVisible();
+
+	await latin1Text(page);
 });
 
 test('compte lecteur : consultation seule', async ({ page, browser }) => {
@@ -577,3 +579,49 @@ test('IA : relecture des pages choisies et propositions par lots (faux fournisse
 	expect(detail.status).toBe('confirmed');
 	expect(detail.category_id).toBeTruthy();
 });
+
+// Fichier texte en Latin-1 (issue #2) : texte converti, rendu PDF, vignette et aperçu.
+// Appelé depuis un parcours déjà connecté : le serveur limite les connexions (10 par
+// 5 minutes), que les autres parcours consomment déjà.
+async function latin1Text(page: Page) {
+	const word = unique('Texlor');
+
+	// « Reçu le 3 août : 12 € » en Windows-1252, comme un ancien corps de courriel.
+	const latin1 = Buffer.concat([
+		Buffer.from(`Re\xe7u ${word} le 3 ao\xfbt 2025 : 12 `, 'latin1'),
+		Buffer.from([0x80]),
+		Buffer.from('\r\nMerci.\r\n', 'latin1')
+	]);
+	await page.goto('/');
+	await page.locator('input[type="file"]').setInputFiles({
+		name: `message ${word}.txt`,
+		mimeType: 'text/plain',
+		buffer: latin1
+	});
+	await expect(page.getByText('1 document ajouté')).toBeVisible();
+	await page.getByRole('link', { name: 'Classer maintenant' }).click();
+	await expect(page.getByText(/Texte extrait \(/)).toBeVisible({ timeout: 90_000 });
+	await page.getByText(/Texte extrait \(/).click();
+	await expect(page.locator('pre')).toContainText(`Reçu ${word} le 3 août 2025 : 12 €`);
+
+	// Aperçu par le rendu PDF, version PDF téléchargeable, vignette produite.
+	const docId = page.url().split('/documents/')[1].split('?')[0];
+	const detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	const file = detail.files[0];
+	expect(file.mime_type).toBe('text/plain');
+	expect(file.process_error).toBeNull();
+	expect(file.ocr_name).toMatch(/\.ocr\.pdf$/);
+	expect(file.page_count).toBe(1);
+	expect(file.has_thumbnail).toBe(true);
+	await expect(page.getByRole('link', { name: 'Télécharger la version PDF' })).toBeVisible();
+	const base = `/api/v1/documents/${docId}/files/${file.id}`;
+	const pdf = await page.request.get(`${base}/content?version=ocr`);
+	expect(pdf.headers()['content-type']).toBe('application/pdf');
+	expect((await pdf.body()).subarray(0, 8).toString()).toBe('%PDF-1.4');
+	const thumb = await page.request.get(`${base}/thumbnail`);
+	expect(thumb.status()).toBe(200);
+	// L'original est servi tel quel, avec son encodage.
+	const original = await page.request.get(`${base}/content`);
+	expect(original.headers()['content-type']).toBe('text/plain; charset=windows-1252');
+	expect(Buffer.compare(await original.body(), latin1)).toBe(0);
+}

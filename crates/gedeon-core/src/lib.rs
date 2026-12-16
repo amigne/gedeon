@@ -25,6 +25,7 @@ pub mod lock;
 pub mod mail;
 pub mod organize;
 pub mod password;
+pub mod plaintext;
 pub mod processing;
 pub mod qrbill;
 pub mod quality;
