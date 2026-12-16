@@ -212,9 +212,16 @@ impl Storage {
 
     /// Copie un fichier existant dans la zone de dépôt (découpage, fusion, détachement).
     pub async fn stage_copy(&self, src: &Path) -> Result<StagedFile> {
+        let input = fs::File::open(src).await?.into_std().await;
+        self.stage_file(input, u64::MAX).await
+    }
+
+    /// Copie dans la zone de dépôt depuis un fichier déjà ouvert (dossier surveillé :
+    /// ouvert sans suivre de lien, puis contrôlé), dans la limite de `limit` octets.
+    pub async fn stage_file(&self, input: std::fs::File, limit: u64) -> Result<StagedFile> {
         use tokio::io::AsyncReadExt;
-        let mut input = fs::File::open(src).await?;
-        let mut up = self.begin_upload(u64::MAX).await?;
+        let mut input = fs::File::from_std(input);
+        let mut up = self.begin_upload(limit).await?;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = input.read(&mut buf).await?;
