@@ -247,7 +247,7 @@ pub async fn run(client: &Client, opts: Options<'_>) -> anyhow::Result<Report> {
         .iter()
         .chain(to_complete.iter().map(|(_, p)| p))
         .collect();
-    let missing = catalog.missing(&needed, &cfg.correspondents);
+    let missing = catalog.missing(&needed, &cfg.correspondents, &cfg.categories);
     if opts.dry_run {
         report.catalog = missing.counts();
     } else {
@@ -495,6 +495,18 @@ impl Report {
             "  Catalogue {verb} : {} catégories, {} correspondants ({} variantes), {} étiquettes, {} champs, {} dossiers",
             c.categories, c.correspondents, c.aliases, c.tags, c.fields, c.folders
         );
+        if c.descriptions > 0 {
+            let _ = writeln!(
+                s,
+                "  Descriptions de catégorie {} : {}",
+                if self.dry_run {
+                    "à écrire"
+                } else {
+                    "écrites"
+                },
+                c.descriptions
+            );
+        }
         if !self.multiple_files.is_empty() {
             let _ = writeln!(
                 s,

@@ -13,6 +13,7 @@ Tout ce qui est propre à votre installation se trouve dans un **fichier de corr
   - Le titre retenu est le plus informatif : un nom de fichier de scanner (`scan.pdf`…) cède la place à un vrai titre.
   - Si les doublons portent des valeurs contradictoires (catégorie, correspondant, date), chacune devient une valeur candidate : le document ne peut pas être auto-confirmé tant qu'un humain n'a pas tranché.
 - **Correspondances** : type de document → catégorie ; métadonnées → date, correspondant, champ personnalisé, notes ou étiquette ; tags et cabinets → étiquettes, catégories, correspondants ou dossiers. Les règles se font par valeur exacte, préfixe ou expression régulière, avec renommage (`+tax2021` → `Impôts:2021`).
+- **Catégories décrites** : la section facultative `[categories]` crée des catégories, même sans document, ou complète les catégories existantes avec leur description (300 caractères au plus, transmise à l'IA, voir « Classification par l'IA » dans [exploitation.md](exploitation.md)). Les noms sont comparés sans casse ni accents. Une description n'est écrite que si la catégorie n'en a pas encore : celle saisie dans Gedeon n'est jamais remplacée.
 - **Titres et noms de fichiers** : des expressions à groupes nommés (`date`, `code`, `correspondent`, `title`) en extraient la date, la catégorie (table de codes, ex. `FAC` → Facture), le correspondant et un titre propre.
 - **Dates** : plusieurs formats sont reconnus. Les dates illisibles ou aberrantes (avant `dates.min_year`, ou plus d'un an dans le futur) ne sont pas reprises et sont signalées.
 - **Valeurs candidates** (voir « Valeurs candidates et auto-confirmation » dans [exploitation.md](exploitation.md)) : les valeurs déduites de Mayan (types, métadonnées, tags, cabinets, analyse des titres) ne sont pas imposées. Elles deviennent des candidats de source `import`, à la confiance de l'import (75 % par défaut, réglable dans **Paramètres › Classement automatique**). Exception : la date de création Mayan reprise faute de mieux (`date_fallback = "created"`) reçoit 50 % (jamais plus que l'import) ; elle confirme une date lue dans le texte sans la bloquer.
@@ -83,7 +84,7 @@ Aucune écriture. Le résumé affiche :
 - le nombre de documents à créer ;
 - l'estimation du coût de l'IA pour ces documents : coût probable (une page de texte par document, ou le texte réel avec `--with-text`) et coût maximal, comparés au plafond mensuel et à la dépense du mois ;
 - les doublons fusionnés ;
-- le catalogue à créer (catégories, correspondants, étiquettes, champs, dossiers) ;
+- le catalogue à créer (catégories, correspondants, étiquettes, champs, dossiers) et les descriptions de catégorie à écrire ;
 - les valeurs Mayan sans règle, triées par fréquence ;
 - les erreurs.
 

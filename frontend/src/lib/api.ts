@@ -66,6 +66,8 @@ export interface CategoryField {
 export interface Category {
 	id: string;
 	name: string;
+	/** Ce que recouvre la catégorie (une ligne, 300 caractères au plus), transmis à l’IA. */
+	description: string | null;
 	fields: CategoryField[];
 	document_count: number;
 }

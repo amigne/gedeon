@@ -202,6 +202,11 @@ struct Env {
 }
 
 async fn setup() -> Env {
+    setup_with("").await
+}
+
+/// Environnement dont le fichier de correspondances est complété par `extra`.
+async fn setup_with(extra: &str) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let storage = Storage::new(dir.path().join("data"));
     storage.init().await.unwrap();
@@ -282,7 +287,7 @@ async fn setup() -> Env {
 
     let token = dir.path().join("token");
     std::fs::write(&token, format!("{TOKEN}\n")).unwrap();
-    let raw = MAPPING
+    let raw = format!("{MAPPING}{extra}")
         .replace("URL", &format!("http://{addr}"))
         .replace("TOKEN_FILE", &token.to_string_lossy());
     let mapping: MappingConfig = toml::from_str(&raw).unwrap();
@@ -580,4 +585,71 @@ async fn migration_complete(pool: PgPool) {
     assert_eq!(r.created, 0);
     assert_eq!(r.deleted_in_gedeon, 1);
     assert_eq!(count(&pool, "documents").await, 2);
+}
+
+async fn description(pool: &PgPool, name: &str) -> Option<Option<String>> {
+    sqlx::query_scalar("SELECT description FROM categories WHERE lower(name) = lower($1)")
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn section_categories(pool: PgPool) {
+    // Section facultative [categories] : catégories créées même sans document, et
+    // description écrite seulement là où Gedeon n'en a pas encore.
+    let env = setup_with(
+        r#"
+[categories]
+"Information" = { description = "Communication collective non nominative, par exemple une circulaire d'école." }
+"facture" = { description = "Demande de paiement   d'un fournisseur." }
+"Courrier" = { description = "Ne remplace pas la description saisie dans Gedeon." }
+"Quittance" = {}
+"#,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE categories SET description = 'Lettre personnelle.' WHERE name = 'Courrier'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Simulation : comptée, rien d'écrit.
+    let r = go(&env, &pool, true).await;
+    assert_eq!(r.catalog.categories, 2, "{}", r.summary());
+    assert_eq!(r.catalog.descriptions, 2, "{}", r.summary());
+    assert!(
+        r.summary()
+            .contains("Descriptions de catégorie à écrire : 2")
+    );
+    assert_eq!(description(&pool, "Information").await, None);
+    assert_eq!(description(&pool, "Facture").await, Some(None));
+
+    // Import : Information et Quittance créées ; Facture complétée (casse ignorée,
+    // espaces réduits) ; Courrier inchangée.
+    let r = go(&env, &pool, false).await;
+    assert_eq!(r.catalog.categories, 2, "{}", r.summary());
+    assert_eq!(r.catalog.descriptions, 2, "{}", r.summary());
+    assert_eq!(
+        description(&pool, "Information").await,
+        Some(Some(
+            "Communication collective non nominative, par exemple une circulaire d'école.".into()
+        ))
+    );
+    assert_eq!(
+        description(&pool, "Facture").await,
+        Some(Some("Demande de paiement d'un fournisseur.".into()))
+    );
+    assert_eq!(
+        description(&pool, "Courrier").await,
+        Some(Some("Lettre personnelle.".into()))
+    );
+    assert_eq!(description(&pool, "Quittance").await, Some(None));
+
+    // Nouvelle exécution : rien à créer ni à compléter.
+    let r = go(&env, &pool, false).await;
+    assert_eq!(r.catalog.categories, 0, "{}", r.summary());
+    assert_eq!(r.catalog.descriptions, 0, "{}", r.summary());
 }
