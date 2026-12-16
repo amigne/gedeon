@@ -616,38 +616,97 @@ pub fn evaluate_field(key: Key, cands: &[&Candidate], s: &Settings) -> FieldEval
     }
 }
 
-/// Valeur proposée : clé de regroupement, valeur, meilleure confiance par source, date
-/// du dernier candidat.
-type Group = (String, Val, BTreeMap<Source, f32>, DateTime<Utc>);
+/// Méthode de Gedeon qui lit le texte du document comme l'IA (nom, date, habitude,
+/// documents semblables) : son accord avec l'IA n'est pas une preuve indépendante, un
+/// texte piégé pouvant orienter l'un et l'autre (issue #27). La QR-facture et les
+/// règles écrites par l'utilisateur comptent, elles, comme des preuves distinctes.
+///
+/// La date fait exception : elle vient toujours du texte, faute d'autre témoin ; la
+/// règle la plafonnerait à la confiance de l'IA et empêcherait toute
+/// auto-confirmation. Une fausse date ne passe donc seule que si la catégorie et le
+/// correspondant sont, eux, appuyés par une preuve indépendante du texte.
+fn reads_text_like_ai(c: &Candidate) -> bool {
+    c.source == Source::Gedeon && c.key != Key::Date && !matches!(c.method.as_str(), "qr" | "rule")
+}
 
-/// Scores des valeurs proposées : meilleure confiance par source, sources combinées.
+/// Valeur proposée et ses preuves.
+struct Group {
+    key: String,
+    value: Val,
+    /// Meilleure confiance par source (affichage, ordre des sources).
+    by_source: BTreeMap<Source, f32>,
+    /// Meilleure confiance des méthodes de Gedeon qui lisent le texte comme l'IA.
+    gedeon_text: f32,
+    /// Meilleure confiance des autres méthodes de Gedeon (QR-facture, règles).
+    gedeon_other: f32,
+    /// Date du dernier candidat.
+    at: DateTime<Utc>,
+}
+
+impl Group {
+    /// Score : sources indépendantes combinées. Les méthodes de Gedeon ne se cumulent
+    /// pas entre elles (la meilleure compte) ; l'IA se combine avec une QR-facture ou
+    /// une règle, mais pas avec une méthode qui lit le même texte : avec celle-ci,
+    /// seule la plus forte des deux compte. Sans source forte (humain, import, source
+    /// d'arrivée, QR-facture, règle), l'IA ne peut donc pas atteindre le seuil
+    /// d'auto-confirmation par le seul accord avec le texte.
+    fn score(&self) -> f32 {
+        let ai = self.by_source.get(&Source::Ai).copied().unwrap_or(0.0);
+        let gedeon_and_ai = combine([self.gedeon_other, ai]).max(self.gedeon_text);
+        let others = self
+            .by_source
+            .iter()
+            .filter(|(s, _)| !matches!(s, Source::Ai | Source::Gedeon))
+            .map(|(_, p)| *p);
+        combine(others.chain(std::iter::once(gedeon_and_ai)))
+    }
+}
+
+/// Scores des valeurs proposées : meilleure confiance par source, sources
+/// indépendantes combinées (voir [`Group::score`]).
 fn scores(cands: &[&Candidate]) -> Vec<Scored> {
     let mut groups: Vec<Group> = Vec::new();
     for c in cands {
         let k = c.value.group_key();
-        let g = match groups.iter_mut().position(|g| g.0 == k) {
+        let g = match groups.iter_mut().position(|g| g.key == k) {
             Some(i) => &mut groups[i],
             None => {
-                groups.push((k, c.value.clone(), BTreeMap::new(), c.created_at));
+                groups.push(Group {
+                    key: k,
+                    value: c.value.clone(),
+                    by_source: BTreeMap::new(),
+                    gedeon_text: 0.0,
+                    gedeon_other: 0.0,
+                    at: c.created_at,
+                });
                 groups.last_mut().expect("groupe ajouté")
             }
         };
-        let p = g.2.entry(c.source).or_insert(0.0);
+        let p = g.by_source.entry(c.source).or_insert(0.0);
         *p = p.max(c.confidence);
-        g.3 = g.3.max(c.created_at);
+        if c.source == Source::Gedeon {
+            let slot = if reads_text_like_ai(c) {
+                &mut g.gedeon_text
+            } else {
+                &mut g.gedeon_other
+            };
+            *slot = slot.max(c.confidence);
+        }
+        g.at = g.at.max(c.created_at);
     }
     let mut out: Vec<(Scored, DateTime<Utc>)> = groups
         .into_iter()
-        .map(|(_, value, by_source, at)| {
-            let mut sources: Vec<(Source, f32)> = by_source.into_iter().collect();
+        .map(|g| {
+            let score = g.score();
+            let mut sources: Vec<(Source, f32)> = g.by_source.into_iter().collect();
             sources.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
             (
                 Scored {
-                    value,
-                    score: combine(sources.iter().map(|s| s.1)),
+                    value: g.value,
+                    score,
                     sources: sources.into_iter().map(|s| s.0).collect(),
                 },
-                at,
+                g.at,
             )
         })
         .collect();
@@ -878,7 +937,11 @@ pub async fn recompute(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()>
                 && matches!(&c.value, Val::New(m) if fold(m.name.trim()) == fold(n.name.trim()))
         })
     {
-        let created = catalog::ensure_correspondent(pool, &n.name, &n.aliases, "ai").await?;
+        // Nom seul : les alias proposés par l'IA, tirés du texte du document, ne sont pas
+        // enregistrés sans validation humaine (un document piégé pourrait y glisser les
+        // noms d'un autre correspondant, issue #26). Ils restent visibles dans le
+        // candidat ; l'utilisateur les ajoute s'il le souhaite.
+        let created = catalog::ensure_correspondent(pool, &n.name, &[], "ai").await?;
         sqlx::query(
             "UPDATE document_candidates SET correspondent_id = $2, new_correspondent = NULL
              WHERE document_id = $1 AND field = 'correspondent' AND new_correspondent IS NOT NULL
@@ -1386,6 +1449,53 @@ mod tests {
             0.75,
         )]);
         assert!(!e.fields[&Key::Category].confirmable);
+    }
+
+    #[test]
+    fn ia_et_texte_ne_sont_pas_independants() {
+        let a = Uuid::from_u128(1);
+        let score = |c: &[Candidate]| eval(c).fields[&Key::Correspondent].options[0].score;
+        let ai = || cand(Key::Correspondent, Val::Id(a), Source::Ai, "high", 0.75);
+        // IA + nom trouvé dans le texte : une seule preuve, la plus forte (issue #27).
+        let only_text = [
+            ai(),
+            cand(Key::Correspondent, Val::Id(a), Source::Gedeon, "name", 0.5),
+        ];
+        assert!((score(&only_text) - 0.75).abs() < EPS);
+        assert!(!eval(&only_text).fields[&Key::Correspondent].confirmable);
+        // IA + règle de l'utilisateur, IA + import : preuves indépendantes.
+        let with_rule = [
+            ai(),
+            cand(Key::Correspondent, Val::Id(a), Source::Gedeon, "rule", 0.75),
+        ];
+        assert!((score(&with_rule) - 0.9375).abs() < EPS);
+        let with_import = [
+            ai(),
+            cand(
+                Key::Correspondent,
+                Val::Id(a),
+                Source::Import,
+                "migration",
+                0.75,
+            ),
+        ];
+        assert!((score(&with_import) - 0.9375).abs() < EPS);
+        // Règle + nom : méthodes de Gedeon, la meilleure compte ; l'IA s'ajoute à la
+        // règle, le nom ne s'ajoute à rien.
+        let all = [
+            ai(),
+            cand(Key::Correspondent, Val::Id(a), Source::Gedeon, "rule", 0.5),
+            cand(Key::Correspondent, Val::Id(a), Source::Gedeon, "name", 0.5),
+        ];
+        assert!((score(&all) - 0.875).abs() < EPS);
+        // Date : extraction et IA restent deux preuves (seul témoin possible).
+        let d = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
+        let date = eval(&[
+            cand(Key::Date, Val::Date(d), Source::Ai, "high", 0.75),
+            cand(Key::Date, Val::Date(d), Source::Gedeon, "date", 0.5),
+        ]);
+        assert!((date.fields[&Key::Date].options[0].score - 0.875).abs() < EPS);
+        assert!(date.fields[&Key::Date].confirmable);
     }
 
     #[test]

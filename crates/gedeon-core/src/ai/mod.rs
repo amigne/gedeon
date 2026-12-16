@@ -20,7 +20,7 @@
 mod anthropic;
 pub mod backfill;
 pub mod crop;
-mod prompt;
+pub(crate) mod prompt;
 #[cfg(test)]
 mod real_test;
 pub mod reread;

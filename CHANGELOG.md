@@ -71,6 +71,17 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - **Dossiers surveillés** : un sous-dossier surveillé qui est un lien symbolique est
   désormais refusé (erreur sur la source), de même que `erreurs/` et `doublons/` ;
   remplacez-les par de vrais dossiers.
+- **Auto-confirmation** : l'accord de l'IA avec une méthode de Gedeon qui lit le même
+  texte (nom reconnu, catégorie habituelle, documents semblables) ne compte plus que pour
+  la plus forte des deux. Sans règle, QR-facture, source d'arrivée ou import qui les
+  appuie, la catégorie et le correspondant ne sont plus auto-confirmés : moins de
+  documents passent `auto-confirmé`. La date n'est pas concernée. Les documents non
+  confirmés sont recalculés au fil des traitements ; pour tout recalculer, désactivez
+  puis réactivez l'auto-confirmation.
+- Correspondants « créés automatiquement » : leurs alias ne sont plus repris de l'IA, et
+  tant qu'un humain ne les a pas modifiés, leur nom n'est plus recherché dans le texte des
+  documents. Un alias identique (sans accents, casse ni espaces) au nom ou à l'alias d'un
+  autre correspondant est refusé. Au plus 500 règles de classement.
 
 ### Ajouté
 
@@ -252,6 +263,27 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   de la racine ; fichiers ouverts avec `O_NOFOLLOW` et contrôlés sur le descripteur ouvert
   (fichier régulier, taille et date inchangées), ce qui ferme la course entre contrôle et
   ouverture ; mise de côté sans écrasement (`renameat2(RENAME_NOREPLACE)`).
+- Auto-confirmation (issue #27) : l'IA et les méthodes de Gedeon qui lisent le même texte
+  ne comptent plus comme deux preuves indépendantes (seule la plus forte compte) ; la
+  catégorie et le correspondant d'un document auto-confirmé doivent être appuyés par une
+  règle, une QR-facture, la source d'arrivée, l'import ou un humain. La date, toujours
+  lue dans le texte, fait exception. SECURITY.md décrit désormais l'auto-confirmation,
+  ses seuils et le risque résiduel, au lieu d'affirmer que l'IA ne fait que pré-remplir.
+- Injection de prompt persistante par le catalogue (issue #26) : les alias proposés par
+  l'IA ne sont plus enregistrés ; un alias ne peut plus reprendre le nom ou l'alias d'un
+  autre correspondant ; un correspondant créé automatiquement et non revu n'est plus
+  recherché par son nom dans le texte ; le nom du créancier d'une QR-facture est borné
+  (70 caractères) et nettoyé ; le catalogue envoyé au modèle est encadré (`<catalogue>`),
+  neutralisé et signalé comme une donnée.
+- Prompt de l'IA (issue #43) : texte et noms normalisés en NFKC, caractères de format
+  invisibles retirés et balises fermantes neutralisées, y compris en pleine chasse ou
+  avec un chevron d'apparence voisine ; le titre (nom du fichier, objet du courriel) est
+  placé dans le bloc de données.
+- Règles de classement (issue #33) : 500 au plus ; expressions régulières compilées une
+  fois au lieu de l'être pour chaque document.
+- Adresses de l'API d'IA et du miroir du modèle sémantique (issue #34) : analysées au lieu
+  d'être comparées par préfixe ; `http://localhost:@hote.example/` (hôte réel ailleurs)
+  et toute partie « utilisateur:mot de passe » sont refusés.
 
 ## [0.0.2] - 2026-12-14
 

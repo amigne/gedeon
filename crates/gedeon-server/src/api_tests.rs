@@ -508,6 +508,96 @@ async fn activation_2fa_expiree_ou_trop_d_essais(pool: PgPool) {
     assert_eq!(c.get("/auth/me").await.body["user"]["totp_enabled"], false);
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn catalogue_protege_contre_l_injection(pool: PgPool) {
+    user(&pool, "alice", Role::Admin).await;
+    let mut c = Client::new(&pool);
+    c.login("alice", PASSWORD, None).await;
+    let r = c
+        .post(
+            "/correspondents",
+            json!({ "name": "Opérateur Télécom", "aliases": ["OT SA"] }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let real: uuid::Uuid = r.body["id"].as_str().unwrap().parse().unwrap();
+
+    // Un alias ne peut pas désigner un autre correspondant (nom ou alias, sans
+    // accents, casse ni espaces).
+    for alias in ["operateur telecom", "ot sa"] {
+        let r = c
+            .post(
+                "/correspondents",
+                json!({ "name": "Fausse SA", "aliases": [alias] }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{alias} : {}", r.body);
+    }
+
+    // Création automatique (QR-facture, IA) : les alias pris sont écartés.
+    let fake = gedeon_core::catalog::ensure_correspondent(
+        &pool,
+        "Fausse SA",
+        &["Opérateur Télécom".into(), "Fausse".into()],
+        "ai",
+    )
+    .await
+    .unwrap();
+    let aliases: Vec<String> =
+        sqlx::query_scalar("SELECT alias FROM correspondent_aliases WHERE correspondent_id = $1")
+            .bind(fake)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(aliases, ["Fausse"]);
+
+    // Correspondant créé automatiquement, pas encore revu : pas de « nom trouvé dans
+    // le texte ». Le vrai correspondant, lui, est reconnu.
+    let found = |cands: Vec<gedeon_core::candidates::New>| {
+        cands
+            .into_iter()
+            .filter(|n| n.method == "name")
+            .map(|n| n.value)
+            .collect::<Vec<_>>()
+    };
+    let text = "Facture de Fausse SA, Fausse SA, Fausse SA";
+    let cands = gedeon_core::suggest::candidates(&pool, text, None, None)
+        .await
+        .unwrap();
+    assert!(found(cands).is_empty());
+    let cands = gedeon_core::suggest::candidates(&pool, "Facture Opérateur Télécom", None, None)
+        .await
+        .unwrap();
+    assert_eq!(found(cands), [gedeon_core::candidates::Val::Id(real)]);
+
+    // Nombre de règles plafonné.
+    let cat = c
+        .post("/categories", json!({ "name": "Télécom" }))
+        .await
+        .body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    sqlx::query(
+        "INSERT INTO rules (id, name, kind, pattern, category_id)
+         SELECT gen_random_uuid(), 'r' || i, 'keyword', 'mot' || i, $1
+         FROM generate_series(1, $2) i",
+    )
+    .bind(uuid::Uuid::parse_str(&cat).unwrap())
+    .bind(i32::try_from(gedeon_core::suggest::MAX_RULES).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = c
+        .post(
+            "/rules",
+            json!({ "name": "une de trop", "kind": "keyword", "pattern": "x", "category_id": cat }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.body["message"].as_str().unwrap().contains("500"));
+}
+
 fn totp_code(secret_b32: &str, offset_steps: i64) -> String {
     let secret = totp_rs::Secret::Encoded(secret_b32.into())
         .to_bytes()
@@ -7520,7 +7610,7 @@ async fn f64_ia_niveaux_et_attente(pool: PgPool) {
     // 2. Correspondant nouveau retenu : créé au niveau moyen, pas au niveau faible.
     let new_corr = |name: &str, level: &str| {
         format!(
-            r#"{{"category":"C1","correspondent":"","new_correspondent":{{"name":"{name}","aliases":[]}},
+            r#"{{"category":"C1","correspondent":"","new_correspondent":{{"name":"{name}","aliases":["{name} SA"]}},
             "document_date":"","confidence":{{"category":"moyen","correspondent":"{level}",
             "document_date":"moyen"}},"fields":[],"tags":[],"split_after_pages":[]}}"#
         )
@@ -7543,6 +7633,8 @@ async fn f64_ia_niveaux_et_attente(pool: PgPool) {
         .find(|c| c["name"] == "Garage du Port")
         .expect("correspondant créé");
     assert_eq!(garage["auto_created"], true);
+    // Alias proposés par l'IA : non enregistrés sans validation humaine (issue #26).
+    assert_eq!(garage["aliases"], json!([]), "{garage}");
     assert!(
         !list
             .as_array()
