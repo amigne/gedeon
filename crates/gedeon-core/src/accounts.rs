@@ -1,17 +1,36 @@
 //! Comptes utilisateurs, rôles, authentification et double authentification.
 
+use std::net::IpAddr;
+
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx::{FromRow, PgPool};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
-use crate::crypto::SecretBox;
+use crate::audit::{self, Actor};
+use crate::crypto::{SecretBox, random_token, sha256};
 use crate::{Error, Result, password, totp};
 
 /// Échecs consécutifs tolérés avant verrouillage temporaire.
 pub const MAX_FAILED_LOGINS: i32 = 5;
 /// Durée maximale d'un verrouillage, en minutes.
 const MAX_LOCK_MINUTES: i64 = 60;
+/// Les échecs sont oubliés quand le dernier date de plus de 24 h.
+const FAILURES_FORGOTTEN_AFTER_HOURS: i64 = 24;
+/// Un appareil connu inutilisé depuis un an est oublié.
+pub const KNOWN_DEVICE_DAYS: i64 = 365;
+/// Durée de validité d'une activation de double authentification en attente.
+const TOTP_PENDING_MINUTES: i64 = 10;
+/// Codes faux tolérés avant abandon d'une activation en attente.
+const TOTP_PENDING_MAX_FAILURES: i32 = 5;
+
+/// Hachages et vérifications Argon2id simultanés (19 Mio de mémoire chacun) : sans
+/// plafond, des centaines de connexions parallèles épuiseraient la mémoire.
+static ARGON2_SLOTS: Semaphore = Semaphore::const_new(4);
+/// Attente maximale d'une place pour une tentative de connexion (non authentifiée).
+const ARGON2_LOGIN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize)]
 #[sqlx(type_name = "user_role", rename_all = "lowercase")]
@@ -47,6 +66,14 @@ pub struct User {
     pub disabled: bool,
     pub failed_logins: i32,
     pub locked_until: Option<DateTime<Utc>>,
+    // Colonnes ajoutées par une migration ultérieure : absentes d'une base en cours de
+    // migration (tests de migration).
+    #[sqlx(default)]
+    pub last_failed_login_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    pub totp_pending_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    pub totp_pending_failures: i32,
     pub password_changed_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -115,11 +142,30 @@ fn validate_email(email: Option<&str>) -> Result<Option<String>> {
     }
 }
 
+/// Place pour un calcul Argon2. `wait` : attente maximale, au-delà de laquelle la
+/// demande est refusée (« serveur occupé ») ; `None` : attente sans limite.
+async fn argon2_slot(wait: Option<std::time::Duration>) -> Result<SemaphorePermit<'static>> {
+    let busy = || Error::RateLimited("serveur occupé, réessayez dans quelques secondes".into());
+    match wait {
+        None => ARGON2_SLOTS.acquire().await.map_err(|_| busy()),
+        Some(w) => match tokio::time::timeout(w, ARGON2_SLOTS.acquire()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(busy()),
+        },
+    }
+}
+
 async fn hash_blocking(password: String) -> Result<String> {
+    let _slot = argon2_slot(None).await?;
     tokio::task::spawn_blocking(move || password::hash(&password)).await?
 }
 
-async fn verify_blocking(password: String, hash: Option<String>) -> Result<bool> {
+async fn verify_blocking(
+    password: String,
+    hash: Option<String>,
+    wait: Option<std::time::Duration>,
+) -> Result<bool> {
+    let _slot = argon2_slot(wait).await?;
     Ok(tokio::task::spawn_blocking(move || match hash {
         Some(h) => password::verify(&password, &h),
         None => {
@@ -290,7 +336,7 @@ pub async fn set_password(pool: &PgPool, id: Uuid, new_password: String) -> Resu
 
 /// Vérifie le mot de passe actuel d'un compte (changement de mot de passe, désactivation 2FA…).
 pub async fn check_password(user: &User, password: &str) -> Result<bool> {
-    verify_blocking(password.to_owned(), Some(user.password_hash.clone())).await
+    verify_blocking(password.to_owned(), Some(user.password_hash.clone()), None).await
 }
 
 /// Issue d'une tentative de connexion.
@@ -304,12 +350,35 @@ pub enum Login {
     Failed,
 }
 
+/// Contexte d'une tentative de connexion.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoginContext<'a> {
+    /// Jeton du cookie « appareil connu » présenté par le navigateur.
+    pub device: Option<&'a str>,
+    /// Adresse du client (journal d'audit).
+    pub ip: Option<IpAddr>,
+}
+
+/// Verrou propre à un appareil connu.
+#[derive(Debug, FromRow)]
+struct DeviceState {
+    locked_until: Option<DateTime<Utc>>,
+}
+
+/// Empreinte d'un jeton d'appareil plausible (les autres valeurs sont ignorées).
+fn device_hash(token: Option<&str>) -> Option<[u8; 32]> {
+    token
+        .filter(|t| (16..=128).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_graphic()))
+        .map(|t| sha256(t.as_bytes()))
+}
+
 pub async fn authenticate(
     pool: &PgPool,
     secrets: &SecretBox,
     username: &str,
     password: &str,
     totp_code: Option<&str>,
+    ctx: LoginContext<'_>,
 ) -> Result<Login> {
     let user = find_by_username(pool, username).await?;
     // Le mot de passe est toujours vérifié (y compris pour un compte inconnu,
@@ -317,17 +386,36 @@ pub async fn authenticate(
     let password_ok = verify_blocking(
         password.to_owned(),
         user.as_ref().map(|u| u.password_hash.clone()),
+        Some(ARGON2_LOGIN_WAIT),
     )
     .await?;
     let Some(user) = user else {
         return Ok(Login::Failed);
     };
+    // Appareil déjà connecté avec succès à ce compte : seul son propre verrou compte,
+    // si bien que des essais venus d'ailleurs ne bloquent pas l'utilisateur.
+    let device = match device_hash(ctx.device) {
+        Some(h) => sqlx::query_as::<_, DeviceState>(
+            "SELECT locked_until FROM known_devices WHERE token_hash = $1 AND user_id = $2",
+        )
+        .bind(h.as_slice())
+        .bind(user.id)
+        .fetch_optional(pool)
+        .await?
+        .map(|d| (h, d)),
+        None => None,
+    };
     let now = Utc::now();
-    if user.disabled || user.locked_until.is_some_and(|t| t > now) {
+    let locked_until = match &device {
+        Some((_, d)) => d.locked_until,
+        None => user.locked_until,
+    };
+    if user.disabled || locked_until.is_some_and(|t| t > now) {
         return Ok(Login::Failed);
     }
+    let device_hash = device.as_ref().map(|(h, _)| *h);
     if !password_ok {
-        register_failure(pool, user.id).await?;
+        register_failure(pool, &user, device_hash, ctx.ip).await?;
         return Ok(Login::Failed);
     }
 
@@ -337,16 +425,59 @@ pub async fn authenticate(
         };
         let accepted = consume_totp(pool, secrets, &user, sealed, code, now).await?;
         if !accepted {
-            register_failure(pool, user.id).await?;
+            register_failure(pool, &user, device_hash, ctx.ip).await?;
             return Ok(Login::Failed);
         }
     }
 
-    sqlx::query("UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = $1")
+    sqlx::query(
+        "UPDATE users SET failed_logins = 0, locked_until = NULL, last_failed_login_at = NULL
+         WHERE id = $1",
+    )
+    .bind(user.id)
+    .execute(pool)
+    .await?;
+    if let Some(h) = device_hash {
+        sqlx::query(
+            "UPDATE known_devices SET failed_logins = 0, locked_until = NULL,
+             last_failed_at = NULL WHERE token_hash = $1 AND user_id = $2",
+        )
+        .bind(h.as_slice())
         .bind(user.id)
         .execute(pool)
         .await?;
+    }
     Ok(Login::Success(Box::new(user)))
+}
+
+/// Enregistre ce navigateur comme appareil connu du compte, après une connexion
+/// réussie. Retourne le jeton à (re)placer dans le cookie : celui présenté s'il est
+/// valide, sinon un nouveau.
+pub async fn remember_device(pool: &PgPool, user_id: Uuid, token: Option<&str>) -> Result<String> {
+    let token = match token.filter(|t| device_hash(Some(t)).is_some()) {
+        Some(t) => t.to_owned(),
+        None => random_token(),
+    };
+    sqlx::query(
+        "INSERT INTO known_devices (token_hash, user_id) VALUES ($1, $2)
+         ON CONFLICT (token_hash, user_id) DO UPDATE SET last_used_at = now()",
+    )
+    .bind(sha256(token.as_bytes()).as_slice())
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(token)
+}
+
+/// Oublie les appareils inutilisés depuis plus d'un an (tâche périodique).
+pub async fn purge_known_devices(pool: &PgPool) -> Result<u64> {
+    Ok(
+        sqlx::query("DELETE FROM known_devices WHERE last_used_at < $1")
+            .bind(Utc::now() - Duration::days(KNOWN_DEVICE_DAYS))
+            .execute(pool)
+            .await?
+            .rows_affected(),
+    )
 }
 
 /// Vérifie un code TOTP et le consomme : un même code ne sert qu'une fois, même
@@ -390,35 +521,112 @@ pub async fn check_totp(
     }
 }
 
-/// Compte un échec ; au-delà du seuil, verrouille pour une durée croissante
-/// (1, 2, 4… minutes, au plus une heure).
-async fn register_failure(pool: &PgPool, id: Uuid) -> Result<()> {
-    let failures: i32 = sqlx::query_scalar(
-        "UPDATE users SET failed_logins = failed_logins + 1 WHERE id = $1 RETURNING failed_logins",
-    )
-    .bind(id)
-    .fetch_one(pool)
-    .await?;
-    if failures >= MAX_FAILED_LOGINS {
-        let exp = u32::try_from(failures - MAX_FAILED_LOGINS)
-            .unwrap_or(u32::MAX)
-            .min(6);
-        let minutes = 2_i64.pow(exp).min(MAX_LOCK_MINUTES);
-        sqlx::query("UPDATE users SET locked_until = $2 WHERE id = $1")
-            .bind(id)
-            .bind(Utc::now() + Duration::minutes(minutes))
+/// Durée du verrouillage après `failures` échecs : aucun sous le seuil, puis 1, 2,
+/// 4… minutes, au plus une heure.
+fn lock_minutes(failures: i32) -> Option<i64> {
+    if failures < MAX_FAILED_LOGINS {
+        return None;
+    }
+    let exp = u32::try_from(failures - MAX_FAILED_LOGINS)
+        .unwrap_or(u32::MAX)
+        .min(6);
+    Some(2_i64.pow(exp).min(MAX_LOCK_MINUTES))
+}
+
+/// Compte un échec, pour l'appareil connu s'il y en a un, sinon pour le compte. Les
+/// échecs sont oubliés 24 h après le dernier. Au-delà du seuil, verrouille (l'appareil
+/// ou le compte) pour une durée croissante et l'inscrit au journal d'audit.
+async fn register_failure(
+    pool: &PgPool,
+    user: &User,
+    device: Option<[u8; 32]>,
+    ip: Option<IpAddr>,
+) -> Result<()> {
+    let forget = Utc::now() - Duration::hours(FAILURES_FORGOTTEN_AFTER_HOURS);
+    let failures: i32 = match device {
+        Some(h) => {
+            sqlx::query_scalar(
+                "UPDATE known_devices SET last_failed_at = now(),
+                   failed_logins = CASE WHEN last_failed_at < $3 THEN 1 ELSE failed_logins + 1 END
+                 WHERE token_hash = $1 AND user_id = $2 RETURNING failed_logins",
+            )
+            .bind(h.as_slice())
+            .bind(user.id)
+            .bind(forget)
+            .fetch_one(pool)
+            .await?
+        }
+        None => {
+            sqlx::query_scalar(
+                "UPDATE users SET last_failed_login_at = now(),
+                   failed_logins = CASE WHEN last_failed_login_at < $2 THEN 1
+                                        ELSE failed_logins + 1 END
+                 WHERE id = $1 RETURNING failed_logins",
+            )
+            .bind(user.id)
+            .bind(forget)
+            .fetch_one(pool)
+            .await?
+        }
+    };
+    let Some(minutes) = lock_minutes(failures) else {
+        return Ok(());
+    };
+    let until = Utc::now() + Duration::minutes(minutes);
+    match device {
+        Some(h) => {
+            sqlx::query(
+                "UPDATE known_devices SET locked_until = $3 WHERE token_hash = $1 AND user_id = $2",
+            )
+            .bind(h.as_slice())
+            .bind(user.id)
+            .bind(until)
             .execute(pool)
             .await?;
+        }
+        None => {
+            sqlx::query("UPDATE users SET locked_until = $2 WHERE id = $1")
+                .bind(user.id)
+                .bind(until)
+                .execute(pool)
+                .await?;
+        }
     }
+    let actor = Actor {
+        ip,
+        ..Actor::default()
+    };
+    audit::record(
+        pool,
+        &actor,
+        if device.is_some() {
+            "auth.device_locked"
+        } else {
+            "auth.account_locked"
+        },
+        Some(&user.username),
+        json!({ "failures": failures, "minutes": minutes }),
+    )
+    .await?;
     Ok(())
 }
 
 /// Lève le verrouillage d'un compte (administration).
 pub async fn unlock(pool: &PgPool, id: Uuid) -> Result<()> {
-    sqlx::query("UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE users SET failed_logins = 0, locked_until = NULL, last_failed_login_at = NULL
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE known_devices SET failed_logins = 0, locked_until = NULL, last_failed_at = NULL
+         WHERE user_id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -441,15 +649,20 @@ pub async fn begin_totp(
         uri: totp::provisioning_uri(&secret, issuer, &user.username)?,
         secret: totp::secret_base32(&secret),
     };
-    sqlx::query("UPDATE users SET totp_pending = $2 WHERE id = $1")
-        .bind(user.id)
-        .bind(secrets.seal(&secret)?)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE users SET totp_pending = $2, totp_pending_at = now(), totp_pending_failures = 0
+         WHERE id = $1",
+    )
+    .bind(user.id)
+    .bind(secrets.seal(&secret)?)
+    .execute(pool)
+    .await?;
     Ok(setup)
 }
 
 /// Active la double authentification si `code` est valide pour le secret en attente.
+/// L'activation en attente expire au bout de 10 minutes et est abandonnée après
+/// 5 codes faux : il faut alors la recommencer (mot de passe redemandé).
 pub async fn confirm_totp(
     pool: &PgPool,
     secrets: &SecretBox,
@@ -462,20 +675,56 @@ pub async fn confirm_totp(
             "aucune activation de double authentification en cours".into(),
         ));
     };
+    let expired = user
+        .totp_pending_at
+        .is_none_or(|t| Utc::now() - t > Duration::minutes(TOTP_PENDING_MINUTES));
+    if expired {
+        abandon_totp(pool, user_id).await?;
+        return Err(Error::Validation(
+            "activation de la double authentification expirée : recommencez".into(),
+        ));
+    }
     let secret = secrets.open(&pending)?;
     let unix = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
     let Some(step) = totp::verify(&secret, code, unix, None) else {
+        let failures: i32 = sqlx::query_scalar(
+            "UPDATE users SET totp_pending_failures = totp_pending_failures + 1
+             WHERE id = $1 RETURNING totp_pending_failures",
+        )
+        .bind(user_id)
+        .fetch_one(pool)
+        .await?;
+        if failures >= TOTP_PENDING_MAX_FAILURES {
+            abandon_totp(pool, user_id).await?;
+            return Err(Error::Validation(
+                "trop de codes faux : activation de la double authentification annulée, \
+                 recommencez"
+                    .into(),
+            ));
+        }
         return Ok(false);
     };
     sqlx::query(
         "UPDATE users SET totp_secret = totp_pending, totp_pending = NULL, totp_last_step = $2,
-         updated_at = now() WHERE id = $1",
+         totp_pending_at = NULL, totp_pending_failures = 0, updated_at = now() WHERE id = $1",
     )
     .bind(user_id)
     .bind(step)
     .execute(pool)
     .await?;
     Ok(true)
+}
+
+/// Abandonne une activation de double authentification en attente.
+async fn abandon_totp(pool: &PgPool, user_id: Uuid) -> Result<()> {
+    sqlx::query(
+        "UPDATE users SET totp_pending = NULL, totp_pending_at = NULL, totp_pending_failures = 0
+         WHERE id = $1",
+    )
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub async fn disable_totp(pool: &PgPool, user_id: Uuid) -> Result<()> {
@@ -506,5 +755,25 @@ mod tests {
         assert!(Role::Admin.can_write() && Role::Admin.is_admin());
         assert!(Role::Editor.can_write() && !Role::Editor.is_admin());
         assert!(!Role::Reader.can_write());
+    }
+
+    #[test]
+    fn duree_du_verrouillage() {
+        assert_eq!(lock_minutes(MAX_FAILED_LOGINS - 1), None);
+        assert_eq!(lock_minutes(MAX_FAILED_LOGINS), Some(1));
+        assert_eq!(lock_minutes(MAX_FAILED_LOGINS + 3), Some(8));
+        assert_eq!(
+            lock_minutes(MAX_FAILED_LOGINS + 100),
+            Some(MAX_LOCK_MINUTES)
+        );
+    }
+
+    #[test]
+    fn jeton_d_appareil() {
+        assert!(device_hash(None).is_none());
+        assert!(device_hash(Some("court")).is_none());
+        assert!(device_hash(Some(&"x".repeat(200))).is_none());
+        assert!(device_hash(Some("jeton avec espace....")).is_none());
+        assert!(device_hash(Some(&random_token())).is_some());
     }
 }

@@ -15,7 +15,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::auth::{Auth, ClientInfo, clear_cookie, session_cookie};
+use crate::auth::{
+    Auth, ClientInfo, clear_cookie, cookie_name, device_cookie, device_cookie_name, read_cookie,
+    session_cookie,
+};
 use crate::error::{ApiError, ApiResult};
 
 pub fn router() -> Router<AppState> {
@@ -47,21 +50,32 @@ struct LoginRequest {
 async fn login(
     State(state): State<AppState>,
     client: ClientInfo,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
     rate_limit(&state, &client)?;
     let attempted: String = req.username.trim().chars().take(64).collect();
+    let device = read_cookie(&headers, device_cookie_name(state.cookie_secure));
     let outcome = accounts::authenticate(
         &state.pool,
         &state.secrets,
         &req.username,
         &req.password,
         req.totp.as_deref(),
+        accounts::LoginContext {
+            device,
+            ip: client.ip,
+        },
     )
     .await?;
 
     match outcome {
         Login::Success(user) => {
+            // Reconnexion depuis ce navigateur : l'ancienne session est fermée.
+            if let Some(old) = read_cookie(&headers, cookie_name(state.cookie_secure)) {
+                sessions::delete_by_token(&state.pool, old).await?;
+            }
+            let device_token = accounts::remember_device(&state.pool, user.id, device).await?;
             let (token, session) = sessions::create(
                 &state.pool,
                 user.id,
@@ -81,14 +95,16 @@ async fn login(
                 user: UserView::from(user.as_ref()),
                 csrf_token: session.csrf_token,
             };
-            Ok((
-                [(
-                    header::SET_COOKIE,
-                    session_cookie(state.cookie_secure, &token, max_age),
-                )],
-                Json(body),
-            )
-                .into_response())
+            let mut headers = HeaderMap::new();
+            headers.append(
+                header::SET_COOKIE,
+                session_cookie(state.cookie_secure, &token, max_age),
+            );
+            headers.append(
+                header::SET_COOKIE,
+                device_cookie(state.cookie_secure, &device_token),
+            );
+            Ok((headers, Json(body)).into_response())
         }
         Login::TotpRequired => Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
@@ -153,6 +169,24 @@ async fn logout(State(state): State<AppState>, auth: Auth) -> ApiResult<Response
     Ok((StatusCode::NO_CONTENT, headers).into_response())
 }
 
+/// Renouvelle le jeton de la session courante après un changement de ses
+/// conditions d'accès (mot de passe, double authentification). Le navigateur
+/// recharge ensuite `/auth/me` pour obtenir le nouveau jeton CSRF.
+async fn renew_session(state: &AppState, auth: &Auth) -> ApiResult<Response> {
+    let token = sessions::rotate(&state.pool, auth.session.id).await?;
+    let max_age = (auth.session.expires_at - chrono::Utc::now())
+        .num_seconds()
+        .max(0);
+    Ok((
+        StatusCode::NO_CONTENT,
+        [(
+            header::SET_COOKIE,
+            session_cookie(state.cookie_secure, &token, max_age),
+        )],
+    )
+        .into_response())
+}
+
 async fn me(auth: Auth) -> Json<MeResponse> {
     Json(MeResponse {
         user: UserView::from(&auth.user),
@@ -170,7 +204,7 @@ async fn change_password(
     State(state): State<AppState>,
     auth: Auth,
     Json(req): Json<PasswordChange>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Response> {
     confirm_password(&state, &auth, &req.current_password).await?;
     accounts::set_password(&state.pool, auth.user.id, req.new_password).await?;
     // Les autres appareils doivent se reconnecter.
@@ -183,7 +217,7 @@ async fn change_password(
         json!({}),
     )
     .await?;
-    Ok(StatusCode::NO_CONTENT)
+    renew_session(&state, &auth).await
 }
 
 #[derive(Serialize)]
@@ -290,7 +324,9 @@ async fn totp_confirm(
     State(state): State<AppState>,
     auth: Auth,
     Json(req): Json<TotpCode>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Response> {
+    // Une session volée ne doit pas permettre d'essayer tous les codes.
+    rate_limit(&state, &auth.client)?;
     if !accounts::confirm_totp(&state.pool, &state.secrets, auth.user.id, &req.code).await? {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -307,14 +343,14 @@ async fn totp_confirm(
         json!({}),
     )
     .await?;
-    Ok(StatusCode::NO_CONTENT)
+    renew_session(&state, &auth).await
 }
 
 async fn totp_disable(
     State(state): State<AppState>,
     auth: Auth,
     Json(req): Json<TotpDisable>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Response> {
     confirm_password(&state, &auth, &req.password).await?;
     if !accounts::check_totp(&state.pool, &state.secrets, &auth.user, &req.code).await? {
         return Err(ApiError::new(
@@ -332,5 +368,5 @@ async fn totp_disable(
         json!({}),
     )
     .await?;
-    Ok(StatusCode::NO_CONTENT)
+    renew_session(&state, &auth).await
 }

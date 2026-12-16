@@ -149,7 +149,10 @@ par le défi DNS, sans exposer la machine.
 Vous avez déjà un reverse proxy (Traefik, nginx…) ? Faites-le pointer sur `127.0.0.1:8080`.
 Activez alors `GEDEON_SERVER__TRUST_FORWARDED_FOR=true` uniquement si ce proxy est le seul
 à pouvoir joindre Gedeon. Sinon, n'importe qui pourrait se faire passer pour une autre
-adresse.
+adresse. Le proxy doit **écraser** l'en-tête `X-Forwarded-For` (Caddy) ou y **ajouter**
+l'adresse du client à la fin (nginx `$proxy_add_x_forwarded_for`, Traefik, Apache) :
+Gedeon retient la dernière valeur du dernier en-tête. Un proxy qui ajoute une nouvelle
+ligne d'en-tête convient aussi (HAProxy `option forwardfor`).
 
 **Sans HTTPS, sur un réseau de confiance uniquement**, vous pouvez désactiver l'attribut
 `Secure` du cookie et publier le port directement :

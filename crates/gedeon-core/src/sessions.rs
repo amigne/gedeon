@@ -97,6 +97,29 @@ pub async fn resolve(
     Ok(Some((session, user)))
 }
 
+/// Renouvelle le jeton et le jeton CSRF d'une session (changement de mot de passe,
+/// activation ou désactivation de la double authentification) : un jeton dérobé
+/// auparavant ne sert plus. Retourne le nouveau jeton à confier au navigateur.
+pub async fn rotate(pool: &PgPool, id: Uuid) -> Result<String> {
+    let token = random_token();
+    sqlx::query("UPDATE sessions SET token_hash = $2, csrf_token = $3 WHERE id = $1")
+        .bind(id)
+        .bind(sha256(token.as_bytes()).as_slice())
+        .bind(random_token())
+        .execute(pool)
+        .await?;
+    Ok(token)
+}
+
+/// Supprime la session désignée par un jeton (reconnexion depuis le même navigateur).
+pub async fn delete_by_token(pool: &PgPool, token: &str) -> Result<()> {
+    sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+        .bind(sha256(token.as_bytes()).as_slice())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn delete(pool: &PgPool, id: Uuid) -> Result<()> {
     sqlx::query("DELETE FROM sessions WHERE id = $1")
         .bind(id)

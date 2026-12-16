@@ -25,6 +25,12 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Le créancier d'une QR-facture n'est plus reconnu « contenu dans » un nom : seul un nom
   ou un alias identique (sans accents, casse ni espaces) correspond ; sinon le
   correspondant est créé. Ajoutez des alias si besoin.
+- **Connexion** : une migration instantanée ajoute la table `known_devices` (appareils
+  connus) et trois colonnes à `users`. Chaque navigateur reçoit à la connexion un second
+  cookie, `__Host-gedeon_device`, valable un an. Une activation de la double
+  authentification commencée avant la mise à jour est à recommencer. Derrière un reverse
+  proxy, vérifiez qu'il écrase ou complète l'en-tête `X-Forwarded-For` (voir
+  [docs/installation.md](docs/installation.md)).
 
 ### Ajouté
 
@@ -121,6 +127,28 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   perdu par une reconstruction sans sauvegarde (`gedeon rebuild`).
 - Relecture des pages : l'aperçu et le retour au texte de Tesseract refusent un document
   dans la corbeille.
+
+### Sécurité
+
+- Verrouillage d'un compte (issue #24) : un inconnu ne peut plus bloquer un compte en
+  permanence en envoyant un mot de passe faux chaque heure. Un navigateur qui s'est déjà
+  connecté avec succès au compte (« appareil connu », cookie d'un an) n'est pas concerné
+  par le verrou du compte ; il a son propre compteur. Les échecs sont oubliés 24 h après
+  le dernier, et chaque verrouillage est inscrit au journal d'audit
+  (`auth.account_locked`, `auth.device_locked`).
+- Connexion (issue #30) : en IPv6, la limitation des tentatives porte sur le préfixe /64
+  (un hôte peut changer d'adresse à volonté) ; au plus 4 vérifications de mot de passe
+  (Argon2id, 19 Mio chacune) en même temps, et une tentative qui attend plus de 10 s est
+  refusée (« serveur occupé »).
+- Activation de la double authentification (issue #31) : la confirmation est soumise à la
+  limitation des tentatives ; l'activation en attente expire après 10 minutes et est
+  abandonnée après 5 codes faux.
+- `X-Forwarded-For` (issue #32) : l'adresse est lue dans le **dernier** en-tête, et non
+  plus dans le premier, que le client peut écrire lui-même derrière un proxy qui ajoute
+  une ligne.
+- Sessions (issue #44) : se reconnecter depuis le même navigateur ferme l'ancienne
+  session ; changer de mot de passe, activer ou désactiver la double authentification
+  renouvelle le jeton de la session courante et son jeton anti-CSRF.
 
 ## [0.0.2] - 2026-12-14
 

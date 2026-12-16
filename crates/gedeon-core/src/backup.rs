@@ -31,8 +31,8 @@ use crate::storage::Storage;
 use crate::{Error, Result};
 
 pub const FORMAT: &str = "gedeon-backup/1";
-/// Tables dont le contenu n'est pas sauvegardé (sessions ouvertes).
-pub const SKIPPED_TABLES: &[&str] = &["sessions"];
+/// Tables dont le contenu n'est pas sauvegardé (sessions ouvertes, appareils connus).
+pub const SKIPPED_TABLES: &[&str] = &["sessions", "known_devices"];
 /// Verrou consultatif : une seule sauvegarde à la fois.
 const LOCK_KEY: i64 = 0x6765_6465_6f6e_0001;
 
