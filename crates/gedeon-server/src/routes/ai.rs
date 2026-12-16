@@ -24,6 +24,11 @@ pub fn router() -> Router<AppState> {
             "/settings/classification",
             get(read_classification).put(save_classification),
         )
+        .route("/settings/classification/stats", get(classification_stats))
+        .route(
+            "/settings/classification/resume",
+            post(classification_resume),
+        )
         .route("/settings/ai/test", post(test))
         .route("/settings/ai/usage", get(usage))
         .route("/settings/ai/usage/reset", post(reset_usage))
@@ -60,6 +65,23 @@ async fn save_classification(
     Ok(Json(
         gedeon_core::candidates::save_settings(&s.pool, &input, &auth.actor()).await?,
     ))
+}
+
+/// Échantillon « à contrôler » : taux d'erreur, palier, garde-fou.
+async fn classification_stats(
+    State(s): State<AppState>,
+    _: Admin,
+) -> ApiResult<Json<gedeon_core::sampling::Stats>> {
+    Ok(Json(gedeon_core::sampling::stats(&s.pool).await?))
+}
+
+/// Reprise manuelle de l'auto-confirmation suspendue par le garde-fou.
+async fn classification_resume(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+) -> ApiResult<Json<gedeon_core::candidates::Settings>> {
+    gedeon_core::sampling::resume(&s.pool, &auth.actor()).await?;
+    Ok(Json(gedeon_core::candidates::settings(&s.pool).await?))
 }
 
 async fn read_settings(State(s): State<AppState>, _: Admin) -> ApiResult<Json<Settings>> {

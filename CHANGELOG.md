@@ -38,6 +38,12 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   75 % par défaut) ; QR-facture à 100 %, créancier comparé à l'identique et créé s'il est
   absent (marque « créé automatiquement », filtre dans la liste des correspondants) ;
   action d'administration « réappliquer les règles aux documents non confirmés ».
+- **Échantillon « à contrôler »** (F-64, issue #11) : tirage au hasard parmi les
+  documents qui seraient auto-confirmés (100 %, puis 10 %, puis 2 %, réglables, repris à
+  chaque activation) ; taux d'erreur mesuré à la validation, par champ et par niveau de
+  l'IA ; garde-fou qui suspend l'auto-confirmation au-delà de 5 % d'erreurs sur les 100
+  derniers contrôles, avec alerte et reprise manuelle ; écran **Paramètres › Classement
+  automatique**.
 - **IA et candidats** (F-60, F-64, issue #10) : un niveau de confiance par valeur
   (élevé, moyen, faible : 75, 50 et 25 %, réglables) ; proposition pour tout nouveau
   document, migration comprise, sauf minimum déjà à 100 % ; état calculé après la

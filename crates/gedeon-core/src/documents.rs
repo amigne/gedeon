@@ -1510,6 +1510,21 @@ pub async fn confirm(
         json!({ "from": status }),
     )
     .await?;
+    // Document à contrôler : valeurs automatiques comparées aux valeurs confirmées.
+    if status == Status::Sample {
+        let finals = crate::sampling::Finals {
+            category: d.summary.category_id,
+            correspondent: d.summary.correspondent_id,
+            date: d.summary.document_date,
+            tags: d.summary.tag_ids.clone(),
+            fields: d
+                .fields
+                .iter()
+                .map(|f| (f.field_id, f.value.clone()))
+                .collect(),
+        };
+        crate::sampling::checked(pool, id, &finals, actor).await?;
+    }
     sync_metadata(pool, storage, id).await?;
     Ok(status)
 }
@@ -1580,6 +1595,10 @@ pub async fn unconfirm(
     .bind(id)
     .execute(pool)
     .await?;
+    // Document à contrôler renvoyé : le contrôle n'aura pas lieu.
+    let mut conn = pool.acquire().await?;
+    crate::sampling::drop_open(&mut conn, id).await?;
+    drop(conn);
     crate::audit::record(
         pool,
         actor,

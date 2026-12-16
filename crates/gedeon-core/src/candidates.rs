@@ -442,6 +442,19 @@ pub struct Settings {
     pub ai_high: i16,
     pub ai_medium: i16,
     pub ai_low: i16,
+    /// Paliers de l'échantillon « à contrôler » : tous les documents jusqu'à
+    /// `sample_full` contrôles, puis `sample_mid_rate` % jusqu'à `sample_mid_until`,
+    /// puis `sample_rate` %.
+    pub sample_full: i32,
+    pub sample_mid_until: i32,
+    pub sample_mid_rate: i16,
+    pub sample_rate: i16,
+    /// Garde-fou : erreurs tolérées (en %) sur les 100 derniers contrôles.
+    pub guard_errors: i16,
+    /// Début des paliers en cours (dernière activation ou reprise).
+    pub sampling_since: DateTime<Utc>,
+    /// Auto-confirmation suspendue par le garde-fou.
+    pub suspended_at: Option<DateTime<Utc>>,
 }
 
 impl Default for Settings {
@@ -454,11 +467,23 @@ impl Default for Settings {
             ai_high: 75,
             ai_medium: 50,
             ai_low: 25,
+            sample_full: 100,
+            sample_mid_until: 300,
+            sample_mid_rate: 10,
+            sample_rate: 2,
+            guard_errors: 5,
+            sampling_since: DateTime::<Utc>::MIN_UTC,
+            suspended_at: None,
         }
     }
 }
 
 impl Settings {
+    /// Auto-confirmation en vigueur : activée et non suspendue par le garde-fou.
+    pub fn auto_active(&self) -> bool {
+        self.auto_confirm && self.suspended_at.is_none()
+    }
+
     /// Confiance d'un niveau de l'IA.
     pub fn ai_confidence(&self, level: crate::ai::Level) -> f32 {
         f32::from(match level {
@@ -479,7 +504,9 @@ impl Settings {
 
 pub async fn settings(db: impl sqlx::PgExecutor<'_>) -> Result<Settings> {
     Ok(sqlx::query_as(
-        "SELECT auto_confirm, auto_confirm_changed_at, threshold, gap, ai_high, ai_medium, ai_low
+        "SELECT auto_confirm, auto_confirm_changed_at, threshold, gap, ai_high, ai_medium, ai_low,
+                sample_full, sample_mid_until, sample_mid_rate, sample_rate, guard_errors,
+                sampling_since, suspended_at
          FROM classification_settings",
     )
     .fetch_optional(db)
@@ -853,12 +880,23 @@ pub async fn recompute(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()>
     let (required, all_fields) = category_fields(&mut tx, e.category()).await?;
     write_values(&mut tx, id, &e, &all_fields).await?;
     // État calculé après la réponse de l'IA (ou son échec définitif).
-    let auto = s.auto_confirm && !returned && !ai_pending && e.blocking(&required).is_empty();
-    let new_status = if auto {
-        Status::Auto
-    } else {
-        Status::Unconfirmed
+    let auto = s.auto_active() && !returned && !ai_pending && e.blocking(&required).is_empty();
+    // Un document qui serait auto-confirmé peut être tiré au sort pour contrôle.
+    // Rien à mesurer (toutes les valeurs fixées par un humain) : pas de tirage.
+    let snap = crate::sampling::measure(&cands, &s, &all_fields);
+    let new_status = match (auto, status) {
+        (false, _) => Status::Unconfirmed,
+        (true, Status::Auto | Status::Sample) => status,
+        (true, _) if snap.measurable() && crate::sampling::draw(&mut tx, &s).await? => {
+            Status::Sample
+        }
+        (true, _) => Status::Auto,
     };
+    if new_status == Status::Sample && status != Status::Sample {
+        crate::sampling::snapshot(&mut tx, id, &snap).await?;
+    } else if status == Status::Sample && new_status != Status::Sample {
+        crate::sampling::drop_open(&mut tx, id).await?;
+    }
     if new_status != status {
         sqlx::query("UPDATE documents SET status = $2 WHERE id = $1")
             .bind(id)
@@ -867,11 +905,15 @@ pub async fn recompute(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()>
             .await?;
     }
     tx.commit().await?;
-    if new_status == Status::Auto && status != Status::Auto {
+    if new_status != status && matches!(new_status, Status::Auto | Status::Sample) {
         audit::record(
             pool,
             &Actor::default(),
-            "document.auto_confirmed",
+            if new_status == Status::Auto {
+                "document.auto_confirmed"
+            } else {
+                "document.sampled"
+            },
             Some(&id.to_string()),
             json!({}),
         )
@@ -910,6 +952,17 @@ pub struct SettingsInput {
     pub ai_medium: Option<i16>,
     #[serde(default)]
     pub ai_low: Option<i16>,
+    /// Paliers de l'échantillon et garde-fou ; absents : inchangés.
+    #[serde(default)]
+    pub sample_full: Option<i32>,
+    #[serde(default)]
+    pub sample_mid_until: Option<i32>,
+    #[serde(default)]
+    pub sample_mid_rate: Option<i16>,
+    #[serde(default)]
+    pub sample_rate: Option<i16>,
+    #[serde(default)]
+    pub guard_errors: Option<i16>,
 }
 
 /// Enregistre les réglages ; journalise l'activation ou la désactivation et
@@ -934,9 +987,29 @@ pub async fn save_settings(
             "confiances de l'IA : de 0 à 100 %, élevé ≥ moyen ≥ faible".into(),
         ));
     }
+    let full = input.sample_full.unwrap_or(before.sample_full);
+    let mid_until = input.sample_mid_until.unwrap_or(before.sample_mid_until);
+    let mid_rate = input.sample_mid_rate.unwrap_or(before.sample_mid_rate);
+    let rate = input.sample_rate.unwrap_or(before.sample_rate);
+    let guard = input.guard_errors.unwrap_or(before.guard_errors);
+    if full < 0
+        || mid_until < 0
+        || ![mid_rate, rate, guard]
+            .iter()
+            .all(|p| (0..=100).contains(p))
+    {
+        return Err(Error::Validation(
+            "échantillon : nombres de contrôles positifs, parts et seuil de 0 à 100 %".into(),
+        ));
+    }
     sqlx::query(
         "UPDATE classification_settings SET auto_confirm = $1, threshold = $2, gap = $3,
              ai_high = $4, ai_medium = $5, ai_low = $6,
+             sample_full = $7, sample_mid_until = $8, sample_mid_rate = $9, sample_rate = $10,
+             guard_errors = $11,
+             -- Paliers repris du début à chaque activation.
+             sampling_since = CASE WHEN $1 AND NOT auto_confirm THEN now()
+                                   ELSE sampling_since END,
              auto_confirm_changed_at = CASE WHEN auto_confirm <> $1 THEN now()
                                             ELSE auto_confirm_changed_at END,
              updated_at = now()",
@@ -947,6 +1020,11 @@ pub async fn save_settings(
     .bind(high)
     .bind(medium)
     .bind(low)
+    .bind(full)
+    .bind(mid_until)
+    .bind(mid_rate)
+    .bind(rate)
+    .bind(guard)
     .execute(pool)
     .await?;
     let levels_changed = (high, medium, low) != (before.ai_high, before.ai_medium, before.ai_low);
@@ -994,6 +1072,9 @@ pub async fn save_settings(
         )
         .execute(pool)
         .await?;
+        sqlx::query("DELETE FROM sample_controls WHERE checked_at IS NULL")
+            .execute(pool)
+            .await?;
     }
     if levels_changed {
         enqueue_recompute(pool, "true").await?;

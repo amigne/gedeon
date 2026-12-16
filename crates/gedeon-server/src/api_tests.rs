@@ -7067,7 +7067,8 @@ async fn f64_ia_niveaux_et_attente(pool: PgPool) {
             "PUT",
             "/settings/classification",
             Some(json!({ "auto_confirm": true, "threshold": 85, "gap": 30,
-                         "ai_high": 100, "ai_medium": 50, "ai_low": 25 })),
+                         "ai_high": 100, "ai_medium": 50, "ai_low": 25,
+                         "sample_full": 0, "sample_mid_until": 0, "sample_rate": 0 })),
             true,
         )
         .await;
@@ -7272,4 +7273,245 @@ async fn f64_ia_niveaux_et_attente(pool: PgPool) {
     .await
     .unwrap();
     assert!((conf - 0.8).abs() < 1e-6);
+}
+
+/// F-64 : échantillon « à contrôler », mesure à la validation, garde-fou et reprise.
+#[sqlx::test(migrations = "../../migrations")]
+async fn f64_echantillon_et_garde_fou(pool: PgPool) {
+    const FACTURE: &str = "00000000-0000-7000-8000-000000000101";
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "eve", Role::Editor).await;
+    let mut a = Client::with_storage(&pool, dir.path());
+    a.login("admin", PASSWORD, None).await;
+    let mut e = Client::with_storage(&pool, dir.path());
+    e.login("eve", PASSWORD, None).await;
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+
+    let r = a.get("/settings/classification").await.body;
+    assert_eq!(
+        (
+            &r["sample_full"],
+            &r["sample_mid_until"],
+            &r["sample_mid_rate"]
+        ),
+        (&json!(100), &json!(300), &json!(10))
+    );
+    assert_eq!(
+        (&r["sample_rate"], &r["guard_errors"]),
+        (&json!(2), &json!(5))
+    );
+    for path in ["/settings/classification/stats"] {
+        assert_eq!(e.get(path).await.status, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(
+        e.send("POST", "/settings/classification/resume", None, true)
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let bad = a
+        .send(
+            "PUT",
+            "/settings/classification",
+            Some(json!({ "auto_confirm": true, "threshold": 85, "gap": 30, "sample_rate": 101 })),
+            true,
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.body);
+    // Deux premiers documents contrôlés, puis plus aucun ; une seule erreur suspend.
+    let r = a
+        .send(
+            "PUT",
+            "/settings/classification",
+            Some(
+                json!({ "auto_confirm": true, "threshold": 85, "gap": 30, "sample_full": 2,
+                         "sample_mid_until": 0, "sample_rate": 0, "guard_errors": 0 }),
+            ),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    let k = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO correspondents (id, name) VALUES ($1, 'Garage')")
+        .bind(k)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let text = format!("Texte {i}");
+        let up = a
+            .upload(
+                "/documents",
+                &[(&format!("d{i}.txt"), text.as_bytes())],
+                &[],
+            )
+            .await;
+        ids.push(up.body["documents"][0]["id"].as_str().unwrap().to_owned());
+    }
+    run_worker_once(&pool, dir.path()).await;
+    for id in &ids {
+        sqlx::query(
+            "INSERT INTO document_candidates (id, document_id, field, category_id, source, method, confidence)
+             VALUES (uuidv7(), $1::uuid, 'category', $2::uuid, 'import', 'test', 0.9),
+                    (uuidv7(), $1::uuid, 'correspondent', NULL, 'import', 'test', 0.9)",
+        )
+        .bind(id)
+        .bind(FACTURE)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE document_candidates SET correspondent_id = $2
+             WHERE document_id = $1::uuid AND field = 'correspondent' AND method = 'test'",
+        )
+        .bind(id)
+        .bind(k)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO document_candidates (id, document_id, field, date_value, source, method, confidence)
+             VALUES (uuidv7(), $1::uuid, 'date', '2026-11-03', 'import', 'test', 0.9)",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        gedeon_core::candidates::recompute(&pool, &storage, id.parse().unwrap())
+            .await
+            .unwrap();
+    }
+    let status = |d: Value| d["status"].as_str().unwrap().to_owned();
+    let mut st = Vec::new();
+    for id in &ids {
+        st.push(status(a.get(&format!("/documents/{id}")).await.body));
+    }
+    assert_eq!(st, ["sample", "sample", "auto"]);
+    let s = a.get("/settings/classification/stats").await.body;
+    assert_eq!(
+        (&s["drawn"], &s["rate"], &s["pending"]),
+        (&json!(2), &json!(0.0), &json!(2))
+    );
+    assert_eq!(c_status(&mut a, "/documents?status=sample").await, 2);
+
+    // Validé sans changement : succès.
+    let r = a
+        .send(
+            "POST",
+            &format!("/documents/{}/confirm", ids[0]),
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let s = a.get("/settings/classification/stats").await.body;
+    assert_eq!((&s["checks"], &s["errors"]), (&json!(1), &json!(0)));
+    assert!(s["suspended_at"].is_null());
+    let date = s["by_field"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "date")
+        .unwrap();
+    assert_eq!((&date["checks"], &date["errors"]), (&json!(1), &json!(0)));
+
+    // Date corrigée pendant la revue : erreur, l'auto-confirmation est suspendue.
+    let r = a
+        .send(
+            "PATCH",
+            &format!("/documents/{}", ids[1]),
+            Some(json!({ "document_date": "2026-11-04" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.body["status"], "sample", "{}", r.body["candidates"]);
+    a.send(
+        "POST",
+        &format!("/documents/{}/confirm", ids[1]),
+        None,
+        true,
+    )
+    .await;
+    let s = a.get("/settings/classification/stats").await.body;
+    assert_eq!((&s["checks"], &s["errors"]), (&json!(2), &json!(1)));
+    assert_eq!(
+        (&s["recent_checks"], &s["recent_errors"]),
+        (&json!(2), &json!(1))
+    );
+    assert!(!s["suspended_at"].is_null());
+    let date = s["by_field"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "date")
+        .unwrap();
+    assert_eq!((&date["checks"], &date["errors"]), (&json!(2), &json!(1)));
+    let cat = s["by_field"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "category")
+        .unwrap();
+    assert_eq!(cat["errors"], 0);
+    assert_eq!(
+        status(a.get(&format!("/documents/{}", ids[2])).await.body),
+        "unconfirmed"
+    );
+    let alerts = gedeon_core::alerts::current(&pool, false).await.unwrap();
+    assert!(
+        alerts
+            .iter()
+            .any(|i| i.subject == "Auto-confirmation suspendue")
+    );
+    // Suspendue : rien ne repasse automatique au recalcul.
+    gedeon_core::candidates::recompute(&pool, &storage, ids[2].parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        status(a.get(&format!("/documents/{}", ids[2])).await.body),
+        "unconfirmed"
+    );
+
+    // Reprise manuelle : paliers repris du début, le document est de nouveau tiré.
+    let r = a
+        .send("POST", "/settings/classification/resume", None, true)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body["suspended_at"].is_null());
+    run_worker_once(&pool, dir.path()).await;
+    assert_eq!(
+        status(a.get(&format!("/documents/{}", ids[2])).await.body),
+        "sample"
+    );
+    // Renvoyé à classer : le contrôle ouvert est abandonné.
+    a.send(
+        "POST",
+        &format!("/documents/{}/unconfirm", ids[2]),
+        None,
+        true,
+    )
+    .await;
+    let open: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sample_controls WHERE checked_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(open, 0);
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE action LIKE 'classification.auto_confirm_s%'
+            OR action LIKE 'classification.auto_confirm_r%' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit,
+        [
+            "classification.auto_confirm_suspended",
+            "classification.auto_confirm_resumed"
+        ]
+    );
 }
