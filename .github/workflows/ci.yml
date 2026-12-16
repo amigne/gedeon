@@ -48,7 +48,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-      - run: cargo install cargo-audit --locked
+      - run: cargo install cargo-audit --version 0.23.0 --locked
       # Avis ignorés et justification : .cargo/audit.toml
       - run: cargo audit
 
@@ -63,7 +63,8 @@ jobs:
           persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 12.14.0
+          # Version (et empreinte) : champ packageManager du package.json.
+          package_json_file: frontend/package.json
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -95,7 +96,8 @@ jobs:
           cache-to: type=gha,mode=max
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 12.14.0
+          # Version (et empreinte) : champ packageManager du package.json.
+          package_json_file: e2e/package.json
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22

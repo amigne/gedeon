@@ -1,0 +1,16 @@
+# Mises à jour assistées des dépendances épinglées par empreinte : Dependabot ouvre
+# une PR (vers dev) quand une étiquette pointe vers une nouvelle empreinte.
+version: 2
+updates:
+  # Images de base de docker/Dockerfile (FROM image:étiquette@sha256:…).
+  - package-ecosystem: docker
+    directory: /docker
+    target-branch: dev
+    schedule:
+      interval: weekly
+  # Actions des workflows, épinglées par empreinte de commit.
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly

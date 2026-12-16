@@ -73,7 +73,13 @@ Il ne protège pas contre :
 
 **Interface**
 
-- CSP stricte, sans script en ligne ni `unsafe-*`.
+- CSP stricte, sans script ni style en ligne (ni élément `<style>`, ni attribut
+  `style=`) et sans `unsafe-*` ; les scripts de démarrage de SvelteKit sont autorisés
+  par leur empreinte SHA-256. Un test de bout en bout échoue à toute violation de la CSP
+  sur les pages principales.
+- HSTS (`Strict-Transport-Security: max-age=31536000`, sans `includeSubDomains`) dès que
+  le cookie de session est réservé à HTTPS (`session.cookie_secure`, par défaut) ; un
+  en-tête posé par le reverse proxy reste prioritaire.
 - `frame-ancestors 'none'`, `X-Frame-Options: DENY` et `Referrer-Policy: no-referrer`.
 
 **Sources automatiques**
@@ -177,6 +183,9 @@ Il ne protège pas contre :
 - Base de données sur un réseau interne, sans accès extérieur. Son image est fixée par
   sa version et son empreinte SHA-256 dans `compose.yaml` et la CI : une étiquette
   republiée (image compromise) n'est jamais récupérée en silence.
+- Image de Gedeon construite sur des images de base (Node.js, Rust, Debian) fixées par
+  leur empreinte dans `docker/Dockerfile`, mises à jour par Dependabot. pnpm est installé
+  par Corepack et vérifié par l'empreinte SHA-512 du champ `packageManager`.
 - Écoute par défaut sur `127.0.0.1` seulement.
 - Mémoire plafonnée (`mem_limit` : 1 Go pour le serveur web, 4 Go pour le worker) et
   512 processus au plus par conteneur (`pids_limit`).
@@ -193,8 +202,9 @@ Il ne protège pas contre :
 **Développement**
 
 - `unsafe` interdit dans le code Rust.
-- Dépendances auditées à chaque modification (`cargo audit`, `pnpm audit`). Exceptions
-  et avis « non maintenu » justifiés dans `.cargo/audit.toml`.
+- Dépendances auditées à chaque modification (`cargo audit`, en version fixée, et
+  `pnpm audit`). Exceptions et avis « non maintenu » justifiés dans `.cargo/audit.toml`.
+- Actions GitHub épinglées par empreinte de commit, mises à jour par Dependabot.
 - Tests de bout en bout dans un navigateur.
 
 ## Limites connues

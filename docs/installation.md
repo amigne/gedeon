@@ -136,6 +136,7 @@ ged.maison.example {
 	# Certificat émis par l'autorité interne de Caddy (réseau local).
 	tls internal
 	encode zstd gzip
+	# Facultatif : Gedeon émet déjà cet en-tête (voir plus bas).
 	header Strict-Transport-Security "max-age=31536000"
 	request_body {
 		max_size 200MB
@@ -161,6 +162,19 @@ adresse. Le proxy doit **écraser** l'en-tête `X-Forwarded-For` (Caddy) ou y **
 l'adresse du client à la fin (nginx `$proxy_add_x_forwarded_for`, Traefik, Apache) :
 Gedeon retient la dernière valeur du dernier en-tête. Un proxy qui ajoute une nouvelle
 ligne d'en-tête convient aussi (HAProxy `option forwardfor`).
+
+Quel que soit le proxy :
+
+- **HSTS.** Avec le cookie sécurisé (`session.cookie_secure = true`, par défaut), Gedeon
+  envoie `Strict-Transport-Security: max-age=31536000` : le navigateur refuse ensuite
+  HTTP pour ce nom d'hôte pendant un an, même pour une adresse tapée sans `https://`, ce
+  qui empêche une fausse page de connexion servie en HTTP sur le réseau local. Sans
+  `includeSubDomains` : les autres services du domaine ne sont pas concernés. Si le proxy
+  pose lui-même cet en-tête, sa valeur est conservée. Conséquence : ne repassez pas ce
+  nom d'hôte en HTTP ; pour revenir en arrière, servez d'abord
+  `Strict-Transport-Security: max-age=0` en HTTPS aux navigateurs concernés.
+- Le proxy doit transmettre les en-têtes de sécurité de Gedeon (CSP, `X-Frame-Options`…)
+  sans les remplacer.
 
 **Sans HTTPS, sur un réseau de confiance uniquement**, vous pouvez désactiver l'attribut
 `Secure` du cookie et publier le port directement :

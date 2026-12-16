@@ -1,9 +1,43 @@
 import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
+
+/**
+ * La CSP de Gedeon n'autorise aucun style en ligne (`style-src 'self'`) : un attribut
+ * `style="…"` du balisage est bloqué par le navigateur. Le composant racine de
+ * SvelteKit en porte un sur sa zone d'annonce aux lecteurs d'écran
+ * (`#svelte-announcer`). On le convertit avant compilation en directives `style:`,
+ * que Svelte applique par le CSSOM (`element.style`), autorisé par la CSP.
+ */
+function strictCspRoot(): Plugin {
+	const root = /[/\\]@sveltejs[/\\]kit[/\\]src[/\\]runtime[/\\]components[/\\]root\.svelte$/;
+	return {
+		name: 'gedeon-strict-csp-root',
+		enforce: 'pre',
+		transform(code, id) {
+			if (!root.test(id.split('?')[0])) return;
+			const out = code.replace(/\sstyle="([^"{}]*)"/g, (_, decls: string) =>
+				decls
+					.split(';')
+					.map((d) => d.trim())
+					.filter(Boolean)
+					.map((d) => {
+						const i = d.indexOf(':');
+						return ` style:${d.slice(0, i).trim()}="${d.slice(i + 1).trim()}"`;
+					})
+					.join('')
+			);
+			if (/\sstyle="/.test(out)) {
+				this.error('root.svelte : attribut style= non converti (CSP stricte)');
+			}
+			return { code: out, map: null };
+		}
+	};
+}
 
 export default defineConfig({
 	plugins: [
+		strictCspRoot(),
 		sveltekit({
 			compilerOptions: {
 				runes: ({ filename }) =>
