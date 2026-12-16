@@ -64,10 +64,16 @@ il vous la faudra si vous restaurez sur une autre machine.
 
 ## 4. Configuration
 
-Créez le fichier `.env` à côté de `compose.yaml` :
+Créez le fichier `.env` à côté de `compose.yaml`, à partir du modèle commenté
+[.env.example](../.env.example), qui décrit toutes les variables :
 
 ```bash
-# Image publiée (sinon : construite localement avec --build)
+cp .env.example .env
+```
+
+Pour une installation dédiée, les valeurs typiques sont :
+
+```bash
 GEDEON_IMAGE=ghcr.io/amigne/gedeon:0.0.2
 GEDEON_UID=…            # id -u gedeon
 GEDEON_GID=…            # id -g gedeon

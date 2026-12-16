@@ -28,6 +28,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Ajouté
 
+- `.env.example` : modèle commenté du fichier `.env` (`cp .env.example .env`), avec
+  l'image publiée et toutes les variables de `compose.yaml`.
 - **Valeurs candidates et auto-confirmation** (F-64, issue #8) : chaque champ de
   classement reçoit des candidats (humain, import, Gedeon, IA) avec leur confiance ; la
   valeur retenue est écrite sur le document, avec sa provenance dans `metadata.json`.
