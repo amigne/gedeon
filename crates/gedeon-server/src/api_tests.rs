@@ -2508,9 +2508,10 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
     assert_eq!(c.get("/backups").await.body["configured"], false);
 
     // Sauvegarde.
-    // Clé post-quantique (recommandée) ; les clés X25519 sont testées dans gedeon-core.
-    let identity = age::pq::Identity::generate();
-    let recipient = identity.to_public().to_string();
+    // Clé post-quantique produite par `gedeon backup keygen` (recommandée) ; les clés
+    // X25519 sont testées dans gedeon-core.
+    let generated = backup::generate_key();
+    let recipient = generated.public_key.clone();
     assert!(recipient.starts_with("age1pq1"), "{recipient}");
     let key = gedeon_core::crypto::SecretBox::generate_base64();
     let config = backup_config(&data, &backups, &recipient, &key);
@@ -2545,11 +2546,8 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
     assert_eq!(backup::list(&backups).await.unwrap().len(), 1);
 
     let id_file = root.path().join("identity.txt");
-    std::fs::write(
-        &id_file,
-        format!("{}\n", identity.to_string().expose_secret()),
-    )
-    .unwrap();
+    // Fichier d'identité tel que l'écrit `gedeon backup keygen` (commentaires compris).
+    std::fs::write(&id_file, backup::expose(&generated.identity_file)).unwrap();
     let wrong_file = root.path().join("autre.txt");
     std::fs::write(
         &wrong_file,
