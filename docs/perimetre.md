@@ -77,7 +77,7 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
   - Chaque pièce jointe exploitable devient un document ; le corps du message peut être conservé en option, comme **fichier du même document** (texte), jamais comme document distinct. Message à plusieurs pièces jointes : le texte est joint à chacun des documents qui en sont issus. Message sans pièce jointe : le texte devient le document.
   - Les messages traités sont déplacés ou supprimés selon la configuration.
   - Les identifiants sont stockés chiffrés ; compatibilité avec les mots de passe d'application.
-- **F-04 Formats** : PDF, images (JPEG, PNG, TIFF, HEIC), texte. Bureautique (DOCX, ODT) : stockée et indexée si possible, convertie en PDF pour l'aperçu en option.
+- **F-04 Formats** : PDF, images (JPEG, PNG, TIFF, WebP, HEIC), texte brut (`.txt`, `.md` affiché tel quel ; UTF-8 ou Windows-1252/Latin-1 ; 5 Mo au plus ; original conservé, rendu PDF pour l'aperçu, la vignette et l'archive). HTML refusé (scripts, ressources distantes). Bureautique (DOCX, ODT) : stockée et indexée si possible, convertie en PDF pour l'aperçu en option.
 - **F-05 Détection des doublons** stricts (empreinte SHA-256) à l'arrivée : le doublon est signalé, pas importé silencieusement.
 - **F-06 Arrivée non confirmée** : tout document arrive `non confirmé` ; chaque champ reçoit des valeurs candidates (import, Gedeon, IA) avec leur confiance (F-64). Les métadonnées fournies à l'arrivée (étiquettes de la source, valeurs d'un import) sont des candidats.
 
@@ -120,7 +120,7 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
 
 ### 5.5 Consultation et partage (V1, e-mail en V2)
 
-- **F-40 Aperçu** dans le navigateur (PDF, images), miniatures dans les listes.
+- **F-40 Aperçu** dans le navigateur (PDF, images, texte par son rendu PDF), miniatures dans les listes.
 - **F-41 Téléchargement** de l'original ou de la version OCRisée ; téléchargement groupé (ZIP) d'une sélection ou d'un dossier.
 - **F-42 (V2) Envoi par e-mail** d'un ou plusieurs documents via un serveur SMTP configuré, avec message personnalisé.
 

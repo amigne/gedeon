@@ -860,6 +860,14 @@ async fn screen(
             f.staged.discard().await;
             continue;
         }
+        if let Err(reason) = storage::check_type_size(mime, f.staged.size) {
+            out.rejected.push(Rejected {
+                name: f.original_name,
+                reason,
+            });
+            f.staged.discard().await;
+            continue;
+        }
         if !allow_duplicates {
             let existing: Option<(Uuid, String, Option<DateTime<Utc>>)> = sqlx::query_as(
                 "SELECT d.id, d.title, d.deleted_at FROM document_files f

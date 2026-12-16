@@ -230,8 +230,9 @@
 
 	let file = $derived(doc?.files.find((f) => f.id === selectedFile) ?? null);
 	let fileUrl = $derived(file ? `/api/v1/documents/${id}/files/${file.id}/content` : '');
-	// Aperçu : la version OCR (texte sélectionnable, TIFF multipage, HEIC) si elle
-	// existe ; à défaut, la miniature pour les formats que le navigateur n'affiche pas.
+	// Aperçu : la version OCR (texte sélectionnable, TIFF multipage, HEIC) ou le rendu
+	// PDF d'un fichier texte si elle existe ; à défaut, la miniature pour les formats que
+	// le navigateur n'affiche pas.
 	let preview = $derived.by(() => {
 		if (!file) return null;
 		const m = file.mime_type;
@@ -671,7 +672,9 @@
 					{/if}
 					<a href="{fileUrl}?download=true">Télécharger l’original</a>
 					{#if file.ocr_name}
-						<a href="{fileUrl}?version=ocr&download=true">Télécharger la version OCR (PDF)</a>
+						<a href="{fileUrl}?version=ocr&download=true"
+							>{file.mime_type === 'text/plain' ? 'Télécharger la version PDF' : 'Télécharger la version OCR (PDF)'}</a
+						>
 					{/if}
 					{#if doc.files.length > 1}
 						<a href={zipUrl} download>Tous les fichiers (ZIP)</a>
@@ -969,7 +972,7 @@
 						<li class="row">
 							<span>{i + 1}. {f.original_name}</span>
 							<span class="muted">{formatSize(f.size)}</span>
-							{#if f.ocr_name}<span class="badge">OCR</span>{/if}
+							{#if f.ocr_name}<span class="badge">{f.mime_type === 'text/plain' ? 'PDF' : 'OCR'}</span>{/if}
 							{#if f.process_error}<span class="badge err" title={f.process_error}>erreur</span>{/if}
 							{#if !readonly && doc.files.length > 1}
 								<button class="secondary small" onclick={() => detach(f.id, f.original_name)}>Détacher</button>

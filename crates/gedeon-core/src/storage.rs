@@ -385,19 +385,26 @@ pub fn detect_mime(head: &[u8], original_name: &str) -> Option<(&'static str, &'
             .copied()
             .find(|(m, _)| *m == kind.mime_type());
     }
+    // Texte brut (Markdown compris, jamais interprété) : extension, puis contenu en
+    // UTF-8 ou Windows-1252 / Latin-1 (voir `plaintext`). Le HTML n'est pas accepté.
     let lower = original_name.to_lowercase();
     let is_text = (lower.ends_with(".txt") || lower.ends_with(".md"))
-        && !head.contains(&0)
-        && utf8_prefix_ok(head);
+        && crate::plaintext::charset(head).is_some();
     is_text.then_some(("text/plain", "txt"))
 }
 
-/// Vrai si `head` est de l'UTF-8 valide, en tolérant un caractère coupé en fin de tampon.
-fn utf8_prefix_ok(head: &[u8]) -> bool {
-    match std::str::from_utf8(head) {
-        Ok(_) => true,
-        Err(e) => e.error_len().is_none() && head.len() - e.valid_up_to() < 4,
+/// Taille maximale d'un fichier accepté selon son type, au-delà de la limite générale
+/// (`storage.max_file_mb`) : [`crate::plaintext::MAX_BYTES`] pour le texte, dont le
+/// contenu est entièrement indexé et rendu en PDF. Retourne le motif du refus.
+pub fn check_type_size(mime: &str, size: u64) -> std::result::Result<(), String> {
+    let max = crate::plaintext::MAX_BYTES as u64;
+    if mime == "text/plain" && size > max {
+        return Err(format!(
+            "fichier texte trop volumineux ({} Mo au plus)",
+            max / (1024 * 1024)
+        ));
     }
+    Ok(())
 }
 
 /// Nom de fichier lisible et sûr : `NN-nom-original.ext`.
@@ -473,6 +480,33 @@ mod tests {
             None
         );
         assert_eq!(detect_mime(b"<html><script>", "page.html"), None);
+        // Texte en Latin-1 / Windows-1252 (corps de courriel, ancien fichier) : accepté.
+        assert_eq!(
+            detect_mime(b"Re\xE7u le 3 ao\xFBt : 12 \x80", "message.txt").map(|m| m.0),
+            Some("text/plain")
+        );
+        assert_eq!(
+            detect_mime(b"\xEF\xBB\xBF# Notes", "notes.md").map(|m| m.0),
+            Some("text/plain")
+        );
+        // Binaire renommé en .txt, ou texte sans extension reconnue : refusé.
+        assert_eq!(detect_mime(b"\x01\x02\xFF\xFE", "x.txt"), None);
+        assert_eq!(detect_mime(b"abc\0def", "x.txt"), None);
+        assert_eq!(detect_mime(b"Bonjour", "x.csv"), None);
+        // Fichier vide : reconnu (le refus « fichier vide » vient ensuite).
+        assert_eq!(
+            detect_mime(b"", "vide.txt").map(|m| m.0),
+            Some("text/plain")
+        );
+    }
+
+    #[test]
+    fn taille_maximale_du_texte() {
+        let max = crate::plaintext::MAX_BYTES as u64;
+        assert!(check_type_size("text/plain", max).is_ok());
+        let err = check_type_size("text/plain", max + 1).unwrap_err();
+        assert_eq!(err, "fichier texte trop volumineux (5 Mo au plus)");
+        assert!(check_type_size("application/pdf", max * 10).is_ok());
     }
 
     #[tokio::test]

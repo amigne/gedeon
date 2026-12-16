@@ -2,7 +2,8 @@
 //!
 //! - PDF : couche texte (`pdftotext`) ; OCR (`ocrmypdf --skip-text`) si elle est absente ;
 //! - images : OCR (`tesseract … pdf txt`) produisant aussi un PDF cherchable ;
-//! - texte brut, DOCX, ODT : lecture directe ;
+//! - texte brut : lecture directe et rendu PDF par Gedeon (`plaintext`) ;
+//! - DOCX, ODT : lecture directe ;
 //! - vignette de la première page (`pdftoppm`).
 //!
 //! Chaque outil tourne avec une priorité basse, une durée maximale, une mémoire
@@ -171,10 +172,7 @@ impl Tools {
                 imagesize::check(&jpg, "image/jpeg").await?;
                 self.extract_image(work, &jpg).await
             }
-            "text/plain" => Ok(Extraction {
-                text: read_text(source).await?,
-                ..Default::default()
-            }),
+            "text/plain" => self.extract_plain_text(work, source).await,
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
                 office_text(source.to_owned(), "word/document.xml", "w:p").await
             }
@@ -229,6 +227,36 @@ impl Tools {
             ocr_pdf: Some(out),
             page_count: pages,
             note: None,
+        })
+    }
+
+    /// Texte brut : le contenu lui-même (UTF-8 ou Windows-1252, normalisé en UTF-8),
+    /// sans OCR, et son rendu PDF pour l'aperçu, la vignette et l'archive. Le rendu est
+    /// écrit par Gedeon (`plaintext`) : aucun outil externe.
+    async fn extract_plain_text(&self, work: &Path, source: &Path) -> Result<Extraction> {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        tokio::fs::File::open(source)
+            .await?
+            .take(crate::plaintext::MAX_BYTES as u64)
+            .read_to_end(&mut bytes)
+            .await?;
+        let (text, rendered) = tokio::task::spawn_blocking(move || {
+            let text = crate::plaintext::decode(&bytes);
+            let rendered = crate::plaintext::render_pdf(&text);
+            (text, rendered)
+        })
+        .await?;
+        let pdf = work.join("texte.pdf");
+        tokio::fs::write(&pdf, &rendered.pdf).await?;
+        Ok(Extraction {
+            text,
+            render_pdf: Some(pdf.clone()),
+            ocr_pdf: Some(pdf),
+            page_count: i32::try_from(rendered.pages).ok(),
+            note: rendered
+                .truncated
+                .then(|| "aperçu PDF tronqué : texte complet dans l'original".into()),
         })
     }
 

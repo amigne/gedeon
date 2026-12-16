@@ -438,16 +438,27 @@ async fn content(
         mime == "application/pdf" || mime.starts_with("image/") || mime == "text/plain";
     let inline = previewable && !q.download;
     let content_type = if mime == "text/plain" {
-        "text/plain; charset=utf-8"
+        // Encodage de l'original (UTF-8 ou Windows-1252), lu en entier : un fichier
+        // texte accepté fait 5 Mo au plus. Au-delà (fichier déposé avant cette limite) :
+        // UTF-8, seul encodage accepté alors.
+        let charset = if size <= gedeon_core::plaintext::MAX_BYTES as u64 {
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(gedeon_core::Error::from)?;
+            gedeon_core::plaintext::charset(&bytes).unwrap_or(gedeon_core::plaintext::Charset::Utf8)
+        } else {
+            gedeon_core::plaintext::Charset::Utf8
+        };
+        format!("text/plain; charset={}", charset.name())
     } else {
-        mime.as_str()
+        mime.clone()
     };
     let body = Body::from_stream(tokio_util::io::ReaderStream::new(handle));
     let mut res = body.into_response();
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_str(content_type)
+        HeaderValue::from_str(&content_type)
             .unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));

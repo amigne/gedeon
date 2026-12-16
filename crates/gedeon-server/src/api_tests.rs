@@ -1252,6 +1252,108 @@ async fn dossiers_liens_et_fichiers(pool: PgPool) {
 
 // --- Traitement (M3) --------------------------------------------------------------
 
+/// Fichiers texte (issue #2) : UTF-8 et Latin-1 acceptés, texte normalisé en UTF-8,
+/// original intact, rendu PDF ; fichier vide et fichier trop volumineux refusés.
+#[sqlx::test(migrations = "../../migrations")]
+async fn fichiers_texte(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut state = test_state_with_storage(pool.clone(), dir.path());
+    state.max_file_bytes = 8 * 1024 * 1024;
+    let mut c = Client::with_state(state);
+    c.login("alice", PASSWORD, None).await;
+
+    // « Reçu le 3 août : 12 € » en Windows-1252, comme un ancien corps de courriel.
+    let latin1: &[u8] = b"Re\xE7u le 3 ao\xFBt 2025 : 12 \x80\r\nMerci.\r\n";
+    let utf8 = "\u{feff}Note d’été\n\tdétail (tabulation)\n".as_bytes();
+    let max = gedeon_core::plaintext::MAX_BYTES;
+    let big = vec![b'x'; max + 1];
+    let r = c
+        .upload(
+            "/documents",
+            &[
+                ("courriel.txt", latin1),
+                ("note.md", utf8),
+                ("vide.txt", b""),
+                ("journal.txt", &big),
+            ],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let rejected = r.body["rejected"].as_array().unwrap();
+    assert_eq!(rejected.len(), 2, "{}", r.body);
+    assert_eq!(rejected[0]["name"], "vide.txt");
+    assert_eq!(rejected[0]["reason"], "fichier vide");
+    assert_eq!(rejected[1]["name"], "journal.txt");
+    assert_eq!(
+        rejected[1]["reason"],
+        "fichier texte trop volumineux (5 Mo au plus)"
+    );
+    assert!(tmp_files(dir.path()).is_empty());
+    let docs = r.body["documents"].as_array().unwrap().clone();
+    assert_eq!(docs.len(), 2);
+    for d in &docs {
+        assert_eq!(d["files"][0]["mime_type"], "text/plain");
+    }
+
+    run_worker_once(&pool, dir.path()).await;
+
+    // Latin-1 : texte converti en UTF-8, original servi tel quel avec son encodage.
+    let id = docs[0]["id"].as_str().unwrap();
+    let d = c.get(&format!("/documents/{id}")).await.body;
+    let f = &d["files"][0];
+    assert!(f["process_error"].is_null(), "{f}");
+    assert_eq!(d["content"], "Reçu le 3 août 2025 : 12 €\r\nMerci.");
+    assert_eq!(f["page_count"], 1);
+    let fid = f["id"].as_str().unwrap();
+    let res = c
+        .raw_get(&format!("/documents/{id}/files/{fid}/content"))
+        .await;
+    assert_eq!(
+        res.headers()[header::CONTENT_TYPE],
+        "text/plain; charset=windows-1252"
+    );
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], latin1);
+    // Rendu PDF : version « OCR » servie en PDF, reprise dans le ZIP des PDF.
+    let res = c
+        .raw_get(&format!("/documents/{id}/files/{fid}/content?version=ocr"))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "application/pdf");
+    let pdf = res.into_body().collect().await.unwrap().to_bytes();
+    assert!(pdf.starts_with(b"%PDF-1.4"));
+    // Texte en Windows-1252, octets non ASCII en octal.
+    let line = br"(Re\347u le 3 ao\373t 2025 : 12 \200) Tj";
+    assert!(
+        pdf.windows(line.len()).any(|w| w == line),
+        "texte absent du rendu"
+    );
+    let res = c
+        .raw_get(&format!("/documents/archive?ids={id}&version=ocr"))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(zip_names(res).await[0].0.ends_with(".pdf"));
+    // Pas de relecture par l'IA : le texte est déjà exact.
+    let st = c.get(&format!("/documents/{id}/reread")).await;
+    assert_eq!(st.status, StatusCode::OK, "{}", st.body);
+    assert_eq!(st.body["pages"][0]["renderable"], false);
+
+    // UTF-8 avec BOM (Markdown, affiché tel quel) : BOM retiré du texte.
+    let id = docs[1]["id"].as_str().unwrap();
+    let d = c.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(d["content"], "Note d’été\n\tdétail (tabulation)");
+    let fid = d["files"][0]["id"].as_str().unwrap();
+    let res = c
+        .raw_get(&format!("/documents/{id}/files/{fid}/content"))
+        .await;
+    assert_eq!(
+        res.headers()[header::CONTENT_TYPE],
+        "text/plain; charset=utf-8"
+    );
+}
+
 async fn run_worker_once(pool: &PgPool, dir: &std::path::Path) -> usize {
     use gedeon_core::{jobs, processing::Processor, storage::Storage};
     let p = Processor::new(pool.clone(), Storage::new(dir), &Default::default()).unwrap();
@@ -1326,7 +1428,6 @@ async fn traitement_texte_date_et_suggestions(pool: PgPool) {
     assert_eq!(d["processing"], "idle");
     assert!(d["content"].as_str().unwrap().contains("kWh"));
     assert!(d["files"][0]["processed_at"].is_string());
-    assert_eq!(d["files"][0]["has_thumbnail"], false);
     assert_eq!(
         proposed(&d, "date", None),
         "2025-03-14",
@@ -1346,20 +1447,10 @@ async fn traitement_texte_date_et_suggestions(pool: PgPool) {
     assert_eq!(d["tag_ids"][0], tag_id.as_str());
     assert_eq!(d["status"], "unconfirmed");
 
-    // Pas de vignette pour un fichier texte.
-    let fid = d["files"][0]["id"].as_str().unwrap();
-    assert_eq!(
-        c.raw_get(&format!("/documents/{id}/files/{fid}/thumbnail"))
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        c.raw_get(&format!("/documents/{id}/files/{fid}/content?version=ocr"))
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    // Fichier texte : rendu PDF rangé à côté de l'original (vignette produite par
+    // pdftoppm, absent hors de l'image Docker : non vérifiée ici).
+    assert_eq!(d["files"][0]["ocr_name"], "01-releve.ocr.pdf");
+    assert_eq!(d["files"][0]["page_count"], 1);
 
     // Similarité : deux documents classés de ce correspondant dans « Contrat »
     // suffisent à proposer cette catégorie, sans règle.
@@ -5912,9 +6003,10 @@ async fn ia_relecture_des_pages(pool: PgPool) {
     let tesseract = format!("{TICKET_P1}\u{c}{TICKET_P2}");
     let ids = docs_with_text(&pool, &mut e, &[("Ticket", tesseract.as_str())]).await;
     let id = ids[0].clone();
-    // Fichier lu par l'OCR : deux pages rendables.
+    // Fichier lu par l'OCR (une photo) : deux pages rendables.
     let file: String = sqlx::query_scalar(
-        "UPDATE document_files SET text_content = $2, ocr_name = 'ticket.ocr.pdf', page_count = 2
+        "UPDATE document_files SET text_content = $2, ocr_name = 'ticket.ocr.pdf', page_count = 2,
+                mime_type = 'image/jpeg'
          WHERE document_id = $1::uuid RETURNING id::text",
     )
     .bind(&id)
