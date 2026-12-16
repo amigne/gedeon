@@ -36,11 +36,25 @@ Il ne protège pas contre :
 - Double authentification TOTP facultative. La désactiver demande le mot de passe et un
   code valide. En cas de perte du téléphone, un administrateur de la machine la désactive
   en ligne de commande. Un code ne sert qu'une fois.
-- Limitation des tentatives par adresse IP et verrouillage temporaire du compte. La
-  limitation couvre aussi la vérification du mot de passe actuel (changement de mot de
-  passe, double authentification).
+- Limitation des tentatives par adresse IP (par préfixe /64 en IPv6) et verrouillage
+  temporaire du compte après 5 échecs (1 minute, puis le double à chaque échec, une heure
+  au plus). Les échecs sont oubliés 24 h après le dernier. La limitation couvre aussi la
+  vérification du mot de passe actuel et la confirmation de la double authentification.
+- Appareils connus : un navigateur qui s'est déjà connecté avec succès à un compte garde
+  un cookie (un an) qui le dispense du verrou de ce compte, déclenché par des essais venus
+  d'ailleurs ; il a son propre compteur d'échecs. Un inconnu ne peut donc pas bloquer
+  durablement l'accès de l'utilisateur. Chaque verrouillage est inscrit au journal
+  d'audit.
+- Au plus 4 vérifications de mot de passe (Argon2id) simultanées : une rafale de
+  connexions ne peut pas épuiser la mémoire.
+- Activation de la double authentification : la confirmation expire après 10 minutes et
+  est abandonnée après 5 codes faux.
 - Cookie de session `HttpOnly`, `Secure`, `SameSite=Strict`. Expiration après inactivité
-  et durée maximale. Sessions révocables depuis **Mon compte**.
+  et durée maximale. Sessions révocables depuis **Mon compte**. Une reconnexion ferme
+  l'ancienne session du navigateur ; un changement de mot de passe ou de double
+  authentification renouvelle le jeton de la session courante.
+- Derrière un reverse proxy de confiance (`trust_forwarded_for`), l'adresse du client
+  est la dernière valeur du dernier en-tête `X-Forwarded-For`.
 - Jeton anti-CSRF exigé sur toute requête qui modifie des données, envoi d'e-mail compris.
 
 **Autorisations**

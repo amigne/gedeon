@@ -146,10 +146,18 @@ impl Client {
         .unwrap();
         let res = self.app.clone().oneshot(req).await.unwrap();
         let status = res.status();
-        let set_cookie = res
+        let set_cookies: Vec<String> = res
             .headers()
-            .get(header::SET_COOKIE)
-            .map(|v| v.to_str().unwrap().to_owned());
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+        for c in &set_cookies {
+            self.store_cookie(c);
+        }
+        let set_cookie = set_cookies
+            .into_iter()
+            .find(|c| c.starts_with("gedeon_session="));
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         Reply {
@@ -157,6 +165,30 @@ impl Client {
             body,
             set_cookie,
         }
+    }
+
+    /// Retient un cookie reçu (`Set-Cookie`), comme le ferait le navigateur.
+    fn store_cookie(&mut self, set_cookie: &str) {
+        let pair = set_cookie.split(';').next().unwrap();
+        let (name, value) = pair.split_once('=').unwrap();
+        let mut jar: Vec<String> = self
+            .cookie
+            .as_deref()
+            .unwrap_or_default()
+            .split("; ")
+            .filter(|c| !c.is_empty() && !c.starts_with(&format!("{name}=")))
+            .map(str::to_owned)
+            .collect();
+        if !value.is_empty() {
+            jar.push(pair.to_owned());
+        }
+        self.cookie = (!jar.is_empty()).then(|| jar.join("; "));
+    }
+
+    /// Recharge le jeton CSRF (après le renouvellement du jeton de session).
+    async fn refresh_csrf(&mut self) {
+        let me = self.get("/auth/me").await;
+        self.csrf = Some(me.body["csrf_token"].as_str().unwrap().to_owned());
     }
 
     async fn get(&mut self, path: &str) -> Reply {
@@ -175,8 +207,7 @@ impl Client {
             )
             .await;
         if r.status == StatusCode::OK {
-            let cookie = r.set_cookie.as_deref().expect("cookie de session");
-            self.cookie = Some(cookie.split(';').next().unwrap().to_owned());
+            assert!(r.set_cookie.is_some(), "cookie de session");
             self.csrf = Some(r.body["csrf_token"].as_str().unwrap().to_owned());
         }
         r
@@ -306,6 +337,177 @@ async fn verrouillage_apres_echecs(pool: PgPool) {
     assert_eq!(c.login("bob", PASSWORD, None).await.status, StatusCode::OK);
 }
 
+#[sqlx::test(migrations = "../../migrations")]
+async fn appareil_connu_et_oubli_des_echecs(pool: PgPool) {
+    user(&pool, "bob", Role::Reader).await;
+    // Navigateur habituel de Bob : connecté une fois, il reçoit le cookie « appareil
+    // connu ».
+    let mut known = Client::new(&pool);
+    assert_eq!(
+        known.login("bob", PASSWORD, None).await.status,
+        StatusCode::OK
+    );
+    assert!(known.cookie.as_deref().unwrap().contains("gedeon_device="));
+    known.send("POST", "/auth/logout", None, true).await;
+
+    // Un inconnu verrouille le compte.
+    let mut attacker = Client::new(&pool);
+    for _ in 0..accounts::MAX_FAILED_LOGINS {
+        attacker.login("bob", "mauvais mot de passe", None).await;
+    }
+    let mut fresh = Client::new(&pool);
+    assert_eq!(
+        fresh.login("bob", PASSWORD, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    // L'appareil connu n'est pas concerné par ce verrou.
+    assert_eq!(
+        known.login("bob", PASSWORD, None).await.status,
+        StatusCode::OK
+    );
+    let locks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'auth.account_locked' AND target = 'bob'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(locks >= 1, "verrouillage inscrit au journal");
+
+    // Échecs depuis l'appareil connu : seul cet appareil est verrouillé.
+    let other = user(&pool, "carl", Role::Reader).await;
+    let mut device = Client::new(&pool);
+    device.login("carl", PASSWORD, None).await;
+    for _ in 0..accounts::MAX_FAILED_LOGINS {
+        device.login("carl", "mauvais mot de passe", None).await;
+    }
+    assert_eq!(
+        device.login("carl", PASSWORD, None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        Client::new(&pool)
+            .login("carl", PASSWORD, None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    // Les échecs sont oubliés 24 h après le dernier.
+    sqlx::query(
+        "UPDATE users SET failed_logins = 4, locked_until = NULL,
+         last_failed_login_at = now() - interval '25 hours' WHERE id = $1",
+    )
+    .bind(other.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    Client::new(&pool)
+        .login("carl", "mauvais mot de passe", None)
+        .await;
+    let failures: i32 = sqlx::query_scalar("SELECT failed_logins FROM users WHERE id = $1")
+        .bind(other.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(failures, 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn sessions_reconnexion_et_renouvellement(pool: PgPool) {
+    let dave = user(&pool, "dave", Role::Reader).await;
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sessions WHERE user_id = $1")
+            .bind(dave.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let mut c = Client::new(&pool);
+    c.login("dave", PASSWORD, None).await;
+    c.login("dave", PASSWORD, None).await;
+    assert_eq!(
+        count().await,
+        1,
+        "l'ancienne session est fermée à la reconnexion"
+    );
+
+    // Après un changement de mot de passe, l'ancien jeton de la session courante ne
+    // sert plus ; le nouveau, reçu dans la réponse, oui.
+    let stolen = Client {
+        app: c.app.clone(),
+        cookie: c.cookie.clone(),
+        csrf: c.csrf.clone(),
+    };
+    let r = c
+        .post(
+            "/auth/password",
+            json!({ "current_password": PASSWORD, "new_password": "nouvelle phrase de passe" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert!(r.set_cookie.is_some());
+    let mut stolen = stolen;
+    assert_eq!(
+        stolen.get("/auth/me").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(c.get("/auth/me").await.status, StatusCode::OK);
+    // L'ancien jeton CSRF ne sert plus non plus.
+    let r = c.send("POST", "/auth/logout", None, true).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    c.refresh_csrf().await;
+    let r = c.send("POST", "/auth/logout", None, true).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn activation_2fa_expiree_ou_trop_d_essais(pool: PgPool) {
+    let erin = user(&pool, "erin", Role::Reader).await;
+    let mut c = Client::new(&pool);
+    c.login("erin", PASSWORD, None).await;
+    let setup = || json!({ "password": PASSWORD });
+
+    // Cinq codes faux : l'activation en attente est abandonnée.
+    c.post("/auth/totp/setup", setup()).await;
+    for _ in 0..4 {
+        let r = c
+            .post("/auth/totp/confirm", json!({ "code": "000000" }))
+            .await;
+        assert_eq!(r.body["error"], "invalid_totp");
+    }
+    let r = c
+        .post("/auth/totp/confirm", json!({ "code": "000000" }))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body["message"].as_str().unwrap().contains("annulée"));
+    let pending: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT totp_pending FROM users WHERE id = $1")
+            .bind(erin.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(pending.is_none());
+
+    // Activation en attente depuis plus de 10 minutes : expirée, même avec le bon code.
+    let secret = c.post("/auth/totp/setup", setup()).await.body["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    sqlx::query("UPDATE users SET totp_pending_at = now() - interval '11 minutes' WHERE id = $1")
+        .bind(erin.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r = c
+        .post(
+            "/auth/totp/confirm",
+            json!({ "code": totp_code(&secret, 0) }),
+        )
+        .await;
+    assert!(r.body["message"].as_str().unwrap().contains("expirée"));
+    assert_eq!(c.get("/auth/me").await.body["user"]["totp_enabled"], false);
+}
+
 fn totp_code(secret_b32: &str, offset_steps: i64) -> String {
     let secret = totp_rs::Secret::Encoded(secret_b32.into())
         .to_bytes()
@@ -354,6 +556,8 @@ async fn double_authentification(pool: PgPool) {
         .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     assert_eq!(c.get("/auth/me").await.body["user"]["totp_enabled"], true);
+    // Jeton de session renouvelé à l'activation : nouveau jeton CSRF.
+    c.refresh_csrf().await;
 
     let mut other = Client::new(&pool);
     let r = other.login("carol", PASSWORD, None).await;

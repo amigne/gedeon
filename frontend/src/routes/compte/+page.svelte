@@ -48,6 +48,8 @@
 		try {
 			await api.post('/auth/password', { current_password: current, new_password: next });
 			current = next = confirm = '';
+			// Jeton de session renouvelé : nouveau jeton CSRF.
+			await session.load();
 			pwdMsg = { ok: true, text: 'Mot de passe modifié. Les autres appareils sont déconnectés.' };
 			loadSessions();
 		} catch (e) {
