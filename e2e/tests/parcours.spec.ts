@@ -4,6 +4,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
+import { crawlWithoutCspViolation, watchCsp } from './csp';
 import { dayInZone, textPdf, unique } from './fixtures';
 
 const ADMIN = process.env.GEDEON_E2E_USER ?? 'e2e';
@@ -22,6 +23,7 @@ async function login(page: Page, username: string, password: string) {
 }
 
 test('connexion : refus, puis accès et déconnexion', async ({ page }) => {
+	const violations = watchCsp(page);
 	// Sans session, l'application renvoie vers la page de connexion.
 	await page.goto('/documents');
 	await expect(page).toHaveURL(/\/connexion$/);
@@ -34,6 +36,11 @@ test('connexion : refus, puis accès et déconnexion', async ({ page }) => {
 	await login(page, ADMIN, PASSWORD);
 	await expect(page.getByRole('heading', { level: 1 })).toContainText('Bonjour');
 
+	// Pages principales sans violation de la CSP (même session : la limitation des
+	// tentatives compte aussi les connexions réussies).
+	await crawlWithoutCspViolation(page, violations);
+
+	await page.goto('/');
 	await page.getByRole('button', { name: 'Déconnexion' }).click();
 	await expect(page).toHaveURL(/\/connexion$/);
 	// La session est bien fermée côté serveur.
