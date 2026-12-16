@@ -3074,6 +3074,26 @@ async fn cas_limites_depot_et_consultation(pool: PgPool) {
             .contains("sandbox")
     );
 
+    // Nom de version OCR hostile en base (régression, base restaurée forgée) : refusé
+    // avant toute ouverture, sans traversée vers un fichier du conteneur (#40).
+    for hostile in ["../../../../etc/passwd", ".secret", "a/b.pdf", "..\\x.pdf"] {
+        sqlx::query("UPDATE document_files SET ocr_name = $2 WHERE id = $1::uuid")
+            .bind(fid)
+            .bind(hostile)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let res = c
+            .raw_get(&format!("/documents/{id}/files/{fid}/content?version=ocr"))
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "ocr_name {hostile}");
+    }
+    sqlx::query("UPDATE document_files SET ocr_name = NULL WHERE id = $1::uuid")
+        .bind(fid)
+        .execute(&pool)
+        .await
+        .unwrap();
+
     // Fichier d'un autre document : introuvable, même avec un identifiant valide.
     let other = c
         .upload("/documents", &[("autre.txt", b"autre contenu")], &[])

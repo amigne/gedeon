@@ -415,14 +415,15 @@ async fn content(
     Path((id, file_id)): Path<(Uuid, Uuid)>,
     Query(q): Query<ContentQuery>,
 ) -> ApiResult<Response> {
-    let (file, original) = documents::file(&s.pool, &s.storage, id, file_id).await?;
-    // `version=ocr` : PDF avec couche texte produit par l'OCR.
+    // `version=ocr` : PDF avec couche texte produit par l'OCR. Le chemin est construit
+    // par `Storage::file_path`, qui refuse un nom lu en base contenant `/` ou `..`.
     let (path, mime, name) = if q.version.as_deref() == Some("ocr") {
-        let ocr = file.ocr_name.clone().ok_or(gedeon_core::Error::NotFound)?;
-        let path = original.with_file_name(&ocr);
+        let (file, path) = documents::ocr_file(&s.pool, &s.storage, id, file_id).await?;
+        let ocr = file.ocr_name.unwrap_or_default();
         (path, "application/pdf".to_owned(), ocr)
     } else {
-        (original, file.mime_type.clone(), file.stored_name.clone())
+        let (file, original) = documents::file(&s.pool, &s.storage, id, file_id).await?;
+        (original, file.mime_type, file.stored_name)
     };
     let handle = tokio::fs::File::open(&path).await.map_err(|e| {
         tracing::error!(chemin = %path.display(), erreur = %e, "fichier introuvable sur disque");

@@ -1137,6 +1137,27 @@ pub async fn file(
     id: Uuid,
     file_id: Uuid,
 ) -> Result<(DocumentFile, PathBuf)> {
+    let (f, rel) = file_row(pool, id, file_id).await?;
+    let path = storage.file_path(&rel, &f.stored_name)?;
+    Ok((f, path))
+}
+
+/// Version OCR d'un fichier (PDF cherchable rangé à côté de l'original). Le nom lu
+/// en base est validé par `Storage::file_path`, comme celui de l'original.
+pub async fn ocr_file(
+    pool: &PgPool,
+    storage: &Storage,
+    id: Uuid,
+    file_id: Uuid,
+) -> Result<(DocumentFile, PathBuf)> {
+    let (f, rel) = file_row(pool, id, file_id).await?;
+    let ocr = f.ocr_name.as_deref().ok_or(Error::NotFound)?;
+    let path = storage.file_path(&rel, ocr)?;
+    Ok((f, path))
+}
+
+/// Ligne d'un fichier et dossier de stockage de son document.
+async fn file_row(pool: &PgPool, id: Uuid, file_id: Uuid) -> Result<(DocumentFile, String)> {
     let f = sqlx::query_as::<_, DocumentFile>(
         "SELECT * FROM document_files WHERE id = $1 AND document_id = $2",
     )
@@ -1149,8 +1170,7 @@ pub async fn file(
         .bind(id)
         .fetch_one(pool)
         .await?;
-    let path = storage.file_path(&rel, &f.stored_name)?;
-    Ok((f, path))
+    Ok((f, rel))
 }
 
 // --- Modification ----------------------------------------------------------------

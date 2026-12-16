@@ -7,7 +7,10 @@ HTTPS sur le réseau local. Comptez une demi-heure.
 
 - **Machine** : Debian 13 (trixie), 2 vCPU et 3 Go de RAM suffisent pour un foyer.
   La recherche par le sens, facultative, demande environ 600 Mo de mémoire de plus (voir
-  [exploitation](exploitation.md#recherche-par-le-sens)).
+  [exploitation](exploitation.md#recherche-par-le-sens)). `compose.yaml` plafonne la
+  mémoire du serveur web (1 Go) et du worker (4 Go) : ce sont des maximums, pas des
+  réservations ; voir [limites de mémoire](exploitation.md#limites-de-mémoire-et-de-processus)
+  pour les ajuster.
 - **Classification par l'IA** (facultative, désactivée par défaut) : une clé d'API
   Anthropic et un accès sortant à `api.anthropic.com`. Le texte des documents est alors
   envoyé au fournisseur : lisez [exploitation](exploitation.md#classification-par-lia)

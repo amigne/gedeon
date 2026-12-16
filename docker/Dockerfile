@@ -22,9 +22,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # --- Image finale -------------------------------------------------------------
 FROM debian:trixie-slim
+# util-linux (essentiel, déjà présent) : `prlimit` borne la mémoire et le temps de calcul
+# des outils d'OCR ; nommé ici pour que la dépendance reste visible.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates tzdata tini ocrmypdf poppler-utils libheif-examples tesseract-ocr-fra tesseract-ocr-deu tesseract-ocr-eng \
+      ca-certificates tzdata tini util-linux ocrmypdf poppler-utils libheif-examples tesseract-ocr-fra tesseract-ocr-deu tesseract-ocr-eng \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin gedeon \
  && mkdir -p /data /etc/gedeon \
