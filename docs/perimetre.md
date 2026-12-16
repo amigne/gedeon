@@ -169,6 +169,7 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
     | QR-facture : montant ; correspondant au nom identique ou créé (F-13) | 100 % |
     | Règle de l'administrateur | 75 %, réglable par règle de 50 à 100 % |
     | Import (métadonnées fournies, migration) | 75 % |
+    | Import : date de création d'origine (`date_fallback = "created"`) | 50 % (jamais plus que l'import) |
     | Gedeon : nom reconnu dans le texte, date extraite, documents semblables, catégorie habituelle du correspondant | 50 % |
     | IA : niveau `élevé`, `moyen`, `faible` (F-60) | 75 %, 50 %, 25 % |
 
@@ -234,7 +235,7 @@ Outil **séparé** (`gedeon-migrate-mayan`), livré dans le même dépôt, **ent
 ### 8.3 Traitement
 
 - **Dédoublonnage** par empreinte : les documents identiques sont fusionnés en un seul, en réunissant leurs étiquettes et en retenant le titre le plus informatif selon une règle configurable.
-- **Valeurs importées** : les valeurs issues de Mayan deviennent des candidats « import » (75 %, F-64), confrontés à ceux de Gedeon et de l'IA (appel direct, F-60) ; l'état de chaque document est calculé comme pour toute arrivée. Chaque document reçoit l'étiquette `from:mayan`. Avant l'import, l'outil affiche une estimation du coût IA (nombre de documents, coût probable et maximal).
+- **Valeurs importées** : les valeurs issues de Mayan deviennent des candidats « import » (75 % ; 50 % pour la date de création d'origine, F-64), confrontés à ceux de Gedeon et de l'IA (appel direct, F-60) ; l'état de chaque document est calculé comme pour toute arrivée. Chaque document reçoit l'étiquette `from:mayan`. Avant l'import, l'outil affiche une estimation du coût IA (nombre de documents, coût probable et maximal).
 - **Texte OCR** : les fichiers stockés par Mayan sont généralement les PDF d'origine, souvent de simples images sans couche texte (l'OCR de Mayan est conservé dans sa base, pas dans le fichier). En conséquence :
   - le texte OCR de Mayan est importé pour que la recherche fonctionne **dès la fin de la migration** ;
   - les PDF sans couche texte sont ensuite océrisés par Gedeon **en tâche de fond, à basse priorité** (de l'ordre de quelques heures pour 10 000 pages sur 2 vCPU), afin d'obtenir des PDF cherchables et pérennes ; le texte de Gedeon remplace alors celui de Mayan ;

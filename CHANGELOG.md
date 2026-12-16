@@ -40,7 +40,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   action d'administration « réappliquer les règles aux documents non confirmés ».
 - **Migration et reprise dans le modèle des candidats** (F-62, F-64, issue #13) :
   `gedeon-migrate-mayan` verse les valeurs de Mayan comme candidats `import` (75 %,
-  réglable) et n'attribue plus de statut (fin de la règle « classé si tout concorde ») ;
+  réglable ; 50 % pour la date de création Mayan reprise par `date_fallback = "created"`)
+  et n'attribue plus de statut (fin de la règle « classé si tout concorde ») ;
   l'état est calculé par Gedeon après la lecture, l'IA passant par l'appel direct (un
   document migré compte comme arrivé à sa date d'import). Estimation du coût de l'IA
   avant l'import, rapport final des états, option `--wait`. La reprise par lots devient

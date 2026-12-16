@@ -28,7 +28,8 @@ unmatched_cabinets = "folder"
 unmatched_metadata = "notes"
 # Texte OCR de Mayan importé : recherche possible avant le ré-OCR par Gedeon.
 mayan_text = true
-# Sans date trouvée : "none" (Gedeon proposera une date) ou "created" (création Mayan).
+# Sans date trouvée : "none" (Gedeon proposera une date) ou "created" (création Mayan,
+# candidat à 50 % de confiance).
 date_fallback = "none"
 
 [dates]
