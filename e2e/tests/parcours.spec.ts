@@ -462,7 +462,7 @@ test('classification par l’IA : réglages, proposition automatique et manuelle
 	await expect(page.getByRole('button', { name: 'Proposer un classement par l’IA' })).toHaveCount(0);
 });
 
-test('IA : relecture des pages choisies et reprise du fonds migré par lots (faux fournisseur)', async ({ page }) => {
+test('IA : relecture des pages choisies et propositions par lots (faux fournisseur)', async ({ page }) => {
 	test.setTimeout(330_000);
 	const word = unique('Vorlix');
 	await login(page, ADMIN, PASSWORD);
@@ -471,7 +471,7 @@ test('IA : relecture des pages choisies et reprise du fonds migré par lots (fau
 	await page.goto('/parametres');
 	await page.getByRole('button', { name: 'Classification par l’IA' }).click();
 	const reread = page.getByRole('checkbox', { name: /^Relecture des pages par l’IA/ });
-	const backfill = page.getByRole('checkbox', { name: /^Reprise du fonds migré par lots/ });
+	const backfill = page.getByRole('checkbox', { name: /^Reproposer par lots/ });
 	await expect(reread).not.toBeChecked();
 	await expect(backfill).not.toBeChecked();
 	await page.getByLabel(/^Clé d’API/).fill('sk-ant-e2e-cle-fictive');
@@ -518,25 +518,24 @@ test('IA : relecture des pages choisies et reprise du fonds migré par lots (fau
 	expect(rereads.length).toBeGreaterThan(0);
 	for (const e of rereads) expect(JSON.stringify(e.details)).not.toContain(word);
 
-	// Reprise : le document devient « migré » ; sa catégorie, proposée par l'IA à
-	// l'arrivée, est retirée à la main pour créer un écart.
+	// Propositions par lots : la catégorie, proposée par l'IA à l'arrivée, est
+	// retirée à la main (valeur humaine, finale) ; le lot ajoute un candidat de l'IA,
+	// que l'on choisit d'un clic sur la fiche.
 	const me = await (await page.request.get('/api/v1/auth/me')).json();
 	const headers = { 'x-csrf-token': me.csrf_token };
-	const tag = await page.request.post('/api/v1/tags', { data: { name: 'from:mayan' }, headers });
-	expect(tag.status()).toBe(201);
-	const tagId = (await tag.json()).id;
 	const patched = await page.request.patch(`/api/v1/documents/${docId}`, {
-		data: { tag_ids: [tagId], category_id: null },
+		data: { category_id: null },
 		headers
 	});
 	expect(patched.status()).toBe(200);
+	const before = new Date().toISOString();
 
 	await page.goto('/parametres');
 	await page.getByRole('button', { name: 'Classification par l’IA' }).click();
-	await expect(page.getByRole('heading', { name: 'Reprise du fonds migré' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Reproposer par lots' })).toBeVisible();
 	await page.getByLabel('Reprendre aussi les documents déjà proposés').check();
 	await page.getByRole('button', { name: 'Estimer' }).click();
-	await expect(page.getByText(/^1 document\(s\), 1 lot\(s\)/)).toBeVisible();
+	await expect(page.getByText(/^\d+ document\(s\), \d+ lot\(s\)/)).toBeVisible();
 	await page.getByRole('button', { name: 'Lancer la reprise' }).click();
 	await expect(page.getByText(/Dernière reprise : en cours/)).toBeVisible();
 	// Envoi puis relevé par le worker (interrogation toutes les minutes).
@@ -547,27 +546,27 @@ test('IA : relecture des pages choisies et reprise du fonds migré par lots (fau
 		})
 		.toBe('done');
 	const done = await (await page.request.get('/api/v1/ai/backfill')).json();
-	expect(done.progress.done).toBe(1);
-	expect(done.gaps).toBe(1);
+	expect(done.progress.done).toBeGreaterThanOrEqual(1);
 
-	// Écart : rien n'a été appliqué ; examen depuis la liste filtrée.
+	// Proposition du lot reçue (un candidat identique au précédent est conservé tel
+	// quel) ; la valeur humaine reste retenue.
 	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(new Date(detail.ai_suggested_at).getTime()).toBeGreaterThan(new Date(before).getTime());
 	expect(detail.category_id).toBeNull();
-	expect(detail.ai_gap).toBe(true);
-	await page.goto('/documents?ai_gap=true');
-	await page.getByRole('link', { name: new RegExp(word) }).first().click();
-	await expect(page.getByRole('heading', { name: 'Écart avec la proposition de l’IA' })).toBeVisible();
-	// Catégorie retirée à la main (valeur humaine, finale) : la proposition s'applique
-	// depuis le tableau des écarts.
+	expect(
+		detail.candidates.candidates.some(
+			(c: { source: string; field: string; stale_at: string | null }) =>
+				c.source === 'ai' && c.field === 'category' && !c.stale_at
+		)
+	).toBe(true);
+	await page.goto(`/documents/${docId}`);
 	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText(/^—|^$/);
-	await page.getByRole('row', { name: /Catégorie/ }).getByRole('button', { name: 'Appliquer' }).click();
+	await page.getByRole('button', { name: /^Facture · IA · \d+ %$/ }).click();
 	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText('Facture');
-	// Sans enregistrer : « Marquer comme examiné » enregistre la proposition appliquée (issue #6).
-	await page.getByRole('button', { name: 'Marquer comme examiné' }).click();
-	await expect(page.getByText('Modifications enregistrées, écart examiné.')).toBeVisible();
-	await expect(page.getByRole('heading', { name: 'Écart avec la proposition de l’IA' })).toHaveCount(0);
-	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText('Facture');
+	const confirmed = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/confirm'));
+	await page.getByRole('button', { name: 'Valider', exact: true }).click();
+	expect((await confirmed).status()).toBe(200);
 	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
-	expect(detail.ai_gap).toBe(false);
+	expect(detail.status).toBe('confirmed');
 	expect(detail.category_id).toBeTruthy();
 });

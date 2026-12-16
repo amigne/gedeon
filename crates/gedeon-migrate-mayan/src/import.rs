@@ -386,11 +386,11 @@ pub async fn complete(
             .fetch_one(&mut *tx)
             .await?;
     if status != documents::Status::Confirmed {
-        let (source, confidence) = origin(documents::Status::Unconfirmed);
+        let confidence = import_confidence(pool).await?;
         candidates::add(
             &mut tx,
             document_id,
-            &tag_candidates(cat, p, source, confidence),
+            &tag_candidates(cat, p, Source::Import, confidence),
         )
         .await?;
     }
@@ -399,14 +399,12 @@ pub async fn complete(
     Ok(())
 }
 
-/// Source et confiance des valeurs de Mayan : humaines (finales) pour un document
-/// confirmé, importées (75 %) sinon.
-fn origin(status: documents::Status) -> (Source, f32) {
-    if status == documents::Status::Confirmed {
-        (Source::Human, 1.0)
-    } else {
-        (Source::Import, 0.75)
-    }
+/// Confiance des valeurs de Mayan : celle de l'import, réglée dans Gedeon (75 % par
+/// défaut, F-64).
+async fn import_confidence(pool: &PgPool) -> anyhow::Result<f32> {
+    Ok(candidates::pct(
+        candidates::settings(pool).await?.conf_import,
+    ))
 }
 
 fn tag_candidates(cat: &Catalog, p: &Planned, source: Source, confidence: f32) -> Vec<New> {
@@ -426,7 +424,7 @@ fn tag_candidates(cat: &Catalog, p: &Planned, source: Source, confidence: f32) -
 }
 
 /// Valeur proposée d'un écart : candidat importé.
-fn review_candidate(note: &Value) -> Option<New> {
+fn review_candidate(note: &Value, confidence: f32) -> Option<New> {
     let proposed = note.get("proposed")?;
     let message = note.get("message").and_then(Value::as_str).unwrap_or("");
     let (key, value) = match note.get("field")?.as_str()? {
@@ -438,10 +436,10 @@ fn review_candidate(note: &Value) -> Option<New> {
         "document_date" => (Key::Date, Val::Date(proposed.as_str()?.parse().ok()?)),
         _ => return None,
     };
-    Some(New::new(key, value, Source::Import, "migration", 0.75).because(message))
+    Some(New::new(key, value, Source::Import, "migration", confidence).because(message))
 }
 
-/// Écart au format de l'écran de revue (identifiants plutôt que noms).
+/// Conflit au format des candidats (identifiants plutôt que noms).
 fn review_json(cat: &Catalog, n: &Note) -> Value {
     let id_of = |map: &HashMap<String, Uuid>, v: &Option<String>| {
         v.as_ref()
@@ -517,7 +515,7 @@ pub async fn create(
             }),
         }
     }
-    p.status = crate::plan::status(p);
+    let confidence = import_confidence(pool).await?;
     let review: Vec<Value> = p.review.iter().map(|n| review_json(cat, n)).collect();
     // Remarques sans valeur proposée (date aberrante, valeur refusée…) : gardées dans
     // les notes du document (plus d'écran des écarts, F-64).
@@ -557,9 +555,8 @@ pub async fn create(
         let mut tx = pool.begin().await?;
         sqlx::query(
             "INSERT INTO documents (id, title, category_id, correspondent_id, document_date, notes,
-                status, content, storage_path, source, created_at, updated_at, confirmed_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                     CASE WHEN $7 = 'confirmed'::document_status THEN $12 END)",
+                status, content, storage_path, source, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(id)
         .bind(&p.title)
@@ -567,7 +564,7 @@ pub async fn create(
         .bind(correspondent)
         .bind(p.date)
         .bind(&notes)
-        .bind(p.status)
+        .bind(documents::Status::Unconfirmed)
         .bind(text)
         .bind(&rel)
         .bind(SOURCE)
@@ -601,8 +598,10 @@ pub async fn create(
         }
         add_tags_and_folders(&mut tx, cat, id, p).await?;
         add_refs(&mut tx, id, &p.mayan_ids).await?;
-        // Valeurs de Mayan : candidats (F-64), plus les valeurs proposées des écarts.
-        let (source, confidence) = origin(p.status);
+        // Valeurs de Mayan : candidats importés (F-64), valeurs en conflit comprises.
+        // L'état du document est calculé après sa lecture par Gedeon (OCR, règles,
+        // IA par l'appel direct, comme toute arrivée).
+        let source = Source::Import;
         let mut found = Vec::new();
         if let Some(c) = category {
             found.push(New::new(Key::Category, Val::Id(*c), source, "migration", confidence));
@@ -623,9 +622,7 @@ pub async fn create(
             ));
         }
         found.extend(tag_candidates(cat, p, source, confidence));
-        if p.status != documents::Status::Confirmed {
-            found.extend(review.iter().filter_map(review_candidate));
-        }
+        found.extend(review.iter().filter_map(|n| review_candidate(n, confidence)));
         candidates::add(&mut tx, id, &found).await?;
         // Ré-OCR en tâche de fond : le texte de Gedeon remplacera celui de Mayan.
         jobs::enqueue(&mut *tx, jobs::PROCESS_DOCUMENT, id, jobs::PRIORITY_BACKGROUND).await?;

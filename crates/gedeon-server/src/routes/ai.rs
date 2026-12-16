@@ -34,7 +34,6 @@ pub fn router() -> Router<AppState> {
         .route("/settings/ai/usage/reset", post(reset_usage))
         .route("/ai/status", get(status))
         .route("/documents/{id}/ai-suggest", post(suggest))
-        .route("/documents/{id}/ai-gap", axum::routing::delete(clear_gap))
         .route(
             "/documents/{id}/reread",
             get(reread_state).post(reread_request),
@@ -217,17 +216,6 @@ async fn suggest(
         classified,
         document: documents::get(&s.pool, id).await?,
     }))
-}
-
-/// Écart examiné (F-62) : le document quitte la liste « écart IA ».
-async fn clear_gap(
-    State(s): State<AppState>,
-    Writer(_): Writer,
-    Path(id): Path<Uuid>,
-) -> ApiResult<axum::http::StatusCode> {
-    documents::get(&s.pool, id).await?;
-    backfill::clear_gap(&s.pool, id).await?;
-    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 // --- Relecture des pages (F-63) ---------------------------------------------------

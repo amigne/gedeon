@@ -267,11 +267,12 @@
 			> (1568 pixels au plus, sans les métadonnées du fichier), jamais automatiquement.
 		</p>
 		<label class="inline"
-			><input type="checkbox" bind:checked={form.backfill_enabled} /> Reprise du fonds migré par lots (moitié prix)</label
+			><input type="checkbox" bind:checked={form.backfill_enabled} /> Reproposer par lots les documents non confirmés (moitié
+			prix)</label
 		>
 		<p class="muted small">
-			Propose un classement pour les documents importés de Mayan, en lots traités par le fournisseur en quelques heures.
-			Seul le texte part, comme pour les nouveaux documents. Lancement ci-dessous, une fois activée.
+			Propose un classement pour les documents non confirmés (fonds migré compris), en lots traités par le fournisseur en
+			quelques heures. Seul le texte part, comme pour les nouveaux documents. Lancement ci-dessous, une fois activée.
 		</p>
 		<p class="muted small">
 			Ce qui est envoyé pour une proposition : le texte lu du document (tronqué), son titre et la liste de vos catégories,

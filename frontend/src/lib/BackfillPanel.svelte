@@ -1,5 +1,5 @@
 <script lang="ts">
-	// Reprise du fonds migré par l'IA (F-62) : aperçu, lancement, suivi, annulation (administrateurs).
+	// Reproposer par lots (F-62, F-64) : aperçu, lancement, suivi, annulation (administrateurs).
 	import { api, errorMessage, formatDate } from './api';
 
 	let { onchange }: { onchange?: () => void } = $props();
@@ -37,7 +37,6 @@
 		finished_at: string | null;
 		progress: Record<string, number>;
 		cost_micros: number;
-		gaps: number;
 		batches: BatchRow[];
 	}
 
@@ -126,12 +125,11 @@
 </script>
 
 <div class="card">
-	<h2>Reprise du fonds migré</h2>
+	<h2>Reproposer par lots</h2>
 	<p class="muted small">
-		Documents importés de Mayan (étiquette <code>from:mayan</code>) ayant du texte. Les propositions ne modifient pas leur
-		classement : un document dont la proposition diffère est marqué « écart IA » et se revoit depuis la liste (filtre
-		« Écart avec l’IA »), champ par champ. Lots de 100 documents, traités en général en moins d’une heure, au plus en
-		24 heures.
+		Documents non confirmés ayant du texte (fonds migré compris), jamais les documents confirmés. Chaque proposition
+		devient des valeurs candidates de l’IA, comme pour un nouveau document, et l’état du document est recalculé. Lots de
+		100 documents, à moitié prix, traités en général en moins d’une heure, au plus en 24 heures.
 	</p>
 	{#if error}<p class="error">{error}</p>{/if}
 
@@ -141,7 +139,7 @@
 			{current.progress.done ?? 0} proposition(s) sur {current.total} document(s) ;
 			{current.progress.pending ?? 0} en attente, {current.progress.submitted ?? 0} chez le fournisseur,
 			{current.progress.failed ?? 0} en échec{current.progress.skipped ? `, ${current.progress.skipped} ignoré(s)` : ''}.
-			Écarts trouvés : {current.gaps}. Coût : {dollars(current.cost_micros)}.
+			Coût : {dollars(current.cost_micros)}.
 		</p>
 		<progress max={current.total || 1} value={(current.progress.done ?? 0) + (current.progress.failed ?? 0)}></progress>
 		{#if current.message}<p class="card warning">{current.message}</p>{/if}
@@ -153,15 +151,11 @@
 				{#if current.status !== 'canceling'}
 					<button class="secondary" disabled={busy} onclick={() => act('/ai/backfill/cancel')}>Annuler la reprise</button>
 				{/if}
-				<a href="/documents?ai_gap=true">Voir les écarts</a>
 				{#if current.progress.failed}<a href="/documents?ai_failed=true">Voir les échecs</a>{/if}
 			</div>
-		{:else if current.gaps > 0 || current.progress.failed}
+		{:else if current.progress.failed}
 			<p class="row">
-				{#if current.gaps > 0}<a href="/documents?ai_gap=true">Voir les documents avec un écart</a>{/if}
-				{#if current.progress.failed}<a href="/documents?ai_failed=true"
-						>Voir les {current.progress.failed} échec(s), à classer à la main</a
-					>{/if}
+				<a href="/documents?ai_failed=true">Voir les {current.progress.failed} échec(s), à classer à la main</a>
 			</p>
 		{/if}
 		{#if current.batches.length}

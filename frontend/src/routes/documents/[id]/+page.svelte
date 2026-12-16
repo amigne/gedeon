@@ -306,110 +306,12 @@
 		save();
 	}
 
-	// --- Valeurs proposées ---
-	const reviewLabels: Record<string, string> = {
-		title: 'Titre',
-		category_id: 'Catégorie',
-		correspondent_id: 'Correspondant',
-		document_date: 'Date',
-		tag_ids: 'Étiquettes'
-	};
+	// --- Origine (références externes) ---
 	function originGroups(refs: { system: string; external_id: string }[] | undefined): [string, string[]][] {
 		const m = new Map<string, string[]>();
 		for (const r of refs ?? []) m.set(r.system, [...(m.get(r.system) ?? []), r.external_id]);
 		return [...m];
 	}
-	function reviewValue(field: string, v: unknown): string {
-		if (v === null || v === undefined || v === '') return '—';
-		if (field === 'category_id') return catalog.category(String(v))?.name ?? String(v);
-		if (field === 'correspondent_id') return catalog.correspondent(String(v))?.name ?? String(v);
-		if (field === 'document_date') return formatDay(String(v));
-		if (field === 'tag_ids' && Array.isArray(v))
-			return v.map((t) => catalog.tag(String(t))?.name ?? String(t)).join(', ') || '—';
-		return typeof v === 'string' ? v : JSON.stringify(v);
-	}
-	// --- Écart avec la proposition de la reprise par l'IA (F-62) ---
-	interface Gap {
-		key: string;
-		label: string;
-		field: string;
-		current: unknown;
-		proposed: unknown;
-		apply: () => void;
-		applied: () => boolean;
-	}
-	let gaps = $derived.by((): Gap[] => {
-		const d = doc;
-		const p = d?.ai_proposal;
-		if (!d || !p || !d.ai_gap) return [];
-		const out: Gap[] = [];
-		if (p.category_id && p.category_id !== d.category_id)
-			out.push({
-				key: 'category_id',
-				label: 'Catégorie',
-				field: 'category_id',
-				current: d.category_id,
-				proposed: p.category_id,
-				apply: () => (form.category_id = p.category_id!),
-				applied: () => form.category_id === p.category_id
-			});
-		if (p.correspondent_id && p.correspondent_id !== d.correspondent_id)
-			out.push({
-				key: 'correspondent_id',
-				label: 'Correspondant',
-				field: 'correspondent_id',
-				current: d.correspondent_id,
-				proposed: p.correspondent_id,
-				apply: () => (form.correspondent_id = p.correspondent_id!),
-				applied: () => form.correspondent_id === p.correspondent_id
-			});
-		if (p.document_date && p.document_date !== d.document_date)
-			out.push({
-				key: 'document_date',
-				label: 'Date',
-				field: 'document_date',
-				current: d.document_date,
-				proposed: p.document_date,
-				apply: () => (form.document_date = p.document_date!),
-				applied: () => form.document_date === p.document_date
-			});
-		const missing = (p.tag_ids ?? []).filter((t) => !d.tag_ids.includes(t) && catalog.tag(t));
-		if (missing.length)
-			out.push({
-				key: 'tag_ids',
-				label: 'Étiquettes',
-				field: 'tag_ids',
-				current: d.tag_ids,
-				proposed: missing,
-				apply: () => (form.tag_ids = [...new Set([...form.tag_ids, ...missing])]),
-				applied: () => missing.every((t) => form.tag_ids.includes(t))
-			});
-		const saved = Object.fromEntries(d.fields.map((f) => [f.field_id, f.value]));
-		for (const [fid, v] of Object.entries(p.fields ?? {})) {
-			if (JSON.stringify(saved[fid]) === JSON.stringify(v)) continue;
-			out.push({
-				key: `field:${fid}`,
-				label: catalog.field(fid)?.name ?? 'Champ',
-				field: 'field',
-				current: saved[fid],
-				proposed: v,
-				apply: () => (form.fields = { ...form.fields, [fid]: v }),
-				applied: () => JSON.stringify(form.fields[fid]) === JSON.stringify(v)
-			});
-		}
-		return out;
-	});
-	async function gapReviewed() {
-		// Modifications en cours (propositions appliquées, champs pré-remplis non encore
-		// enregistrés) : enregistrées d'abord, jamais perdues.
-		const pending = dirty;
-		if (pending && !(await save())) return;
-		await act(
-			api.delete(`/documents/${id}/ai-gap`),
-			pending ? 'Modifications enregistrées, écart examiné.' : 'Écart examiné.'
-		);
-	}
-
 	// --- Classification par l'IA (F-60) ---
 	let ai = $state<AiStatus | null>(null);
 	let aiBusy = $state(false);
@@ -849,45 +751,6 @@
 					<span class="muted small">{texts.candidates.blocking} {blocking.join(', ')}</span>
 				{/if}
 			</div>
-			{#if doc.ai_gap && doc.ai_proposal}
-				<div class="card warn review">
-					<h2>Écart avec la proposition de l’IA</h2>
-					{#if gaps.length}
-						<table>
-							<thead><tr><th>Champ</th><th>Actuel</th><th>Proposé par l’IA</th><th></th></tr></thead>
-							<tbody>
-								{#each gaps as g (g.key)}
-									<tr>
-										<td>{g.label}</td>
-										<td>{reviewValue(g.field, g.current)}</td>
-										<td>{reviewValue(g.field, g.proposed)}</td>
-										<td>
-											{#if !readonly}
-												{#if g.applied()}<span class="muted small">appliqué</span>{:else}<button
-														type="button"
-														class="secondary small"
-														onclick={g.apply}>Appliquer</button
-													>{/if}
-											{/if}
-										</td>
-									</tr>
-								{/each}
-							</tbody>
-						</table>
-					{/if}
-					{#if doc.ai_proposal.new_correspondent && !doc.correspondent_id}
-						<p class="small">Correspondant proposé, absent de la liste : « {doc.ai_proposal.new_correspondent.name} ».</p>
-					{/if}
-					<p class="muted small">
-						Proposition faite lors de la reprise du fonds migré ; rien n’a été modifié. Appliquez ce qui convient puis
-						classez le document : l’écart est alors considéré comme examiné. « Marquer comme examiné » enregistre aussi
-						les modifications en cours.
-					</p>
-					{#if !readonly}
-						<button type="button" class="secondary small" onclick={gapReviewed}>Marquer comme examiné</button>
-					{/if}
-				</div>
-			{/if}
 			<form class="card" onsubmit={submit}>
 				<label
 					>Titre
@@ -1329,12 +1192,6 @@
 	}
 	.queue-bar .spacer {
 		flex: 1;
-	}
-	.review table {
-		width: 100%;
-	}
-	.review h2 {
-		margin-top: 0;
 	}
 	.folder summary {
 		cursor: pointer;

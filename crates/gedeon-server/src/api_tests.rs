@@ -2697,7 +2697,6 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
         ("PUT", "/settings/ai".into(), true),
         ("POST", "/settings/ai/test".into(), true),
         ("POST", format!("/documents/{id}/ai-suggest"), true),
-        ("DELETE", format!("/documents/{id}/ai-gap"), true),
         ("POST", format!("/documents/{id}/reread"), true),
         ("POST", format!("/documents/{id}/reread/preview"), true),
         ("POST", format!("/documents/{id}/reread/revert"), true),
@@ -5892,7 +5891,8 @@ async fn migrated_docs(pool: &PgPool, c: &mut Client, n: usize) -> Vec<String> {
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query("UPDATE documents SET status = 'confirmed' WHERE id = $1::uuid")
+        // Non confirmés : seuls concernés par la reprise par lots (F-64).
+        sqlx::query("UPDATE documents SET status = 'unconfirmed' WHERE id = $1::uuid")
             .bind(id)
             .execute(pool)
             .await
@@ -6088,14 +6088,19 @@ async fn ia_reprise_du_fonds_par_lots(pool: PgPool) {
     e.login("eve", PASSWORD, None).await;
     let (cat, _, corr, _) = ai_catalog(&pool, &mut a).await;
     let ids = migrated_docs(&pool, &mut a, 3).await;
-    // Document B déjà catégorisé ; un document non migré n'est jamais repris.
+    // Document B déjà catégorisé ; un document confirmé n'est jamais repris.
     sqlx::query("UPDATE documents SET category_id = $2::uuid WHERE id = $1::uuid")
         .bind(&ids[1])
         .bind(&cat)
         .execute(&pool)
         .await
         .unwrap();
-    docs_with_text(&pool, &mut a, &[("Récent", "Facture EDL")]).await;
+    let done = docs_with_text(&pool, &mut a, &[("Récent", "Facture EDL")]).await;
+    sqlx::query("UPDATE documents SET status = 'confirmed' WHERE id = $1::uuid")
+        .bind(&done[0])
+        .execute(&pool)
+        .await
+        .unwrap();
 
     // Administrateurs seulement.
     assert_eq!(e.get("/ai/backfill").await.status, StatusCode::FORBIDDEN);
@@ -6223,12 +6228,23 @@ async fn ia_reprise_du_fonds_par_lots(pool: PgPool) {
         seen.batches[2].1["requests"][0]["custom_id"],
         ids[2].as_str()
     );
-    // A : proposition enregistrée, écart avec le classement (déjà classé) ; rien appliqué.
+    // A : la proposition devient des candidats de l'IA, l'état est recalculé ensuite.
     let d = a.get(&format!("/documents/{}", ids[0])).await;
-    assert_eq!(d.body["ai_gap"], true);
     assert_eq!(d.body["ai_proposal"]["category_id"], cat.as_str());
-    assert_eq!(d.body["category_id"], Value::Null);
-    assert_eq!(d.body["status"], "confirmed");
+    assert!(
+        active_candidates(&d.body, "category")
+            .iter()
+            .any(|c| c["source"] == "ai" && c["value"] == cat.as_str())
+    );
+    assert_eq!(d.body["status"], "unconfirmed");
+    let recompute: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE kind = 'recompute' AND document_id = $1::uuid",
+    )
+    .bind(&ids[0])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(recompute, 1);
     let (state_b, err_b): (String, Option<String>) =
         sqlx::query_as("SELECT state, error FROM ai_backfill_items WHERE document_id = $1::uuid")
             .bind(&ids[1])
@@ -6283,7 +6299,6 @@ async fn ia_reprise_du_fonds_par_lots(pool: PgPool) {
     assert_eq!(bf.body["status"], "done", "{}", bf.body);
     assert_eq!(bf.body["progress"]["done"], 2);
     assert_eq!(bf.body["progress"]["failed"], 1);
-    assert_eq!(bf.body["gaps"], 2);
     assert_eq!(bf.body["batches"].as_array().unwrap().len(), 2);
     assert!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ai_batches WHERE status <> 'collected'")
@@ -6293,34 +6308,25 @@ async fn ia_reprise_du_fonds_par_lots(pool: PgPool) {
             == 0
     );
 
-    // Écarts : filtre de la liste, puis examiné.
-    let gaps = e.get("/documents?ai_gap=true").await;
-    assert_eq!(gaps.body["total"], 2, "{}", gaps.body);
+    // Un document confirmé entre-temps n'est plus concerné par une reprise.
     let r = e
         .send(
-            "DELETE",
-            &format!("/documents/{}/ai-gap", ids[0]),
-            None,
+            "PATCH",
+            &format!("/documents/{}", ids[2]),
+            Some(json!({ "category_id": cat })),
             true,
         )
         .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
-    assert_eq!(e.get("/documents?ai_gap=true").await.body["total"], 1);
-    // Enregistrer sans valider garde l'écart ; valider le document l'efface (issue #6).
-    let doc_c = format!("/documents/{}", ids[2]);
-    let r = e
-        .post(&format!("/documents/{}/unconfirm", ids[2]), json!({}))
-        .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let r = e
-        .send("PATCH", &doc_c, Some(json!({ "category_id": cat })), true)
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(r.body["ai_gap"], true);
     let r = confirm(&mut e, &ids[2]).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(r.body["ai_gap"], false);
-    assert_eq!(e.get("/documents?ai_gap=true").await.body["total"], 0);
+    let pv = a
+        .post(
+            "/ai/backfill/preview",
+            json!({ "filters": { "include_proposed": true } }),
+        )
+        .await;
+    assert_eq!(pv.body["documents"], 2, "{}", pv.body);
 
     // Annulation : le lot en cours est annulé chez le fournisseur.
     let r = a
@@ -7576,4 +7582,55 @@ async fn f64_confiances_des_sources(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(audit, 1);
+}
+
+/// F-64 : un document migré est une arrivée à sa date d'import (pas à sa date de
+/// création dans le logiciel d'origine) ; l'IA le propose comme toute arrivée.
+#[sqlx::test(migrations = "../../migrations")]
+async fn f64_ia_document_migre(pool: PgPool) {
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    let state = ai_state(&pool, &fake.url);
+    let mut a = Client::with_state(state.clone());
+    a.login("admin", PASSWORD, None).await;
+    ai_catalog(&pool, &mut a).await;
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings(true, Some(AI_KEY), 500)),
+        true,
+    )
+    .await;
+    let ids = docs_with_text(
+        &pool,
+        &mut a,
+        &[("Importé", "Facture EDL"), ("Ancien", "Facture EDL")],
+    )
+    .await;
+    for (id, imported) in ids.iter().zip(["now()", "'2019-01-01'"]) {
+        sqlx::query("UPDATE documents SET created_at = '2019-01-01' WHERE id = $1::uuid")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO document_external_refs (system, external_id, document_id, imported_at)
+             VALUES ('mayan', $1, $2::uuid, {imported})"
+        ))
+        .bind(id)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let wants = |i: usize| {
+        let pool = pool.clone();
+        let id: uuid::Uuid = ids[i].parse().unwrap();
+        async move { gedeon_core::ai::wants_auto(&pool, id).await.unwrap() }
+    };
+    assert!(wants(0).await, "importé après l'activation : proposé");
+    assert!(
+        !wants(1).await,
+        "importé avant l'activation : fonds existant"
+    );
 }

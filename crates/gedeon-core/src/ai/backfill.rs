@@ -1,16 +1,16 @@
-//! Reprise du fonds migré par l'API Message Batches (F-62).
+//! Reproposer par lots : propositions de l'IA par l'API Message Batches (F-62, F-64).
 //!
 //! - Lancée par un administrateur, avec aperçu (nombre de documents, coût estimé) et
-//!   filtres, sur les documents marqués `from:mayan` ayant du texte.
+//!   filtres, sur les documents **non confirmés** ayant du texte ; jamais sur un
+//!   document confirmé.
 //! - Lots de 100 requêtes au plus, un seul lot en cours : le coût maximal du lot est
 //!   réservé (au tarif des lots, moitié prix) jusqu'au relevé des résultats ; si le
 //!   plafond ne le permet pas, le lot est réduit, ou la reprise se met en pause.
 //! - Identifiants des lots et des requêtes enregistrés en base : le worker reprend le
 //!   suivi après un redémarrage.
 //! - Résultats lus par `custom_id` (identifiant du document), dans un ordre
-//!   quelconque. Les documents migrés sont déjà classés : la proposition est
-//!   enregistrée et un écart avec le classement existant marque le document « écart
-//!   IA » ; rien n'est appliqué sans action de l'utilisateur.
+//!   quelconque. Chaque proposition devient des candidats de l'IA et l'état du
+//!   document est recalculé, comme pour un appel direct.
 //! - Requête expirée (24 h), annulée ou en erreur passagère : renvoyée une fois dans un
 //!   lot suivant.
 
@@ -41,8 +41,6 @@ const POLL_SECS: i64 = 60;
 /// après ce délai, ses documents sont renvoyés.
 const STALE_PREPARING_MINUTES: i32 = 30;
 
-const MIGRATED_TAG: &str = "from:mayan";
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Filters {
@@ -65,11 +63,8 @@ pub struct Filters {
 fn push_selection(qb: &mut sqlx::QueryBuilder<'_, sqlx::Postgres>, f: &Filters) {
     qb.push(
         " FROM documents d WHERE d.deleted_at IS NULL AND btrim(d.content) <> ''
-          AND EXISTS (SELECT 1 FROM document_tags dt JOIN tags t ON t.id = dt.tag_id
-                      WHERE dt.document_id = d.id AND t.name = ",
-    )
-    .push_bind(MIGRATED_TAG)
-    .push(")");
+          AND d.status = 'unconfirmed'",
+    );
     if f.without_category {
         qb.push(" AND d.category_id IS NULL");
     }
@@ -166,8 +161,6 @@ pub struct Backfill {
     #[sqlx(skip)]
     pub cost_micros: i64,
     #[sqlx(skip)]
-    pub gaps: i64,
-    #[sqlx(skip)]
     pub batches: Vec<BatchRow>,
 }
 
@@ -207,13 +200,6 @@ pub async fn current(pool: &PgPool) -> Result<Option<Backfill>> {
     .await?;
     b.cost_micros = sqlx::query_scalar(
         "SELECT coalesce(sum(cost_micros), 0)::bigint FROM ai_batches WHERE backfill_id = $1",
-    )
-    .bind(b.id)
-    .fetch_one(pool)
-    .await?;
-    b.gaps = sqlx::query_scalar(
-        "SELECT count(*) FROM ai_backfill_items i JOIN documents d ON d.id = i.document_id
-         WHERE i.backfill_id = $1 AND d.ai_gap",
     )
     .bind(b.id)
     .fetch_one(pool)
@@ -327,20 +313,6 @@ async fn pause(pool: &PgPool, id: Uuid, msg: &str) -> Result<()> {
         .execute(pool)
         .await?;
     Ok(())
-}
-
-/// Écart entre une proposition et le classement existant.
-fn has_gap(doc: &documents::Detail, p: &super::Proposal) -> bool {
-    let s = &doc.summary;
-    let current: HashMap<Uuid, &Value> =
-        doc.fields.iter().map(|f| (f.field_id, &f.value)).collect();
-    p.category_id.is_some_and(|c| s.category_id != Some(c))
-        || p.correspondent_id
-            .is_some_and(|c| s.correspondent_id != Some(c))
-        || (p.new_correspondent.is_some() && s.correspondent_id.is_none())
-        || p.document_date.is_some_and(|d| s.document_date != Some(d))
-        || p.fields.iter().any(|(f, v)| current.get(f) != Some(&v))
-        || p.tag_ids.iter().any(|t| !s.tag_ids.contains(t))
 }
 
 /// Réserve le coût maximal d'un lot (verrou commun avec les appels directs). Renvoie
@@ -1195,16 +1167,8 @@ impl super::Ai {
         Ok(())
     }
 
-    /// Enregistre la proposition ; marque l'écart avec le classement existant.
+    /// Enregistre la proposition.
     async fn store(&self, pool: &PgPool, id: Uuid, p: &super::Proposal) -> Result<()> {
-        let Ok(doc) = documents::get(pool, id).await else {
-            return Ok(());
-        };
-        sqlx::query("UPDATE documents SET ai_gap = $2 WHERE id = $1")
-            .bind(id)
-            .bind(has_gap(&doc, p))
-            .execute(pool)
-            .await?;
         // La proposition devient des candidats de l'IA (sauf document confirmé) ;
         // l'état est recalculé par le worker.
         super::store_proposal(pool, id, p).await?;
@@ -1231,15 +1195,6 @@ async fn note_failure(pool: &PgPool, id: Uuid, reason: &str) -> Result<()> {
     sqlx::query("UPDATE documents SET ai_error = $2 WHERE id = $1")
         .bind(id)
         .bind(format!("reprise du fonds : {reason}"))
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
-/// Écart examiné : le document quitte la liste « écart IA ».
-pub async fn clear_gap(pool: &PgPool, id: Uuid) -> Result<()> {
-    sqlx::query("UPDATE documents SET ai_gap = false WHERE id = $1")
-        .bind(id)
         .execute(pool)
         .await?;
     Ok(())

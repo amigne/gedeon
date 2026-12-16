@@ -31,12 +31,6 @@ mayan_text = true
 # Sans date trouvée : "none" (Gedeon proposera une date) ou "created" (création Mayan).
 date_fallback = "none"
 
-# Contrôle de cohérence avec le texte : un écart fait passer le document « à vérifier ».
-[check]
-category = true
-correspondent = true
-date = true
-
 [dates]
 formats = ["%d.%m.%Y", "%Y-%m-%d", "%Y.%m.%d", "%d/%m/%Y"]
 min_year = 1950

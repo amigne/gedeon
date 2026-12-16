@@ -511,6 +511,74 @@ pub async fn usage(pool: &PgPool) -> Result<UsageReport> {
     })
 }
 
+/// Texte supposé d'un document pas encore lu (une page environ), en caractères :
+/// base du coût probable avant un import.
+pub const TYPICAL_CHARS: u64 = 2_500;
+
+/// Estimation du coût des propositions directes pour de nouveaux documents (F-64 :
+/// avant un import complet).
+#[derive(Debug, Clone, Serialize)]
+pub struct Estimate {
+    /// Propositions automatiques actives (fonction activée, clé enregistrée).
+    pub enabled: bool,
+    pub documents: u64,
+    pub model: String,
+    /// Coût probable (texte d'environ une page, catalogue lu en cache).
+    pub likely_micros: i64,
+    /// Coût maximal (texte au plafond réglé, tout en écriture de cache, réponses au
+    /// plafond).
+    pub max_micros: i64,
+    pub budget_micros: i64,
+    pub spent_micros: i64,
+}
+
+/// Coûts probable et maximal d'une proposition pour un texte de `chars` caractères
+/// (tronqué à `max_chars`).
+pub(crate) fn call_costs(m: &Model, chars: u64, max_chars: u64) -> (i64, i64) {
+    // Consignes et catalogue : écrits en cache une fois, lus ensuite.
+    let prefix = INSTRUCTIONS.chars().count() as u64 + 8_000;
+    let text = chars.min(max_chars) + 300;
+    let likely = m.cost_micros(&Usage {
+        input_tokens: text.div_ceil(4),
+        cache_read_tokens: prefix.div_ceil(4),
+        output_tokens: 400,
+        ..Default::default()
+    });
+    let max = m.cost_micros(&Usage {
+        // Majorant : un token par octet, jusqu'à 4 octets par caractère.
+        cache_write_tokens: (max_chars + 300 + prefix) * 4 + 2_000,
+        output_tokens: u64::from(MAX_TOKENS),
+        ..Default::default()
+    });
+    (likely, max)
+}
+
+/// Estimation pour des documents dont on connaît (ou suppose) la longueur du texte,
+/// en caractères.
+pub async fn estimate(pool: &PgPool, lengths: &[u64]) -> Result<Estimate> {
+    let s = row(pool).await?;
+    let u = usage(pool).await?;
+    let enabled = s.enabled && s.secret.is_some();
+    let max_chars = u64::try_from(s.max_chars).unwrap_or(0);
+    let (mut likely, mut max) = (0i64, 0i64);
+    if let Some(m) = model(&s.model) {
+        for len in lengths {
+            let (l, x) = call_costs(m, *len, max_chars);
+            likely = likely.saturating_add(l);
+            max = max.saturating_add(x);
+        }
+    }
+    Ok(Estimate {
+        enabled,
+        documents: lengths.len() as u64,
+        model: s.model,
+        likely_micros: likely,
+        max_micros: max,
+        budget_micros: u.budget_micros,
+        spent_micros: u.spent_micros,
+    })
+}
+
 /// Plafond atteint pour le mois en cours.
 pub async fn capped(pool: &PgPool) -> Result<bool> {
     Ok(sqlx::query_scalar::<_, bool>(
@@ -1230,7 +1298,11 @@ pub async fn wants_auto(pool: &PgPool, id: Uuid) -> Result<bool> {
         "SELECT EXISTS (
             SELECT 1 FROM documents d, ai_settings s
             WHERE d.id = $1 AND s.enabled AND s.secret IS NOT NULL
-              AND s.enabled_at IS NOT NULL AND d.created_at >= s.enabled_at
+              -- Arrivée : date d'import pour un document migré (sa date de création
+              -- est celle du logiciel d'origine).
+              AND s.enabled_at IS NOT NULL
+              AND coalesce((SELECT min(r.imported_at) FROM document_external_refs r
+                            WHERE r.document_id = d.id), d.created_at) >= s.enabled_at
               AND d.status <> 'confirmed' AND d.deleted_at IS NULL
               AND d.ai_suggested_at IS NULL AND btrim(d.content) <> '')",
     )
