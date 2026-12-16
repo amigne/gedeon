@@ -85,8 +85,26 @@ Il ne protège pas contre :
 **Sources automatiques**
 
 - IMAP en TLS uniquement, liste d'expéditeurs autorisés.
-- Messages ignorés lorsque le serveur de réception signale un échec DMARC ou SPF, sans
-  signature DKIM valide.
+- Authentification de l'expéditeur : seul l'en-tête `Authentication-Results` du serveur
+  de réception compte, analysé selon la RFC 8601 (commentaires et guillemets compris).
+  C'est celui du **serveur de confiance** réglé sur la source (le premier dont
+  l'identifiant, l'authserv-id, correspond), ou à défaut le plus haut du message. Les
+  autres, que l'expéditeur peut écrire lui-même, sont ignorés. Un message est ignoré si
+  cet en-tête indique `dmarc=fail`, ou `spf=fail`/`softfail` sans signature `dkim=pass`
+  dont le domaine (`header.d`) est aligné sur celui du `From` (même domaine ou
+  sous-domaine l'un de l'autre). `dmarc=pass` suffit à l'accepter.
+- Limites : un message **sans** verdict du serveur de confiance (ou sans aucun en-tête)
+  est accepté, de même qu'un SPF `neutral`/`none` sans DMARC ; la liste des expéditeurs
+  autorisés reste alors la seule protection. Sans serveur de confiance réglé, le premier
+  en-tête n'est fiable que si le serveur de réception en ajoute toujours un ; et un
+  serveur de confiance qui ne retire pas les en-têtes portant son propre identifiant
+  (RFC 8601, § 5) peut laisser passer un faux en-tête quand il n'en ajoute pas. L'alignement
+  ne consulte pas la liste des suffixes publics.
+- Dossiers surveillés : aucun lien symbolique suivi. Le sous-dossier (et chacun de ses
+  composants sous la racine) ne doit pas être un lien ; les fichiers sont ouverts avec
+  `O_NOFOLLOW` puis contrôlés sur le descripteur ouvert (fichier régulier, taille et date
+  inchangées depuis le contrôle) ; `erreurs/` et `doublons/` sont refusés s'ils sont des
+  liens ; la mise de côté n'écrase jamais un fichier (`renameat2(RENAME_NOREPLACE)`).
 
 **Envoi d'e-mails**
 

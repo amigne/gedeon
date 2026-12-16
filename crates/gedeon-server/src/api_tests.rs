@@ -1935,6 +1935,7 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
         .await;
     assert_eq!(m.status, StatusCode::CREATED, "{}", m.body);
     assert_eq!(m.body["has_password"], true);
+    assert!(m.body["trusted_authserv_id"].is_null());
     assert!(!m.body.to_string().contains("s3cret"));
     let raw: Vec<u8> = sqlx::query_scalar("SELECT secret FROM sources WHERE name = 'Courriel'")
         .fetch_one(&pool)
@@ -1949,6 +1950,34 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
         .await;
     assert_eq!(u.status, StatusCode::OK, "{}", u.body);
     assert_eq!(u.body["has_password"], true);
+    // Serveur de confiance (authserv-id) : normalisé, contrôlé, effaçable.
+    let imap = |trusted: &str| {
+        json!({ "kind": "imap", "name": "Courriel", "enabled": false, "trusted_authserv_id": trusted,
+                "settings": { "host": "imap.example.org", "username": "ged2", "allowed_senders": ["@example.org"] } })
+    };
+    let u = c
+        .send(
+            "PUT",
+            &format!("/sources/{mid}"),
+            Some(imap(" MX.Example.ch ")),
+            true,
+        )
+        .await;
+    assert_eq!(u.status, StatusCode::OK, "{}", u.body);
+    assert_eq!(u.body["trusted_authserv_id"], "mx.example.ch");
+    let bad = c
+        .send(
+            "PUT",
+            &format!("/sources/{mid}"),
+            Some(imap("mx; dkim=pass")),
+            true,
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let u = c
+        .send("PUT", &format!("/sources/{mid}"), Some(imap("")), true)
+        .await;
+    assert!(u.body["trusted_authserv_id"].is_null(), "{}", u.body);
 
     // Relève du dossier : fichier complet importé et retiré, doublon et type refusé mis de côté.
     let scan = inbox.path().join("scan");
@@ -1969,6 +1998,9 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
     put("page.html", b"<html><script>alert(1)</script></html>");
     put(".cache", b"ignored");
     std::fs::write(scan.join("en-cours.pdf"), b"%PDF-1.4 en cours").unwrap(); // trop récent
+    // Lien symbolique vers un fichier hors du dossier : jamais suivi, laissé en place.
+    std::fs::write(inbox.path().join("secret.txt"), b"Hors du dossier.").unwrap();
+    std::os::unix::fs::symlink(inbox.path().join("secret.txt"), scan.join("lien.txt")).unwrap();
     let runner = gedeon_core::sources::Runner::new(
         pool.clone(),
         gedeon_core::storage::Storage::new(dir.path()),
@@ -2002,7 +2034,10 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     left.sort();
-    assert_eq!(left, [".cache", "doublons", "en-cours.pdf", "erreurs"]);
+    assert_eq!(
+        left,
+        [".cache", "doublons", "en-cours.pdf", "erreurs", "lien.txt"]
+    );
     assert!(scan.join("erreurs/page.html.erreur.txt").exists());
     let docs = c.get("/documents?status=unconfirmed").await;
     assert_eq!(docs.body["total"], 1);
@@ -2017,6 +2052,33 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
         StatusCode::ACCEPTED
     );
     assert_eq!(runner.run_due().await.unwrap(), 1);
+
+    // Dossier surveillé remplacé par un lien symbolique : refusé, rien n'est importé.
+    let elsewhere = tempfile::tempdir().unwrap();
+    put("autre.txt", b"Autre lettre.");
+    std::fs::rename(&scan, elsewhere.path().join("scan")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("scan"), &scan).unwrap();
+    c.post(&format!("/sources/{fid}/run"), json!({})).await;
+    runner.run_due().await.unwrap();
+    let src = c.get("/sources").await;
+    let folder = src
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Scanner")
+        .unwrap()
+        .clone();
+    assert!(
+        folder["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("lien symbolique"),
+        "{folder}"
+    );
+    assert!(elsewhere.path().join("scan/autre.txt").exists());
+    std::fs::remove_file(&scan).unwrap();
+    std::fs::create_dir(&scan).unwrap();
 
     // Dossier absent : l'erreur est consignée sur la source.
     std::fs::remove_dir_all(&scan).unwrap();
@@ -3824,6 +3886,7 @@ async fn courriel_recu_corps_joint_au_document(pool: PgPool) {
             password: Some("x".into()),
             tag_ids: vec![],
             interval_secs: None,
+            trusted_authserv_id: None,
         },
     )
     .await

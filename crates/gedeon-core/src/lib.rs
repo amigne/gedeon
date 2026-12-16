@@ -19,6 +19,7 @@ pub mod extract;
 pub mod folders;
 pub(crate) mod http;
 pub mod imagesize;
+pub(crate) mod inbox;
 pub mod jobs;
 pub mod lock;
 pub mod mail;

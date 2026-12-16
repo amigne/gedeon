@@ -205,9 +205,19 @@ Ouvrez `https://ged.maison.example`, connectez-vous, puis :
    indispensable avant d'y confier des documents.
 4. Si besoin, ajoutez les **sources automatiques**, dans **Paramètres › Sources** :
    - **dossier surveillé** : un sous-dossier de `GEDEON_INBOX_DIR`, alimenté par le scanner
-     (SMB, FTP…). Gedeon doit pouvoir y supprimer les fichiers importés ;
+     (SMB, FTP…). Gedeon doit pouvoir y supprimer les fichiers importés. Les liens
+     symboliques ne sont jamais suivis : un sous-dossier surveillé, `erreurs/` ou
+     `doublons/` qui en est un est refusé (erreur affichée sur la source), un fichier qui
+     en est un est laissé en place ;
    - **boîte IMAP** : TLS obligatoire et liste des expéditeurs autorisés. Les messages dont
-     l'authentification (DMARC, SPF) échoue sont ignorés.
+     l'authentification échoue sont ignorés, d'après l'en-tête `Authentication-Results`
+     de votre serveur de messagerie : `dmarc=fail`, ou `spf=fail`/`softfail` sans
+     signature DKIM valide du domaine de l'expéditeur (celui du `From`, ou un sous-domaine).
+     Renseignez le **serveur de confiance** : l'identifiant que votre serveur écrit au
+     début de cet en-tête (par ex. `mx.example.ch`, visible dans la source d'un message
+     reçu). Seul son verdict compte alors. Sans ce réglage, seul le premier en-tête du
+     message (le plus haut) est lu. Un message sans verdict de ce serveur est accepté :
+     la liste des expéditeurs autorisés reste la protection principale.
 
 ## 7. Pare-feu
 

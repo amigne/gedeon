@@ -61,6 +61,16 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   cet en-tête refusera HTTP pour ce nom d'hôte pendant un an : ne repassez pas une
   instance en HTTP sous le même nom. Un en-tête posé par votre reverse proxy reste
   prioritaire. Détails : [docs/installation.md](docs/installation.md#5-https).
+- **Boîtes IMAP** : une migration ajoute le réglage facultatif « serveur de confiance ».
+  Renseignez-le pour chaque boîte (identifiant écrit par votre serveur de messagerie au
+  début de l'en-tête `Authentication-Results`, par ex. `mx.example.ch`). Désormais, un
+  courriel en échec SPF n'est plus sauvé par une signature DKIM d'un **autre** domaine que
+  celui de l'expéditeur : des messages de listes de diffusion ou transférés, acceptés
+  jusqu'ici, sont ignorés (ils figurent dans le compte rendu de la source). Autorisez
+  plutôt l'adresse d'origine, ou relevez une boîte qui les reçoit directement.
+- **Dossiers surveillés** : un sous-dossier surveillé qui est un lien symbolique est
+  désormais refusé (erreur sur la source), de même que `erreurs/` et `doublons/` ;
+  remplacez-les par de vrais dossiers.
 
 ### Ajouté
 
@@ -229,6 +239,19 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   bout : aucune violation de la CSP sur les pages principales.
 - **HSTS** (issue #37) : `Strict-Transport-Security: max-age=31536000` émis quand le
   cookie de session est sécurisé, sans écraser un en-tête déjà posé.
+- **Boîtes IMAP** : authentification de l'expéditeur plus stricte (issue #25). Seul
+  l'en-tête `Authentication-Results` du serveur de réception compte : celui du nouveau
+  réglage « serveur de confiance » (authserv-id), ou à défaut le plus haut du message ;
+  ceux que l'expéditeur ajoute lui-même sont ignorés. L'en-tête est analysé selon la
+  RFC 8601 au lieu d'une recherche de texte, et `dkim=pass` ne compte que si le domaine
+  signataire est aligné sur celui du `From`. Un faux en-tête ou une signature DKIM de son
+  propre domaine ne permet plus de faire importer un message usurpant un expéditeur
+  autorisé.
+- **Dossiers surveillés** : plus aucun lien symbolique suivi (issue #28). Sous-dossier
+  surveillé, `erreurs/` et `doublons/` refusés s'ils sont des liens, ou si le chemin sort
+  de la racine ; fichiers ouverts avec `O_NOFOLLOW` et contrôlés sur le descripteur ouvert
+  (fichier régulier, taille et date inchangées), ce qui ferme la course entre contrôle et
+  ouverture ; mise de côté sans écrasement (`renameat2(RENAME_NOREPLACE)`).
 
 ## [0.0.2] - 2026-12-14
 
