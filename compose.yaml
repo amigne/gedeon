@@ -18,6 +18,9 @@
 #   GEDEON_BACKUP_TIME heure de la sauvegarde quotidienne (par défaut : 03:00)
 #   TZ               fuseau horaire (par défaut : UTC, ex. Europe/Zurich)
 #   GEDEON_UID/GID   propriétaire des fichiers sur l'hôte (par défaut : 1000)
+#   GEDEON_APP_MEM_LIMIT    mémoire maximale du serveur web (par défaut : 1g)
+#   GEDEON_WORKER_MEM_LIMIT mémoire maximale du worker, OCR compris (par défaut : 4g)
+#                    voir docs/exploitation.md, « Limites de mémoire »
 #
 # Premier administrateur :
 #   docker compose run --rm app user create --role admin <identifiant>
@@ -48,6 +51,8 @@ x-gedeon: &gedeon
     options: { max-size: "10m", max-file: "5" }
   read_only: true
   tmpfs: [/tmp]
+  # Nombre maximal de processus (bombe de processus, outils d'OCR emballés).
+  pids_limit: 512
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
 
@@ -73,6 +78,9 @@ services:
   app:
     <<: *gedeon
     command: ["serve"]
+    # Plafond de mémoire : un dépassement tue le serveur web (redémarré aussitôt) au
+    # lieu de laisser l'OOM-killer de l'hôte choisir, PostgreSQL compris.
+    mem_limit: ${GEDEON_APP_MEM_LIMIT:-1g}
     volumes:
       - ${GEDEON_DATA_DIR:-./data}:/data
       - ${GEDEON_INBOX_DIR:-./inbox}:/inbox
@@ -85,6 +93,9 @@ services:
   worker:
     <<: *gedeon
     command: ["worker"]
+    # L'OCR (Tesseract, Ghostscript, Poppler) tourne ici ; chaque outil est en plus
+    # limité à 2 Gio. Recherche par le sens activée : comptez 400 Mo de plus.
+    mem_limit: ${GEDEON_WORKER_MEM_LIMIT:-4g}
     volumes:
       - ${GEDEON_DATA_DIR:-./data}:/data
       - ${GEDEON_INBOX_DIR:-./inbox}:/inbox

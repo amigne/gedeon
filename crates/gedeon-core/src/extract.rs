@@ -5,9 +5,10 @@
 //! - texte brut, DOCX, ODT : lecture directe ;
 //! - vignette de la première page (`pdftoppm`).
 //!
-//! Chaque outil tourne avec une priorité basse, une durée maximale et un dossier
-//! temporaire dédié. Les fichiers traités ne sont jamais exécutés ni interprétés
-//! par Gedeon lui-même.
+//! Chaque outil tourne avec une priorité basse, une durée maximale, une mémoire
+//! et un temps de calcul plafonnés (`prlimit`) et un dossier temporaire dédié.
+//! Les images trop grandes sont refusées avant tout décodage (`imagesize`). Les
+//! fichiers traités ne sont jamais exécutés ni interprétés par Gedeon lui-même.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -17,12 +18,29 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use crate::config::ProcessingConfig;
-use crate::{Error, Result};
+use crate::{Error, Result, imagesize};
 
 /// Taille maximale du texte conservé par fichier.
 const MAX_TEXT_BYTES: usize = 5 * 1024 * 1024;
 /// Taille maximale décompressée lue dans une archive DOCX/ODT.
 const MAX_XML_BYTES: u64 = 20 * 1024 * 1024;
+/// Mémoire maximale de chaque processus d'un outil externe (2 Gio), appliquée par
+/// `prlimit --data` (RLIMIT_DATA) : tas, `mmap` anonymes inscriptibles. Une image ou
+/// une page piégée fait échouer l'outil au lieu d'épuiser la mémoire de l'hôte.
+///
+/// RLIMIT_DATA plutôt que RLIMIT_AS : la limite d'espace d'adressage compte aussi
+/// les réservations jamais utilisées (arènes de 64 Mio de la glibc par fil
+/// d'exécution, piles, bibliothèques et modèles projetés en mémoire par Python,
+/// Tesseract ou Ghostscript), ce qui ferait échouer des traitements ordinaires
+/// sans mieux protéger l'hôte. La limite `mem_limit` du conteneur (compose.yaml)
+/// reste le dernier rempart.
+const TOOL_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Rendu pour la QR-facture : nombre maximal de pixels. Une page A4 à 250 dpi en
+/// compte 6 millions, une page A3 12 millions : leur rendu est inchangé ; une
+/// `MediaBox` de plusieurs mètres est rendue à une résolution réduite.
+const MAX_RENDER_PIXELS: f64 = 16_000_000.0;
+/// Rendu QR sans taille de page connue : plus grand côté en pixels.
+const RENDER_FALLBACK_SIDE: u32 = 4000;
 
 #[derive(Debug, Clone)]
 pub struct Tools {
@@ -53,10 +71,17 @@ impl Tools {
         })
     }
 
-    /// Lance un programme avec priorité basse, sans entrée, dans `work`.
-    async fn run(&self, work: &Path, program: &str, args: &[&std::ffi::OsStr]) -> Result<Vec<u8>> {
-        let mut cmd = Command::new("nice");
-        cmd.arg("-n")
+    /// Commande d'un outil externe : limites de ressources (`prlimit`, hérité par
+    /// les sous-processus), puis priorité basse (`nice`), sans entrée, dans `work`.
+    /// Le plafond de calcul (RLIMIT_CPU) vaut le délai : un processus qui
+    /// échapperait au groupe tué après le délai s'arrête quand même.
+    fn command(&self, work: &Path, program: &str, args: &[&std::ffi::OsStr]) -> Command {
+        let mut cmd = Command::new("prlimit");
+        cmd.arg(format!("--data={TOOL_MEMORY_BYTES}"))
+            .arg(format!("--cpu={}", self.timeout.as_secs().max(1)))
+            .arg("--")
+            .arg("nice")
+            .arg("-n")
             .arg("10")
             .arg(program)
             .args(args)
@@ -69,8 +94,15 @@ impl Tools {
             // Groupe de processus propre : ocrmypdf lance Tesseract, Ghostscript…
             .process_group(0)
             .kill_on_drop(true);
-        let child = cmd.spawn().map_err(|e| {
-            Error::Processing(format!("{program} introuvable ou non exécutable : {e}"))
+        cmd
+    }
+
+    /// Lance un programme sous les limites de [`Self::command`].
+    async fn run(&self, work: &Path, program: &str, args: &[&std::ffi::OsStr]) -> Result<Vec<u8>> {
+        let child = self.command(work, program, args).spawn().map_err(|e| {
+            Error::Processing(format!(
+                "prlimit (util-linux) introuvable ou non exécutable, {program} non lancé : {e}"
+            ))
         })?;
         let mut group = ProcessGroup(child.id());
         let out = tokio::time::timeout(self.timeout, child.wait_with_output())
@@ -127,11 +159,16 @@ impl Tools {
         match mime {
             "application/pdf" => self.extract_pdf(work, source).await,
             "image/jpeg" | "image/png" | "image/tiff" | "image/webp" => {
+                // Dimensions lues dans l'en-tête : une image géante est refusée
+                // avant que Tesseract ne la décode.
+                imagesize::check(source, mime).await?;
                 self.extract_image(work, source).await
             }
             "image/heif" => {
                 // Photos HEIC (smartphones) : conversion en JPEG, puis OCR comme une image.
+                imagesize::check(source, mime).await?;
                 let jpg = self.heic_to_jpeg(work, source).await?;
+                imagesize::check(&jpg, "image/jpeg").await?;
                 self.extract_image(work, &jpg).await
             }
             "text/plain" => Ok(Extraction {
@@ -329,7 +366,29 @@ impl Tools {
         Ok(parts)
     }
 
-    /// Rendu d'une page en niveaux de gris (pour la lecture des QR-codes).
+    /// Taille d'une page en points (1/72 de pouce), d'après `pdfinfo`.
+    async fn page_size(&self, work: &Path, pdf: &Path, page: usize) -> Option<(f64, f64)> {
+        let page_s = page.to_string();
+        let out = self
+            .run(
+                work,
+                "pdfinfo",
+                &[
+                    "-f".as_ref(),
+                    page_s.as_ref(),
+                    "-l".as_ref(),
+                    page_s.as_ref(),
+                    pdf.as_os_str(),
+                ],
+            )
+            .await
+            .ok()?;
+        parse_page_size(&String::from_utf8_lossy(&out))
+    }
+
+    /// Rendu d'une page en niveaux de gris (pour la lecture des QR-codes), à `dpi`
+    /// au plus : la résolution est réduite pour une page démesurée (voir
+    /// [`render_resolution`]).
     pub async fn render_page(
         &self,
         work: &Path,
@@ -338,16 +397,19 @@ impl Tools {
         dpi: u32,
     ) -> Result<PathBuf> {
         let base = work.join(format!("page-{page}"));
+        let (flag, value) = match render_resolution(self.page_size(work, pdf, page).await, dpi) {
+            Resolution::Dpi(d) => ("-r", d.to_string()),
+            Resolution::ScaleTo(s) => ("-scale-to", s.to_string()),
+        };
         let page = page.to_string();
-        let dpi = dpi.to_string();
         self.run(
             work,
             "pdftoppm",
             &[
                 "-png".as_ref(),
                 "-gray".as_ref(),
-                "-r".as_ref(),
-                dpi.as_ref(),
+                flag.as_ref(),
+                value.as_ref(),
                 "-f".as_ref(),
                 page.as_ref(),
                 "-l".as_ref(),
@@ -360,6 +422,47 @@ impl Tools {
         .await?;
         Ok(base.with_extension("png"))
     }
+}
+
+/// Résolution du rendu d'une page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Resolution {
+    Dpi(u32),
+    /// Plus grand côté, en pixels (taille de page inconnue).
+    ScaleTo(u32),
+}
+
+/// Résolution du rendu d'une page de `size` points : `dpi`, réduite si l'image
+/// dépasserait [`MAX_RENDER_PIXELS`] ; sans taille connue, côté borné.
+fn render_resolution(size: Option<(f64, f64)>, dpi: u32) -> Resolution {
+    let Some((w, h)) = size.filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
+    else {
+        return Resolution::ScaleTo(RENDER_FALLBACK_SIDE);
+    };
+    // Pixels à `dpi` : (w / 72 × dpi) × (h / 72 × dpi).
+    let inches = (w / 72.0) * (h / 72.0);
+    let max_dpi = (MAX_RENDER_PIXELS / inches).sqrt().floor();
+    if f64::from(dpi) <= max_dpi {
+        Resolution::Dpi(dpi)
+    } else if max_dpi >= 1.0 {
+        // Inférieur à `dpi` : la conversion ne déborde pas.
+        Resolution::Dpi(max_dpi as u32)
+    } else {
+        // Page démesurée même à 1 dpi : plus grand côté borné.
+        Resolution::ScaleTo(RENDER_FALLBACK_SIDE)
+    }
+}
+
+/// Taille de page lue dans la sortie de `pdfinfo` (`Page    3 size: 595.28 x 841.89 pts…`).
+fn parse_page_size(out: &str) -> Option<(f64, f64)> {
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("Page") && l.contains("size:"))?;
+    let mut it = line.split_once("size:")?.1.split_whitespace();
+    let w = it.next()?.parse().ok()?;
+    (it.next()? == "x").then_some(())?;
+    let h = it.next()?.parse().ok()?;
+    Some((w, h))
 }
 
 /// Lit un fichier texte (UTF-8 avec remplacement), tronqué à `MAX_TEXT_BYTES`.
@@ -470,6 +573,97 @@ mod tests {
             !marker.exists(),
             "sous-processus encore en vie après le délai"
         );
+    }
+
+    fn tools() -> Tools {
+        Tools {
+            languages: "fra".into(),
+            timeout: Duration::from_secs(900),
+            min_chars_per_page: 0,
+        }
+    }
+
+    #[test]
+    fn outils_lances_sous_prlimit() {
+        let cmd = tools().command(Path::new("/tmp"), "tesseract", &["image.png".as_ref()]);
+        let cmd = cmd.as_std();
+        assert_eq!(cmd.get_program(), "prlimit");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            [
+                "--data=2147483648",
+                "--cpu=900",
+                "--",
+                "nice",
+                "-n",
+                "10",
+                "tesseract",
+                "image.png"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn limites_appliquees_aux_outils() {
+        let work = tempfile::tempdir().unwrap();
+        // `ulimit` donne la mémoire en Kio et le temps de calcul en secondes.
+        let out = tools()
+            .run(
+                work.path(),
+                "sh",
+                &["-c".as_ref(), "ulimit -d; ulimit -t".as_ref()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "2097152\n900\n");
+        // Une allocation de 3 Gio échoue au lieu d'épuiser la mémoire.
+        let err = tools()
+            .run(
+                work.path(),
+                "python3",
+                &["-c".as_ref(), "b = bytearray(3 * 1024 ** 3)".as_ref()],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("MemoryError"), "{err}");
+    }
+
+    #[test]
+    fn rendu_qr_borne() {
+        // A4 et A3 : 250 dpi comme avant.
+        let a4 = Some((595.276, 841.89));
+        assert_eq!(render_resolution(a4, 250), Resolution::Dpi(250));
+        assert_eq!(
+            render_resolution(Some((841.89, 1190.55)), 250),
+            Resolution::Dpi(250)
+        );
+        // MediaBox de 5 m × 5 m : résolution réduite, image sous le plafond.
+        let giant = (14_173.0, 14_173.0);
+        let Resolution::Dpi(dpi) = render_resolution(Some(giant), 250) else {
+            panic!("résolution attendue");
+        };
+        let side = giant.0 / 72.0 * f64::from(dpi);
+        assert!(dpi < 250 && side * side <= MAX_RENDER_PIXELS, "{dpi}");
+        // Taille inconnue, absurde ou démesurée même à 1 dpi : côté borné.
+        for size in [
+            None,
+            Some((0.0, 10.0)),
+            Some((f64::NAN, 1.0)),
+            Some((1e9, 1e9)),
+        ] {
+            assert_eq!(
+                render_resolution(size, 250),
+                Resolution::ScaleTo(RENDER_FALLBACK_SIDE)
+            );
+        }
+        let out = "Producer:       x\nPages:          3\nPage    2 size: 595.276 x 841.89 pts (A4)\nPage    2 rot:  0\n";
+        assert_eq!(parse_page_size(out), Some((595.276, 841.89)));
+        assert_eq!(
+            parse_page_size("Page size: 612 x 792 pts (letter)"),
+            Some((612.0, 792.0))
+        );
+        assert_eq!(parse_page_size("Pages: 2"), None);
     }
 
     #[test]

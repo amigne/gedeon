@@ -36,6 +36,16 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   authentification commencée avant la mise à jour est à recommencer. Derrière un reverse
   proxy, vérifiez qu'il écrase ou complète l'en-tête `X-Forwarded-For` (voir
   [docs/installation.md](docs/installation.md)).
+- **Limites de mémoire** : récupérez le nouveau `compose.yaml`. Il plafonne la mémoire
+  du serveur web à 1 Go et celle du worker à 4 Go (`mem_limit`), et le nombre de
+  processus à 512 par conteneur (`pids_limit`). Ce sont des maximums, pas des
+  réservations : une VM de 3 Go convient toujours. Pour les ajuster, définissez
+  `GEDEON_APP_MEM_LIMIT` et `GEDEON_WORKER_MEM_LIMIT` dans `.env` (par exemple
+  `GEDEON_WORKER_MEM_LIMIT=6g`), puis `docker compose up -d`. Gardez au moins 2,5 Go
+  pour le worker, 400 Mo de plus avec la recherche par le sens. Détails :
+  [docs/exploitation.md](docs/exploitation.md#limites-de-mémoire-et-de-processus).
+- Les images de plus de 100 Mpx ne sont plus analysées : leur traitement échoue avec
+  « image trop grande ». Réduisez leur résolution et déposez-les de nouveau.
 
 ### Ajouté
 
@@ -137,6 +147,18 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Sécurité
 
+- Outils externes (OCR, rendu PDF, conversion HEIC) bornés (issue #29) : chacun est lancé
+  sous `prlimit`, avec 2 Gio de mémoire par processus (RLIMIT_DATA) et un temps de calcul
+  égal au délai de traitement ; `mem_limit` et `pids_limit` sur le serveur web et le
+  worker dans `compose.yaml`. Un document piégé fait échouer son traitement au lieu
+  d'épuiser la mémoire de l'hôte.
+- Images de plus de 100 Mpx refusées avant tout décodage : les dimensions sont lues dans
+  l'en-tête (PNG, JPEG, TIFF, WebP, HEIF), avec un message clair sur la fiche (issue #29).
+- Rendu des pages pour la QR-facture limité à 16 Mpx : la résolution baisse pour une page
+  démesurée (`MediaBox` de plusieurs mètres) ; les pages A4 et A3 sont rendues à 250 dpi
+  comme avant (issue #29).
+- Version OCR d'un fichier : son chemin est construit à partir du nom validé, comme celui
+  de l'original ; un nom invalide lu en base est refusé (issue #40).
 - Verrouillage d'un compte (issue #24) : un inconnu ne peut plus bloquer un compte en
   permanence en envoyant un mot de passe faux chaque heure. Un navigateur qui s'est déjà
   connecté avec succès au compte (« appareil connu », cookie d'un an) n'est pas concerné

@@ -68,7 +68,8 @@ Il ne protège pas contre :
 - Type de chaque fichier détecté par son contenu. Les exécutables et le HTML sont refusés.
 - Noms de fichiers assainis.
 - Téléchargements servis avec `Content-Disposition`, `X-Content-Type-Options: nosniff` et
-  une CSP `sandbox`.
+  une CSP `sandbox`. Chaque chemin de fichier, version OCR comprise, est construit à
+  partir d'un nom validé (ni `/`, ni `\`, ni point initial), même lu en base.
 
 **Interface**
 
@@ -164,6 +165,12 @@ Il ne protège pas contre :
   sa version et son empreinte SHA-256 dans `compose.yaml` et la CI : une étiquette
   republiée (image compromise) n'est jamais récupérée en silence.
 - Écoute par défaut sur `127.0.0.1` seulement.
+- Mémoire plafonnée (`mem_limit` : 1 Go pour le serveur web, 4 Go pour le worker) et
+  512 processus au plus par conteneur (`pids_limit`).
+- Outils externes (OCR, rendu PDF, HEIC) lancés sous `prlimit` : 2 Gio de mémoire par
+  processus (RLIMIT_DATA) et temps de calcul égal au délai. Images de plus de 100 Mpx
+  refusées d'après leur en-tête, avant tout décodage ; rendu des pages pour la
+  QR-facture limité à 16 Mpx quelle que soit la taille déclarée de la page.
 
 **Traçabilité**
 
@@ -182,7 +189,8 @@ Il ne protège pas contre :
 - **Analyse des fichiers déposés.** Gedeon ne fait pas d'antivirus. Les PDF sont analysés
   par des outils externes : `ocrmypdf`, Tesseract, Poppler. Ils s'exécutent dans le
   conteneur du worker, sans droits particuliers, avec un délai maximal et une taille de
-  fichier plafonnée.
+  fichier plafonnée. Leur mémoire et leur temps de calcul sont bornés (voir
+  **Conteneurs**) : un fichier piégé fait échouer son traitement, pas l'hôte.
 - **Aperçu des PDF.** L'aperçu passe par le lecteur PDF intégré du navigateur. Il est
   autorisé dans les pages de Gedeon uniquement (`frame-ancestors 'self'`).
 - **Envoi par les lecteurs.** Le cahier des charges autorise les lecteurs à envoyer des

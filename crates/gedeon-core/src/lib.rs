@@ -18,6 +18,7 @@ pub mod error;
 pub mod extract;
 pub mod folders;
 pub(crate) mod http;
+pub mod imagesize;
 pub mod jobs;
 pub mod lock;
 pub mod mail;
