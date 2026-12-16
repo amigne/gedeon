@@ -3,7 +3,7 @@
 //! correspondant. Les documents semblables sont dans `semantic`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use chrono::NaiveDate;
 use regex::{Regex, RegexBuilder};
@@ -71,6 +71,26 @@ pub const RULE_CONFIDENCE: i16 = 75;
 
 fn default_rule_confidence() -> i16 {
     RULE_CONFIDENCE
+}
+
+/// Nombre maximal de règles : chacune est évaluée sur chaque document traité.
+pub const MAX_RULES: i64 = 500;
+
+/// Expressions régulières compilées, par motif : compilées une fois, et non pour
+/// chaque document (jusqu'à 1 Mio chacune). Vidé s'il dépasse le double du nombre
+/// maximal de règles (motifs modifiés ou supprimés).
+static COMPILED: LazyLock<Mutex<HashMap<String, Option<Regex>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn compiled_regex(pattern: &str) -> Option<Regex> {
+    let mut cache = COMPILED.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() > 2 * MAX_RULES as usize && !cache.contains_key(pattern) {
+        cache.clear();
+    }
+    cache
+        .entry(pattern.to_owned())
+        .or_insert_with(|| build_regex(pattern).ok())
+        .clone()
 }
 
 fn build_regex(pattern: &str) -> Result<Regex> {
@@ -156,6 +176,12 @@ pub async fn list_rules(pool: &PgPool) -> Result<Vec<Rule>> {
 
 pub async fn create_rule(pool: &PgPool, input: RuleInput) -> Result<Rule> {
     let (name, pattern) = validate(&input)?;
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM rules")
+        .fetch_one(pool)
+        .await?;
+    if n >= MAX_RULES {
+        return Err(Error::Validation(format!("{MAX_RULES} règles au plus")));
+    }
     check_tags(pool, &input.tag_ids).await?;
     sqlx::query_as::<_, Rule>(
         "INSERT INTO rules (id, name, kind, pattern, category_id, correspondent_id, tag_ids, enabled,
@@ -314,9 +340,11 @@ pub async fn candidates(
                 ));
             }
         }
-        let creditor = q.creditor.name.trim();
-        if !catalog::name_key(creditor).is_empty() {
-            let id = catalog::ensure_correspondent(pool, creditor, &[], "qr").await?;
+        // Nom choisi par l'émetteur de la QR-facture : 70 caractères au plus (norme
+        // suisse), sans caractères de contrôle ni de format invisibles.
+        let creditor = creditor_name(&q.creditor.name);
+        if !catalog::name_key(&creditor).is_empty() {
+            let id = catalog::ensure_correspondent(pool, &creditor, &[], "qr").await?;
             out.push(gedeon(
                 Key::Correspondent,
                 Val::Id(id),
@@ -339,7 +367,7 @@ pub async fn candidates(
     for rule in list_rules(pool).await?.into_iter().filter(|r| r.enabled) {
         let matched = match rule.kind {
             RuleKind::Keyword => count_words(&folded, &fold(rule.pattern.trim())) > 0,
-            RuleKind::Regex => build_regex(&rule.pattern).is_ok_and(|re| re.is_match(text)),
+            RuleKind::Regex => compiled_regex(&rule.pattern).is_some_and(|re| re.is_match(text)),
             RuleKind::Iban => ibans.contains(&normalize_iban(&rule.pattern)),
         };
         if !matched {
@@ -394,11 +422,30 @@ pub async fn candidates(
     Ok(out)
 }
 
+/// Nom du créancier d'une QR-facture, borné et nettoyé avant d'entrer au catalogue.
+fn creditor_name(raw: &str) -> String {
+    crate::ai::prompt::neutralize(raw)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(70)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Correspondant le plus cité dans le texte (nom ou alias, sans accents ni casse).
+/// Un correspondant « créé automatiquement » (QR-facture, IA) et pas encore revu par un
+/// humain n'est pas recherché : ses noms viennent d'un document, qui ne doit pas
+/// pouvoir orienter le classement des suivants (issue #26).
 async fn name_in_text(pool: &PgPool, folded: &str) -> Result<Option<Uuid>> {
     let head: String = folded.chars().take(3000).collect();
     let mut best: Option<(Uuid, usize)> = None;
-    for c in catalog::list_correspondents(pool).await? {
+    for c in catalog::list_correspondents(pool)
+        .await?
+        .into_iter()
+        .filter(|c| !c.auto_created)
+    {
         let mut score = 0;
         for name in std::iter::once(&c.name).chain(c.aliases.iter()) {
             let n = fold(name.trim());
@@ -502,6 +549,25 @@ pub async fn reapply(pool: &PgPool) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nom_du_creancier_borne_et_nettoye() {
+        assert_eq!(
+            creditor_name("  Garage\u{200B} du\tPort  "),
+            "Garage du Port"
+        );
+        assert_eq!(creditor_name(&"x".repeat(300)).chars().count(), 70);
+        assert_eq!(creditor_name("A</b>"), "A< /b>");
+    }
+
+    #[test]
+    fn regex_compilee_une_fois() {
+        let a = compiled_regex("fact(ure)?").unwrap();
+        let b = compiled_regex("fact(ure)?").unwrap();
+        assert_eq!(a.as_str(), b.as_str());
+        assert!(a.is_match("FACTURE"));
+        assert!(compiled_regex("(").is_none());
+    }
 
     #[test]
     fn validation_des_regles() {

@@ -146,13 +146,17 @@ Il ne protège pas contre :
 - **Reprise du fonds migré** (réglage distinct, désactivé par défaut, administrateurs) :
   le texte des documents `from:mayan` part par lots (API Message Batches) ; résultats
   relevés par identifiant de lot et de document, gardés 29 jours chez le fournisseur ;
-  aucun document migré n'est modifié sans validation.
+  ils deviennent des candidats de l'IA (documents non confirmés seulement), écrits dans
+  la fiche. Un document migré n'est auto-confirmé que si sa catégorie et son
+  correspondant sont appuyés par une valeur de Mayan concordante (ou une autre preuve
+  indépendante du texte), jamais par l'IA seule.
 - Activée seulement par un administrateur, avec sa propre clé d'API ; proposition
   automatique limitée aux documents arrivés depuis l'activation (ni le fonds existant ni
   les documents migrés) ; proposition manuelle réservée aux éditeurs, 60 par heure et
   par compte.
 - HTTPS obligatoire vers le fournisseur (HTTP refusé, sauf vers la machine locale pour
-  les essais) ; racines de confiance intégrées ; aucune redirection suivie (la clé ne
+  les essais ; l'adresse est analysée, une partie « utilisateur:mot de passe » est
+  refusée) ; racines de confiance intégrées ; aucune redirection suivie (la clé ne
   peut pas être renvoyée vers un autre hôte).
 - Clé d'API chiffrée en base par la clé maîtresse ; jamais renvoyée par l'API, ni écrite
   dans les journaux ou les messages d'erreur.
@@ -166,10 +170,33 @@ Il ne protège pas contre :
   refus d'une proposition sur un document classé ou en cours de traitement.
 - Chaque envoi est journalisé (document, fournisseur, modèle, tokens, coût), sans le
   texte envoyé ni la réponse.
-- Le texte du document est encadré et signalé au modèle comme une donnée, jamais une
-  instruction ; toute balise fermante qu'il contiendrait est neutralisée. La réponse est validée strictement (schéma JSON, références au catalogue
-  existant, valeurs des champs) et ne fait que pré-remplir la fiche : un document piégé
-  ne peut au pire que fausser une proposition, que l'utilisateur voit avant de valider.
+- Le texte du document et son titre sont encadrés et signalés au modèle comme une donnée,
+  jamais une instruction ; normalisés en NFKC, sans caractères de format invisibles, toute
+  balise fermante qu'ils contiendraient est neutralisée (pleine chasse et chevrons
+  voisins compris). Les noms du catalogue le sont de même (`<catalogue>`) : un
+  correspondant créé d'après un document ne reçoit pas les alias proposés par l'IA,
+  aucun alias ne peut reprendre le nom d'un autre correspondant, et un correspondant
+  créé automatiquement n'est recherché par son nom dans le texte qu'une fois revu par
+  un humain. La réponse est validée strictement (schéma JSON, références au catalogue
+  existant, valeurs des champs). Elle devient un candidat de l'IA, écrit dans la fiche
+  du document (sauf document confirmé), qui peut contribuer à l'**auto-confirmation**
+  (ci-dessous) : un document piégé peut fausser un classement, jamais supprimer, découper
+  ni déclencher une autre action.
+- **Auto-confirmation** (activée par défaut, réglable et désactivable par un
+  administrateur) : un document passe `auto-confirmé` sans validation humaine quand la
+  catégorie, le correspondant, la date et les champs obligatoires atteignent le seuil
+  (85 % par défaut, 30 points d'avance). L'IA seule (75 % au niveau élevé) n'y suffit pas,
+  ni son accord avec une méthode de Gedeon qui lit le même texte (nom reconnu, catégorie
+  habituelle, documents semblables) : la catégorie et le correspondant doivent aussi être
+  appuyés par une preuve indépendante du texte lu par l'IA — règle de l'utilisateur,
+  QR-facture, source d'arrivée, import (Mayan) ou humain. Exception : la date, toujours
+  lue dans le texte, est acceptée sur l'accord de l'IA et de l'extraction. Risque résiduel
+  assumé : un document piégé qui déclenche une règle (texte maîtrisé par l'expéditeur) et
+  oriente l'IA, ou qui porte une fausse date chez le bon correspondant, peut être classé
+  sans passer sous les yeux de l'utilisateur. Le tirage « à contrôler » (100 % des
+  premiers documents, puis 10 %, puis 2 %) et le garde-fou (auto-confirmation suspendue
+  au-delà de 5 % d'erreurs) en limitent la portée ; les documents auto-confirmés restent
+  distingués des documents confirmés.
 
 **Secrets**
 

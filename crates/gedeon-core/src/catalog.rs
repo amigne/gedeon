@@ -1,5 +1,7 @@
 //! Catalogue de classement : catégories, champs personnalisés, correspondants, étiquettes.
 
+use std::collections::HashMap;
+
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -523,8 +525,14 @@ async fn set_aliases(
         .bind(id)
         .execute(&mut **tx)
         .await?;
+    let taken = other_names(tx, id).await?;
     for raw in aliases {
         let alias = clean_name(raw, 200, "alias")?;
+        if let Some(owner) = taken.get(&name_key(&alias)) {
+            return Err(Error::Conflict(format!(
+                "l'alias « {alias} » désigne déjà le correspondant « {owner} »"
+            )));
+        }
         sqlx::query(
             "INSERT INTO correspondent_aliases (id, correspondent_id, alias) VALUES ($1, $2, $3)",
         )
@@ -536,6 +544,30 @@ async fn set_aliases(
         .map_err(|e| unique_violation(e, "l'alias", &alias))?;
     }
     Ok(())
+}
+
+/// Noms et alias des autres correspondants, par clé de comparaison (sans accents,
+/// casse ni espaces) : un alias ne peut pas désigner un autre correspondant, sinon la
+/// recherche par nom les confondrait (issue #26).
+async fn other_names(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> Result<HashMap<String, String>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.name, c.name FROM correspondents c WHERE c.id <> $1
+         UNION ALL
+         SELECT a.alias, c.name FROM correspondent_aliases a
+           JOIN correspondents c ON c.id = a.correspondent_id
+         WHERE a.correspondent_id <> $1",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(n, owner)| (name_key(&n), owner))
+        .filter(|(k, _)| !k.is_empty())
+        .collect())
 }
 
 pub async fn create_correspondent(
@@ -613,11 +645,15 @@ pub async fn ensure_correspondent(
             .await
             .map_err(Into::into);
     }
-    // Alias déjà pris par un autre correspondant : ignorés.
+    // Alias qui désignent déjà un autre correspondant (nom ou alias) : ignorés.
+    let taken = other_names(&mut tx, id).await?;
     for raw in aliases {
         let Ok(alias) = clean_name(raw, 200, "alias") else {
             continue;
         };
+        if taken.contains_key(&name_key(&alias)) {
+            continue;
+        }
         sqlx::query(
             "INSERT INTO correspondent_aliases (id, correspondent_id, alias) VALUES ($1, $2, $3)
              ON CONFLICT DO NOTHING",
