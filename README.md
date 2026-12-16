@@ -19,7 +19,7 @@ HTTPS par Caddy. En bref :
 
 ```sh
 ./scripts/init-secrets.sh                 # mot de passe de la base, clé maîtresse
-docker compose up -d --build              # écoute sur 127.0.0.1:8080
+docker compose up -d                      # image publiée, écoute sur 127.0.0.1:8080
 docker compose run --rm app user create --role admin <identifiant>
 ```
 

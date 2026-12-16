@@ -1,10 +1,12 @@
 # Déploiement de Gedeon.
 #
 # Préparation (une seule fois) :  ./scripts/init-secrets.sh
-# Démarrage :                      docker compose up -d
+# Démarrage :                      docker compose up -d   (télécharge l'image publiée)
 #
 # Variables facultatives (fichier .env) :
-#   GEDEON_IMAGE     image à utiliser (par défaut : construite localement)
+#   GEDEON_IMAGE     image à utiliser (par défaut : l'image publiée de cette version,
+#                    ghcr.io/amigne/gedeon:X.Y.Z ; pour une image construite depuis les
+#                    sources, voir « Construire l'image » dans docs/exploitation.md)
 #   GEDEON_PORT      adresse et port d'écoute sur l'hôte (par défaut : 127.0.0.1:8080,
 #                    accessible seulement par un reverse proxy local qui fournit HTTPS ;
 #                    voir docs/installation.md avant d'exposer directement le port)
@@ -23,12 +25,10 @@
 name: gedeon
 
 x-gedeon: &gedeon
-  image: ${GEDEON_IMAGE:-gedeon:local}
+  # Relevée à chaque version (vérifié par .github/workflows/release.yml).
+  image: ${GEDEON_IMAGE:-ghcr.io/amigne/gedeon:0.0.2}
   # Les fichiers créés dans GEDEON_DATA_DIR appartiennent à cet utilisateur de l'hôte.
   user: "${GEDEON_UID:-1000}:${GEDEON_GID:-1000}"
-  build:
-    context: .
-    dockerfile: docker/Dockerfile
   environment:
     GEDEON_DATABASE__URL_FILE: /run/secrets/database_url
     GEDEON_SECURITY__SECRET_KEY_FILE: /run/secrets/secret_key

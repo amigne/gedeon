@@ -61,8 +61,8 @@ GEDEON_UID=$(id -u)
 GEDEON_GID=$(id -g)
 TZ=Europe/Zurich
 ENV
-# Sans image fournie, construite sous le nom gedeon:e2e (jamais gedeon:local, nom par
-# défaut de compose.yaml, qui peut désigner une instance de l'utilisateur).
+# Sans image fournie, construite sous le nom gedeon:e2e (jamais gedeon:local, nom
+# conseillé pour une image construite par l'utilisateur pour sa propre instance).
 image=${GEDEON_IMAGE:-gedeon:e2e}
 echo "GEDEON_IMAGE=$image" >> "$work/.env"
 cat > "$work/compose.override.yaml" <<YAML
@@ -114,11 +114,11 @@ secrets:
     file: $work/secrets/secret_key
 YAML
 
-if [ -n "${GEDEON_IMAGE:-}" ]; then
-    compose up -d --no-build
-else
-    compose up -d --build
+if [ -z "${GEDEON_IMAGE:-}" ]; then
+    docker build -t "$image" -f "$root/docker/Dockerfile" "$root"
 fi
+# Toujours l'image locale : jamais de téléchargement à la place de l'image testée.
+compose up -d --pull never
 
 echo "Attente de Gedeon sur 127.0.0.1:$port…"
 i=0

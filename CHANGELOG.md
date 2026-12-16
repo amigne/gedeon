@@ -22,6 +22,10 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   candidates à partir des valeurs, suggestions et propositions existantes, puis supprime
   les anciennes colonnes. Sauvegardez avant la mise à jour. Détails :
   [docs/exploitation.md](docs/exploitation.md#passage-au-modèle-des-candidats-migration-irréversible).
+- `compose.yaml` ne construit plus l'image : par défaut, il utilise l'image publiée de sa
+  version (`ghcr.io/amigne/gedeon:X.Y.Z`). Si vous construisiez avec
+  `docker compose up -d --build`, construisez l'image à part (`docker build -t gedeon:local
+  -f docker/Dockerfile .`) et indiquez `GEDEON_IMAGE=gedeon:local` dans `.env`.
 - Le créancier d'une QR-facture n'est plus reconnu « contenu dans » un nom : seul un nom
   ou un alias identique (sans accents, casse ni espaces) correspond ; sinon le
   correspondant est créé. Ajoutez des alias si besoin.
@@ -89,6 +93,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Modifié
 
+- Images Docker : la CI publie aussi l'état de `dev` sur `ghcr.io/amigne/gedeon`
+  (étiquettes `dev` et `sha-<commit>`), une fois les tests passés, avec attestation de
+  provenance. La publication d'une version vérifie que `compose.yaml` désigne son image.
 - Découpage d'un scan : les morceaux forment un envoi au lieu d'être regroupés dans un
   nouveau dossier (option retirée ; `folder_title` n'est plus lu par l'API).
 - Reprise du fonds par lots : les références du catalogue sont figées à l'envoi de chaque
