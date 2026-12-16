@@ -129,7 +129,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Commande `gedeon backup keygen` : génère une clé age post-quantique pour les
   sauvegardes, comme `age-keygen -pq`, sans installer age 1.3 (issue #1). La clé privée va
   dans un fichier (`-o`, mode 600, jamais écrasé) ou sur la sortie standard, la clé
-  publique s'affiche sur la sortie d'erreur.
+  publique s'affiche sur la sortie d'erreur. La documentation des sauvegardes en fait la
+  méthode principale (`docker run` ou `docker compose run -T`), `age-keygen -pq` restant
+  une alternative.
 - **Envois** : documents reçus ou expédiés ensemble, distincts des dossiers (issue #4).
   Les morceaux d'un scan découpé, un fichier détaché de son document et les documents
   issus d'un même courriel forment un envoi ; la fiche montre les autres documents du
