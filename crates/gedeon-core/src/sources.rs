@@ -15,7 +15,7 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use crate::config::SourcesConfig;
-use crate::crypto::SecretBox;
+use crate::crypto::{Redacted, SecretBox, Slot};
 use crate::documents::{self, Incoming, IngestOptions};
 use crate::shipments;
 use crate::storage::Storage;
@@ -104,7 +104,7 @@ pub struct Source {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct SourceInput {
     pub kind: SourceKind,
     pub name: String,
@@ -117,6 +117,21 @@ pub struct SourceInput {
     #[serde(default)]
     pub tag_ids: Vec<Uuid>,
     pub interval_secs: Option<i32>,
+}
+
+// Écrit à la main : le mot de passe n'apparaît jamais dans une trace.
+impl std::fmt::Debug for SourceInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceInput")
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("settings", &self.settings)
+            .field("password", &Redacted(&self.password))
+            .field("tag_ids", &self.tag_ids)
+            .field("interval_secs", &self.interval_secs)
+            .finish()
+    }
 }
 
 fn yes() -> bool {
@@ -328,24 +343,24 @@ fn prepare(input: &SourceInput) -> Result<(String, Value, i32)> {
     Ok((name, settings, interval))
 }
 
-fn seal_password(secrets: &SecretBox, password: &str) -> Result<Vec<u8>> {
+fn seal_password(secrets: &SecretBox, id: Uuid, password: &str) -> Result<Vec<u8>> {
     if password.is_empty() || password.len() > 1000 {
         return Err(Error::Validation("mot de passe IMAP invalide".into()));
     }
-    secrets.seal(password.as_bytes())
+    secrets.seal(password.as_bytes(), Slot::SourcePassword(id))
 }
 
 pub async fn create(pool: &PgPool, secrets: &SecretBox, input: &SourceInput) -> Result<Source> {
     let (name, settings, interval) = prepare(input)?;
     check_tags(pool, &input.tag_ids).await?;
+    let id = Uuid::now_v7();
     let secret = match (input.kind, input.password.as_deref()) {
-        (SourceKind::Imap, Some(p)) => Some(seal_password(secrets, p)?),
+        (SourceKind::Imap, Some(p)) => Some(seal_password(secrets, id, p)?),
         (SourceKind::Imap, None) => {
             return Err(Error::Validation("mot de passe IMAP requis".into()));
         }
         (SourceKind::Folder, _) => None,
     };
-    let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO sources (id, kind, name, enabled, settings, secret, tag_ids, interval_secs)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -379,7 +394,7 @@ pub async fn update(
     let (name, settings, interval) = prepare(input)?;
     check_tags(pool, &input.tag_ids).await?;
     let secret = match (input.kind, input.password.as_deref()) {
-        (SourceKind::Imap, Some(p)) => Some(seal_password(secrets, p)?),
+        (SourceKind::Imap, Some(p)) => Some(seal_password(secrets, id, p)?),
         _ => current.secret,
     };
     sqlx::query(
@@ -544,8 +559,9 @@ impl Runner {
                     .secret
                     .as_deref()
                     .ok_or_else(|| Error::Processing("mot de passe IMAP manquant".into()))?;
-                let password = String::from_utf8(self.secrets.open(secret)?)
-                    .map_err(|_| Error::Processing("mot de passe IMAP illisible".into()))?;
+                let password =
+                    String::from_utf8(self.secrets.open(secret, Slot::SourcePassword(src.id))?)
+                        .map_err(|_| Error::Processing("mot de passe IMAP illisible".into()))?;
                 self.run_imap(src, &s, &password).await
             }
         }

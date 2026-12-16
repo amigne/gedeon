@@ -130,14 +130,18 @@ async fn download(http: &reqwest::Client, base_url: &str, dir: &Path, f: &ModelF
         .get(&url)
         .send()
         .await
-        .map_err(|e| fail(e.to_string()))?;
+        .map_err(|e| fail(e.without_url().to_string()))?;
     if !resp.status().is_success() {
         return Err(fail(format!("réponse HTTP {}", resp.status())));
     }
     let mut out = tokio::fs::File::create(&part).await?;
     let mut h = Sha256::new();
     let mut size = 0u64;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| fail(e.to_string()))? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| fail(e.without_url().to_string()))?
+    {
         size += chunk.len() as u64;
         if size > f.size {
             drop(out);
@@ -176,4 +180,28 @@ pub async fn ensure(base: &Path, base_url: &str) -> Result<bool> {
         download(&http, base_url, &dir, f).await?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn erreur_de_telechargement_sans_url() {
+        // Miroir injoignable, avec des identifiants dans l'adresse : l'erreur (journalisée
+        // et enregistrée en base) ne doit pas les contenir.
+        let dir = tempfile::tempdir().unwrap();
+        let err = download(
+            &client().unwrap(),
+            "https://utilisateur:motdepasse@127.0.0.1:1/miroir",
+            dir.path(),
+            &FILES[0],
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("téléchargement de tokenizer.json"), "{err}");
+        assert!(!err.contains("motdepasse"), "{err}");
+        assert!(!err.contains("127.0.0.1"), "{err}");
+    }
 }

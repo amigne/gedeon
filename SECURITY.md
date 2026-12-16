@@ -151,11 +151,24 @@ Il ne protège pas contre :
 
 - Clé d'API du fournisseur d'IA, secrets TOTP et mots de passe IMAP et SMTP chiffrés en base (ChaCha20-Poly1305) par une clé
   maîtresse hors de la base.
+- Chaque secret chiffré est lié à son emplacement (table, colonne et ligne, en donnée
+  associée) : recopié ailleurs dans la base, il ne se déchiffre plus. Les secrets écrits
+  par une version antérieure sont rechiffrés une fois, au démarrage.
+- Mots de passe, clé d'API et secrets masqués dans l'affichage de débogage : ils
+  n'apparaissent pas dans les journaux, même en cas de panique.
 
 **Sauvegardes**
 
 - Chiffrées avec age par clé publique, post-quantique recommandée. La clé privée ne
   réside jamais sur le serveur.
+- age n'authentifie pas l'émetteur d'une archive : quiconque connaît la clé publique peut
+  en fabriquer une. Avant d'importer, la restauration affiche la date de la sauvegarde et
+  ses comptes administrateurs, et demande confirmation. N'en restaurez qu'une venue d'un
+  emplacement de confiance. La reconstruction (`gedeon rebuild`) redétecte le type de
+  chaque fichier d'après son contenu au lieu de croire `metadata.json`.
+- L'export en clair de la base, le temps de la sauvegarde ou de la restauration, est
+  écrit dans un dossier de travail en 0700 (fichiers en 0600), supprimé ensuite ou, après
+  un arrêt brutal, au démarrage suivant du worker.
 
 **Conteneurs**
 

@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use crate::audit::{self, Actor};
 use crate::config::AiConfig;
-use crate::crypto::SecretBox;
+use crate::crypto::{Redacted, SecretBox, Slot};
 use crate::{Error, Result, catalog, documents, jobs};
 
 pub use prompt::{INSTRUCTIONS, Level, Proposal};
@@ -342,7 +342,7 @@ impl From<&Row> for Settings {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsInput {
     pub enabled: bool,
@@ -362,6 +362,24 @@ pub struct SettingsInput {
     pub reread_enabled: bool,
     #[serde(default)]
     pub backfill_enabled: bool,
+}
+
+// Écrit à la main : la clé d'API n'apparaît jamais dans une trace.
+impl std::fmt::Debug for SettingsInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettingsInput")
+            .field("enabled", &self.enabled)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("api_key", &Redacted(&self.api_key))
+            .field("clear_key", &self.clear_key)
+            .field("monthly_budget_cents", &self.monthly_budget_cents)
+            .field("max_chars", &self.max_chars)
+            .field("instructions", &self.instructions)
+            .field("reread_enabled", &self.reread_enabled)
+            .field("backfill_enabled", &self.backfill_enabled)
+            .finish()
+    }
 }
 
 async fn row(pool: &PgPool) -> Result<Row> {
@@ -417,7 +435,7 @@ pub async fn save(pool: &PgPool, secrets: &SecretBox, input: &SettingsInput) -> 
             {
                 return Err(Error::Validation("clé d'API invalide".into()));
             }
-            Some(secrets.seal(k.as_bytes())?)
+            Some(secrets.seal(k.as_bytes(), Slot::AiApiKey)?)
         }
         (false, None) => current.secret,
     };
@@ -874,7 +892,7 @@ impl Ai {
             .secret
             .as_deref()
             .ok_or_else(|| Error::Validation("aucune clé d'API enregistrée".into()))?;
-        String::from_utf8(self.secrets.open(sealed)?)
+        String::from_utf8(self.secrets.open(sealed, Slot::AiApiKey)?)
             .map_err(|_| Error::Crypto("clé d'API illisible".into()))
     }
 

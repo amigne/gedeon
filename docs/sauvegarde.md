@@ -12,7 +12,7 @@ zstd puis chiffrée avec age. Elle contient :
 | Entrée | Contenu |
 |---|---|
 | `manifest.json` | format, date, version de Gedeon, migrations, nombre de lignes par table |
-| `secret_key` | clé maîtresse (déchiffre les secrets TOTP et les mots de passe IMAP stockés en base) |
+| `secret_key` | clé maîtresse (déchiffre les secrets stockés en base : TOTP, mots de passe IMAP et SMTP, clé d'API de l'IA) |
 | `config/gedeon.toml` | fichier de configuration, s'il existe |
 | `db/<table>.copy` | export de chaque table (format texte de `COPY`), instantané cohérent |
 | `data/documents/…` | fichiers originaux, versions OCR, `metadata.json` |
@@ -79,6 +79,19 @@ En cas d'échec, l'erreur est affichée dans Paramètres › Sauvegardes, signal
 des administrateurs et écrite dans les journaux du worker. La notification par e-mail
 viendra avec la configuration SMTP.
 
+### Fichiers temporaires
+
+Pendant une sauvegarde, la base est d'abord exportée en clair dans un dossier de travail,
+`<dossier de données>/tmp/work-…` (`/data/tmp` dans le conteneur), puis archivée et
+chiffrée. Ce dossier est créé en mode 700 et les fichiers d'export en mode 600 : seul le
+compte de Gedeon (`GEDEON_UID`) peut les lire. Il est supprimé à la fin de la sauvegarde,
+réussie ou non. Si le worker s'arrête brutalement en cours de sauvegarde (coupure,
+`docker kill`), le dossier reste sur le disque jusqu'au **démarrage suivant du worker**,
+qui supprime tous les dossiers `work-*` restants. Une sauvegarde lancée à la main
+(`docker compose run --rm worker backup`) et interrompue est nettoyée de la même façon au
+prochain démarrage du worker ; l'archive incomplète (`.age.part`) l'est aussi. La
+restauration utilise le même type de dossier de travail.
+
 ## Copie hors du serveur
 
 Une sauvegarde qui reste sur le serveur ne protège pas contre la perte du serveur.
@@ -117,8 +130,17 @@ dossier de données sans documents. Elle n'écrase jamais de données existantes
    ```
 
    La commande déchiffre l'archive, vérifie son intégrité, recrée le schéma au niveau de la
-   sauvegarde, importe les tables, applique les migrations plus récentes puis contrôle
-   l'empreinte SHA-256 de chaque fichier.
+   sauvegarde et importe les tables. Avant de valider l'import, elle affiche la date de la
+   sauvegarde, le nombre de documents et les **comptes administrateurs** qu'elle contient,
+   et demande confirmation (`--yes` pour un script, sans terminal). Refusée, la
+   restauration ne laisse rien en base ni sur disque. Elle applique ensuite les migrations
+   plus récentes puis contrôle l'empreinte SHA-256 de chaque fichier.
+
+   **Restaurez une archive venue d'un emplacement de confiance.** age chiffre sans
+   authentifier l'émetteur : quiconque connaît la clé publique (elle n'est pas secrète)
+   peut fabriquer une archive valide, avec ses propres comptes et réglages. Vérifiez la
+   date et la liste des administrateurs avant de confirmer ; un compte inconnu signale une
+   archive substituée.
 
 4. La clé maîtresse de la nouvelle installation diffère de celle de la sauvegarde :
    `--key-out` l'a écrite dans `./restore/secret_key`. Remplacez `secrets/secret_key` par ce
@@ -129,7 +151,9 @@ dossier de données sans documents. Elle n'écrase jamais de données existantes
    ```
 
 5. Démarrez Gedeon (`docker compose up -d`), vérifiez, puis **supprimez `./restore/`**
-   (la clé privée n'a rien à faire sur le serveur).
+   (la clé privée n'a rien à faire sur le serveur). Les secrets d'une sauvegarde faite par
+   une version antérieure à leur liaison à l'emplacement sont rechiffrés à ce démarrage,
+   avec la clé installée à l'étape 4.
 
 Si la base a déjà été initialisée par un premier démarrage, la restauration la réinitialise
 tant qu'elle ne contient ni compte ni document.

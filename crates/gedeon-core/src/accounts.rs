@@ -10,7 +10,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use crate::audit::{self, Actor};
-use crate::crypto::{SecretBox, random_token, sha256};
+use crate::crypto::{Redacted, SecretBox, Slot, random_token, sha256};
 use crate::{Error, Result, password, totp};
 
 /// Échecs consécutifs tolérés avant verrouillage temporaire.
@@ -52,7 +52,7 @@ impl Role {
 }
 
 /// Compte tel que stocké. Ne jamais sérialiser directement : utiliser [`UserView`].
-#[derive(Debug, Clone, FromRow)]
+#[derive(Clone, FromRow)]
 pub struct User {
     pub id: Uuid,
     pub username: String,
@@ -77,6 +77,30 @@ pub struct User {
     pub password_changed_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+// Écrit à la main : ni le haché du mot de passe ni les secrets TOTP (chiffrés)
+// n'apparaissent dans une trace.
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("id", &self.id)
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field("email", &self.email)
+            .field("role", &self.role)
+            .field("password_hash", &Redacted(&self.password_hash))
+            .field("totp_secret", &Redacted(&self.totp_secret))
+            .field("totp_pending", &Redacted(&self.totp_pending))
+            .field("totp_last_step", &self.totp_last_step)
+            .field("disabled", &self.disabled)
+            .field("failed_logins", &self.failed_logins)
+            .field("locked_until", &self.locked_until)
+            .field("password_changed_at", &self.password_changed_at)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 /// Vue publique d'un compte, sans aucun secret.
@@ -176,13 +200,26 @@ async fn verify_blocking(
     .await?)
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct NewUser {
     pub username: String,
     pub display_name: String,
     pub email: Option<String>,
     pub role: Role,
     pub password: String,
+}
+
+// Écrit à la main : le mot de passe n'apparaît jamais dans une trace.
+impl std::fmt::Debug for NewUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewUser")
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field("email", &self.email)
+            .field("role", &self.role)
+            .field("password", &Redacted(&self.password))
+            .finish()
+    }
 }
 
 pub async fn create(pool: &PgPool, new: NewUser) -> Result<User> {
@@ -490,7 +527,7 @@ async fn consume_totp(
     code: &str,
     now: DateTime<Utc>,
 ) -> Result<bool> {
-    let secret = secrets.open(sealed)?;
+    let secret = secrets.open(sealed, Slot::TotpSecret(user.id))?;
     let unix = u64::try_from(now.timestamp()).unwrap_or(0);
     let Some(step) = totp::verify(&secret, code, unix, user.totp_last_step) else {
         return Ok(false);
@@ -631,10 +668,20 @@ pub async fn unlock(pool: &PgPool, id: Uuid) -> Result<()> {
 }
 
 /// Données affichées pour configurer une application d'authentification.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct TotpSetup {
     pub uri: String,
     pub secret: String,
+}
+
+// Écrit à la main : le secret (aussi présent dans l'URI) n'apparaît jamais dans une trace.
+impl std::fmt::Debug for TotpSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TotpSetup")
+            .field("uri", &Redacted(&self.uri))
+            .field("secret", &Redacted(&self.secret))
+            .finish()
+    }
 }
 
 /// Prépare l'activation de la double authentification (secret en attente de confirmation).
@@ -654,7 +701,7 @@ pub async fn begin_totp(
          WHERE id = $1",
     )
     .bind(user.id)
-    .bind(secrets.seal(&secret)?)
+    .bind(secrets.seal(&secret, Slot::TotpPending(user.id))?)
     .execute(pool)
     .await?;
     Ok(setup)
@@ -684,7 +731,7 @@ pub async fn confirm_totp(
             "activation de la double authentification expirée : recommencez".into(),
         ));
     }
-    let secret = secrets.open(&pending)?;
+    let secret = secrets.open(&pending, Slot::TotpPending(user_id))?;
     let unix = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
     let Some(step) = totp::verify(&secret, code, unix, None) else {
         let failures: i32 = sqlx::query_scalar(
@@ -704,12 +751,14 @@ pub async fn confirm_totp(
         }
         return Ok(false);
     };
+    // Rechiffré pour sa nouvelle colonne : le chiffré est lié à son emplacement.
     sqlx::query(
-        "UPDATE users SET totp_secret = totp_pending, totp_pending = NULL, totp_last_step = $2,
+        "UPDATE users SET totp_secret = $3, totp_pending = NULL, totp_last_step = $2,
          totp_pending_at = NULL, totp_pending_failures = 0, updated_at = now() WHERE id = $1",
     )
     .bind(user_id)
     .bind(step)
+    .bind(secrets.seal(&secret, Slot::TotpSecret(user_id))?)
     .execute(pool)
     .await?;
     Ok(true)
