@@ -143,8 +143,10 @@ Il ne protège pas contre :
   pages choisies (JPEG regénéré, 1568 pixels au plus, sans métadonnées) part chez le
   fournisseur, seulement sur action d'un éditeur, document par document, après un
   aperçu qui l'annonce ; 20 pages et 20 relectures par heure et par compte au plus.
-- **Reprise du fonds migré** (réglage distinct, désactivé par défaut, administrateurs) :
-  le texte des documents `from:mayan` part par lots (API Message Batches) ; résultats
+- **Reprise par lots** (réglage distinct, désactivé par défaut, administrateurs) : le
+  texte des documents **non confirmés** choisis par les filtres de l'aperçu (tous, quelle
+  que soit leur origine, pas seulement le fonds migré `from:mayan`), dont l'aperçu donne
+  le nombre, part par lots (API Message Batches) ; résultats
   relevés par identifiant de lot et de document, gardés 29 jours chez le fournisseur ;
   ils deviennent des candidats de l'IA (documents non confirmés seulement), écrits dans
   la fiche. Un document migré n'est auto-confirmé que si sa catégorie et son
@@ -185,11 +187,16 @@ Il ne protège pas contre :
 - **Auto-confirmation** (activée par défaut, réglable et désactivable par un
   administrateur) : un document passe `auto-confirmé` sans validation humaine quand la
   catégorie, le correspondant, la date et les champs obligatoires atteignent le seuil
-  (85 % par défaut, 30 points d'avance). L'IA seule (75 % au niveau élevé) n'y suffit pas,
+  (85 % par défaut, 30 points d'avance). L'IA seule (75 % au niveau élevé) n'y suffit pas
+  avec les réglages par défaut (un administrateur qui fixe le niveau élevé de l'IA au
+  seuil ou au-dessus, 85 % par défaut, lui permet d'auto-confirmer seule un document :
+  ce réglage, réservé aux administrateurs et inscrit au journal, lève la garantie qui
+  suit),
   ni son accord avec une méthode de Gedeon qui lit le même texte (nom reconnu, catégorie
   habituelle, documents semblables) : la catégorie et le correspondant doivent aussi être
   appuyés par une preuve indépendante du texte lu par l'IA — règle de l'utilisateur,
-  QR-facture, source d'arrivée, import (Mayan) ou humain. Exception : la date, toujours
+  QR-facture, import (Mayan) ou humain. La source d'arrivée (dossier surveillé, boîte
+  e-mail) ne fixe que des étiquettes : elle n'appuie ni la catégorie ni le correspondant. Exception : la date, toujours
   lue dans le texte, est acceptée sur l'accord de l'IA et de l'extraction. Risque résiduel
   assumé : un document piégé qui déclenche une règle (texte maîtrisé par l'expéditeur) et
   oriente l'IA, ou qui porte une fausse date chez le bon correspondant, peut être classé

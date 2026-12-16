@@ -73,7 +73,7 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   remplacez-les par de vrais dossiers.
 - **Auto-confirmation** : l'accord de l'IA avec une méthode de Gedeon qui lit le même
   texte (nom reconnu, catégorie habituelle, documents semblables) ne compte plus que pour
-  la plus forte des deux. Sans règle, QR-facture, source d'arrivée ou import qui les
+  la plus forte des deux. Sans règle, QR-facture ou import qui les
   appuie, la catégorie et le correspondant ne sont plus auto-confirmés : moins de
   documents passent `auto-confirmé`. La date n'est pas concernée. Les documents non
   confirmés sont recalculés au fil des traitements ; pour tout recalculer, désactivez
@@ -305,6 +305,14 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Adresses de l'API d'IA et du miroir du modèle sémantique (issue #34) : analysées au lieu
   d'être comparées par préfixe ; `http://localhost:@hote.example/` (hôte réel ailleurs)
   et toute partie « utilisateur:mot de passe » sont refusés.
+- Dockerfile : la directive `# syntax=docker/dockerfile:1`, une étiquette mobile que
+  BuildKit téléchargeait et exécutait comme analyseur, est retirée ; l'analyseur intégré
+  suffit (issue #68). Dependabot surveille aussi les images de `compose.yaml`.
+- SECURITY.md et la documentation décrivent exactement l'auto-confirmation et la reprise
+  par lots (issue #76) : la source d'arrivée ne fixe que des étiquettes et n'appuie ni la
+  catégorie ni le correspondant ; un niveau élevé de l'IA réglé au seuil ou au-dessus
+  laisse l'IA auto-confirmer seule ; la reprise par lots envoie tous les documents non
+  confirmés choisis par ses filtres, pas seulement le fonds migré.
 
 ## [0.0.2] - 2026-12-14
 
