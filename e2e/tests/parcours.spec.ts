@@ -375,10 +375,11 @@ test('classification par l’IA : réglages, proposition automatique et manuelle
 		detail.candidates.candidates.some((c: { source: string; field: string }) => c.source === 'ai' && c.field === 'category')
 	).toBe(true);
 
-	// Correspondant absent du catalogue : créé seulement à la demande.
-	await expect(page.getByText(/« Électricité du Lac », absent de la liste/)).toBeVisible();
-	await page.getByRole('button', { name: 'Créer et choisir' }).click();
+	// Correspondant absent du catalogue, proposé au niveau moyen et retenu : créé
+	// automatiquement, avec sa marque.
 	await expect(page.getByLabel(/^Correspondant/).locator('option:checked')).toHaveText('Électricité du Lac');
+	const corrs: { name: string; auto_created: boolean }[] = await (await page.request.get('/api/v1/correspondents')).json();
+	expect(corrs.find((c) => c.name === 'Électricité du Lac')?.auto_created).toBe(true);
 
 	// Action manuelle : nouvelle proposition, coût affiché.
 	await page.getByRole('button', { name: 'Proposer un classement par l’IA' }).click();

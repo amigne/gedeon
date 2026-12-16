@@ -375,7 +375,7 @@ async fn reserve_batch(
         return Ok(0);
     }
     let (spent, capped): (i64, bool) = sqlx::query_as(
-        "SELECT coalesce(max(cost_micros), 0), bool_or(capped_at IS NOT NULL) IS TRUE
+        "SELECT coalesce(max(cost_micros - reset_micros), 0), bool_or(capped_at IS NOT NULL) IS TRUE
          FROM ai_usage WHERE month = $1",
     )
     .bind(month)

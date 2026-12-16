@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Classification par l'IA (F-60) : fournisseur, clé, plafonds, test et consommation (administrateurs).
 	import { api, errorMessage, formatDate } from './api';
+	import { ask } from './dialog.svelte';
 	import BackfillPanel from './BackfillPanel.svelte';
 
 	type Provider = 'anthropic' | 'mistral' | 'openai' | 'openai_compatible';
@@ -36,6 +37,8 @@
 		cache_read_tokens: number;
 		cost_micros: number;
 		capped_at: string | null;
+		reset_micros: number;
+		reset_at: string | null;
 	}
 	interface Usage {
 		month: string;
@@ -140,6 +143,25 @@
 		}
 	}
 
+	/** Remise à zéro du compteur du mois : la dépense réelle reste dans l'historique. */
+	async function resetMonth() {
+		const ok = await ask({
+			title: 'Remettre à zéro le compteur du mois ?',
+			message:
+				'Le plafond repart de zéro pour ce mois-ci : de nouveaux appels sont possibles et les documents en attente de l’IA sont repris, dans l’ordre d’arrivée. La dépense réelle reste dans l’historique ; l’action est inscrite au journal.',
+			confirmLabel: 'Remettre à zéro'
+		});
+		if (!ok) return;
+		error = '';
+		notice = '';
+		try {
+			usage = await api.post<Usage>('/settings/ai/usage/reset', {});
+			notice = 'Compteur du mois remis à zéro.';
+		} catch (e) {
+			error = errorMessage(e);
+		}
+	}
+
 	async function test() {
 		error = '';
 		notice = '';
@@ -156,9 +178,10 @@
 </script>
 
 <p class="muted">
-	Après la lecture d’un document (OCR), l’IA propose sa catégorie, son correspondant, sa date, ses champs, ses
-	étiquettes et d’éventuels points de découpage. Les règles priment ; l’IA complète ce qu’elles n’ont pas trouvé.
-	Rien n’est appliqué sans votre validation sur la fiche.
+	Après la lecture de chaque nouveau document (OCR), l’IA propose sa catégorie, son correspondant, sa date, ses
+	champs, ses étiquettes et d’éventuels points de découpage, avec un niveau de confiance pour chacun. Ses propositions
+	sont des valeurs candidates, comme celles de Gedeon et des sources d’arrivée ; la valeur retenue s’applique au
+	document, mais seul un humain le confirme. L’état du document est calculé après sa réponse.
 </p>
 {#if error}<p class="error">{error}</p>{/if}
 {#if notice}<p class="success">{notice}</p>{/if}
@@ -166,7 +189,8 @@
 {#if usage?.capped}
 	<p class="card warning">
 		<strong>Plafond mensuel atteint.</strong> Plus aucune proposition jusqu’au 1er du mois prochain, sauf si vous relevez
-		le plafond ci-dessous.
+		le plafond ci-dessous ou remettez le compteur du mois à zéro. Les nouveaux documents restent « en attente de l’IA »
+		et seront repris dans l’ordre d’arrivée.
 	</p>
 {/if}
 
@@ -273,7 +297,14 @@
 			<p>
 				Ce mois-ci : {dollars(usage.spent_micros)} sur {dollars(usage.budget_micros)}
 				<progress max={usage.budget_micros || 1} value={Math.min(usage.spent_micros, usage.budget_micros)}></progress>
+				<button type="button" class="secondary small" onclick={resetMonth}>Remettre à zéro le compteur du mois</button>
 			</p>
+			{#if usage.months[0]?.month === usage.month && usage.months[0].reset_at}
+				<p class="muted small">
+					Compteur remis à zéro le {formatDate(usage.months[0].reset_at)} ({dollars(usage.months[0].reset_micros)} déjà
+					dépensés ce mois-là, comptés dans l’historique).
+				</p>
+			{/if}
 			{#if usage.months.length}
 				<table>
 					<thead>

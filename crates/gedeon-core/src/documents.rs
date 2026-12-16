@@ -138,6 +138,9 @@ pub struct Detail {
     pub returned: bool,
     /// Découpage proposé par l'IA (pages après lesquelles couper).
     pub split_after: Vec<i32>,
+    /// Proposition de l'IA attendue : l'état est calculé après sa réponse (plafond
+    /// atteint : « en attente de l'IA »).
+    pub ai_pending: bool,
     pub processing: jobs::Processing,
     /// Identifiants d'origine (document importé d'un autre logiciel).
     pub external_refs: Vec<ExternalRef>,
@@ -205,13 +208,15 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
     .fetch_one(pool)
     .await?;
     #[allow(clippy::type_complexity)]
-    let (confirmed_at, confirmed_by, returned, split_after): (
+    let (confirmed_at, confirmed_by, returned, split_after, ai_pending): (
         Option<DateTime<Utc>>,
         Option<String>,
         bool,
         Vec<i32>,
+        bool,
     ) = sqlx::query_as(
-        "SELECT confirmed_at, confirmed_by_name, returned, ai_split_after FROM documents WHERE id = $1",
+        "SELECT confirmed_at, confirmed_by_name, returned, ai_split_after, ai_pending
+         FROM documents WHERE id = $1",
     )
     .bind(id)
     .fetch_one(pool)
@@ -273,6 +278,7 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
         confirmed_by,
         returned,
         split_after,
+        ai_pending,
         processing,
         external_refs,
         ai_suggested_at,

@@ -5002,7 +5002,10 @@ async fn ia_proposition_manuelle_et_erreurs(pool: PgPool) {
     assert_eq!(proposed(d, "custom", Some(&field)), "84.20");
     let c0 = active_candidates(d, "category");
     assert_eq!(c0[0]["source"], "ai");
-    assert_eq!(c0[0]["reason"], "proposition de l'IA");
+    // Réponse sans niveau : moyen, 50 %.
+    assert_eq!(c0[0]["reason"], "proposition de l'IA (niveau moyen)");
+    assert_eq!(c0[0]["method"], "medium");
+    assert_eq!(c0[0]["confidence"], 0.5);
     // La valeur retenue s'applique au document, qui reste non confirmé.
     assert_eq!(d["category_id"], cat.as_str());
     assert_eq!(d["status"], "unconfirmed");
@@ -5292,13 +5295,28 @@ async fn ia_proposition_automatique_apres_traitement(pool: PgPool) {
             .await
             .unwrap();
     }
-    let queued: Vec<String> = sqlx::query_scalar(
+    // Tout nouveau document avec du texte, migration comprise (F-64).
+    let mut queued: Vec<String> = sqlx::query_scalar(
         "SELECT document_id::text FROM jobs WHERE kind = 'ai_classify' AND status = 'queued'",
     )
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(queued, vec![ids[0].clone()]);
+    queued.sort();
+    let mut expected = vec![ids[0].clone(), ids[1].clone()];
+    expected.sort();
+    assert_eq!(queued, expected);
+    let pending: Vec<String> =
+        sqlx::query_scalar("SELECT id::text FROM documents WHERE ai_pending ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, expected);
+    sqlx::query("DELETE FROM jobs WHERE document_id = $1::uuid")
+        .bind(&ids[1])
+        .execute(&pool)
+        .await
+        .unwrap();
 
     // Le worker traite la tâche ; la proposition est fusionnée et n'est pas refaite.
     fake.push(fake_ai::answer(AI_ANSWER));
@@ -5340,8 +5358,9 @@ async fn ia_proposition_automatique_apres_traitement(pool: PgPool) {
     assert!(state.ai.run_job(&pool, id).await.is_ok());
     assert!(!gedeon_core::ai::wants_auto(&pool, id).await.unwrap());
 
-    // Plafond atteint : plus de mise en file.
+    // Plafond atteint : plus de mise en file, le document attend l'IA.
     let next = docs_with_text(&pool, &mut a, &[("Encore", "Facture EDL")]).await;
+    let next_id: uuid::Uuid = next[0].parse().unwrap();
     a.send(
         "PUT",
         "/settings/ai",
@@ -5353,11 +5372,54 @@ async fn ia_proposition_automatique_apres_traitement(pool: PgPool) {
         .post(&format!("/documents/{}/ai-suggest", next[0]), json!({}))
         .await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
-    assert!(
-        !gedeon_core::ai::wants_auto(&pool, next[0].parse().unwrap())
-            .await
-            .unwrap()
+    sqlx::query("DELETE FROM jobs")
+        .execute(&pool)
+        .await
+        .unwrap();
+    gedeon_core::ai::after_processing(&pool, next_id)
+        .await
+        .unwrap();
+    let queued = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM jobs WHERE kind = 'ai_classify' AND status = 'queued'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(queued(pool.clone()).await, 0);
+    let d = a.get(&format!("/documents/{}", next[0])).await.body;
+    assert_eq!(d["ai_pending"], true);
+    assert_eq!(d["status"], "unconfirmed");
+    assert_eq!(gedeon_core::ai::catch_up(&pool).await.unwrap(), 0);
+
+    // Remise à zéro du compteur du mois (administrateur) : la dépense réelle reste dans
+    // l'historique, le document en attente est rattrapé.
+    let before = a.get("/settings/ai/usage").await.body;
+    assert_eq!(before["capped"], true);
+    let r = a.send("POST", "/settings/ai/usage/reset", None, true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["capped"], false);
+    assert_eq!(r.body["spent_micros"], 0);
+    assert_eq!(
+        r.body["months"][0]["cost_micros"],
+        before["months"][0]["cost_micros"]
     );
+    // Rattrapés : ce document et le document migré resté en attente plus haut.
+    assert_eq!(queued(pool.clone()).await, 2);
+    let (action,): (String,) =
+        sqlx::query_as("SELECT action FROM audit_log WHERE action = 'ai.budget_reset'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(action, "ai.budget_reset");
+
+    // IA désactivée : plus d'attente, l'état se calcule sans elle.
+    let mut off = ai_settings(false, None, 500);
+    off["enabled"] = json!(false);
+    a.send("PUT", "/settings/ai", Some(off), true).await;
+    let d = a.get(&format!("/documents/{}", next[0])).await.body;
+    assert_eq!(d["ai_pending"], false);
 }
 
 // --- V2.5 : relecture des pages (F-63) et reprise par lots (F-62) -------------------
@@ -6979,4 +7041,235 @@ async fn f64_candidats_de_gedeon(pool: PgPool) {
             .len(),
         list.as_array().unwrap().len()
     );
+}
+
+/// IA et candidats (F-60, F-64) : niveau par champ, état calculé après la réponse,
+/// correspondant nouveau créé au niveau moyen ou élevé, « aucun correspondant »,
+/// pas d'appel quand le minimum est déjà à 100 %.
+#[sqlx::test(migrations = "../../migrations")]
+async fn f64_ia_niveaux_et_attente(pool: PgPool) {
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    let state = ai_state(&pool, &fake.url);
+    let mut a = Client::with_state(state.clone());
+    a.login("admin", PASSWORD, None).await;
+    let (cat, _, corr, _) = ai_catalog(&pool, &mut a).await;
+    a.send(
+        "PUT",
+        "/settings/ai",
+        Some(ai_settings(true, Some(AI_KEY), 500)),
+        true,
+    )
+    .await;
+    // Niveau « élevé » à 100 % : suffit à auto-confirmer.
+    let r = a
+        .send(
+            "PUT",
+            "/settings/classification",
+            Some(json!({ "auto_confirm": true, "threshold": 85, "gap": 30,
+                         "ai_high": 100, "ai_medium": 50, "ai_low": 25 })),
+            true,
+        )
+        .await;
+    assert_eq!(r.body["ai_high"], 100, "{}", r.body);
+    assert_eq!(
+        a.send(
+            "PUT",
+            "/settings/classification",
+            Some(json!({ "auto_confirm": true, "threshold": 85, "gap": 30, "ai_high": 40, "ai_medium": 50 })),
+            true,
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    let ids = docs_with_text(
+        &pool,
+        &mut a,
+        &[
+            ("Attente", "Facture EDL"),
+            ("Nouveau moyen", "Garage du Port"),
+            ("Nouveau faible", "Boulangerie"),
+            ("Sans émetteur", "Liste de courses"),
+            ("Certain", "Facture EDL"),
+        ],
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let p = gedeon_core::processing::Processor::new(
+        pool.clone(),
+        gedeon_core::storage::Storage::new(dir.path()),
+        &Default::default(),
+    )
+    .unwrap()
+    .with_ai(state.ai.clone());
+    let run = |n: usize| {
+        let (pool, p) = (pool.clone(), &p);
+        async move {
+            for _ in 0..n {
+                let job = gedeon_core::jobs::claim(&pool).await.unwrap().unwrap();
+                p.run(&job).await.unwrap();
+                gedeon_core::jobs::complete(&pool, job.id).await.unwrap();
+            }
+        }
+    };
+
+    // 1. Valeurs déjà auto-confirmables (import à 90 %), mais l'IA est attendue : le
+    //    document reste non confirmé jusqu'à sa réponse.
+    for (field, col, value) in [
+        ("category", "category_id", &cat),
+        ("correspondent", "correspondent_id", &corr),
+    ] {
+        sqlx::query(&format!(
+            "INSERT INTO document_candidates (id, document_id, field, {col}, source, method, confidence)
+             VALUES (uuidv7(), $1::uuid, '{field}', $2::uuid, 'import', 'test', 0.9)"
+        ))
+        .bind(&ids[0])
+        .bind(value)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO document_candidates (id, document_id, field, date_value, source, method, confidence)
+         VALUES (uuidv7(), $1::uuid, 'date', '2026-11-03', 'import', 'test', 0.9)",
+    )
+    .bind(&ids[0])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    let id0: uuid::Uuid = ids[0].parse().unwrap();
+    gedeon_core::ai::after_processing(&pool, id0).await.unwrap();
+    gedeon_core::candidates::recompute(&pool, &storage, id0)
+        .await
+        .unwrap();
+    let d = a.get(&format!("/documents/{}", ids[0])).await.body;
+    assert_eq!(d["ai_pending"], true);
+    assert_eq!(d["status"], "unconfirmed");
+    assert_eq!(
+        d["candidates"]["blocking"],
+        json!([]),
+        "{}",
+        d["candidates"]
+    );
+    fake.push(fake_ai::answer(
+        r#"{"category":"C1","correspondent":"K1","new_correspondent":{"name":"","aliases":[]},
+        "document_date":"2026-11-03","confidence":{"category":"élevé","correspondent":"élevé",
+        "document_date":"moyen"},"fields":[],"tags":[],"split_after_pages":[]}"#,
+    ));
+    run(1).await;
+    let d = a.get(&format!("/documents/{}", ids[0])).await.body;
+    assert_eq!(d["ai_pending"], false);
+    assert_eq!(d["status"], "auto", "{}", d["candidates"]);
+    let c = active_candidates(&d, "category");
+    let ai = c.iter().find(|c| c["source"] == "ai").unwrap();
+    assert_eq!(ai["method"], "high");
+    assert_eq!(ai["confidence"], 1.0);
+    let date = active_candidates(&d, "date");
+    let ai = date.iter().find(|c| c["source"] == "ai").unwrap();
+    assert_eq!(ai["method"], "medium");
+    assert_eq!(ai["confidence"], 0.5);
+
+    // 2. Correspondant nouveau retenu : créé au niveau moyen, pas au niveau faible.
+    let new_corr = |name: &str, level: &str| {
+        format!(
+            r#"{{"category":"C1","correspondent":"","new_correspondent":{{"name":"{name}","aliases":[]}},
+            "document_date":"","confidence":{{"category":"moyen","correspondent":"{level}",
+            "document_date":"moyen"}},"fields":[],"tags":[],"split_after_pages":[]}}"#
+        )
+    };
+    for (i, name, level) in [
+        (1, "Garage du Port", "moyen"),
+        (2, "Boulangerie Dupain", "faible"),
+    ] {
+        gedeon_core::ai::after_processing(&pool, ids[i].parse().unwrap())
+            .await
+            .unwrap();
+        fake.push(fake_ai::answer(&new_corr(name, level)));
+        run(1).await;
+    }
+    let list = a.get("/correspondents").await.body;
+    let garage = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Garage du Port")
+        .expect("correspondant créé");
+    assert_eq!(garage["auto_created"], true);
+    assert!(
+        !list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "Boulangerie Dupain")
+    );
+    let d = a.get(&format!("/documents/{}", ids[1])).await.body;
+    assert_eq!(d["correspondent_id"], garage["id"]);
+    let d = a.get(&format!("/documents/{}", ids[2])).await.body;
+    assert!(d["correspondent_id"].is_null());
+    assert_eq!(
+        active_candidates(&d, "correspondent")[0]["new_correspondent"]["name"],
+        "Boulangerie Dupain"
+    );
+    let (origin,): (Value,) = sqlx::query_as(
+        "SELECT details->'origin' FROM audit_log WHERE action = 'correspondent.auto_created'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(origin, "ai");
+
+    // 3. « Aucun correspondant » affirmé : candidat « aucune valeur ».
+    gedeon_core::ai::after_processing(&pool, ids[3].parse().unwrap())
+        .await
+        .unwrap();
+    fake.push(fake_ai::answer(
+        r#"{"category":"","correspondent":"AUCUN","new_correspondent":{"name":"","aliases":[]},
+        "document_date":"","confidence":{"category":"faible","correspondent":"élevé",
+        "document_date":"faible"},"fields":[],"tags":[],"split_after_pages":[]}"#,
+    ));
+    run(1).await;
+    let d = a.get(&format!("/documents/{}", ids[3])).await.body;
+    let none = active_candidates(&d, "correspondent");
+    assert_eq!(none.len(), 1);
+    assert!(none[0]["value"].is_null());
+    assert!(none[0]["new_correspondent"].is_null());
+    assert_eq!(none[0]["source"], "ai");
+
+    // 4. Minimum déjà à 100 % (valeurs saisies) : pas d'appel.
+    a.send(
+        "PATCH",
+        &format!("/documents/{}", ids[4]),
+        Some(
+            json!({ "category_id": cat, "correspondent_id": corr, "document_date": "2026-01-01" }),
+        ),
+        true,
+    )
+    .await;
+    let id4: uuid::Uuid = ids[4].parse().unwrap();
+    assert!(!gedeon_core::ai::wants_auto(&pool, id4).await.unwrap());
+    gedeon_core::ai::after_processing(&pool, id4).await.unwrap();
+    assert_eq!(
+        a.get(&format!("/documents/{}", ids[4])).await.body["ai_pending"],
+        false
+    );
+
+    // 5. Confiances des niveaux modifiées : candidats de l'IA mis à jour.
+    a.send(
+        "PUT",
+        "/settings/classification",
+        Some(json!({ "auto_confirm": true, "threshold": 85, "gap": 30, "ai_high": 80 })),
+        true,
+    )
+    .await;
+    let conf: f32 = sqlx::query_scalar(
+        "SELECT confidence FROM document_candidates
+         WHERE document_id = $1::uuid AND source = 'ai' AND field = 'category' AND stale_at IS NULL",
+    )
+    .bind(&ids[0])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!((conf - 0.8).abs() < 1e-6);
 }

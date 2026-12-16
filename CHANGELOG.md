@@ -38,6 +38,12 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   75 % par défaut) ; QR-facture à 100 %, créancier comparé à l'identique et créé s'il est
   absent (marque « créé automatiquement », filtre dans la liste des correspondants) ;
   action d'administration « réappliquer les règles aux documents non confirmés ».
+- **IA et candidats** (F-60, F-64, issue #10) : un niveau de confiance par valeur
+  (élevé, moyen, faible : 75, 50 et 25 %, réglables) ; proposition pour tout nouveau
+  document, migration comprise, sauf minimum déjà à 100 % ; état calculé après la
+  réponse de l'IA ; correspondant nouveau créé quand il est retenu au niveau moyen ou
+  élevé ; documents « en attente de l'IA » au plafond, rattrapés dans l'ordre
+  d'arrivée ; remise à zéro du compteur du mois par un administrateur, journalisée.
 - Commande `gedeon backup keygen` : génère une clé age post-quantique pour les
   sauvegardes, comme `age-keygen -pq`, sans installer age 1.3 (issue #1). La clé privée va
   dans un fichier (`-o`, mode 600, jamais écrasé) ou sur la sortie standard, la clé

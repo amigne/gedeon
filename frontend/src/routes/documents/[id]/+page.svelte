@@ -87,6 +87,14 @@
 
 	function fill(d: DocumentDetail) {
 		doc = d;
+		// Valeur absente du catalogue chargé (correspondant créé automatiquement…) :
+		// catalogue rechargé pour l'afficher.
+		if (
+			(d.correspondent_id && !catalog.correspondent(d.correspondent_id)) ||
+			(d.category_id && !catalog.category(d.category_id)) ||
+			d.tag_ids.some((t) => !catalog.tag(t))
+		)
+			catalog.load(true);
 		form = {
 			title: d.title,
 			category_id: d.category_id ?? '',
@@ -779,6 +787,12 @@
 							splitting = true;
 						}}>Voir le découpage…</button
 					>
+				</div>
+			{/if}
+			{#if doc.ai_pending && doc.processing !== 'pending'}
+				<div class="card info">
+					En attente de l’IA : l’état du document sera calculé après sa proposition. Si le plafond mensuel est
+					atteint, le document est repris dès qu’il se libère.
 				</div>
 			{/if}
 			{#if doc.ai_error && canWrite}

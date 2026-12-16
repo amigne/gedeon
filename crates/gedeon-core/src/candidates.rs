@@ -27,7 +27,7 @@ use crate::documents::Status;
 use crate::storage::Storage;
 use crate::suggest::NewCorrespondent;
 use crate::text::fold;
-use crate::{Error, Result, jobs};
+use crate::{Error, Result, catalog, jobs};
 
 /// Score minimal d'une étiquette pour être retenue.
 pub const TAG_MIN: f32 = 0.5;
@@ -438,6 +438,10 @@ pub struct Settings {
     pub threshold: i16,
     /// Avance minimale (en points) sur le deuxième candidat.
     pub gap: i16,
+    /// Confiance (en %) des niveaux « élevé », « moyen » et « faible » de l'IA.
+    pub ai_high: i16,
+    pub ai_medium: i16,
+    pub ai_low: i16,
 }
 
 impl Default for Settings {
@@ -447,11 +451,23 @@ impl Default for Settings {
             auto_confirm_changed_at: None,
             threshold: 85,
             gap: 30,
+            ai_high: 75,
+            ai_medium: 50,
+            ai_low: 25,
         }
     }
 }
 
 impl Settings {
+    /// Confiance d'un niveau de l'IA.
+    pub fn ai_confidence(&self, level: crate::ai::Level) -> f32 {
+        f32::from(match level {
+            crate::ai::Level::High => self.ai_high,
+            crate::ai::Level::Medium => self.ai_medium,
+            crate::ai::Level::Low => self.ai_low,
+        }) / 100.0
+    }
+
     fn threshold(&self) -> f32 {
         f32::from(self.threshold) / 100.0
     }
@@ -463,7 +479,8 @@ impl Settings {
 
 pub async fn settings(db: impl sqlx::PgExecutor<'_>) -> Result<Settings> {
     Ok(sqlx::query_as(
-        "SELECT auto_confirm, auto_confirm_changed_at, threshold, gap FROM classification_settings",
+        "SELECT auto_confirm, auto_confirm_changed_at, threshold, gap, ai_high, ai_medium, ai_low
+         FROM classification_settings",
     )
     .fetch_optional(db)
     .await?
@@ -774,26 +791,69 @@ async fn write_values(
 
 /// Recalcule la valeur retenue et l'état d'un document (sauf s'il est confirmé ou
 /// dans la corbeille), puis réécrit son `metadata.json`.
+/// Tous les champs du minimum ont-ils un candidat à 100 % ? (Pas d'appel à l'IA.)
+pub async fn minimum_certain(pool: &PgPool, id: Uuid) -> Result<bool> {
+    let mut conn = pool.acquire().await?;
+    let s = settings(&mut *conn).await?;
+    let cands = active(&mut conn, id).await?;
+    let e = Evaluation::new(&cands, &s);
+    let (required, _) = category_fields(&mut conn, e.category()).await?;
+    let mut keys = vec![Key::Category, Key::Date, Key::Correspondent];
+    keys.extend(required.into_iter().map(Key::Custom));
+    Ok(keys.iter().all(|k| {
+        e.fields
+            .get(k)
+            .and_then(|f| f.retained.as_ref())
+            .is_some_and(|r| r.score >= 1.0 && !matches!(r.value, Val::New(_)))
+    }))
+}
+
 pub async fn recompute(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let row: Option<(Status, bool, bool)> = sqlx::query_as(
-        "SELECT status, deleted_at IS NOT NULL, returned FROM documents WHERE id = $1 FOR UPDATE",
+    let row: Option<(Status, bool, bool, bool)> = sqlx::query_as(
+        "SELECT status, deleted_at IS NOT NULL, returned, ai_pending FROM documents
+         WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((status, deleted, returned)) = row else {
+    let Some((status, deleted, returned, ai_pending)) = row else {
         return Ok(());
     };
     if status == Status::Confirmed || deleted {
         return Ok(());
     }
     let s = settings(&mut *tx).await?;
-    let cands = active(&mut tx, id).await?;
-    let e = Evaluation::new(&cands, &s);
+    let mut cands = active(&mut tx, id).await?;
+    let mut e = Evaluation::new(&cands, &s);
+    // Correspondant nouveau retenu, proposé par l'IA au niveau moyen ou élevé : créé
+    // (« créé automatiquement ») ; au niveau faible, il reste un candidat à choisir.
+    if let Some(Val::New(n)) = e.retained(Key::Correspondent).cloned()
+        && cands.iter().any(|c| {
+            c.key == Key::Correspondent
+                && c.source == Source::Ai
+                && matches!(c.method.as_str(), "high" | "medium")
+                && matches!(&c.value, Val::New(m) if fold(m.name.trim()) == fold(n.name.trim()))
+        })
+    {
+        let created = catalog::ensure_correspondent(pool, &n.name, &n.aliases, "ai").await?;
+        sqlx::query(
+            "UPDATE document_candidates SET correspondent_id = $2, new_correspondent = NULL
+             WHERE document_id = $1 AND field = 'correspondent' AND new_correspondent IS NOT NULL
+               AND lower(new_correspondent->>'name') = lower($3)",
+        )
+        .bind(id)
+        .bind(created)
+        .bind(&n.name)
+        .execute(&mut *tx)
+        .await?;
+        cands = active(&mut tx, id).await?;
+        e = Evaluation::new(&cands, &s);
+    }
     let (required, all_fields) = category_fields(&mut tx, e.category()).await?;
     write_values(&mut tx, id, &e, &all_fields).await?;
-    let auto = s.auto_confirm && !returned && e.blocking(&required).is_empty();
+    // État calculé après la réponse de l'IA (ou son échec définitif).
+    let auto = s.auto_confirm && !returned && !ai_pending && e.blocking(&required).is_empty();
     let new_status = if auto {
         Status::Auto
     } else {
@@ -843,6 +903,13 @@ pub struct SettingsInput {
     pub auto_confirm: bool,
     pub threshold: i16,
     pub gap: i16,
+    /// Confiances des niveaux de l'IA ; absentes : inchangées.
+    #[serde(default)]
+    pub ai_high: Option<i16>,
+    #[serde(default)]
+    pub ai_medium: Option<i16>,
+    #[serde(default)]
+    pub ai_low: Option<i16>,
 }
 
 /// Enregistre les réglages ; journalise l'activation ou la désactivation et
@@ -859,8 +926,17 @@ pub async fn save_settings(
         return Err(Error::Validation("écart : de 0 à 100 points".into()));
     }
     let before = settings(pool).await?;
+    let high = input.ai_high.unwrap_or(before.ai_high);
+    let medium = input.ai_medium.unwrap_or(before.ai_medium);
+    let low = input.ai_low.unwrap_or(before.ai_low);
+    if ![high, medium, low].iter().all(|p| (0..=100).contains(p)) || high < medium || medium < low {
+        return Err(Error::Validation(
+            "confiances de l'IA : de 0 à 100 %, élevé ≥ moyen ≥ faible".into(),
+        ));
+    }
     sqlx::query(
         "UPDATE classification_settings SET auto_confirm = $1, threshold = $2, gap = $3,
+             ai_high = $4, ai_medium = $5, ai_low = $6,
              auto_confirm_changed_at = CASE WHEN auto_confirm <> $1 THEN now()
                                             ELSE auto_confirm_changed_at END,
              updated_at = now()",
@@ -868,8 +944,35 @@ pub async fn save_settings(
     .bind(input.auto_confirm)
     .bind(input.threshold)
     .bind(input.gap)
+    .bind(high)
+    .bind(medium)
+    .bind(low)
     .execute(pool)
     .await?;
+    let levels_changed = (high, medium, low) != (before.ai_high, before.ai_medium, before.ai_low);
+    if levels_changed {
+        // Candidats de l'IA des documents non confirmés : nouvelle confiance.
+        sqlx::query(
+            "UPDATE document_candidates c SET confidence = CASE c.method
+                 WHEN 'high' THEN $1 WHEN 'medium' THEN $2 ELSE $3 END / 100.0
+             FROM documents d
+             WHERE d.id = c.document_id AND d.status <> 'confirmed' AND c.source = 'ai'
+               AND c.method IN ('high', 'medium', 'low')",
+        )
+        .bind(f32::from(high))
+        .bind(f32::from(medium))
+        .bind(f32::from(low))
+        .execute(pool)
+        .await?;
+        audit::record(
+            pool,
+            actor,
+            "classification.ai_levels_changed",
+            None,
+            json!({ "high": high, "medium": medium, "low": low }),
+        )
+        .await?;
+    }
     if before.auto_confirm != input.auto_confirm {
         audit::record(
             pool,
@@ -891,7 +994,11 @@ pub async fn save_settings(
         )
         .execute(pool)
         .await?;
-    } else if !before.auto_confirm || before.threshold != input.threshold || before.gap != input.gap
+    }
+    if levels_changed {
+        enqueue_recompute(pool, "true").await?;
+    } else if input.auto_confirm
+        && (!before.auto_confirm || before.threshold != input.threshold || before.gap != input.gap)
     {
         enqueue_recompute(pool, "NOT d.returned").await?;
     }

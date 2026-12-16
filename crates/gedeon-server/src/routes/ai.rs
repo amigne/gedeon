@@ -26,6 +26,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/settings/ai/test", post(test))
         .route("/settings/ai/usage", get(usage))
+        .route("/settings/ai/usage/reset", post(reset_usage))
         .route("/ai/status", get(status))
         .route("/documents/{id}/ai-suggest", post(suggest))
         .route("/documents/{id}/ai-gap", axum::routing::delete(clear_gap))
@@ -109,6 +110,15 @@ async fn test(State(s): State<AppState>, Admin(auth): Admin) -> ApiResult<Json<T
     .await?;
     result?;
     Ok(Json(TestResult { ok: true }))
+}
+
+/// Remise à zéro du compteur du mois (la dépense réelle reste dans l'historique).
+async fn reset_usage(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+) -> ApiResult<Json<UsageReport>> {
+    ai::reset_month(&s.pool, &auth.actor()).await?;
+    Ok(Json(ai::usage(&s.pool).await?))
 }
 
 async fn usage(State(s): State<AppState>, _: Admin) -> ApiResult<Json<UsageReport>> {
