@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::mapping::Folder;
+use crate::mapping::{Folder, Origin};
 use crate::plan::{Note, NoteField, Planned};
 
 /// Système d'origine enregistré dans `document_external_refs`.
@@ -407,6 +407,20 @@ async fn import_confidence(pool: &PgPool) -> anyhow::Result<f32> {
     ))
 }
 
+/// Confiance de la date de création Mayan (`date_fallback = "created"`), plus faible
+/// que celle des autres valeurs importées : elle concorde souvent avec la date du
+/// document, mais pas toujours (imports en masse). Elle confirme une date lue dans le
+/// texte sans la bloquer (F-64).
+const CREATED_DATE_CONFIDENCE: f32 = 0.5;
+
+/// Confiance d'une date importée selon sa provenance ; jamais au-dessus de l'import.
+fn date_confidence(origin: Option<Origin>, import: f32) -> f32 {
+    match origin {
+        Some(Origin::Created) => import.min(CREATED_DATE_CONFIDENCE),
+        _ => import,
+    }
+}
+
 fn tag_candidates(cat: &Catalog, p: &Planned, source: Source, confidence: f32) -> Vec<New> {
     p.tags
         .iter()
@@ -610,7 +624,8 @@ pub async fn create(
             found.push(New::new(Key::Correspondent, Val::Id(*c), source, "migration", confidence));
         }
         if let Some(d) = p.date {
-            found.push(New::new(Key::Date, Val::Date(d), source, "migration", confidence));
+            let conf = date_confidence(p.date_origin, confidence);
+            found.push(New::new(Key::Date, Val::Date(d), source, "migration", conf));
         }
         for (field_id, value) in &values {
             found.push(New::new(
@@ -636,4 +651,19 @@ pub async fn create(
     }
     documents::sync_metadata(pool, storage, id).await?;
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn date_de_creation_a_confiance_reduite() {
+        assert_eq!(date_confidence(Some(Origin::Created), 0.75), 0.5);
+        assert_eq!(date_confidence(Some(Origin::Title), 0.75), 0.75);
+        assert_eq!(date_confidence(Some(Origin::Metadata), 0.75), 0.75);
+        assert_eq!(date_confidence(None, 0.75), 0.75);
+        // Jamais au-dessus de la confiance de l'import.
+        assert_eq!(date_confidence(Some(Origin::Created), 0.4), 0.4);
+    }
 }

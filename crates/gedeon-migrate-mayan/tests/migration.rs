@@ -152,6 +152,9 @@ url = "URL"
 token_file = "TOKEN_FILE"
 concurrency = 3
 
+[import]
+date_fallback = "created"
+
 [document_types]
 "Invoices" = { category = "Facture" }
 "Contracts" = { category = "Contrat" }
@@ -505,6 +508,18 @@ async fn migration_complete(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(status, "unconfirmed");
+    // Sans date trouvée : la date de création Mayan, à confiance réduite (50 %).
+    let (date, confidence): (chrono::NaiveDate, f32) = sqlx::query_as(
+        "SELECT d.document_date, c.confidence FROM documents d
+         JOIN document_candidates c ON c.document_id = d.id AND c.field = 'date'
+         WHERE d.id = $1",
+    )
+    .bind(d3)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(date, chrono::NaiveDate::from_ymd_opt(2019, 3, 4).unwrap());
+    assert!((confidence - 0.5).abs() < 1e-6, "{confidence}");
     let folders: Vec<(String, Option<chrono::NaiveDate>)> = sqlx::query_as(
         "SELECT f.title, f.folder_date FROM folders f JOIN folder_documents fd ON fd.folder_id = f.id
          WHERE fd.document_id = $1 ORDER BY f.title",
