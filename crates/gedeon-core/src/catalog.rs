@@ -601,6 +601,18 @@ async fn other_names(
         .collect())
 }
 
+/// Refuse un nom de correspondant qui reprend, à l'identique (sans accents, casse ni
+/// espaces), le nom ou un alias d'un autre : « nom trouvé dans le texte » deviendrait
+/// ambigu (issue #71, sens inverse de #26).
+async fn ensure_name_free(tx: &mut Transaction<'_, Postgres>, id: Uuid, name: &str) -> Result<()> {
+    if let Some(owner) = other_names(tx, id).await?.get(&name_key(name)) {
+        return Err(Error::Conflict(format!(
+            "« {name} » désigne déjà le correspondant « {owner} » (nom ou alias)"
+        )));
+    }
+    Ok(())
+}
+
 pub async fn create_correspondent(
     pool: &PgPool,
     input: CorrespondentInput,
@@ -615,6 +627,7 @@ pub async fn create_correspondent(
         .execute(&mut *tx)
         .await
         .map_err(|e| unique_violation(e, "le correspondant", &name))?;
+    ensure_name_free(&mut tx, id, &name).await?;
     set_aliases(&mut tx, id, &input.aliases).await?;
     tx.commit().await?;
     get_correspondent(pool, id).await
@@ -727,6 +740,7 @@ pub async fn update_correspondent(
     if n == 0 {
         return Err(Error::NotFound);
     }
+    ensure_name_free(&mut tx, id, &name).await?;
     set_aliases(&mut tx, id, &input.aliases).await?;
     tx.commit().await?;
     get_correspondent(pool, id).await

@@ -533,6 +533,56 @@ async fn catalogue_protege_contre_l_injection(pool: PgPool) {
             .await;
         assert_eq!(r.status, StatusCode::CONFLICT, "{alias} : {}", r.body);
     }
+    // Sens inverse (#71) : un nom ne peut pas reprendre le nom ou l'alias d'un autre,
+    // ni à la création ni au renommage.
+    for name in ["O T sa", "Operateur  telecom"] {
+        let r = c
+            .post("/correspondents", json!({ "name": name, "aliases": [] }))
+            .await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{name} : {}", r.body);
+    }
+    let other = c
+        .post(
+            "/correspondents",
+            json!({ "name": "Autre SA", "aliases": [] }),
+        )
+        .await
+        .body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = c
+        .send(
+            "PUT",
+            &format!("/correspondents/{other}"),
+            Some(json!({ "name": "OT SA", "aliases": [] })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    // Renommer un correspondant d'après son propre alias reste permis.
+    let r = c
+        .send(
+            "PUT",
+            &format!("/correspondents/{real}"),
+            Some(json!({ "name": "OT SA", "aliases": ["Opérateur Télécom"] })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = c
+        .send(
+            "PUT",
+            &format!("/correspondents/{real}"),
+            Some(json!({ "name": "Opérateur Télécom", "aliases": ["OT SA"] })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = c
+        .send("DELETE", &format!("/correspondents/{other}"), None, true)
+        .await;
+    assert!(r.status.is_success(), "{}", r.body);
 
     // Création automatique (QR-facture, IA) : les alias pris sont écartés.
     let fake = gedeon_core::catalog::ensure_correspondent(
@@ -578,16 +628,40 @@ async fn catalogue_protege_contre_l_injection(pool: PgPool) {
         .as_str()
         .unwrap()
         .to_owned();
+    let cat_id = uuid::Uuid::parse_str(&cat).unwrap();
+    // Trois places libres, dix créations simultanées : le plafond tient (#75).
     sqlx::query(
         "INSERT INTO rules (id, name, kind, pattern, category_id)
          SELECT gen_random_uuid(), 'r' || i, 'keyword', 'mot' || i, $1
-         FROM generate_series(1, $2) i",
+         FROM generate_series(1, $2 - (SELECT count(*) FROM rules)::int) i",
     )
-    .bind(uuid::Uuid::parse_str(&cat).unwrap())
-    .bind(i32::try_from(gedeon_core::suggest::MAX_RULES).unwrap())
+    .bind(cat_id)
+    .bind(i32::try_from(gedeon_core::suggest::MAX_RULES - 3).unwrap())
     .execute(&pool)
     .await
     .unwrap();
+    let mut attempts = tokio::task::JoinSet::new();
+    for i in 0..10 {
+        let pool = pool.clone();
+        let input = serde_json::from_value(json!({
+            "name": format!("simultanée {i}"), "kind": "keyword",
+            "pattern": format!("p{i}"), "category_id": cat_id,
+        }))
+        .unwrap();
+        attempts.spawn(async move { gedeon_core::suggest::create_rule(&pool, input).await });
+    }
+    let created = attempts
+        .join_all()
+        .await
+        .into_iter()
+        .filter(Result::is_ok)
+        .count();
+    assert_eq!(created, 3);
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM rules")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(total, gedeon_core::suggest::MAX_RULES);
     let r = c
         .post(
             "/rules",

@@ -77,14 +77,27 @@ fn default_rule_confidence() -> i16 {
 pub const MAX_RULES: i64 = 500;
 
 /// Expressions régulières compilées, par motif : compilées une fois, et non pour
-/// chaque document (jusqu'à 1 Mio chacune). Vidé s'il dépasse le double du nombre
-/// maximal de règles (motifs modifiés ou supprimés).
+/// chaque document (jusqu'à 1 Mio chacune). Ne garde que les motifs des règles en
+/// vigueur (voir [`retain_compiled`]), et jamais plus de [`MAX_RULES`] motifs.
 static COMPILED: LazyLock<Mutex<HashMap<String, Option<Regex>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Retire du cache les motifs qui ne sont plus ceux d'une règle (règle modifiée ou
+/// supprimée, issue #75) : appelé avant chaque évaluation des règles, d'après la liste
+/// lue en base, puisque le worker ne voit pas passer les modifications faites par
+/// le serveur web.
+fn retain_compiled(rules: &[Rule]) {
+    let mut cache = COMPILED.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|pattern, _| {
+        rules
+            .iter()
+            .any(|r| r.kind == RuleKind::Regex && r.pattern == *pattern)
+    });
+}
+
 fn compiled_regex(pattern: &str) -> Option<Regex> {
     let mut cache = COMPILED.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() > 2 * MAX_RULES as usize && !cache.contains_key(pattern) {
+    if cache.len() >= MAX_RULES as usize && !cache.contains_key(pattern) {
         cache.clear();
     }
     cache
@@ -176,14 +189,21 @@ pub async fn list_rules(pool: &PgPool) -> Result<Vec<Rule>> {
 
 pub async fn create_rule(pool: &PgPool, input: RuleInput) -> Result<Rule> {
     let (name, pattern) = validate(&input)?;
+    check_tags(pool, &input.tag_ids).await?;
+    // Compte et insertion sous verrou : des créations simultanées ne dépassent pas le
+    // plafond (issue #75).
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(crate::lock::RULES)
+        .execute(&mut *tx)
+        .await?;
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM rules")
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
     if n >= MAX_RULES {
         return Err(Error::Validation(format!("{MAX_RULES} règles au plus")));
     }
-    check_tags(pool, &input.tag_ids).await?;
-    sqlx::query_as::<_, Rule>(
+    let rule = sqlx::query_as::<_, Rule>(
         "INSERT INTO rules (id, name, kind, pattern, category_id, correspondent_id, tag_ids, enabled,
                             confidence, position)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT COALESCE(max(position) + 1, 0) FROM rules))
@@ -198,9 +218,11 @@ pub async fn create_rule(pool: &PgPool, input: RuleInput) -> Result<Rule> {
     .bind(&input.tag_ids)
     .bind(input.enabled)
     .bind(input.confidence)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
-    .map_err(fk_error)
+    .map_err(fk_error)?;
+    tx.commit().await?;
+    Ok(rule)
 }
 
 pub async fn update_rule(pool: &PgPool, id: Uuid, input: RuleInput) -> Result<Rule> {
@@ -364,7 +386,9 @@ pub async fn candidates(
     if let Some(q) = qr {
         ibans.push(q.iban.clone());
     }
-    for rule in list_rules(pool).await?.into_iter().filter(|r| r.enabled) {
+    let rules = list_rules(pool).await?;
+    retain_compiled(&rules);
+    for rule in rules.into_iter().filter(|r| r.enabled) {
         let matched = match rule.kind {
             RuleKind::Keyword => count_words(&folded, &fold(rule.pattern.trim())) > 0,
             RuleKind::Regex => compiled_regex(&rule.pattern).is_some_and(|re| re.is_match(text)),
@@ -567,6 +591,29 @@ mod tests {
         assert_eq!(a.as_str(), b.as_str());
         assert!(a.is_match("FACTURE"));
         assert!(compiled_regex("(").is_none());
+    }
+
+    #[test]
+    fn cache_limite_aux_regles_en_vigueur() {
+        let rule = |pattern: &str| Rule {
+            id: Uuid::now_v7(),
+            name: "r".into(),
+            kind: RuleKind::Regex,
+            pattern: pattern.into(),
+            category_id: None,
+            correspondent_id: None,
+            tag_ids: vec![],
+            enabled: true,
+            position: 0,
+            confidence: RULE_CONFIDENCE,
+        };
+        compiled_regex("ancien-motif-75");
+        compiled_regex("motif-garde-75");
+        retain_compiled(&[rule("motif-garde-75")]);
+        // (Le cache est partagé avec les autres tests : seul le retrait est vérifié.)
+        let cache = COMPILED.lock().unwrap();
+        assert!(!cache.contains_key("ancien-motif-75"));
+        assert!(cache.len() <= MAX_RULES as usize);
     }
 
     #[test]

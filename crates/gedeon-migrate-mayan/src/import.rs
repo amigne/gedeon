@@ -257,15 +257,31 @@ impl Catalog {
             );
             counts.fields += 1;
         }
+        // Noms et alias existants, par clé de comparaison (sans accents, casse ni
+        // espaces) : un alias qui désigne déjà un correspondant est ignoré, comme dans
+        // le catalogue (issue #71).
+        let existing: Vec<(String, Uuid)> = sqlx::query_as(
+            "SELECT name, id FROM correspondents
+             UNION ALL SELECT alias, correspondent_id FROM correspondent_aliases",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut taken: HashMap<String, Uuid> = existing
+            .into_iter()
+            .map(|(n, id)| (catalog::name_key(&n), id))
+            .collect();
         for (canonical, alias) in &m.aliases {
             let Some(cid) = self.correspondents.get(&fold(canonical)).copied() else {
                 continue;
             };
+            let key = catalog::name_key(alias);
+            if key.is_empty() || taken.contains_key(&key) {
+                continue;
+            }
+            taken.insert(key, cid);
             let n = sqlx::query(
                 "INSERT INTO correspondent_aliases (id, correspondent_id, alias)
-                 SELECT $1, $2, $3
-                 WHERE NOT EXISTS (SELECT 1 FROM correspondents WHERE lower(name) = lower($3))
-                 ON CONFLICT DO NOTHING",
+                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
             )
             .bind(Uuid::now_v7())
             .bind(cid)

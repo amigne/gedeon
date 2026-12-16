@@ -40,6 +40,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   `document_files`. Un fichier texte qui contient un caractère de contrôle (séquences
   d'échappement d'un journal coloré, par exemple) au-delà de ses 8 premiers Kio, ou
   n'importe où en UTF-8, est désormais refusé au dépôt.
+- **Correspondants** : créer ou renommer un correspondant avec le nom ou l'alias d'un
+  autre (sans accents, casse ni espaces) est désormais refusé. Les correspondants
+  existants ne changent pas ; fusionnez les doublons si besoin.
 - **Limites de mémoire** : récupérez le nouveau `compose.yaml`. Il plafonne la mémoire
   du serveur web à 1 Go et celle du worker à 4 Go (`mem_limit`), et le nombre de
   processus à 512 par conteneur (`pids_limit`). Ce sont des maximums, pas des
@@ -319,8 +322,18 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   invisibles retirés et balises fermantes neutralisées, y compris en pleine chasse ou
   avec un chevron d'apparence voisine ; le titre (nom du fichier, objet du courriel) est
   placé dans le bloc de données.
+- Prompt de l'IA (issue #71) : une balise fermante est aussi neutralisée quand des
+  marques invisibles (sélecteurs de variante, accents combinants, U+034F, remplissages
+  invisibles) séparent le chevron de « / », avec un sosie de « / » (U+2215, U+2044,
+  U+29F8…) ou avec « « », U+29FC ou U+2991. Le nom d'un correspondant créé ou renommé
+  ne peut plus reprendre, à l'identique (sans accents, casse ni espaces), le nom ou un
+  alias d'un autre ; la migration Mayan écarte de même un alias qui désigne déjà un
+  correspondant.
 - Règles de classement (issue #33) : 500 au plus ; expressions régulières compilées une
   fois au lieu de l'être pour chaque document.
+- Règles de classement (issue #75) : le plafond de 500 tient aussi face à des créations
+  simultanées (compte et insertion sous verrou) ; le cache des expressions régulières du
+  worker ne garde que les motifs des règles en vigueur.
 - Adresses de l'API d'IA et du miroir du modèle sémantique (issue #34) : analysées au lieu
   d'être comparées par préfixe ; `http://localhost:@hote.example/` (hôte réel ailleurs)
   et toute partie « utilisateur:mot de passe » sont refusés.

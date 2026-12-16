@@ -10,6 +10,8 @@ use crate::Result;
 /// Clés des verrous consultatifs (espace de Gedeon ; la sauvegarde a la sienne).
 pub const ALERTS: i64 = 0x6765_6465_6f6e_0002;
 pub const DEADLINES: i64 = 0x6765_6465_6f6e_0003;
+/// Création d'une règle de classement (plafond de règles, issue #75).
+pub const RULES: i64 = 0x6765_6465_6f6e_0004;
 
 /// Exécute `task` sous le verrou consultatif `key`, ou renvoie `None` sans rien
 /// faire si un autre processus le détient. Le verrou est libéré dans tous les cas.
