@@ -12,6 +12,12 @@
 	color-scheme: light;
 }
 
+/* Conteneur de l'application (app.html). Classe plutôt qu'attribut style= : la CSP
+   n'autorise aucun style en ligne. */
+.app-root {
+	display: contents;
+}
+
 @media (prefers-color-scheme: dark) {
 	:root {
 		--bg: #14181d;

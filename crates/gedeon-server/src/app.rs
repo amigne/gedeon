@@ -120,6 +120,7 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         .map(|f| f.csp.clone())
         .unwrap_or_else(|| frontend::content_security_policy(&[]));
 
+    let hsts = state.cookie_secure;
     let mut app = Router::new()
         .route("/health", get(health))
         .nest("/api/v1", api)
@@ -130,6 +131,17 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         // Fichiers statiques ; toute autre route renvoie l'application (routage côté client).
         let spa = ServeDir::new(&front.dir).fallback(get(move || async move { Html(index) }));
         app = app.fallback_service(spa);
+    }
+
+    // HTTPS exigé (cookie `Secure`) : HSTS fait refuser HTTP au navigateur pendant un
+    // an pour ce nom d'hôte, même pour une adresse tapée sans `https://`. Sans
+    // `includeSubDomains` : les autres services du domaine ne sont pas concernés. Un
+    // en-tête posé en amont reste prioritaire (`if_not_present`).
+    if hsts {
+        app = app.layer(security_header(
+            header::STRICT_TRANSPORT_SECURITY,
+            "max-age=31536000",
+        ));
     }
 
     app.layer(RequestBodyLimitLayer::new(
@@ -254,8 +266,30 @@ pub mod tests {
                 .unwrap()
                 .contains("frame-ancestors 'none'")
         );
+        // Pas de HSTS sans cookie sécurisé (HTTP en développement).
+        assert!(h.get(header::STRICT_TRANSPORT_SECURITY).is_none());
         let body = r.into_body().collect().await.unwrap().to_bytes();
         assert!(std::str::from_utf8(&body).unwrap().contains("\"gedeon\""));
+    }
+
+    #[tokio::test]
+    async fn hsts_avec_cookie_securise() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://x:x@127.0.0.1:1/x")
+            .unwrap();
+        let state = AppState {
+            cookie_secure: true,
+            ..test_state(pool)
+        };
+        let app = router(state, None, &ServerConfig::default());
+        for path in ["/api/v1/version", "/api/v1/inexistant"] {
+            let r = get_path(app.clone(), path).await;
+            assert_eq!(
+                r.headers()[header::STRICT_TRANSPORT_SECURITY],
+                "max-age=31536000",
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]

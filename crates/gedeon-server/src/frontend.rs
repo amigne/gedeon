@@ -3,6 +3,10 @@
 //! SvelteKit insère un script de démarrage en ligne dans `index.html`. Plutôt
 //! que d'autoriser `'unsafe-inline'`, on calcule au démarrage l'empreinte
 //! SHA-256 de chaque script en ligne et on ne permet que celles-ci.
+//!
+//! Aucun style en ligne n'est permis (`style-src 'self'`) : ni élément `<style>`
+//! ni attribut `style="…"`. Les styles dynamiques de l'interface passent par les
+//! directives `style:` de Svelte, appliquées par le CSSOM, que la CSP n'encadre pas.
 
 use std::path::{Path, PathBuf};
 
@@ -37,7 +41,7 @@ pub fn content_security_policy(script_hashes: &[String]) -> String {
         script_src.push_str(&format!(" '{h}'"));
     }
     format!(
-        "default-src 'self'; script-src {script_src}; style-src 'self' 'unsafe-inline'; \
+        "default-src 'self'; script-src {script_src}; style-src 'self'; \
          img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; \
          object-src 'none'; frame-src 'self'; frame-ancestors 'none'; \
          base-uri 'self'; form-action 'self'"
@@ -84,9 +88,10 @@ mod tests {
     }
 
     #[test]
-    fn pas_de_unsafe_inline_pour_les_scripts() {
+    fn aucun_unsafe_ni_style_en_ligne() {
         let csp = content_security_policy(&["sha256-abc".into()]);
         assert!(csp.contains("script-src 'self' 'sha256-abc';"));
-        assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
+        assert!(csp.contains("style-src 'self';"));
+        assert!(!csp.contains("unsafe"), "{csp}");
     }
 }

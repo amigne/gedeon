@@ -56,6 +56,11 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   à une version précédente ne lit plus les secrets rechiffrés : il faudrait les ressaisir.
 - `gedeon restore` demande désormais confirmation après avoir affiché le résumé de
   l'archive. Dans un script (sans terminal), ajoutez `--yes`.
+- **HSTS** : avec le cookie sécurisé (`session.cookie_secure = true`, par défaut), Gedeon
+  envoie désormais `Strict-Transport-Security: max-age=31536000`. Un navigateur qui a vu
+  cet en-tête refusera HTTP pour ce nom d'hôte pendant un an : ne repassez pas une
+  instance en HTTP sous le même nom. Un en-tête posé par votre reverse proxy reste
+  prioritaire. Détails : [docs/installation.md](docs/installation.md#5-https).
 
 ### Ajouté
 
@@ -209,6 +214,21 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   MIME de chaque fichier d'après son contenu (un type inconnu est écarté, un type
   différent corrigé et signalé). La documentation demande une archive venue d'un
   emplacement de confiance.
+- **Image Docker et CI** (issue #35) : images de base `node`, `rust` et `debian` fixées par
+  leur empreinte d'index multi-architecture dans `docker/Dockerfile`, avec Dependabot
+  (`.github/dependabot.yml`, écosystèmes `docker` et `github-actions`) ; pnpm installé
+  par Corepack et vérifié par l'empreinte SHA-512 du champ `packageManager` de
+  `frontend/package.json` et `e2e/package.json` (pnpm 12 l'inscrit aussi dans
+  `pnpm-lock.yaml`), seule source de la version pour `pnpm/action-setup` ; version de
+  `cargo-audit` fixée dans la CI.
+- **CSP sans style en ligne** (issue #36) : `style-src 'self'` au lieu de
+  `'self' 'unsafe-inline'`, conformément à SECURITY.md. L'attribut `style=` de
+  `app.html` devient une classe ; celui de la zone d'annonce de SvelteKit
+  (`#svelte-announcer`) est converti au build en directives `style:` (CSSOM) ; page
+  d'erreur de dernier recours (`src/error.html`) sans `<style>`. Nouveau test de bout en
+  bout : aucune violation de la CSP sur les pages principales.
+- **HSTS** (issue #37) : `Strict-Transport-Security: max-age=31536000` émis quand le
+  cookie de session est sécurisé, sans écraser un en-tête déjà posé.
 
 ## [0.0.2] - 2026-12-14
 

@@ -40,7 +40,9 @@ Documentation :
 
 ## Développement
 
-Prérequis : Rust (stable), Node.js 22 et pnpm, Docker.
+Prérequis : Rust (stable), Node.js 22 et pnpm, Docker. La version de pnpm (et son
+empreinte) est fixée par le champ `packageManager` de `frontend/package.json` ;
+`corepack enable pnpm` l'installe et la vérifie.
 
 ```sh
 # Base de données de développement (écoute uniquement en local)
