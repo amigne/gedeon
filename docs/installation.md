@@ -74,7 +74,6 @@ cp .env.example .env
 Pour une installation dédiée, les valeurs typiques sont :
 
 ```bash
-GEDEON_IMAGE=ghcr.io/amigne/gedeon:0.0.2
 GEDEON_UID=…            # id -u gedeon
 GEDEON_GID=…            # id -g gedeon
 GEDEON_DATA_DIR=/srv/gedeon/data
@@ -171,7 +170,7 @@ le réseau.
 ## 6. Démarrage
 
 ```bash
-docker compose pull          # ou : docker compose build
+docker compose pull          # image publiée sur ghcr.io
 docker compose up -d
 docker compose ps            # db, app et worker « running » / « healthy »
 docker compose run --rm app user create --role admin <identifiant>
