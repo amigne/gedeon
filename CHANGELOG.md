@@ -8,6 +8,11 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Remarques de mise à jour
 
+- `compose.yaml` ne construit plus l'image : par défaut, il utilise l'image publiée de sa
+  version (`ghcr.io/amigne/gedeon:X.Y.Z`). Si vous construisiez avec
+  `docker compose up -d --build`, construisez l'image à part (`docker build -t gedeon:local
+  -f docker/Dockerfile .`) et indiquez `GEDEON_IMAGE=gedeon:local` dans `.env`
+  ([docs/exploitation.md](docs/exploitation.md#construire-limage)).
 - L'image de la base est désormais fixée par sa version et son empreinte
   (`pgvector/pgvector:1.0.0-pg18-trixie@sha256:…`, la même image que celle de la 0.0.2).
   Récupérez le nouveau `compose.yaml` ; si vous fixez l'image de `db` vous-même, voir
@@ -29,7 +34,7 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 ### Ajouté
 
 - `.env.example` : modèle commenté du fichier `.env` (`cp .env.example .env`), avec
-  l'image publiée et toutes les variables de `compose.yaml`.
+  toutes les variables de `compose.yaml`.
 - **Valeurs candidates et auto-confirmation** (F-64, issue #8) : chaque champ de
   classement reçoit des candidats (humain, import, Gedeon, IA) avec leur confiance ; la
   valeur retenue est écrite sur le document, avec sa provenance dans `metadata.json`.

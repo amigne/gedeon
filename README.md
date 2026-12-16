@@ -19,8 +19,8 @@ HTTPS par Caddy. En bref :
 
 ```sh
 ./scripts/init-secrets.sh                 # mot de passe de la base, clé maîtresse
-cp .env.example .env                      # image publiée, dossiers, fuseau… (à relire)
-docker compose up -d                      # écoute sur 127.0.0.1:8080
+cp .env.example .env                      # facultatif : dossiers, fuseau, sauvegardes…
+docker compose up -d                      # image publiée (ghcr.io), écoute sur 127.0.0.1:8080
 docker compose run --rm app user create --role admin <identifiant>
 ```
 
