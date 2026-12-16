@@ -38,6 +38,9 @@ pub fn router(max_request_bytes: usize) -> Router<AppState> {
         .route("/{id}/shipment", delete(leave_shipment))
         .route("/{id}/merge", post(merge))
         .route("/bulk", post(bulk))
+        .route("/confirm", post(confirm_many))
+        .route("/{id}/confirm", post(confirm))
+        .route("/{id}/unconfirm", post(unconfirm))
         .route("/archive", get(archive_selection))
         .route("/{id}/links", post(link))
         .route("/{id}/links/{other}", delete(unlink))
@@ -229,11 +232,49 @@ async fn add_files(
 
 async fn update(
     State(s): State<AppState>,
-    _: Writer,
+    Writer(auth): Writer,
     Path(id): Path<Uuid>,
     Json(upd): Json<Update>,
 ) -> ApiResult<Json<Detail>> {
-    Ok(Json(documents::update(&s.pool, &s.storage, id, upd).await?))
+    Ok(Json(
+        documents::update(&s.pool, &s.storage, id, upd, &auth.actor()).await?,
+    ))
+}
+
+/// Valider (F-20) : les valeurs retenues deviennent finales, le document est confirmé.
+async fn confirm(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Detail>> {
+    documents::confirm(&s.pool, &s.storage, id, &auth.actor()).await?;
+    Ok(Json(documents::get(&s.pool, id).await?))
+}
+
+#[derive(Deserialize)]
+struct ConfirmMany {
+    ids: Vec<Uuid>,
+}
+
+/// Valider en lot depuis la liste.
+async fn confirm_many(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Json(req): Json<ConfirmMany>,
+) -> ApiResult<Json<documents::ConfirmResult>> {
+    Ok(Json(
+        documents::confirm_many(&s.pool, &s.storage, &req.ids, &auth.actor()).await?,
+    ))
+}
+
+/// Renvoyer à classer : le document repasse non confirmé, ses valeurs restent.
+async fn unconfirm(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Detail>> {
+    documents::unconfirm(&s.pool, &s.storage, id, &auth.actor()).await?;
+    Ok(Json(documents::get(&s.pool, id).await?))
 }
 
 async fn trash(
@@ -569,7 +610,7 @@ async fn bulk(
     Writer(auth): Writer,
     Json(req): Json<organize::BulkUpdate>,
 ) -> ApiResult<Json<organize::BulkResult>> {
-    let out = organize::bulk_update(&s.pool, &s.storage, &req).await?;
+    let out = organize::bulk_update(&s.pool, &s.storage, &req, &auth.actor()).await?;
     audit::record(
         &s.pool,
         &auth.actor(),

@@ -84,9 +84,9 @@
 					? 's'
 					: ''}.
 				{#if report.documents.length === 1}
-					<a href="/documents/{report.documents[0].id}?file=inbox">Classer maintenant</a>
+					<a href="/documents/{report.documents[0].id}?file=unconfirmed">Classer maintenant</a>
 				{:else}
-					<a href="/documents?status=inbox">Voir les documents à classer</a>
+					<a href="/documents?status=unconfirmed">Voir les documents non confirmés</a>
 				{/if}
 			</p>
 		{/if}

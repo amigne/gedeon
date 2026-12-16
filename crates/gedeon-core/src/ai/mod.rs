@@ -36,7 +36,6 @@ use uuid::Uuid;
 use crate::audit::{self, Actor};
 use crate::config::AiConfig;
 use crate::crypto::SecretBox;
-use crate::suggest::Suggestions;
 use crate::{Error, Result, catalog, documents, jobs};
 
 pub use prompt::{INSTRUCTIONS, Proposal};
@@ -993,15 +992,7 @@ impl Ai {
                 ));
             }
         };
-        sqlx::query(
-            "UPDATE documents SET ai_suggestions = $2, ai_suggested_at = now(), ai_error = NULL
-             WHERE id = $1",
-        )
-        .bind(id)
-        .bind(serde_json::to_value(&proposal).unwrap_or_default())
-        .execute(pool)
-        .await?;
-        apply_to_suggestions(pool, id).await?;
+        store_proposal(pool, id, &proposal).await?;
         Ok(Classified {
             proposal,
             usage: u,
@@ -1039,104 +1030,83 @@ async fn note_failure(pool: &PgPool, id: Uuid, msg: String, done: bool) -> Resul
 
 const WHY: &str = "proposition de l'IA";
 
-/// Retire des suggestions ce qui venait d'une proposition précédente de l'IA.
-fn strip(s: &mut Suggestions) {
-    let from_ai: Vec<String> = s
-        .reasons
-        .iter()
-        .filter(|(_, v)| v.as_str() == WHY)
-        .map(|(k, _)| k.clone())
-        .collect();
-    for k in from_ai {
-        s.reasons.remove(&k);
-        match k.as_str() {
-            "category_id" => s.category_id = None,
-            "correspondent_id" => s.correspondent_id = None,
-            "new_correspondent" => s.new_correspondent = None,
-            "document_date" => s.document_date = None,
-            "tag_ids" => s.tag_ids.clear(),
-            "split_after" => s.split_after.clear(),
-            f => {
-                if let Some(id) = f.strip_prefix("field:").and_then(|i| i.parse().ok()) {
-                    s.fields.remove(&id);
-                }
-            }
-        }
-    }
-}
+/// Confiance de l'IA tant que la réponse ne donne pas de niveau par champ.
+pub const DEFAULT_CONFIDENCE: f32 = 0.5;
 
-/// Complète les suggestions par la proposition de l'IA, sans rien remplacer :
-/// règles, correspondants reconnus et documents semblables priment.
-pub fn merge(s: &mut Suggestions, p: &Proposal) {
-    strip(s);
-    let why = |s: &mut Suggestions, k: &str| {
-        s.reasons.entry(k.to_owned()).or_insert_with(|| WHY.into());
+/// Candidats tirés d'une proposition de l'IA (F-64).
+pub fn to_candidates(p: &Proposal) -> Vec<crate::candidates::New> {
+    use crate::candidates::{Key, New, Source, Val};
+    let new = |key: Key, value: Val| {
+        New::new(key, value, Source::Ai, "medium", DEFAULT_CONFIDENCE).because(WHY)
     };
-    if s.category_id.is_none() && p.category_id.is_some() {
-        s.category_id = p.category_id;
-        why(s, "category_id");
+    let mut out = Vec::new();
+    if let Some(c) = p.category_id {
+        out.push(new(Key::Category, Val::Id(c)));
     }
-    if s.correspondent_id.is_none() {
-        if p.correspondent_id.is_some() {
-            s.correspondent_id = p.correspondent_id;
-            s.new_correspondent = None;
-            why(s, "correspondent_id");
-        } else if s.new_correspondent.is_none() && p.new_correspondent.is_some() {
-            s.new_correspondent.clone_from(&p.new_correspondent);
-            why(s, "new_correspondent");
-        }
+    if let Some(c) = p.correspondent_id {
+        out.push(new(Key::Correspondent, Val::Id(c)));
+    } else if let Some(n) = &p.new_correspondent {
+        out.push(new(Key::Correspondent, Val::New(n.clone())));
     }
-    if s.document_date.is_none() && p.document_date.is_some() {
-        s.document_date = p.document_date;
-        why(s, "document_date");
+    if let Some(d) = p.document_date {
+        out.push(new(Key::Date, Val::Date(d)));
     }
     for (f, v) in &p.fields {
-        if !s.fields.contains_key(f) {
-            s.fields.insert(*f, v.clone());
-            why(s, &format!("field:{f}"));
+        if !v.is_null() {
+            out.push(new(Key::Custom(*f), Val::Json(v.clone())));
         }
     }
-    let before = s.tag_ids.len();
     for t in &p.tag_ids {
-        if !s.tag_ids.contains(t) {
-            s.tag_ids.push(*t);
-        }
+        out.push(new(Key::Tag(*t), Val::Tag(true)));
     }
-    if s.tag_ids.len() > before {
-        why(s, "tag_ids");
-    }
-    if s.split_after.is_empty() && !p.split_after.is_empty() {
-        s.split_after.clone_from(&p.split_after);
-        why(s, "split_after");
-    }
+    out
 }
 
-/// Fusionne la proposition enregistrée dans les suggestions du document (après la
-/// proposition, ou après un retraitement qui a recalculé les suggestions).
-pub async fn apply_to_suggestions(pool: &PgPool, id: Uuid) -> Result<()> {
-    // Écriture conditionnelle (voir `documents::replace_suggestions`) : une mise à
-    // jour concurrente (voisins de la recherche par le sens) n'est pas écrasée.
-    for _ in 0..5 {
-        let row: Option<(serde_json::Value, serde_json::Value)> = sqlx::query_as(
-            "SELECT coalesce(suggestions, '{}'::jsonb), ai_suggestions FROM documents
-             WHERE id = $1 AND ai_suggestions IS NOT NULL AND status <> 'filed'
-               AND deleted_at IS NULL",
-        )
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
-        let Some((current, ai)) = row else {
-            return Ok(());
-        };
-        let mut s: Suggestions = serde_json::from_value(current.clone()).unwrap_or_default();
-        let Ok(p) = serde_json::from_value::<Proposal>(ai) else {
-            return Ok(());
-        };
-        merge(&mut s, &p);
-        if documents::replace_suggestions(pool, id, &current, &s).await? {
-            return Ok(());
+/// Enregistre une proposition de l'IA : ses candidats remplacent ceux de la
+/// proposition précédente (sauf pour un document confirmé, exclu de tout recalcul).
+/// L'appelant recalcule ensuite l'état (`candidates::recompute`).
+pub async fn store_proposal(pool: &PgPool, id: Uuid, p: &Proposal) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let confirmed: Option<bool> = sqlx::query_scalar(
+        "UPDATE documents SET ai_suggested_at = now(), ai_error = NULL,
+             ai_split_after = CASE WHEN status = 'confirmed' THEN ai_split_after ELSE $2 END
+         WHERE id = $1 RETURNING status = 'confirmed'",
+    )
+    .bind(id)
+    .bind(
+        p.split_after
+            .iter()
+            .filter_map(|n| i32::try_from(*n).ok())
+            .collect::<Vec<_>>(),
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    match confirmed {
+        Some(false) => {
+            crate::candidates::replace(
+                &mut tx,
+                id,
+                crate::candidates::Source::Ai,
+                crate::candidates::Scope::All,
+                &to_candidates(p),
+            )
+            .await?;
         }
+        // Document confirmé : la proposition est gardée dans l'historique (candidats
+        // caducs d'emblée), sans effet sur ses valeurs.
+        Some(true) => {
+            crate::candidates::add(&mut tx, id, &to_candidates(p)).await?;
+            sqlx::query(
+                "UPDATE document_candidates SET stale_at = now()
+                 WHERE document_id = $1 AND source = 'ai' AND stale_at IS NULL",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        None => {}
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1149,13 +1119,13 @@ pub async fn wants_auto(pool: &PgPool, id: Uuid) -> Result<bool> {
             SELECT 1 FROM documents d, ai_settings s
             WHERE d.id = $1 AND s.enabled AND s.secret IS NOT NULL
               AND s.enabled_at IS NOT NULL AND d.created_at >= s.enabled_at
-              AND d.status = 'inbox' AND d.deleted_at IS NULL
+              AND d.status = 'unconfirmed' AND d.deleted_at IS NULL
               AND d.ai_suggested_at IS NULL AND btrim(d.content) <> ''
               AND NOT EXISTS (SELECT 1 FROM document_tags dt JOIN tags t ON t.id = dt.tag_id
                               WHERE dt.document_id = d.id AND t.name = 'from:mayan')
-              AND (d.suggestions->>'category_id' IS NULL
-                   OR d.suggestions->>'correspondent_id' IS NULL
-                   OR d.suggestions->>'document_date' IS NULL)
+              AND (SELECT count(DISTINCT c.field) FROM document_candidates c
+                   WHERE c.document_id = d.id AND c.stale_at IS NULL
+                     AND c.field IN ('category', 'correspondent', 'date')) < 3
               AND NOT EXISTS (SELECT 1 FROM ai_usage u
                               WHERE u.month = $2 AND u.capped_at IS NOT NULL))",
     )
@@ -1165,10 +1135,9 @@ pub async fn wants_auto(pool: &PgPool, id: Uuid) -> Result<bool> {
     .await?)
 }
 
-/// Après le traitement d'un document : fusion d'une proposition existante et mise
-/// en file d'une proposition automatique si besoin.
+/// Après le traitement d'un document : mise en file d'une proposition automatique
+/// si besoin (les candidats d'une proposition existante sont conservés).
 pub async fn after_processing(pool: &PgPool, id: Uuid) -> Result<()> {
-    apply_to_suggestions(pool, id).await?;
     if wants_auto(pool, id).await? {
         jobs::enqueue(pool, jobs::AI_CLASSIFY, id, jobs::PRIORITY_BACKGROUND).await?;
     }
@@ -1221,15 +1190,8 @@ mod tests {
     }
 
     #[test]
-    fn fusion_sans_ecraser_les_regles() {
-        let rule_cat = Uuid::from_u128(1);
-        let mut s = Suggestions {
-            category_id: Some(rule_cat),
-            tag_ids: vec![Uuid::from_u128(5)],
-            ..Default::default()
-        };
-        s.reasons.insert("category_id".into(), "règle « X »".into());
-        s.reasons.insert("tag_ids".into(), "règle « X »".into());
+    fn proposition_en_candidats() {
+        use crate::candidates::{Key, Source, Val};
         let p = Proposal {
             category_id: Some(Uuid::from_u128(2)),
             new_correspondent: Some(crate::suggest::NewCorrespondent {
@@ -1241,24 +1203,13 @@ mod tests {
             split_after: vec![1],
             ..Default::default()
         };
-        merge(&mut s, &p);
-        assert_eq!(s.category_id, Some(rule_cat));
-        assert_eq!(s.reasons["category_id"], "règle « X »");
-        assert_eq!(s.new_correspondent.as_ref().unwrap().name, "Nouveau");
-        assert_eq!(s.reasons["document_date"], "proposition de l'IA");
-        assert_eq!(s.tag_ids.len(), 2);
-        assert_eq!(s.reasons["tag_ids"], "règle « X »");
-        assert_eq!(s.split_after, vec![1]);
-
-        // Nouvelle proposition : elle remplace la précédente, pas les règles.
-        let p2 = Proposal {
-            correspondent_id: Some(Uuid::from_u128(9)),
-            ..Default::default()
-        };
-        merge(&mut s, &p2);
-        assert_eq!(s.category_id, Some(rule_cat));
-        assert_eq!(s.correspondent_id, Some(Uuid::from_u128(9)));
-        assert!(s.new_correspondent.is_none() && s.document_date.is_none());
-        assert!(s.split_after.is_empty() && !s.reasons.contains_key("split_after"));
+        let c = to_candidates(&p);
+        assert_eq!(c.len(), 5);
+        assert!(c.iter().all(|c| c.source == Source::Ai));
+        assert!(
+            c.iter()
+                .any(|c| c.key == Key::Correspondent && matches!(c.value, Val::New(_)))
+        );
+        assert!(c.iter().any(|c| c.key == Key::Tag(Uuid::from_u128(6))));
     }
 }

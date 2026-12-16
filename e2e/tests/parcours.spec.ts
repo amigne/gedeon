@@ -70,9 +70,8 @@ test('dépôt, traitement, classement, recherche, téléchargement et corbeille'
 	// Classement.
 	await page.getByLabel('Titre').fill(`Facture garage ${word}`);
 	await page.getByLabel(/^Catégorie/).selectOption({ label: 'Facture' });
-	await page.locator('select').filter({ hasText: 'À classer' }).selectOption('filed');
-	const saved = page.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().includes('/api/v1/documents/'));
-	await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
+	const saved = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/confirm'));
+	await page.getByRole('button', { name: 'Valider et suivant' }).click();
 	expect((await saved).status()).toBe(200);
 
 	// Recherche plein texte depuis la liste.
@@ -87,7 +86,8 @@ test('dépôt, traitement, classement, recherche, téléchargement et corbeille'
 	// Téléchargement de l'original : contenu identique, servi en pièce jointe.
 	const docId = page.url().split('/documents/')[1].split('?')[0];
 	const detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
-	expect(detail.status).toBe('filed');
+	expect(detail.status).toBe('confirmed');
+	expect(detail.confirmed_by).toBeTruthy();
 	expect(detail.document_date).toBe('2025-03-14');
 	const fileId = detail.files[0].id;
 	const res = await page.request.get(`/api/v1/documents/${docId}/files/${fileId}/content?download=true`);
@@ -355,7 +355,8 @@ test('classification par l’IA : réglages, proposition automatique et manuelle
 	expect(settings).not.toContain('sk-ant-e2e');
 	expect(JSON.parse(settings).has_key).toBe(true);
 
-	// Nouveau document : la proposition arrive après l'OCR, sans validation automatique.
+	// Nouveau document : la proposition arrive après l'OCR ; à 50 %, elle est retenue
+	// sans que le document soit confirmé.
 	await page.goto('/');
 	await page.locator('input[type="file"]').setInputFiles({
 		name: `scan ${word}.pdf`,
@@ -365,12 +366,14 @@ test('classification par l’IA : réglages, proposition automatique et manuelle
 	await expect(page.getByText('1 document ajouté')).toBeVisible();
 	await page.getByRole('link', { name: 'Classer maintenant' }).click();
 	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText('Facture', { timeout: 90_000 });
-	await expect(page.getByText('suggéré · proposition de l\'IA').first()).toBeVisible();
 	await expect(page.getByLabel(/^Montant/)).toHaveValue('84.20');
 	const docId = page.url().split('/documents/')[1].split('?')[0];
 	let detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
-	expect(detail.category_id).toBeNull();
-	expect(detail.status).toBe('inbox');
+	expect(detail.category_id).not.toBeNull();
+	expect(detail.status).toBe('unconfirmed');
+	expect(
+		detail.candidates.candidates.some((c: { source: string; field: string }) => c.source === 'ai' && c.field === 'category')
+	).toBe(true);
 
 	// Correspondant absent du catalogue : créé seulement à la demande.
 	await expect(page.getByText(/« Électricité du Lac », absent de la liste/)).toBeVisible();
@@ -382,7 +385,12 @@ test('classification par l’IA : réglages, proposition automatique et manuelle
 	await expect(page.getByText(/Proposition de l’IA reçue/)).toBeVisible();
 	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
 	expect(detail.ai_error).toBeNull();
-	expect(detail.suggestions.correspondent_id).toBeTruthy();
+	expect(
+		detail.candidates.candidates.some(
+			(c: { source: string; field: string; value: unknown; stale_at: string | null }) =>
+				c.source === 'ai' && c.field === 'correspondent' && typeof c.value === 'string' && !c.stale_at
+		)
+	).toBe(true);
 
 	// Suivi de la consommation.
 	const usage = await (await page.request.get('/api/v1/settings/ai/usage')).json();
@@ -458,14 +466,15 @@ test('IA : relecture des pages choisies et reprise du fonds migré par lots (fau
 	expect(rereads.length).toBeGreaterThan(0);
 	for (const e of rereads) expect(JSON.stringify(e.details)).not.toContain(word);
 
-	// Reprise : le document devient « migré ».
+	// Reprise : le document devient « migré » ; sa catégorie, proposée par l'IA à
+	// l'arrivée, est retirée à la main pour créer un écart.
 	const me = await (await page.request.get('/api/v1/auth/me')).json();
 	const headers = { 'x-csrf-token': me.csrf_token };
 	const tag = await page.request.post('/api/v1/tags', { data: { name: 'from:mayan' }, headers });
 	expect(tag.status()).toBe(201);
 	const tagId = (await tag.json()).id;
 	const patched = await page.request.patch(`/api/v1/documents/${docId}`, {
-		data: { tag_ids: [tagId] },
+		data: { tag_ids: [tagId], category_id: null },
 		headers
 	});
 	expect(patched.status()).toBe(200);
@@ -496,9 +505,9 @@ test('IA : relecture des pages choisies et reprise du fonds migré par lots (fau
 	await page.goto('/documents?ai_gap=true');
 	await page.getByRole('link', { name: new RegExp(word) }).first().click();
 	await expect(page.getByRole('heading', { name: 'Écart avec la proposition de l’IA' })).toBeVisible();
-	// Document à classer : la proposition pré-remplit déjà la fiche ; on vide la catégorie
-	// pour l'appliquer depuis le tableau des écarts.
-	await page.getByLabel(/^Catégorie/).selectOption('');
+	// Catégorie retirée à la main (valeur humaine, finale) : la proposition s'applique
+	// depuis le tableau des écarts.
+	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText(/^—|^$/);
 	await page.getByRole('row', { name: /Catégorie/ }).getByRole('button', { name: 'Appliquer' }).click();
 	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText('Facture');
 	// Sans enregistrer : « Marquer comme examiné » enregistre la proposition appliquée (issue #6).

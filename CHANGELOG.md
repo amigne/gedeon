@@ -17,9 +17,20 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   documents, tous issus d'un découpage, et absents des recherches enregistrées. Le titre
   de ces dossiers n'est pas conservé ; les autres dossiers ne changent pas. Le worker
   réécrit ensuite le `metadata.json` des documents concernés.
+- **Valeurs candidates (F-64)** : une migration **irréversible** convertit les états
+  (`classé` → `confirmé`, `à classer` et `à vérifier` → `non confirmé`), reconstitue les
+  candidates à partir des valeurs, suggestions et propositions existantes, puis supprime
+  les anciennes colonnes. Sauvegardez avant la mise à jour. Détails :
+  [docs/exploitation.md](docs/exploitation.md#passage-au-modèle-des-candidats-migration-irréversible).
 
 ### Ajouté
 
+- **Valeurs candidates et auto-confirmation** (F-64, issue #8) : chaque champ de
+  classement reçoit des candidats (humain, import, Gedeon, IA) avec leur confiance ; la
+  valeur retenue est écrite sur le document, avec sa provenance dans `metadata.json`.
+  Nouveaux états `non confirmé`, `auto-confirmé`, `à contrôler` et `confirmé` ; **Valider**
+  (aussi en lot) et **Renvoyer à classer** ; réglage de l'auto-confirmation (activée par
+  défaut, seuil 85 %, écart 30 points), journalisé.
 - Commande `gedeon backup keygen` : génère une clé age post-quantique pour les
   sauvegardes, comme `age-keygen -pq`, sans installer age 1.3 (issue #1). La clé privée va
   dans un fichier (`-o`, mode 600, jamais écrasé) ou sur la sortie standard, la clé

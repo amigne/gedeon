@@ -18,7 +18,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::storage::Storage;
-use crate::{Error, Result, jobs};
+use crate::{Error, Result, candidates, jobs};
 
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
@@ -64,6 +64,49 @@ struct Meta {
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     deleted_at: Option<DateTime<Utc>>,
+    /// Confirmation humaine (F-64) ; absente des fichiers écrits avant.
+    #[serde(default)]
+    confirmed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    confirmed_by: Option<String>,
+    /// Origine et score de chaque valeur retenue.
+    #[serde(default)]
+    values: MetaValues,
+}
+
+#[derive(Deserialize, Default)]
+struct MetaValues {
+    category: Option<Provenance>,
+    correspondent: Option<Provenance>,
+    document_date: Option<Provenance>,
+    #[serde(default)]
+    tags: HashMap<String, Provenance>,
+    #[serde(default)]
+    fields: HashMap<String, Provenance>,
+}
+
+#[derive(Deserialize, Clone)]
+struct Provenance {
+    origin: String,
+    score: f64,
+}
+
+/// Candidat reconstitué d'une valeur retenue : son origine et son score, sinon
+/// `fallback` (fichier écrit avant F-64).
+fn candidate(
+    key: candidates::Key,
+    value: candidates::Val,
+    p: Option<&Provenance>,
+    fallback: (candidates::Source, f32),
+) -> candidates::New {
+    let (source, confidence) = p
+        .and_then(|p| {
+            #[allow(clippy::cast_possible_truncation)]
+            let c = (p.score / 100.0).clamp(0.0, 1.0) as f32;
+            candidates::Source::from_origin(&p.origin).map(|s| (s, c))
+        })
+        .unwrap_or(fallback);
+    candidates::New::new(key, value, source, "rebuild", confidence)
 }
 
 #[derive(Deserialize)]
@@ -122,7 +165,15 @@ fn reread_of(f: &MetaFile) -> (Value, usize) {
     (Value::Object(out), dropped)
 }
 
-const STATUSES: &[&str] = &["inbox", "filed", "review"];
+/// États reconnus, et anciens états (avant F-64) convertis.
+fn status_of(s: &str) -> &'static str {
+    match s {
+        "confirmed" | "filed" => "confirmed",
+        "auto" => "auto",
+        "sample" => "sample",
+        _ => "unconfirmed",
+    }
+}
 const FIELD_KINDS: &[&str] = &["text", "number", "monetary", "date", "select", "boolean"];
 
 /// Catalogue reconstruit au fil des documents (noms insensibles à la casse).
@@ -275,11 +326,15 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
                 .push(format!("{rel} : métadonnées incohérentes, dossier ignoré"));
             continue;
         }
-        let status = if STATUSES.contains(&meta.status.as_str()) {
-            meta.status.as_str()
+        let status = status_of(&meta.status);
+        // Valeurs sans origine connue (fichier antérieur à F-64) : humaines si le
+        // document est confirmé ou n'a pas été importé, importées sinon.
+        let fallback = if status != "confirmed" && !meta.external_refs.is_empty() {
+            (candidates::Source::Import, 0.75)
         } else {
-            "inbox"
+            (candidates::Source::Human, 1.0)
         };
+        let mut found: Vec<candidates::New> = Vec::new();
         let title: String = meta.title.trim().chars().take(300).collect();
         let title = if title.is_empty() {
             "Document".to_owned()
@@ -385,6 +440,42 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
         .execute(&mut *tx)
         .await?;
         report.documents += 1;
+        if status == "confirmed" {
+            sqlx::query(
+                "UPDATE documents SET confirmed_at = coalesce($2, updated_at), confirmed_by_name = $3,
+                     confirmed_by = (SELECT id FROM users WHERE lower(username) = lower($3))
+                 WHERE id = $1",
+            )
+            .bind(meta.id)
+            .bind(meta.confirmed_at)
+            .bind(meta.confirmed_by.as_deref())
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(c) = category {
+            found.push(candidate(
+                candidates::Key::Category,
+                candidates::Val::Id(c),
+                meta.values.category.as_ref(),
+                fallback,
+            ));
+        }
+        if let Some(c) = correspondent {
+            found.push(candidate(
+                candidates::Key::Correspondent,
+                candidates::Val::Id(c),
+                meta.values.correspondent.as_ref(),
+                fallback,
+            ));
+        }
+        if let Some(d) = meta.document_date {
+            found.push(candidate(
+                candidates::Key::Date,
+                candidates::Val::Date(d),
+                meta.values.document_date.as_ref(),
+                fallback,
+            ));
+        }
         if let Some(sh) = meta.shipment {
             if cat.shipments.insert(sh) {
                 sqlx::query("INSERT INTO shipments (id) VALUES ($1)")
@@ -453,6 +544,12 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
+            found.push(candidate(
+                candidates::Key::Tag(id),
+                candidates::Val::Tag(true),
+                meta.values.tags.get(t),
+                fallback,
+            ));
         }
 
         for f in &meta.fields {
@@ -502,7 +599,15 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
                 .bind(&f.value)
                 .execute(&mut *tx)
                 .await?;
+            found.push(candidate(
+                candidates::Key::Custom(field_id),
+                candidates::Val::Json(f.value.clone()),
+                meta.values.fields.get(name),
+                fallback,
+            ));
         }
+        // Valeurs retenues : seuls candidats conservés dans metadata.json (F-64).
+        candidates::add(&mut tx, meta.id, &found).await?;
 
         for (pos, folder) in meta.folders.iter().enumerate() {
             if let std::collections::hash_map::Entry::Vacant(e) = cat.folders.entry(folder.id) {
@@ -561,7 +666,7 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
         .rows_affected();
         report.links += n;
     }
-    // Texte, suggestions et index : réextraits en tâche de fond.
+    // Texte, candidats de Gedeon, état et index : recalculés en tâche de fond.
     sqlx::query("INSERT INTO jobs (kind, document_id, priority) SELECT $1, id, $2 FROM documents")
         .bind(jobs::PROCESS_DOCUMENT)
         .bind(jobs::PRIORITY_BACKGROUND)

@@ -492,6 +492,35 @@ fn files_on_disk(dir: &std::path::Path) -> Vec<String> {
     out
 }
 
+/// Valeur la plus forte proposée pour un champ (candidats actifs, F-64) ; `field_id` :
+/// étiquette ou champ personnalisé.
+fn proposed<'a>(d: &'a Value, field: &str, field_id: Option<&str>) -> &'a Value {
+    d["candidates"]["fields"]
+        .as_array()
+        .and_then(|fs| {
+            fs.iter()
+                .find(|f| f["field"] == field && field_id.is_none_or(|id| f["field_id"] == id))
+        })
+        .map_or(&Value::Null, |f| &f["options"][0]["value"])
+}
+
+/// Candidats actifs d'un champ.
+fn active_candidates<'a>(d: &'a Value, field: &str) -> Vec<&'a Value> {
+    d["candidates"]["candidates"]
+        .as_array()
+        .map(|c| {
+            c.iter()
+                .filter(|c| c["field"] == field && c["stale_at"].is_null())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Valider un document (F-20).
+async fn confirm(c: &mut Client, id: &str) -> Reply {
+    c.post(&format!("/documents/{id}/confirm"), json!({})).await
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn depot_doublons_et_types_refuses(pool: PgPool) {
     let dir = tempfile::tempdir().unwrap();
@@ -515,7 +544,7 @@ async fn depot_doublons_et_types_refuses(pool: PgPool) {
     assert_eq!(r.body["rejected"][0]["name"], "virus.pdf");
     let doc = &r.body["documents"][0];
     assert_eq!(doc["title"], "Facture EDF");
-    assert_eq!(doc["status"], "inbox");
+    assert_eq!(doc["status"], "unconfirmed");
     assert_eq!(doc["files"][0]["mime_type"], "application/pdf");
     assert_eq!(doc["files"][0]["stored_name"], "01-Facture-EDF.pdf");
     let id = doc["id"].as_str().unwrap().to_owned();
@@ -572,7 +601,7 @@ async fn depot_doublons_et_types_refuses(pool: PgPool) {
     assert_eq!(r.body["documents"][0]["files"].as_array().unwrap().len(), 2);
 
     // Liste.
-    let r = c.get("/documents?status=inbox").await;
+    let r = c.get("/documents?status=unconfirmed").await;
     assert_eq!(r.body["total"], 3);
     let r = c.get("/documents?q=edf").await;
     assert_eq!(r.body["total"], 1);
@@ -620,15 +649,25 @@ async fn classement_champs_obligatoires_et_metadata(pool: PgPool) {
         StatusCode::CONFLICT
     );
 
-    // Classement refusé sans le champ obligatoire.
+    // Validation refusée sans catégorie, puis sans le champ obligatoire.
+    let r = confirm(&mut c, &id).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body["message"].as_str().unwrap().contains("catégorie"));
     let r = c
         .send(
             "PATCH",
             &format!("/documents/{id}"),
-            Some(json!({ "status": "filed", "category_id": cat_id })),
+            Some(json!({ "category_id": cat_id })),
             true,
         )
         .await;
+    assert_eq!(r.status, StatusCode::OK);
+    // Valeur saisie : finale (candidat humain à 100 %).
+    let cands = active_candidates(&r.body, "category");
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0]["source"], "human");
+    assert_eq!(cands[0]["confidence"], 1.0);
+    let r = confirm(&mut c, &id).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(
         r.body["message"].as_str().unwrap().contains("Total"),
@@ -642,7 +681,6 @@ async fn classement_champs_obligatoires_et_metadata(pool: PgPool) {
             &format!("/documents/{id}"),
             Some(json!({
                 "title": "Révision voiture",
-                "status": "filed",
                 "category_id": cat_id,
                 "correspondent_id": corr_id,
                 "document_date": "2025-03-14",
@@ -653,8 +691,14 @@ async fn classement_champs_obligatoires_et_metadata(pool: PgPool) {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(r.body["status"], "filed");
+    // Tous les champs du minimum fixés par un humain : auto-confirmé.
+    assert_eq!(r.body["status"], "auto");
     assert_eq!(r.body["fields"][0]["value"], "1250.50");
+    let r = confirm(&mut c, &id).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["status"], "confirmed");
+    assert_eq!(r.body["confirmed_by"], "alice");
+    assert!(r.body["confirmed_at"].is_string());
 
     // metadata.json lisible sans Gedeon.
     let meta_path = files_on_disk(dir.path())
@@ -668,6 +712,11 @@ async fn classement_champs_obligatoires_et_metadata(pool: PgPool) {
     assert_eq!(meta["correspondent"], "Garage du Centre");
     assert_eq!(meta["tags"][0], "Impôts:2025");
     assert_eq!(meta["fields"][0]["value"], "1250.50");
+    assert_eq!(meta["status"], "confirmed");
+    assert_eq!(meta["confirmed_by"], "alice");
+    assert_eq!(meta["values"]["category"]["origin"], "humain");
+    assert_eq!(meta["values"]["category"]["score"], 100);
+    assert_eq!(meta["values"]["fields"]["Total"]["origin"], "humain");
 
     // Renommer l'étiquette met à jour metadata.json.
     let r = c
@@ -984,15 +1033,24 @@ async fn traitement_texte_date_et_suggestions(pool: PgPool) {
     assert!(d["content"].as_str().unwrap().contains("kWh"));
     assert!(d["files"][0]["processed_at"].is_string());
     assert_eq!(d["files"][0]["has_thumbnail"], false);
-    let s = &d["suggestions"];
-    assert_eq!(s["document_date"], "2025-03-14", "{s}");
-    assert_eq!(s["category_id"], facture.as_str());
-    assert_eq!(s["correspondent_id"], corr_id.as_str());
-    assert_eq!(s["tag_ids"][0], tag_id.as_str());
-    assert_eq!(s["reasons"]["category_id"], "règle « Électricité »");
-    // Les suggestions ne modifient pas le document.
-    assert!(d["category_id"].is_null());
-    assert_eq!(d["status"], "inbox");
+    assert_eq!(
+        proposed(&d, "date", None),
+        "2025-03-14",
+        "{}",
+        d["candidates"]
+    );
+    assert_eq!(proposed(&d, "category", None), facture.as_str());
+    assert_eq!(proposed(&d, "correspondent", None), corr_id.as_str());
+    assert_eq!(proposed(&d, "tag", Some(&tag_id)), true);
+    let cat = active_candidates(&d, "category");
+    assert_eq!(cat[0]["source"], "gedeon");
+    assert_eq!(cat[0]["method"], "rule");
+    assert_eq!(cat[0]["reason"], "règle « Électricité »");
+    // La valeur retenue s'applique au document, sans le confirmer.
+    assert_eq!(d["category_id"], facture.as_str());
+    assert_eq!(d["document_date"], "2025-03-14");
+    assert_eq!(d["tag_ids"][0], tag_id.as_str());
+    assert_eq!(d["status"], "unconfirmed");
 
     // Pas de vignette pour un fichier texte.
     let fid = d["files"][0]["id"].as_str().unwrap();
@@ -1031,8 +1089,15 @@ async fn traitement_texte_date_et_suggestions(pool: PgPool) {
             .await;
         let did = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
         let r = c
-            .send("PATCH", &format!("/documents/{did}"), Some(json!({ "category_id": contrat, "correspondent_id": corr_id, "status": "filed" })), true)
+            .send(
+                "PATCH",
+                &format!("/documents/{did}"),
+                Some(json!({ "category_id": contrat, "correspondent_id": corr_id })),
+                true,
+            )
             .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let r = confirm(&mut c, &did).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     }
     let r = c
@@ -1044,9 +1109,15 @@ async fn traitement_texte_date_et_suggestions(pool: PgPool) {
         .await;
     let lettre = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
     run_worker_once(&pool, dir.path()).await;
-    let s = &c.get(&format!("/documents/{lettre}")).await.body["suggestions"];
-    assert_eq!(s["correspondent_id"], corr_id.as_str());
-    assert_eq!(s["category_id"], contrat.as_str(), "{s}");
+    let d = c.get(&format!("/documents/{lettre}")).await.body;
+    assert_eq!(proposed(&d, "correspondent", None), corr_id.as_str());
+    assert_eq!(
+        proposed(&d, "category", None),
+        contrat.as_str(),
+        "{}",
+        d["candidates"]
+    );
+    assert_eq!(active_candidates(&d, "category")[0]["method"], "habit");
 
     // Relance : remet le document en file.
     let r = c
@@ -1307,48 +1378,52 @@ async fn fusion_detachement_lot_et_revue(pool: PgPool) {
     let b = c
         .post(
             "/documents/bulk",
-            json!({ "ids": all, "status": "filed", "category_id": null, "remove_tag_ids": [tag] }),
+            json!({ "ids": all, "category_id": null, "remove_tag_ids": [tag] }),
         )
         .await;
-    assert_eq!(b.body["updated"], 0, "{}", b.body);
-    assert_eq!(b.body["errors"].as_array().unwrap().len(), 3);
-    let b = c
-        .post(
-            "/documents/bulk",
-            json!({ "ids": all, "category_id": null }),
-        )
-        .await;
-    assert_eq!(b.body["updated"], 3);
+    assert_eq!(b.body["updated"], 3, "{}", b.body);
     assert!(c.get(&format!("/documents/{}", ids[2])).await.body["category_id"].is_null());
+    // Valeurs appliquées en lot : finales, sans valider les documents (F-25).
+    let one = c.get(&format!("/documents/{}", ids[2])).await.body;
+    assert_eq!(one["status"], "unconfirmed");
+    assert_eq!(active_candidates(&one, "category")[0]["source"], "human");
     assert_eq!(
         c.post("/documents/bulk", json!({ "ids": [] })).await.status,
         StatusCode::BAD_REQUEST
     );
 
-    // Revue : les écarts disparaissent quand le document quitte « à vérifier ».
-    sqlx::query("UPDATE documents SET status = 'review', review_notes = $2 WHERE id = $1::uuid")
-        .bind(&ids[2])
-        .bind(json!([{ "field": "title", "current": "note", "proposed": "Note de frais", "message": "titre Mayan" }]))
-        .execute(&pool)
-        .await
-        .unwrap();
-    let r = c.get("/documents?status=review").await;
-    assert_eq!(r.body["total"], 1);
-    assert_eq!(
-        c.get(&format!("/documents/{}", ids[2])).await.body["review_notes"][0]["field"],
-        "title"
-    );
-    c.send(
-        "PATCH",
-        &format!("/documents/{}", ids[2]),
-        Some(json!({ "status": "inbox" })),
-        true,
+    // Valider en lot : un refus (catégorie manquante) n'empêche pas les autres.
+    c.post(
+        "/documents/bulk",
+        json!({ "ids": [ids[0].clone(), ids[2].clone()], "category_id": facture }),
     )
     .await;
-    assert_eq!(
-        c.get(&format!("/documents/{}", ids[2])).await.body["review_notes"],
-        json!([])
-    );
+    let v = c.post("/documents/confirm", json!({ "ids": all })).await;
+    assert_eq!(v.status, StatusCode::OK, "{}", v.body);
+    assert_eq!(v.body["confirmed"], 2, "{}", v.body);
+    assert_eq!(v.body["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(v.body["errors"][0]["id"], new_id.as_str());
+    assert_eq!(c.get("/documents?status=confirmed").await.body["total"], 2);
+
+    // Renvoyer à classer : non confirmé, valeurs conservées, plus d'auto-confirmation.
+    let r = c
+        .post(&format!("/documents/{}/unconfirm", ids[2]), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["status"], "unconfirmed");
+    assert_eq!(r.body["returned"], true);
+    assert_eq!(r.body["category_id"], facture.as_str());
+    assert!(r.body["confirmed_at"].is_null());
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{}", ids[2]),
+            Some(json!({ "document_date": "2025-01-31", "correspondent_id": null })),
+            true,
+        )
+        .await;
+    assert_eq!(r.body["status"], "unconfirmed");
+    assert_eq!(confirm(&mut c, &ids[2]).await.body["returned"], false);
 
     // Lecteur : aucune réorganisation.
     let mut r = Client::with_storage(&pool, dir.path());
@@ -1725,7 +1800,7 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
     left.sort();
     assert_eq!(left, [".cache", "doublons", "en-cours.pdf", "erreurs"]);
     assert!(scan.join("erreurs/page.html.erreur.txt").exists());
-    let docs = c.get("/documents?status=inbox").await;
+    let docs = c.get("/documents?status=unconfirmed").await;
     assert_eq!(docs.body["total"], 1);
     assert_eq!(docs.body["items"][0]["tag_ids"], json!([tag]));
     // Pas de relève avant l'échéance, sauf demande explicite.
@@ -2372,7 +2447,7 @@ async fn revue_de_code_regressions(pool: PgPool) {
         tmp_files(dir.path())
     );
 
-    // Suppression d'une catégorie : ses documents classés repassent « à classer ».
+    // Suppression d'une catégorie : ses documents confirmés repassent « non confirmé ».
     let cat = c
         .post("/categories", json!({ "name": "Catégorie éphémère" }))
         .await
@@ -2391,17 +2466,18 @@ async fn revue_de_code_regressions(pool: PgPool) {
         .send(
             "PATCH",
             &format!("/documents/{doc}"),
-            Some(json!({ "category_id": cat, "status": "filed" })),
+            Some(json!({ "category_id": cat })),
             true,
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(confirm(&mut c, &doc).await.status, StatusCode::OK);
     let r = c
         .send("DELETE", &format!("/categories/{cat}"), None, true)
         .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     let d = c.get(&format!("/documents/{doc}")).await.body;
-    assert_eq!(d["status"], "inbox");
+    assert_eq!(d["status"], "unconfirmed");
     assert_eq!(d["category_id"], Value::Null);
     // Le document reste modifiable.
     let r = c
@@ -3670,6 +3746,19 @@ async fn set_due(pool: &PgPool, doc: &str, field: &str, offset: i64) {
     .execute(pool)
     .await
     .unwrap();
+    // Valeur humaine (F-64) : elle survit au recalcul de la valeur retenue.
+    sqlx::query(
+        "WITH old AS (UPDATE document_candidates SET stale_at = now()
+                      WHERE document_id = $1::uuid AND field_id = $2::uuid AND stale_at IS NULL)
+         INSERT INTO document_candidates (id, document_id, field, field_id, value, source, confidence)
+         VALUES (uuidv7(), $1::uuid, 'custom', $2::uuid, to_jsonb($3::text), 'human', 1)",
+    )
+    .bind(doc)
+    .bind(field)
+    .bind(day(offset).to_string())
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 /// Dépose des documents texte distincts et renvoie leurs identifiants.
@@ -4261,7 +4350,7 @@ async fn recherche_hybride(pool: PgPool) {
         "extrait du plein texte, surligné"
     );
     // Filtres appliqués aux deux classements ; tri explicite respecté.
-    let r = c.get("/documents?q=transatlantique&status=filed").await;
+    let r = c.get("/documents?q=transatlantique&status=confirmed").await;
     assert_eq!(r.body["total"], 0);
     let r = c.get("/documents?q=transatlantique&sort=title").await;
     assert_eq!(titles(&r.body), ["Garage du Lac", "Transport scolaire"]);
@@ -4408,32 +4497,31 @@ async fn suggestions_par_documents_semblables(pool: PgPool) {
             .send(
                 "PATCH",
                 &format!("/documents/{id}"),
-                Some(
-                    json!({ "category_id": INVOICE, "correspondent_id": corr, "status": "filed" }),
-                ),
+                Some(json!({ "category_id": INVOICE, "correspondent_id": corr })),
                 true,
             )
             .await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(confirm(&mut c, id).await.status, StatusCode::OK);
     }
     embed_all(&pool, &semantic_cfg(512)).await;
     let d = c.get(&format!("/documents/{}", ids[4])).await.body;
     assert_eq!(
-        d["suggestions"]["category_id"], INVOICE,
+        proposed(&d, "category", None),
+        INVOICE,
         "{}",
-        d["suggestions"]
+        d["candidates"]
     );
-    assert_eq!(d["suggestions"]["correspondent_id"], json!(corr));
-    assert_eq!(
-        d["suggestions"]["reasons"]["category_id"],
-        "3 documents semblables sur 3"
-    );
+    assert_eq!(proposed(&d, "correspondent", None), corr.as_str());
+    let cat = active_candidates(&d, "category");
+    assert_eq!(cat[0]["method"], "similar");
+    assert_eq!(cat[0]["reason"], "3 documents semblables sur 3");
     // Sans voisins assez proches : rien.
     let d = c.get(&format!("/documents/{}", ids[3])).await.body;
     assert!(
-        d["suggestions"].get("category_id").is_none(),
+        active_candidates(&d, "category").is_empty(),
         "{}",
-        d["suggestions"]
+        d["candidates"]
     );
 }
 
@@ -4908,11 +4996,16 @@ async fn ia_proposition_manuelle_et_erreurs(pool: PgPool) {
     assert_eq!(r.body["proposal"]["fields"][&field], "84.20");
     assert_eq!(r.body["proposal"]["tag_ids"], json!([tag]));
     assert_eq!(r.body["proposal"]["discarded"], 1);
-    let s = &r.body["suggestions"];
-    assert_eq!(s["category_id"], cat.as_str());
-    assert_eq!(s["document_date"], "2026-11-03");
-    assert_eq!(s["reasons"]["category_id"], "proposition de l'IA");
-    assert_eq!(s["fields"][&field], "84.20");
+    let d = &r.body["document"];
+    assert_eq!(proposed(d, "category", None), cat.as_str());
+    assert_eq!(proposed(d, "date", None), "2026-11-03");
+    assert_eq!(proposed(d, "custom", Some(&field)), "84.20");
+    let c0 = active_candidates(d, "category");
+    assert_eq!(c0[0]["source"], "ai");
+    assert_eq!(c0[0]["reason"], "proposition de l'IA");
+    // La valeur retenue s'applique au document, qui reste non confirmé.
+    assert_eq!(d["category_id"], cat.as_str());
+    assert_eq!(d["status"], "unconfirmed");
 
     // Requête envoyée : modèle, effort, réponse structurée, cache, ni prefill ni
     // température ; seul le texte tronqué part, jamais le fichier.
@@ -4958,28 +5051,35 @@ async fn ia_proposition_manuelle_et_erreurs(pool: PgPool) {
     assert_eq!(details["output_tokens"], 150);
     assert!(!details.to_string().contains("Montant 84.20"));
 
-    // Les règles priment : une catégorie trouvée par une règle n'est pas remplacée,
-    // la nouvelle proposition remplace l'ancienne pour le reste.
-    let other = a.post("/categories", json!({ "name": "Divers" })).await;
-    let other = other.body["id"].as_str().unwrap().to_owned();
+    // Sources combinées : une règle et l'IA proposent la même catégorie (1 − 0,25 ×
+    // 0,5) ; une nouvelle proposition remplace la précédente sans s'additionner.
     sqlx::query(
-        "UPDATE documents SET suggestions = jsonb_build_object('category_id', $2::text,
-            'reasons', jsonb_build_object('category_id', 'règle « Électricité »'))
-         WHERE id = $1::uuid",
+        "INSERT INTO document_candidates (id, document_id, field, category_id, source, method,
+             reason, confidence)
+         VALUES (uuidv7(), $1::uuid, 'category', $2::uuid, 'gedeon', 'rule',
+                 'règle « Électricité »', 0.75)",
     )
     .bind(&ids[0])
-    .bind(&other)
+    .bind(&cat)
     .execute(&pool)
     .await
     .unwrap();
     fake.push(fake_ai::answer(AI_ANSWER));
     let r = e.post(&path, json!({})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let s = &r.body["suggestions"];
-    assert_eq!(s["category_id"], other.as_str());
-    assert_eq!(s["reasons"]["category_id"], "règle « Électricité »");
-    assert_eq!(s["correspondent_id"], corr.as_str());
-    assert_eq!(s["reasons"]["correspondent_id"], "proposition de l'IA");
+    let d = &r.body["document"];
+    let f = d["candidates"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["field"] == "category")
+        .unwrap();
+    assert!(
+        (f["options"][0]["score"].as_f64().unwrap() - 0.875).abs() < 1e-6,
+        "{f}"
+    );
+    assert_eq!(f["options"][0]["sources"], json!(["gedeon", "ai"]));
+    assert_eq!(active_candidates(d, "category").len(), 2);
     fake.take();
 
     // Erreurs : chacune laisse un message sur le document et compte comme échec.
@@ -5136,8 +5236,8 @@ async fn ia_proposition_manuelle_et_erreurs(pool: PgPool) {
     assert!(after > before + 1000, "{before} → {after}");
     assert_eq!(left, 0);
 
-    // Document classé : refusé avant tout appel (la proposition ne serait pas montrée).
-    sqlx::query("UPDATE documents SET status = 'filed' WHERE id = $1::uuid")
+    // Document confirmé : refusé avant tout appel (exclu de tout recalcul).
+    sqlx::query("UPDATE documents SET status = 'confirmed' WHERE id = $1::uuid")
         .bind(&ids[0])
         .execute(&pool)
         .await
@@ -5214,7 +5314,7 @@ async fn ia_proposition_automatique_apres_traitement(pool: PgPool) {
     assert_eq!(job.kind, "ai_classify");
     p.run(&job).await.unwrap();
     let d = a.get(&format!("/documents/{}", ids[0])).await;
-    assert_eq!(d.body["suggestions"]["category_id"], cat.as_str());
+    assert_eq!(proposed(&d.body, "category", None), cat.as_str());
     assert!(
         !gedeon_core::ai::wants_auto(&pool, ids[0].parse().unwrap())
             .await
@@ -5455,7 +5555,8 @@ async fn ia_relecture_des_pages(pool: PgPool) {
     assert!(latest["cost_micros"].as_i64().unwrap() > 0);
     let d = e.get(&format!("/documents/{id}")).await;
     assert!(d.body["content"].as_str().unwrap().contains("hrTicle"));
-    assert_eq!(d.body["suggestions"]["category_id"], cat.as_str());
+    assert_eq!(proposed(&d.body, "category", None), cat.as_str());
+    assert_eq!(active_candidates(&d.body, "category")[0]["source"], "ai");
     // Journal sans contenu.
     let (details,): (Value,) =
         sqlx::query_as("SELECT details FROM audit_log WHERE action = 'ai.reread'")
@@ -5729,7 +5830,7 @@ async fn migrated_docs(pool: &PgPool, c: &mut Client, n: usize) -> Vec<String> {
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query("UPDATE documents SET status = 'filed' WHERE id = $1::uuid")
+        sqlx::query("UPDATE documents SET status = 'confirmed' WHERE id = $1::uuid")
             .bind(id)
             .execute(pool)
             .await
@@ -6065,7 +6166,7 @@ async fn ia_reprise_du_fonds_par_lots(pool: PgPool) {
     assert_eq!(d.body["ai_gap"], true);
     assert_eq!(d.body["ai_proposal"]["category_id"], cat.as_str());
     assert_eq!(d.body["category_id"], Value::Null);
-    assert_eq!(d.body["status"], "filed");
+    assert_eq!(d.body["status"], "confirmed");
     let (state_b, err_b): (String, Option<String>) =
         sqlx::query_as("SELECT state, error FROM ai_backfill_items WHERE document_id = $1::uuid")
             .bind(&ids[1])
@@ -6143,21 +6244,18 @@ async fn ia_reprise_du_fonds_par_lots(pool: PgPool) {
         .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     assert_eq!(e.get("/documents?ai_gap=true").await.body["total"], 1);
-    // Enregistrer sans classer garde l'écart ; classer le document l'efface (issue #6).
+    // Enregistrer sans valider garde l'écart ; valider le document l'efface (issue #6).
     let doc_c = format!("/documents/{}", ids[2]);
     let r = e
-        .send("PATCH", &doc_c, Some(json!({ "status": "review" })), true)
+        .post(&format!("/documents/{}/unconfirm", ids[2]), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = e
+        .send("PATCH", &doc_c, Some(json!({ "category_id": cat })), true)
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.body["ai_gap"], true);
-    let r = e
-        .send(
-            "PATCH",
-            &doc_c,
-            Some(json!({ "status": "filed", "category_id": cat })),
-            true,
-        )
-        .await;
+    let r = confirm(&mut e, &ids[2]).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.body["ai_gap"], false);
     assert_eq!(e.get("/documents?ai_gap=true").await.body["total"], 0);
@@ -6322,12 +6420,7 @@ async fn ia_reprise_echecs_signales_sur_les_documents(pool: PgPool) {
     )
     .await;
     let r = a
-        .send(
-            "PATCH",
-            &format!("/documents/{}", ids[0]),
-            Some(json!({ "status": "review" })),
-            true,
-        )
+        .post(&format!("/documents/{}/unconfirm", ids[0]), json!({}))
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(r.body["ai_error"].is_string());
@@ -6339,15 +6432,21 @@ async fn ia_reprise_echecs_signales_sur_les_documents(pool: PgPool) {
     let d0 = a.get(&format!("/documents/{}", ids[0])).await;
     assert_eq!(d0.body["ai_error"], Value::Null);
 
-    // Classé à la main : l'échec est traité.
+    // Validé à la main : l'échec est traité.
+    let r = a
+        .post(&format!("/documents/{}/unconfirm", ids[1]), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let r = a
         .send(
             "PATCH",
             &format!("/documents/{}", ids[1]),
-            Some(json!({ "status": "filed", "category_id": cat })),
+            Some(json!({ "category_id": cat })),
             true,
         )
         .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = confirm(&mut a, &ids[1]).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.body["ai_error"], Value::Null);
     assert_eq!(a.get("/documents?ai_failed=true").await.body["total"], 0);
@@ -6399,4 +6498,333 @@ async fn vider_la_corbeille(pool: PgPool) {
     // Corbeille vide : rien à faire, sans erreur.
     let r = a.post("/documents/trash/empty", json!({})).await;
     assert_eq!(r.body["purged"], 0);
+}
+
+// --- Valeurs candidates et auto-confirmation (F-64) -----------------------------------
+
+/// Passage au modèle des candidats d'une instance existante : états convertis,
+/// candidats reconstitués, ni appel à l'IA ni auto-confirmation.
+#[sqlx::test(migrations = false)]
+async fn f64_migration_du_schema(pool: PgPool) {
+    use std::borrow::Cow;
+    const F64: i64 = 20261229000001;
+    const FACTURE: &str = "00000000-0000-7000-8000-000000000101";
+    const MONTANT: &str = "00000000-0000-7000-8000-000000000201";
+    let mut m = sqlx::migrate::Migrator::new(std::path::Path::new("../../migrations"))
+        .await
+        .unwrap();
+    let all = m.migrations.clone();
+    m.migrations = Cow::Owned(all.iter().filter(|x| x.version < F64).cloned().collect());
+    m.run(&pool).await.unwrap();
+
+    // Données de l'ancien modèle.
+    let (k, t, a, b, c) = (
+        uuid::Uuid::now_v7(),
+        uuid::Uuid::now_v7(),
+        uuid::Uuid::now_v7(),
+        uuid::Uuid::now_v7(),
+        uuid::Uuid::now_v7(),
+    );
+    let u = user(&pool, "alice", Role::Admin).await;
+    sqlx::query("INSERT INTO correspondents (id, name) VALUES ($1, 'Électricité du Lac')")
+        .bind(k)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tags (id, name) VALUES ($1, 'Maison')")
+        .bind(t)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let suggestions = json!({
+        "correspondent_id": k, "tag_ids": [t], "amount": "12.50",
+        "category_id": FACTURE,
+        "reasons": {
+            "correspondent_id": "nom trouvé dans le texte",
+            "tag_ids": "règle « Maison »",
+            "amount": "QR-facture",
+            "category_id": "proposition de l'IA",
+        },
+    });
+    let ai = json!({ "category_id": FACTURE, "document_date": "2026-01-02", "split_after": [1] });
+    sqlx::query(
+        "INSERT INTO documents (id, title, storage_path, status, category_id, suggestions,
+             ai_suggestions)
+         VALUES ($1, 'A', '2026/12/a', 'inbox', $2::uuid, $3, $4)",
+    )
+    .bind(a)
+    .bind(FACTURE)
+    .bind(&suggestions)
+    .bind(&ai)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let notes = json!([
+        { "field": "document_date", "current": "2024-01-01", "proposed": "2024-02-01",
+          "message": "date différente dans Mayan" },
+        { "field": "migration", "message": "date aberrante" },
+    ]);
+    sqlx::query(
+        "INSERT INTO documents (id, title, storage_path, status, correspondent_id, document_date,
+             review_notes, notes)
+         VALUES ($1, 'B', '2026/12/b', 'review', $2, '2024-01-01', $3, 'Note Mayan')",
+    )
+    .bind(b)
+    .bind(k)
+    .bind(&notes)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO document_external_refs (system, external_id, document_id) VALUES ('mayan', '7', $1)",
+    )
+    .bind(b)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO documents (id, title, storage_path, status, category_id)
+         VALUES ($1, 'C', '2026/12/c', 'filed', $2::uuid)",
+    )
+    .bind(c)
+    .bind(FACTURE)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO document_tags (document_id, tag_id) VALUES ($1, $2)")
+        .bind(c)
+        .bind(t)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (name, q) in [
+        ("classés", "status=filed&q=x"),
+        ("à classer", "status=inbox"),
+    ] {
+        sqlx::query(
+            "INSERT INTO saved_searches (id, user_id, name, query) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(u.id)
+        .bind(name)
+        .bind(q)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    m.migrations = all;
+    m.run(&pool).await.unwrap();
+
+    let status = |id| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT status::text FROM documents WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(status(a).await, "unconfirmed");
+    assert_eq!(status(b).await, "unconfirmed");
+    assert_eq!(status(c).await, "confirmed");
+    let cands = |id| {
+        let pool = pool.clone();
+        async move {
+            let mut v: Vec<(String, String, String, f32)> = sqlx::query_as(
+                "SELECT field, source::text, method, confidence FROM document_candidates
+                 WHERE document_id = $1 AND stale_at IS NULL",
+            )
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            v.sort_by(|x, y| (&x.0, &x.1, &x.2).cmp(&(&y.0, &y.1, &y.2)));
+            v
+        }
+    };
+    let s = |f: &str, src: &str, m: &str, p: f32| (f.to_owned(), src.to_owned(), m.to_owned(), p);
+    assert_eq!(
+        cands(a).await,
+        vec![
+            s("category", "ai", "medium", 0.5),
+            s("category", "human", "migration", 1.0),
+            s("correspondent", "gedeon", "name", 0.5),
+            s("custom", "gedeon", "qr", 0.5),
+            s("date", "ai", "medium", 0.5),
+            s("tag", "gedeon", "rule", 0.5),
+        ]
+    );
+    assert_eq!(
+        cands(b).await,
+        vec![
+            s("correspondent", "import", "migration", 0.75),
+            s("date", "import", "migration", 0.75),
+            s("date", "import", "migration", 0.75),
+        ]
+    );
+    assert_eq!(
+        cands(c).await,
+        vec![
+            s("category", "human", "migration", 1.0),
+            s("tag", "human", "migration", 1.0),
+        ]
+    );
+    let (split, b_notes): (Vec<i32>, String) = sqlx::query_as(
+        "SELECT (SELECT ai_split_after FROM documents WHERE id = $1),
+                (SELECT notes FROM documents WHERE id = $2)",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(split, vec![1]);
+    assert_eq!(b_notes, "Note Mayan\n\nMigration : date aberrante");
+    let confirmed: bool =
+        sqlx::query_scalar("SELECT confirmed_at IS NOT NULL FROM documents WHERE id = $1")
+            .bind(c)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(confirmed);
+    let mut queries: Vec<String> = sqlx::query_scalar("SELECT query FROM saved_searches")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    queries.sort();
+    assert_eq!(queries, ["status=confirmed&q=x", "status=unconfirmed"]);
+    // Ni recalcul ni appel à l'IA pendant la migration.
+    assert_eq!(table_count(&pool, "jobs").await, 0);
+
+    // Premier recalcul : valeurs retenues écrites, document toujours non confirmé.
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    gedeon_core::candidates::recompute(&pool, &storage, a)
+        .await
+        .unwrap();
+    let (cat, corr, date, st): (Option<uuid::Uuid>, Option<uuid::Uuid>, Option<chrono::NaiveDate>, String) =
+        sqlx::query_as(
+            "SELECT category_id, correspondent_id, document_date, status::text FROM documents WHERE id = $1",
+        )
+        .bind(a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(cat.unwrap().to_string(), FACTURE);
+    assert_eq!(corr, Some(k));
+    assert_eq!(date, chrono::NaiveDate::from_ymd_opt(2026, 1, 2));
+    assert_eq!(st, "unconfirmed");
+    let amount: Value = sqlx::query_scalar(
+        "SELECT value FROM document_field_values WHERE document_id = $1 AND field_id = $2::uuid",
+    )
+    .bind(a)
+    .bind(MONTANT)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(amount, "12.50");
+}
+
+/// Réglage « auto-confirmation » : activé par défaut, journalisé ; désactivé, aucun
+/// document ne dépasse « non confirmé » ; réactivé, les documents sont recalculés.
+#[sqlx::test(migrations = "../../migrations")]
+async fn f64_reglage_auto_confirmation(pool: PgPool) {
+    const FACTURE: &str = "00000000-0000-7000-8000-000000000101";
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "eve", Role::Editor).await;
+    let mut a = Client::with_storage(&pool, dir.path());
+    a.login("admin", PASSWORD, None).await;
+    let mut e = Client::with_storage(&pool, dir.path());
+    e.login("eve", PASSWORD, None).await;
+
+    let r = a.get("/settings/classification").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["auto_confirm"], true);
+    assert_eq!(r.body["threshold"], 85);
+    assert_eq!(r.body["gap"], 30);
+    assert_eq!(
+        e.get("/settings/classification").await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    let k = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO correspondents (id, name) VALUES ($1, 'Garage')")
+        .bind(k)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let up = a.upload("/documents", &[("x.txt", b"Texte x")], &[]).await;
+    let id = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    run_worker_once(&pool, dir.path()).await;
+    // Valeurs saisies (finales) : le document est auto-confirmé.
+    let r = a
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({ "category_id": FACTURE, "correspondent_id": k, "document_date": "2026-03-01" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.body["status"], "auto", "{}", r.body["candidates"]);
+    assert_eq!(c_status(&mut a, "/documents?status=auto").await, 1);
+
+    let set = |on: bool| json!({ "auto_confirm": on, "threshold": 85, "gap": 30 });
+    let r = a
+        .send("PUT", "/settings/classification", Some(set(false)), true)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["auto_confirm"], false);
+    let d = a.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(d["status"], "unconfirmed");
+    // Une modification ne le fait plus auto-confirmer.
+    let r = a
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({ "document_date": "2026-03-02" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.body["status"], "unconfirmed");
+
+    a.send("PUT", "/settings/classification", Some(set(true)), true)
+        .await;
+    run_worker_once(&pool, dir.path()).await;
+    assert_eq!(
+        a.get(&format!("/documents/{id}")).await.body["status"],
+        "auto"
+    );
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE action LIKE 'classification.%' OR action LIKE 'document.auto%'
+         ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit,
+        [
+            "document.auto_confirmed",
+            "classification.auto_confirm_disabled",
+            "classification.auto_confirm_enabled",
+            "document.auto_confirmed",
+        ]
+    );
+    // Valeurs hors bornes refusées.
+    let r = a
+        .send(
+            "PUT",
+            "/settings/classification",
+            Some(json!({ "auto_confirm": true, "threshold": 40, "gap": 30 })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+async fn c_status(c: &mut Client, path: &str) -> i64 {
+    c.get(path).await.body["total"].as_i64().unwrap()
 }

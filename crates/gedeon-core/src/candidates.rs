@@ -1,0 +1,1225 @@
+//! Valeurs candidates et auto-confirmation (F-64).
+//!
+//! Chaque champ d'un document reçoit des **candidats** : une valeur, sa source
+//! (humain, import, Gedeon, IA), sa méthode et sa confiance. Les candidats d'une même
+//! valeur se combinent (1 − ∏(1 − p), le meilleur score par source ; au sein de
+//! Gedeon, le meilleur score des méthodes, sans les combiner). La **valeur retenue**
+//! (meilleur score ; étiquette à partir de 50 %) est écrite dans les colonnes du
+//! document, si bien que la recherche, les filtres et les échéances l'utilisent
+//! telle quelle.
+//!
+//! L'**état** est calculé : `auto` si chaque champ du minimum (catégorie, date,
+//! correspondant, champs obligatoires de la catégorie retenue) est auto-confirmable
+//! (85 % au moins et 30 points d'avance sur le deuxième, ou un candidat à 100 %),
+//! sinon `unconfirmed`. Seul un humain confirme (`confirmed`) ; un document confirmé
+//! est exclu de tout recalcul.
+
+use std::collections::{BTreeMap, HashMap};
+
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{FromRow, PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::audit::{self, Actor};
+use crate::documents::Status;
+use crate::storage::Storage;
+use crate::suggest::NewCorrespondent;
+use crate::text::fold;
+use crate::{Error, Result, jobs};
+
+/// Score minimal d'une étiquette pour être retenue.
+pub const TAG_MIN: f32 = 0.5;
+/// Tolérance de comparaison des scores (stockés en `real`).
+const EPS: f32 = 1e-4;
+
+// --- Types -------------------------------------------------------------------------
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, sqlx::Type, Serialize, Deserialize,
+)]
+#[sqlx(type_name = "candidate_source", rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Human,
+    Import,
+    Gedeon,
+    Ai,
+}
+
+impl Source {
+    /// Nom écrit dans `metadata.json` (§6 du périmètre).
+    pub fn origin(self) -> &'static str {
+        match self {
+            Source::Human => "humain",
+            Source::Import => "import",
+            Source::Gedeon => "gedeon",
+            Source::Ai => "ia",
+        }
+    }
+
+    pub fn from_origin(s: &str) -> Option<Self> {
+        match s {
+            "humain" | "human" => Some(Source::Human),
+            "import" => Some(Source::Import),
+            "gedeon" => Some(Source::Gedeon),
+            "ia" | "ai" => Some(Source::Ai),
+            _ => None,
+        }
+    }
+}
+
+/// Champ d'un document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Key {
+    Category,
+    Correspondent,
+    Date,
+    Tag(Uuid),
+    Custom(Uuid),
+}
+
+impl Key {
+    pub fn field(self) -> &'static str {
+        match self {
+            Key::Category => "category",
+            Key::Correspondent => "correspondent",
+            Key::Date => "date",
+            Key::Tag(_) => "tag",
+            Key::Custom(_) => "custom",
+        }
+    }
+
+    fn tag_id(self) -> Option<Uuid> {
+        match self {
+            Key::Tag(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    fn field_id(self) -> Option<Uuid> {
+        match self {
+            Key::Custom(f) => Some(f),
+            _ => None,
+        }
+    }
+}
+
+/// Valeur proposée. `None` : la source affirme qu'il n'y a pas de valeur.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Val {
+    None,
+    /// Catégorie ou correspondant du catalogue.
+    Id(Uuid),
+    /// Correspondant absent du catalogue.
+    New(NewCorrespondent),
+    Date(NaiveDate),
+    /// Étiquette présente (`true`) ou retirée par un humain (`false`).
+    Tag(bool),
+    /// Valeur d'un champ personnalisé (validée).
+    Json(Value),
+}
+
+impl Val {
+    /// Clé de regroupement : deux candidats de même clé proposent la même valeur.
+    fn group_key(&self) -> String {
+        match self {
+            Val::None => "∅".into(),
+            Val::Id(u) => u.to_string(),
+            Val::New(n) => format!("new:{}", fold(n.name.trim())),
+            Val::Date(d) => d.to_string(),
+            Val::Tag(b) => b.to_string(),
+            Val::Json(v) => v.to_string(),
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        matches!(self, Val::None) || matches!(self, Val::Json(Value::Null))
+    }
+}
+
+/// Candidat enregistré.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub id: Uuid,
+    pub key: Key,
+    pub value: Val,
+    pub source: Source,
+    pub method: String,
+    pub reason: String,
+    pub confidence: f32,
+    pub user_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub stale_at: Option<DateTime<Utc>>,
+}
+
+/// Candidat à enregistrer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct New {
+    pub key: Key,
+    pub value: Val,
+    pub source: Source,
+    pub method: String,
+    pub reason: String,
+    pub confidence: f32,
+}
+
+impl New {
+    #[allow(clippy::self_named_constructors)]
+    pub fn new(key: Key, value: Val, source: Source, method: &str, confidence: f32) -> Self {
+        Self {
+            key,
+            value,
+            source,
+            method: method.to_owned(),
+            reason: String::new(),
+            confidence: confidence.clamp(0.0, 1.0),
+        }
+    }
+
+    pub fn because(mut self, reason: impl Into<String>) -> Self {
+        self.reason = reason.into();
+        self
+    }
+
+    fn same_as(&self, c: &Candidate) -> bool {
+        self.key == c.key
+            && self.value.group_key() == c.value.group_key()
+            && self.source == c.source
+            && self.method == c.method
+            && self.reason == c.reason
+            && (self.confidence - c.confidence).abs() < EPS
+    }
+}
+
+#[derive(FromRow)]
+struct Row {
+    id: Uuid,
+    field: String,
+    category_id: Option<Uuid>,
+    correspondent_id: Option<Uuid>,
+    new_correspondent: Option<Value>,
+    date_value: Option<NaiveDate>,
+    tag_id: Option<Uuid>,
+    field_id: Option<Uuid>,
+    value: Option<Value>,
+    source: Source,
+    method: String,
+    reason: String,
+    confidence: f32,
+    user_id: Option<Uuid>,
+    created_at: DateTime<Utc>,
+    stale_at: Option<DateTime<Utc>>,
+}
+
+impl Row {
+    fn into_candidate(self) -> Option<Candidate> {
+        let (key, value) = match self.field.as_str() {
+            "category" => (Key::Category, self.category_id.map_or(Val::None, Val::Id)),
+            "correspondent" => (
+                Key::Correspondent,
+                match (self.correspondent_id, self.new_correspondent) {
+                    (Some(id), _) => Val::Id(id),
+                    (None, Some(n)) => serde_json::from_value(n).map_or(Val::None, Val::New),
+                    (None, None) => Val::None,
+                },
+            ),
+            "date" => (Key::Date, self.date_value.map_or(Val::None, Val::Date)),
+            "tag" => (
+                Key::Tag(self.tag_id?),
+                Val::Tag(self.value.as_ref().and_then(Value::as_bool).unwrap_or(true)),
+            ),
+            "custom" => (
+                Key::Custom(self.field_id?),
+                match self.value {
+                    None | Some(Value::Null) => Val::None,
+                    Some(v) => Val::Json(v),
+                },
+            ),
+            _ => return None,
+        };
+        Some(Candidate {
+            id: self.id,
+            key,
+            value,
+            source: self.source,
+            method: self.method,
+            reason: self.reason,
+            confidence: self.confidence,
+            user_id: self.user_id,
+            created_at: self.created_at,
+            stale_at: self.stale_at,
+        })
+    }
+}
+
+const COLUMNS: &str = "id, field, category_id, correspondent_id, new_correspondent, date_value,
+     tag_id, field_id, value, source, method, reason, confidence, user_id, created_at, stale_at";
+
+/// Candidats actifs (non caducs) d'un document.
+pub async fn active(db: &mut PgConnection, id: Uuid) -> Result<Vec<Candidate>> {
+    let rows: Vec<Row> = sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM document_candidates
+         WHERE document_id = $1 AND stale_at IS NULL ORDER BY created_at, id"
+    ))
+    .bind(id)
+    .fetch_all(&mut *db)
+    .await?;
+    Ok(rows.into_iter().filter_map(Row::into_candidate).collect())
+}
+
+/// Tous les candidats d'un document, caducs compris (historique).
+pub async fn all(pool: &PgPool, id: Uuid) -> Result<Vec<Candidate>> {
+    let rows: Vec<Row> = sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM document_candidates WHERE document_id = $1
+         ORDER BY created_at, id"
+    ))
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().filter_map(Row::into_candidate).collect())
+}
+
+async fn insert(db: &mut PgConnection, id: Uuid, c: &New, user: Option<Uuid>) -> Result<()> {
+    let (category, correspondent, newc, date, value) = match &c.value {
+        Val::None => (None, None, None, None, None),
+        Val::Id(u) => match c.key {
+            Key::Category => (Some(*u), None, None, None, None),
+            _ => (None, Some(*u), None, None, None),
+        },
+        Val::New(n) => (None, None, serde_json::to_value(n).ok(), None, None),
+        Val::Date(d) => (None, None, None, Some(*d), None),
+        Val::Tag(b) => (None, None, None, None, Some(json!(b))),
+        Val::Json(v) => (None, None, None, None, Some(v.clone())),
+    };
+    sqlx::query(
+        "INSERT INTO document_candidates (id, document_id, field, category_id, correspondent_id,
+             new_correspondent, date_value, tag_id, field_id, value, source, method, reason,
+             confidence, user_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(id)
+    .bind(c.key.field())
+    .bind(category)
+    .bind(correspondent)
+    .bind(newc)
+    .bind(date)
+    .bind(c.key.tag_id())
+    .bind(c.key.field_id())
+    .bind(value)
+    .bind(c.source)
+    .bind(&c.method)
+    .bind(c.reason.chars().take(300).collect::<String>())
+    .bind(c.confidence)
+    .bind(user)
+    .execute(&mut *db)
+    .await
+    .map_err(|e| match &e {
+        sqlx::Error::Database(d) if d.is_foreign_key_violation() => {
+            Error::Validation("valeur inconnue du catalogue".into())
+        }
+        _ => e.into(),
+    })?;
+    Ok(())
+}
+
+async fn mark_stale(db: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
+    if !ids.is_empty() {
+        sqlx::query("UPDATE document_candidates SET stale_at = now() WHERE id = ANY($1)")
+            .bind(ids)
+            .execute(&mut *db)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Périmètre d'un remplacement : candidats d'une source, éventuellement limités à
+/// certaines méthodes (ou à toutes sauf certaines).
+#[derive(Debug, Clone, Copy)]
+pub enum Scope<'a> {
+    All,
+    Only(&'a [&'a str]),
+    Except(&'a [&'a str]),
+}
+
+impl Scope<'_> {
+    fn contains(&self, method: &str) -> bool {
+        match self {
+            Scope::All => true,
+            Scope::Only(m) => m.contains(&method),
+            Scope::Except(m) => !m.contains(&method),
+        }
+    }
+}
+
+/// Remplace les candidats actifs d'une source (dans le périmètre donné) par `new` :
+/// un candidat identique est gardé, les autres deviennent caducs (jamais supprimés).
+/// Retourne `true` si quelque chose a changé.
+pub async fn replace(
+    db: &mut PgConnection,
+    id: Uuid,
+    source: Source,
+    scope: Scope<'_>,
+    new: &[New],
+) -> Result<bool> {
+    let current: Vec<Candidate> = active(db, id)
+        .await?
+        .into_iter()
+        .filter(|c| c.source == source && scope.contains(&c.method))
+        .collect();
+    let mut kept = vec![false; new.len()];
+    let mut stale = Vec::new();
+    for c in &current {
+        match new
+            .iter()
+            .enumerate()
+            .find(|(i, n)| !kept[*i] && n.same_as(c))
+        {
+            Some((i, _)) => kept[i] = true,
+            None => stale.push(c.id),
+        }
+    }
+    mark_stale(db, &stale).await?;
+    let mut changed = !stale.is_empty();
+    for (n, k) in new.iter().zip(kept) {
+        if !k && n.source == source {
+            insert(db, id, n, None).await?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// Ajoute des candidats (sans toucher aux autres).
+pub async fn add(db: &mut PgConnection, id: Uuid, new: &[New]) -> Result<()> {
+    for n in new {
+        insert(db, id, n, None).await?;
+    }
+    Ok(())
+}
+
+/// Valeurs saisies ou choisies par un humain : finales (100 %). Les valeurs humaines
+/// précédentes des mêmes champs deviennent caduques.
+pub async fn add_human(
+    db: &mut PgConnection,
+    id: Uuid,
+    values: &[(Key, Val)],
+    user: Option<Uuid>,
+    method: &str,
+) -> Result<()> {
+    for (key, value) in values {
+        sqlx::query(
+            "UPDATE document_candidates SET stale_at = now()
+             WHERE document_id = $1 AND stale_at IS NULL AND source = 'human' AND field = $2
+               AND tag_id IS NOT DISTINCT FROM $3 AND field_id IS NOT DISTINCT FROM $4",
+        )
+        .bind(id)
+        .bind(key.field())
+        .bind(key.tag_id())
+        .bind(key.field_id())
+        .execute(&mut *db)
+        .await?;
+        let n = New::new(*key, value.clone(), Source::Human, method, 1.0);
+        insert(db, id, &n, user).await?;
+    }
+    Ok(())
+}
+
+// --- Calcul ------------------------------------------------------------------------
+
+/// Réglages du classement.
+#[derive(Debug, Clone, Copy, Serialize, FromRow)]
+pub struct Settings {
+    pub auto_confirm: bool,
+    pub auto_confirm_changed_at: Option<DateTime<Utc>>,
+    /// Seuil (en %) du meilleur candidat d'un champ auto-confirmable.
+    pub threshold: i16,
+    /// Avance minimale (en points) sur le deuxième candidat.
+    pub gap: i16,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            auto_confirm: true,
+            auto_confirm_changed_at: None,
+            threshold: 85,
+            gap: 30,
+        }
+    }
+}
+
+impl Settings {
+    fn threshold(&self) -> f32 {
+        f32::from(self.threshold) / 100.0
+    }
+
+    fn gap(&self) -> f32 {
+        f32::from(self.gap) / 100.0
+    }
+}
+
+pub async fn settings(db: impl sqlx::PgExecutor<'_>) -> Result<Settings> {
+    Ok(sqlx::query_as(
+        "SELECT auto_confirm, auto_confirm_changed_at, threshold, gap FROM classification_settings",
+    )
+    .fetch_optional(db)
+    .await?
+    .unwrap_or_default())
+}
+
+/// Valeur d'un champ et son score.
+#[derive(Debug, Clone)]
+pub struct Scored {
+    pub value: Val,
+    pub score: f32,
+    /// Sources en jeu, la plus forte d'abord.
+    pub sources: Vec<Source>,
+}
+
+impl Scored {
+    pub fn origin(&self) -> Source {
+        self.sources.first().copied().unwrap_or(Source::Gedeon)
+    }
+}
+
+/// Évaluation d'un champ.
+#[derive(Debug, Clone)]
+pub struct FieldEval {
+    pub key: Key,
+    /// Valeur retenue (absente : étiquette sous 50 %, ou valeur proposée seulement).
+    pub retained: Option<Scored>,
+    /// Valeurs proposées, de la plus forte à la plus faible.
+    pub options: Vec<Scored>,
+    /// Le champ peut être auto-confirmé.
+    pub confirmable: bool,
+    /// Valeur fixée par un humain (finale).
+    pub human: bool,
+}
+
+/// Combinaison des confiances de sources indépendantes.
+pub fn combine(p: impl IntoIterator<Item = f32>) -> f32 {
+    1.0 - p
+        .into_iter()
+        .fold(1.0, |acc, x| acc * (1.0 - x.clamp(0.0, 1.0)))
+}
+
+/// Évalue un champ à partir de ses candidats actifs.
+pub fn evaluate_field(key: Key, cands: &[&Candidate], s: &Settings) -> FieldEval {
+    // Valeur humaine : finale, la plus récente l'emporte.
+    if let Some(h) = cands
+        .iter()
+        .filter(|c| c.source == Source::Human)
+        .max_by_key(|c| (c.created_at, c.id))
+    {
+        let scored = Scored {
+            value: h.value.clone(),
+            score: 1.0,
+            sources: vec![Source::Human],
+        };
+        let mut options = scores(cands);
+        options.retain(|o| o.value.group_key() != h.value.group_key());
+        options.insert(0, scored.clone());
+        let retained = match (key, &h.value) {
+            (Key::Tag(_), Val::Tag(false)) => None,
+            _ => Some(scored),
+        };
+        return FieldEval {
+            key,
+            retained,
+            options,
+            confirmable: true,
+            human: true,
+        };
+    }
+    let options = scores(cands);
+    let best = options.first();
+    let second = options.get(1).map_or(0.0, |o| o.score);
+    let confirmable = best.is_some_and(|b| {
+        let full = b.score >= 1.0 - EPS;
+        (full && second < 1.0 - EPS)
+            || (b.score + EPS >= s.threshold() && b.score - second + EPS >= s.gap())
+    });
+    let retained = match key {
+        Key::Tag(_) => best
+            .filter(|b| matches!(b.value, Val::Tag(true)) && b.score + EPS >= TAG_MIN)
+            .cloned(),
+        _ => best.cloned(),
+    };
+    FieldEval {
+        key,
+        retained,
+        options,
+        confirmable,
+        human: false,
+    }
+}
+
+/// Valeur proposée : clé de regroupement, valeur, meilleure confiance par source, date
+/// du dernier candidat.
+type Group = (String, Val, BTreeMap<Source, f32>, DateTime<Utc>);
+
+/// Scores des valeurs proposées : meilleure confiance par source, sources combinées.
+fn scores(cands: &[&Candidate]) -> Vec<Scored> {
+    let mut groups: Vec<Group> = Vec::new();
+    for c in cands {
+        let k = c.value.group_key();
+        let g = match groups.iter_mut().position(|g| g.0 == k) {
+            Some(i) => &mut groups[i],
+            None => {
+                groups.push((k, c.value.clone(), BTreeMap::new(), c.created_at));
+                groups.last_mut().expect("groupe ajouté")
+            }
+        };
+        let p = g.2.entry(c.source).or_insert(0.0);
+        *p = p.max(c.confidence);
+        g.3 = g.3.max(c.created_at);
+    }
+    let mut out: Vec<(Scored, DateTime<Utc>)> = groups
+        .into_iter()
+        .map(|(_, value, by_source, at)| {
+            let mut sources: Vec<(Source, f32)> = by_source.into_iter().collect();
+            sources.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            (
+                Scored {
+                    value,
+                    score: combine(sources.iter().map(|s| s.1)),
+                    sources: sources.into_iter().map(|s| s.0).collect(),
+                },
+                at,
+            )
+        })
+        .collect();
+    // Plus fort score d'abord ; à égalité, le plus récent.
+    out.sort_by(|a, b| b.0.score.total_cmp(&a.0.score).then(b.1.cmp(&a.1)));
+    out.into_iter().map(|(s, _)| s).collect()
+}
+
+/// Évaluation de tous les champs d'un document.
+#[derive(Debug, Clone, Default)]
+pub struct Evaluation {
+    pub fields: BTreeMap<Key, FieldEval>,
+}
+
+impl Evaluation {
+    pub fn new(cands: &[Candidate], s: &Settings) -> Self {
+        let mut by_key: BTreeMap<Key, Vec<&Candidate>> = BTreeMap::new();
+        for c in cands.iter().filter(|c| c.stale_at.is_none()) {
+            by_key.entry(c.key).or_default().push(c);
+        }
+        Self {
+            fields: by_key
+                .into_iter()
+                .map(|(k, v)| (k, evaluate_field(k, &v, s)))
+                .collect(),
+        }
+    }
+
+    pub fn retained(&self, key: Key) -> Option<&Val> {
+        self.fields
+            .get(&key)
+            .and_then(|f| f.retained.as_ref())
+            .map(|r| &r.value)
+    }
+
+    pub fn category(&self) -> Option<Uuid> {
+        match self.retained(Key::Category) {
+            Some(Val::Id(u)) => Some(*u),
+            _ => None,
+        }
+    }
+
+    pub fn correspondent(&self) -> Option<Uuid> {
+        match self.retained(Key::Correspondent) {
+            Some(Val::Id(u)) => Some(*u),
+            _ => None,
+        }
+    }
+
+    pub fn date(&self) -> Option<NaiveDate> {
+        match self.retained(Key::Date) {
+            Some(Val::Date(d)) => Some(*d),
+            _ => None,
+        }
+    }
+
+    pub fn tags(&self) -> Vec<Uuid> {
+        self.fields
+            .values()
+            .filter_map(|f| match (f.key, &f.retained) {
+                (Key::Tag(t), Some(r)) if matches!(r.value, Val::Tag(true)) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Valeurs retenues des champs personnalisés : ceux de la catégorie retenue, et
+    /// ceux qu'un humain a saisis.
+    pub fn custom(&self, category_fields: &[Uuid]) -> HashMap<Uuid, Value> {
+        self.fields
+            .values()
+            .filter_map(|f| match (f.key, &f.retained) {
+                (Key::Custom(id), Some(r)) if category_fields.contains(&id) || f.human => {
+                    match &r.value {
+                        Val::Json(v) if !v.is_null() => Some((id, v.clone())),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Champs du minimum qui empêchent l'auto-confirmation (vide : document
+    /// auto-confirmable).
+    pub fn blocking(&self, required: &[Uuid]) -> Vec<Key> {
+        let mut out = Vec::new();
+        let ok = |key: Key, accept: &dyn Fn(&Val) -> bool| {
+            self.fields.get(&key).is_some_and(|f| {
+                f.confirmable && f.retained.as_ref().is_some_and(|r| accept(&r.value))
+            })
+        };
+        if !ok(Key::Category, &|v| matches!(v, Val::Id(_))) {
+            out.push(Key::Category);
+        }
+        if !ok(Key::Date, &|v| matches!(v, Val::Date(_) | Val::None)) {
+            out.push(Key::Date);
+        }
+        if !ok(Key::Correspondent, &|v| matches!(v, Val::Id(_) | Val::None)) {
+            out.push(Key::Correspondent);
+        }
+        for f in required {
+            if !ok(Key::Custom(*f), &|v| !v.is_none()) {
+                out.push(Key::Custom(*f));
+            }
+        }
+        out
+    }
+}
+
+/// Champs obligatoires d'une catégorie, et tous ses champs.
+async fn category_fields(
+    db: &mut PgConnection,
+    category: Option<Uuid>,
+) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
+    let Some(c) = category else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let rows: Vec<(Uuid, bool)> =
+        sqlx::query_as("SELECT field_id, required FROM category_fields WHERE category_id = $1")
+            .bind(c)
+            .fetch_all(&mut *db)
+            .await?;
+    Ok((
+        rows.iter().filter(|r| r.1).map(|r| r.0).collect(),
+        rows.iter().map(|r| r.0).collect(),
+    ))
+}
+
+/// Écrit les valeurs retenues dans les colonnes du document.
+async fn write_values(
+    db: &mut PgConnection,
+    id: Uuid,
+    e: &Evaluation,
+    all_fields: &[Uuid],
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE documents SET category_id = $2, correspondent_id = $3, document_date = $4
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(e.category())
+    .bind(e.correspondent())
+    .bind(e.date())
+    .execute(&mut *db)
+    .await?;
+    let tags = e.tags();
+    sqlx::query("DELETE FROM document_tags WHERE document_id = $1 AND NOT (tag_id = ANY($2))")
+        .bind(id)
+        .bind(&tags)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO document_tags (document_id, tag_id) SELECT $1, unnest($2::uuid[])
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(&tags)
+    .execute(&mut *db)
+    .await?;
+    let values = e.custom(all_fields);
+    let keep: Vec<Uuid> = values.keys().copied().collect();
+    sqlx::query(
+        "DELETE FROM document_field_values WHERE document_id = $1 AND NOT (field_id = ANY($2))",
+    )
+    .bind(id)
+    .bind(&keep)
+    .execute(&mut *db)
+    .await?;
+    for (field, value) in values {
+        sqlx::query(
+            "INSERT INTO document_field_values (document_id, field_id, value) VALUES ($1, $2, $3)
+             ON CONFLICT (document_id, field_id) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(id)
+        .bind(field)
+        .bind(value)
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Recalcule la valeur retenue et l'état d'un document (sauf s'il est confirmé ou
+/// dans la corbeille), puis réécrit son `metadata.json`.
+pub async fn recompute(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let row: Option<(Status, bool, bool)> = sqlx::query_as(
+        "SELECT status, deleted_at IS NOT NULL, returned FROM documents WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((status, deleted, returned)) = row else {
+        return Ok(());
+    };
+    if status == Status::Confirmed || deleted {
+        return Ok(());
+    }
+    let s = settings(&mut *tx).await?;
+    let cands = active(&mut tx, id).await?;
+    let e = Evaluation::new(&cands, &s);
+    let (required, all_fields) = category_fields(&mut tx, e.category()).await?;
+    write_values(&mut tx, id, &e, &all_fields).await?;
+    let auto = s.auto_confirm && !returned && e.blocking(&required).is_empty();
+    let new_status = if auto {
+        Status::Auto
+    } else {
+        Status::Unconfirmed
+    };
+    if new_status != status {
+        sqlx::query("UPDATE documents SET status = $2 WHERE id = $1")
+            .bind(id)
+            .bind(new_status)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    if new_status == Status::Auto && status != Status::Auto {
+        audit::record(
+            pool,
+            &Actor::default(),
+            "document.auto_confirmed",
+            Some(&id.to_string()),
+            json!({}),
+        )
+        .await?;
+    }
+    crate::documents::sync_metadata(pool, storage, id).await
+}
+
+/// Met en file le recalcul des documents non confirmés choisis par `filter` (clause
+/// SQL sur `d`, sans paramètre).
+pub async fn enqueue_recompute(pool: &PgPool, filter: &str) -> Result<u64> {
+    Ok(sqlx::query(&format!(
+        "INSERT INTO jobs (kind, document_id, priority)
+         SELECT $1, d.id, $2 FROM documents d
+         WHERE d.status <> 'confirmed' AND d.deleted_at IS NULL AND ({filter})
+         ON CONFLICT (kind, document_id) WHERE status = 'queued' DO NOTHING"
+    ))
+    .bind(jobs::RECOMPUTE)
+    .bind(jobs::PRIORITY_BACKGROUND)
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
+// --- Réglages ----------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SettingsInput {
+    pub auto_confirm: bool,
+    pub threshold: i16,
+    pub gap: i16,
+}
+
+/// Enregistre les réglages ; journalise l'activation ou la désactivation et
+/// recalcule les documents concernés.
+pub async fn save_settings(
+    pool: &PgPool,
+    input: &SettingsInput,
+    actor: &Actor,
+) -> Result<Settings> {
+    if !(50..=100).contains(&input.threshold) {
+        return Err(Error::Validation("seuil : de 50 à 100 %".into()));
+    }
+    if !(0..=100).contains(&input.gap) {
+        return Err(Error::Validation("écart : de 0 à 100 points".into()));
+    }
+    let before = settings(pool).await?;
+    sqlx::query(
+        "UPDATE classification_settings SET auto_confirm = $1, threshold = $2, gap = $3,
+             auto_confirm_changed_at = CASE WHEN auto_confirm <> $1 THEN now()
+                                            ELSE auto_confirm_changed_at END,
+             updated_at = now()",
+    )
+    .bind(input.auto_confirm)
+    .bind(input.threshold)
+    .bind(input.gap)
+    .execute(pool)
+    .await?;
+    if before.auto_confirm != input.auto_confirm {
+        audit::record(
+            pool,
+            actor,
+            if input.auto_confirm {
+                "classification.auto_confirm_enabled"
+            } else {
+                "classification.auto_confirm_disabled"
+            },
+            None,
+            json!({}),
+        )
+        .await?;
+    }
+    if !input.auto_confirm {
+        // Plus aucun document au-delà de « non confirmé ».
+        sqlx::query(
+            "UPDATE documents SET status = 'unconfirmed' WHERE status IN ('auto', 'sample')",
+        )
+        .execute(pool)
+        .await?;
+    } else if !before.auto_confirm || before.threshold != input.threshold || before.gap != input.gap
+    {
+        enqueue_recompute(pool, "NOT d.returned").await?;
+    }
+    settings(pool).await
+}
+
+// --- Affichage ---------------------------------------------------------------------
+
+/// Candidat tel que renvoyé par l'API.
+#[derive(Debug, Clone, Serialize)]
+pub struct CandidateOut {
+    pub id: Uuid,
+    pub field: &'static str,
+    /// Étiquette ou champ personnalisé concerné.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_id: Option<Uuid>,
+    /// Identifiant, date, booléen (étiquette) ou valeur ; `null` : « aucune valeur ».
+    pub value: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_correspondent: Option<NewCorrespondent>,
+    pub source: Source,
+    pub method: String,
+    pub reason: String,
+    pub confidence: f32,
+    pub created_at: DateTime<Utc>,
+    pub stale_at: Option<DateTime<Utc>>,
+}
+
+fn val_json(v: &Val) -> (Value, Option<NewCorrespondent>) {
+    match v {
+        Val::None => (Value::Null, None),
+        Val::Id(u) => (json!(u), None),
+        Val::New(n) => (Value::Null, Some(n.clone())),
+        Val::Date(d) => (json!(d), None),
+        Val::Tag(b) => (json!(b), None),
+        Val::Json(v) => (v.clone(), None),
+    }
+}
+
+fn key_id(k: Key) -> Option<Uuid> {
+    k.tag_id().or(k.field_id())
+}
+
+impl From<&Candidate> for CandidateOut {
+    fn from(c: &Candidate) -> Self {
+        let (value, new_correspondent) = val_json(&c.value);
+        Self {
+            id: c.id,
+            field: c.key.field(),
+            field_id: key_id(c.key),
+            value,
+            new_correspondent,
+            source: c.source,
+            method: c.method.clone(),
+            reason: c.reason.clone(),
+            confidence: c.confidence,
+            created_at: c.created_at,
+            stale_at: c.stale_at,
+        }
+    }
+}
+
+/// Valeur proposée d'un champ, avec son score.
+#[derive(Debug, Clone, Serialize)]
+pub struct OptionOut {
+    pub value: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_correspondent: Option<NewCorrespondent>,
+    pub score: f32,
+    pub sources: Vec<Source>,
+}
+
+/// Évaluation d'un champ telle que renvoyée par l'API.
+#[derive(Debug, Clone, Serialize)]
+pub struct FieldOut {
+    pub field: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_id: Option<Uuid>,
+    /// La valeur retenue est la première option.
+    pub retained: bool,
+    pub confirmable: bool,
+    pub human: bool,
+    pub options: Vec<OptionOut>,
+}
+
+impl From<&FieldEval> for FieldOut {
+    fn from(f: &FieldEval) -> Self {
+        Self {
+            field: f.key.field(),
+            field_id: key_id(f.key),
+            retained: f.retained.is_some(),
+            confirmable: f.confirmable,
+            human: f.human,
+            options: f
+                .options
+                .iter()
+                .map(|o| {
+                    let (value, new_correspondent) = val_json(&o.value);
+                    OptionOut {
+                        value,
+                        new_correspondent,
+                        score: o.score,
+                        sources: o.sources.clone(),
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Candidats et évaluation d'un document, pour la fiche.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct View {
+    /// Candidats, caducs compris (historique).
+    pub candidates: Vec<CandidateOut>,
+    /// Champs évalués (candidats actifs).
+    pub fields: Vec<FieldOut>,
+    /// Champs du minimum qui empêchent l'auto-confirmation.
+    pub blocking: Vec<FieldRef>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FieldRef {
+    pub field: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_id: Option<Uuid>,
+}
+
+pub async fn view(pool: &PgPool, id: Uuid, category: Option<Uuid>) -> Result<(View, Evaluation)> {
+    let cands = all(pool, id).await?;
+    let s = settings(pool).await?;
+    let e = Evaluation::new(&cands, &s);
+    let mut conn = pool.acquire().await?;
+    let (required, _) = category_fields(&mut conn, category).await?;
+    let view = View {
+        candidates: cands.iter().map(CandidateOut::from).collect(),
+        fields: e.fields.values().map(FieldOut::from).collect(),
+        blocking: e
+            .blocking(&required)
+            .into_iter()
+            .map(|k| FieldRef {
+                field: k.field(),
+                field_id: key_id(k),
+            })
+            .collect(),
+    };
+    Ok((view, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cand(key: Key, value: Val, source: Source, method: &str, p: f32) -> Candidate {
+        Candidate {
+            id: Uuid::now_v7(),
+            key,
+            value,
+            source,
+            method: method.into(),
+            reason: String::new(),
+            confidence: p,
+            user_id: None,
+            created_at: Utc::now(),
+            stale_at: None,
+        }
+    }
+
+    fn eval(c: &[Candidate]) -> Evaluation {
+        Evaluation::new(c, &Settings::default())
+    }
+
+    #[test]
+    fn combinaison() {
+        assert!((combine([0.75, 0.5]) - 0.875).abs() < 1e-6);
+        assert!((combine([0.5]) - 0.5).abs() < 1e-6);
+        assert!((combine([1.0, 0.25]) - 1.0).abs() < 1e-6);
+        assert!(combine([]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gedeon_garde_le_meilleur_score_sans_combiner() {
+        let a = Uuid::from_u128(1);
+        let e = eval(&[
+            cand(Key::Category, Val::Id(a), Source::Gedeon, "name", 0.5),
+            cand(Key::Category, Val::Id(a), Source::Gedeon, "rule", 0.75),
+        ]);
+        let f = &e.fields[&Key::Category];
+        assert!((f.options[0].score - 0.75).abs() < 1e-6);
+        // Import et Gedeon d'accord : 1 − 0,25 × 0,25 = 93,75 %.
+        let e = eval(&[
+            cand(Key::Category, Val::Id(a), Source::Gedeon, "rule", 0.75),
+            cand(Key::Category, Val::Id(a), Source::Import, "migration", 0.75),
+        ]);
+        let f = &e.fields[&Key::Category];
+        assert!((f.options[0].score - 0.9375).abs() < 1e-6);
+        assert!(f.confirmable);
+    }
+
+    #[test]
+    fn seuil_et_ecart() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        // 87,5 % contre 50 % : 37,5 points d'avance.
+        let e = eval(&[
+            cand(Key::Category, Val::Id(a), Source::Gedeon, "rule", 0.75),
+            cand(Key::Category, Val::Id(a), Source::Ai, "medium", 0.5),
+            cand(Key::Category, Val::Id(b), Source::Import, "migration", 0.5),
+        ]);
+        assert!(e.fields[&Key::Category].confirmable);
+        assert_eq!(e.category(), Some(a));
+        // 87,5 % contre 75 % : avance insuffisante.
+        let e = eval(&[
+            cand(Key::Category, Val::Id(a), Source::Gedeon, "rule", 0.75),
+            cand(Key::Category, Val::Id(a), Source::Ai, "medium", 0.5),
+            cand(Key::Category, Val::Id(b), Source::Import, "migration", 0.75),
+        ]);
+        assert!(!e.fields[&Key::Category].confirmable);
+        assert_eq!(e.category(), Some(a));
+        // Seul candidat à 75 % : sous le seuil.
+        let e = eval(&[cand(
+            Key::Category,
+            Val::Id(a),
+            Source::Import,
+            "migration",
+            0.75,
+        )]);
+        assert!(!e.fields[&Key::Category].confirmable);
+    }
+
+    #[test]
+    fn cent_pour_cent_l_emporte() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let e = eval(&[
+            cand(Key::Correspondent, Val::Id(a), Source::Gedeon, "qr", 1.0),
+            cand(Key::Correspondent, Val::Id(b), Source::Ai, "high", 0.75),
+        ]);
+        assert!(e.fields[&Key::Correspondent].confirmable);
+        assert_eq!(e.correspondent(), Some(a));
+        // Deux valeurs à 100 % en désaccord : pas d'auto-confirmation.
+        let e = eval(&[
+            cand(Key::Correspondent, Val::Id(a), Source::Gedeon, "qr", 1.0),
+            cand(
+                Key::Correspondent,
+                Val::Id(b),
+                Source::Import,
+                "arrival",
+                1.0,
+            ),
+        ]);
+        assert!(!e.fields[&Key::Correspondent].confirmable);
+    }
+
+    #[test]
+    fn valeur_humaine_finale() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut h = cand(Key::Category, Val::Id(b), Source::Human, "", 1.0);
+        h.created_at = Utc::now() + chrono::Duration::seconds(1);
+        let e = eval(&[
+            cand(Key::Category, Val::Id(a), Source::Gedeon, "qr", 1.0),
+            h,
+        ]);
+        let f = &e.fields[&Key::Category];
+        assert!(f.human && f.confirmable);
+        assert_eq!(e.category(), Some(b));
+        assert_eq!(f.options.len(), 2);
+    }
+
+    #[test]
+    fn etiquettes_a_partir_de_cinquante() {
+        let (t1, t2, t3) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let e = eval(&[
+            cand(Key::Tag(t1), Val::Tag(true), Source::Ai, "medium", 0.5),
+            cand(Key::Tag(t2), Val::Tag(true), Source::Ai, "low", 0.25),
+            cand(Key::Tag(t3), Val::Tag(true), Source::Import, "arrival", 1.0),
+            cand(Key::Tag(t3), Val::Tag(false), Source::Human, "", 1.0),
+        ]);
+        assert_eq!(e.tags(), vec![t1]);
+    }
+
+    #[test]
+    fn minimum() {
+        let (c, k, f) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let d = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
+        let mut cands = vec![
+            cand(Key::Category, Val::Id(c), Source::Human, "", 1.0),
+            cand(Key::Date, Val::Date(d), Source::Gedeon, "date", 0.5),
+            cand(Key::Date, Val::Date(d), Source::Ai, "high", 0.75),
+        ];
+        // Correspondant sans candidat : 0 %.
+        assert_eq!(eval(&cands).blocking(&[]), vec![Key::Correspondent]);
+        // « Aucun correspondant » affirmé, assez sûr.
+        cands.push(cand(Key::Correspondent, Val::None, Source::Import, "", 1.0));
+        assert!(eval(&cands).blocking(&[]).is_empty());
+        // Champ obligatoire sans valeur.
+        assert_eq!(eval(&cands).blocking(&[f]), vec![Key::Custom(f)]);
+        cands.push(cand(
+            Key::Custom(f),
+            Val::Json(json!("12.00")),
+            Source::Gedeon,
+            "qr",
+            1.0,
+        ));
+        assert!(eval(&cands).blocking(&[f]).is_empty());
+        let _ = k;
+    }
+
+    #[test]
+    fn champs_hors_categorie() {
+        let (f1, f2) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let e = eval(&[
+            cand(
+                Key::Custom(f1),
+                Val::Json(json!("12.00")),
+                Source::Gedeon,
+                "qr",
+                1.0,
+            ),
+            cand(
+                Key::Custom(f2),
+                Val::Json(json!("x")),
+                Source::Human,
+                "",
+                1.0,
+            ),
+        ]);
+        let v = e.custom(&[]);
+        assert_eq!(v.len(), 1);
+        assert!(v.contains_key(&f2));
+        assert_eq!(e.custom(&[f1]).len(), 2);
+    }
+}

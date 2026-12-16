@@ -868,17 +868,8 @@ impl super::Ai {
         .execute(pool)
         .await
         .map_err(|e| (e.into(), true))?;
-        // Proposition de classement : comme une proposition manuelle, par la revue.
-        sqlx::query(
-            "UPDATE documents SET ai_suggestions = $2, ai_suggested_at = now(), ai_error = NULL
-             WHERE id = $1",
-        )
-        .bind(id)
-        .bind(serde_json::to_value(&proposal).unwrap_or_default())
-        .execute(pool)
-        .await
-        .map_err(|e| (e.into(), true))?;
-        super::apply_to_suggestions(pool, id)
+        // Proposition de classement : candidats de l'IA, état recalculé (F-64).
+        super::store_proposal(pool, id, &proposal)
             .await
             .map_err(|e| (e, true))?;
         Ok(())

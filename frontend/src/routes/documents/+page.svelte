@@ -182,7 +182,7 @@
 	}
 
 	// --- Classement enchaîné ---
-	async function startQueue(mode: 'inbox' | 'review') {
+	async function startQueue(mode: queue.QueueMode) {
 		queue.resetQueue(mode);
 		const r = await queue.next(mode);
 		if (r.id) goto(queue.queueUrl(mode, r.id));
@@ -220,12 +220,20 @@
 		if (bulk.correspondent) body.correspondent_id = bulk.correspondent === NONE ? null : bulk.correspondent;
 		if (bulk.addTag) body.add_tag_ids = [bulk.addTag];
 		if (bulk.removeTag) body.remove_tag_ids = [bulk.removeTag];
-		if (bulk.status) body.status = bulk.status;
 		if (bulk.folder) body.folder_id = bulk.folder;
+		const validate = bulk.status === 'confirm';
 		bulkBusy = true;
 		error = '';
 		try {
-			bulkReport = await api.post<BulkResult>('/documents/bulk', body);
+			if (Object.keys(body).length > 1) bulkReport = await api.post<BulkResult>('/documents/bulk', body);
+			else bulkReport = { updated: 0, errors: [] };
+			// Valider : après les modifications, les valeurs retenues deviennent finales.
+			if (validate) {
+				const failed = new Set(bulkReport.errors.map((e) => e.id));
+				const ids = [...selected].filter((i) => !failed.has(i));
+				const r = await api.post<{ confirmed: number; errors: BulkResult['errors'] }>('/documents/confirm', { ids });
+				bulkReport = { updated: Math.max(bulkReport.updated, r.confirmed), errors: [...bulkReport.errors, ...r.errors] };
+			}
 			bulk = { category: NO_CHANGE, correspondent: NO_CHANGE, addTag: '', removeTag: '', status: '', folder: '' };
 			selected.clear();
 			for (const e of bulkReport.errors) selected.add(e.id);
@@ -263,9 +271,10 @@
 
 	const tabs = [
 		{ label: 'Tous', status: '', trash: false },
-		{ label: statusLabels.inbox, status: 'inbox', trash: false },
-		{ label: statusLabels.review, status: 'review', trash: false },
-		{ label: statusLabels.filed, status: 'filed', trash: false },
+		{ label: statusLabels.unconfirmed, status: 'unconfirmed', trash: false },
+		{ label: statusLabels.auto, status: 'auto', trash: false },
+		{ label: statusLabels.sample, status: 'sample', trash: false },
+		{ label: statusLabels.confirmed, status: 'confirmed', trash: false },
 		{ label: 'Corbeille', status: '', trash: true }
 	];
 </script>
@@ -291,9 +300,9 @@
 	<Dropzone onuploaded={() => load()} />
 {/if}
 
-{#if done === 'inbox' || done === 'review'}
+{#if done === 'unconfirmed' || done === 'sample'}
 	<p class="success">
-		{done === 'inbox' ? 'Plus aucun document à classer' : 'Plus aucun document à vérifier'}{result.total
+		{done === 'unconfirmed' ? 'Plus aucun document non confirmé' : 'Plus aucun document à contrôler'}{result.total
 			? ` (hors documents passés : ${result.total} restant${result.total > 1 ? 's' : ''})`
 			: ''}.
 	</p>
@@ -338,9 +347,9 @@
 	{#if isAdmin && filters.trash && result.total}
 		<button class="danger" onclick={emptyTrash}>Vider la corbeille</button>
 	{/if}
-	{#if canWrite && (filters.status === 'inbox' || filters.status === 'review') && !filters.trash && result.total}
-		<button onclick={() => startQueue(filters.status as 'inbox' | 'review')}
-			>{filters.status === 'inbox' ? 'Classer un par un' : 'Revoir un par un'}</button
+	{#if canWrite && queue.isQueueMode(filters.status) && !filters.trash && result.total}
+		<button onclick={() => startQueue(filters.status as queue.QueueMode)}
+			>{filters.status === 'unconfirmed' ? 'Classer un par un' : 'Contrôler un par un'}</button
 		>
 	{/if}
 	<select
@@ -592,7 +601,7 @@
 			</select>
 			<select aria-label="État" bind:value={bulk.status}>
 				<option value="">État : inchangé</option>
-				{#each Object.entries(statusLabels) as [value, label] (value)}<option {value}>{label}</option>{/each}
+				<option value="confirm">Valider</option>
 			</select>
 			{#if folders.length}
 				<select aria-label="Dossier" bind:value={bulk.folder}>
@@ -650,7 +659,7 @@
 						<td>
 							<a href="/documents/{d.id}">{d.title}</a>
 							{#if d.processing_pending}<span class="badge">Traitement…</span>{/if}
-							{#if d.status !== 'filed'}<span class="badge">{statusLabels[d.status]}</span>{/if}
+							{#if d.status !== 'confirmed'}<span class="badge">{statusLabels[d.status]}</span>{/if}
 							{#if d.file_count > 1}<span class="muted"> · {d.file_count} fichiers</span>{/if}
 							{#if d.snippet?.trim()}
 								<p class="snippet">

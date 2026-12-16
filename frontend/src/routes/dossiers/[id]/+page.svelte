@@ -141,7 +141,7 @@
 							<td class="thumb-col"><Thumb id={d.id} fileId={d.thumbnail_file_id} /></td>
 							<td>
 								<a href="/documents/{d.id}">{d.title}</a>
-								{#if d.status !== 'filed'}<span class="badge">{statusLabels[d.status]}</span>{/if}
+								{#if d.status !== 'confirmed'}<span class="badge">{statusLabels[d.status]}</span>{/if}
 							</td>
 							<td>{catalog.category(d.category_id)?.name ?? ''}</td>
 							<td>{catalog.correspondent(d.correspondent_id)?.name ?? ''}</td>

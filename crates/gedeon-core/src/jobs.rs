@@ -17,6 +17,9 @@ pub const PROCESS_DOCUMENT: &str = "process_document";
 pub const AI_CLASSIFY: &str = "ai_classify";
 /// Relecture de pages par l'IA (F-63), demandée sur la fiche.
 pub const AI_REREAD: &str = "ai_reread";
+/// Recalcul de la valeur retenue et de l'état d'un document (F-64), après un
+/// changement des réglages ou du catalogue.
+pub const RECOMPUTE: &str = "recompute";
 /// Réécriture du `metadata.json` d'un document (après une migration de la base).
 pub const SYNC_METADATA: &str = "sync_metadata";
 

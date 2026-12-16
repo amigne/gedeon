@@ -19,12 +19,12 @@
 	} from '#lib';
 
 	const version = api.get<Version>('/version');
-	let inbox = $state(api.get<DocumentPage>('/documents?status=inbox&limit=1'));
-	let review = $state(api.get<DocumentPage>('/documents?status=review&limit=1'));
+	let inbox = $state(api.get<DocumentPage>('/documents?status=unconfirmed&limit=1'));
+	let review = $state(api.get<DocumentPage>('/documents?status=sample&limit=1'));
 	let recent = $state(api.get<DocumentPage>('/documents?limit=8'));
 
 	function refresh() {
-		inbox = api.get<DocumentPage>('/documents?status=inbox&limit=1');
+		inbox = api.get<DocumentPage>('/documents?status=unconfirmed&limit=1');
 		recent = api.get<DocumentPage>('/documents?limit=8');
 		loadJobs();
 	}
@@ -154,13 +154,13 @@
 {/if}
 
 <div class="grid2">
-	<a class="card stat" href="/documents?status=inbox">
+	<a class="card stat" href="/documents?status=unconfirmed">
 		{#await inbox then p}<strong>{p.total}</strong>{/await}
-		<span>{statusLabels.inbox}</span>
+		<span>{statusLabels.unconfirmed}</span>
 	</a>
-	<a class="card stat" href="/documents?status=review">
+	<a class="card stat" href="/documents?status=sample">
 		{#await review then p}<strong>{p.total}</strong>{/await}
-		<span>{statusLabels.review}</span>
+		<span>{statusLabels.sample}</span>
 	</a>
 </div>
 

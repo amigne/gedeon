@@ -13,7 +13,7 @@ use crate::extract::Tools;
 use crate::jobs::{self, Job};
 use crate::qrbill::{self, QrBill};
 use crate::storage::Storage;
-use crate::{Error, Result, dates, quality, semantic, suggest};
+use crate::{Error, Result, candidates, dates, quality, semantic, suggest};
 
 /// Résolution du rendu des pages pour la lecture des QR-codes.
 const QR_DPI: u32 = 250;
@@ -51,16 +51,23 @@ impl Processor {
         match (job.kind.as_str(), job.document_id) {
             (jobs::PROCESS_DOCUMENT, Some(id)) => self.process_document(id).await,
             (jobs::AI_CLASSIFY, Some(id)) => match &self.ai {
-                Some(ai) => ai.run_job(&self.pool, id).await,
+                Some(ai) => {
+                    ai.run_job(&self.pool, id).await?;
+                    candidates::recompute(&self.pool, &self.storage, id).await
+                }
                 None => Ok(()),
             },
             (jobs::AI_REREAD, Some(id)) => match &self.ai {
                 Some(ai) => {
                     ai.run_reread(&self.pool, &self.storage, &self.tools, id)
-                        .await
+                        .await?;
+                    candidates::recompute(&self.pool, &self.storage, id).await
                 }
                 None => Ok(()),
             },
+            (jobs::RECOMPUTE, Some(id)) => {
+                candidates::recompute(&self.pool, &self.storage, id).await
+            }
             (jobs::SYNC_METADATA, Some(id)) => {
                 match documents::sync_metadata(&self.pool, &self.storage, id).await {
                     Err(Error::NotFound) => Ok(()),
@@ -130,21 +137,39 @@ impl Processor {
             "dates": found_dates.iter().take(5).map(|f| f.date).collect::<Vec<_>>(),
         });
         sqlx::query(
-            "UPDATE documents SET content = $2, extracted = $3, suggestions = $4,
-                    read_quality = $5 WHERE id = $1",
+            "UPDATE documents SET content = $2, extracted = $3, read_quality = $4 WHERE id = $1",
         )
         .bind(id)
         .bind(&content)
         .bind(extracted)
-        .bind(serde_json::to_value(&suggestions).unwrap_or_default())
         .bind(quality::score(&content))
         .execute(&self.pool)
         .await?;
-        // Documents semblables (vecteurs déjà calculés, texte inchangé).
-        semantic::apply_neighbor_suggestions(&self.pool, id).await?;
-        // Proposition de l'IA : fusion d'une proposition existante, ou mise en file.
+        // Candidats de Gedeon (F-64) ; un document confirmé n'en reçoit plus.
+        if doc.summary.status != documents::Status::Confirmed {
+            let monetary: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM custom_fields WHERE kind = 'monetary' ORDER BY created_at",
+            )
+            .fetch_all(&self.pool)
+            .await?;
+            let new = suggest::to_candidates(&suggestions, &monetary);
+            let mut conn = self.pool.acquire().await?;
+            candidates::replace(
+                &mut conn,
+                id,
+                candidates::Source::Gedeon,
+                candidates::Scope::Except(&["similar"]),
+                &new,
+            )
+            .await?;
+            drop(conn);
+            // Documents semblables (vecteurs déjà calculés, texte inchangé).
+            semantic::apply_neighbor_suggestions(&self.pool, id).await?;
+        }
+        // Proposition de l'IA : mise en file si besoin.
         ai::after_processing(&self.pool, id).await?;
-        documents::sync_metadata(&self.pool, &self.storage, id).await?;
+        // Valeur retenue et état (metadata.json compris).
+        candidates::recompute(&self.pool, &self.storage, id).await?;
 
         if errors.is_empty() {
             Ok(())

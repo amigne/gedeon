@@ -259,22 +259,20 @@ fn merge(checksum: String, group: Vec<Item>, rules: &Rules<'_>) -> Planned {
         tags,
         folders,
         review,
-        status: Status::Inbox,
+        status: Status::Unconfirmed,
         primary: group[0].doc.clone(),
     };
     p.status = status(&p);
     p
 }
 
-/// À classer si Mayan ne fournit ni catégorie ni correspondant ; à vérifier en cas
-/// d'écart ; classé sinon.
+/// Confirmé si Mayan fournit une catégorie ou un correspondant sans écart ; non
+/// confirmé sinon (règle revue par l'issue #13).
 pub fn status(p: &Planned) -> Status {
-    if p.category.is_none() && p.correspondent.is_none() {
-        Status::Inbox
-    } else if !p.review.is_empty() {
-        Status::Review
+    if (p.category.is_none() && p.correspondent.is_none()) || !p.review.is_empty() {
+        Status::Unconfirmed
     } else {
-        Status::Filed
+        Status::Confirmed
     }
 }
 
@@ -476,13 +474,13 @@ pattern = '^(?P<correspondent>[^:]+?) : .+$'
         assert!(p.tags.contains("t1") && p.tags.contains("t2") && p.tags.contains("t3"));
         let fields: Vec<NoteField> = p.review.iter().map(|n| n.field).collect();
         assert_eq!(fields, vec![NoteField::Category, NoteField::Date]);
-        assert_eq!(p.status, Status::Review);
+        assert_eq!(p.status, Status::Unconfirmed);
         assert!(
             p.notes
                 .contains("Doublons Mayan fusionnés : n° 2 (conservé), 3, 1")
         );
 
         assert_eq!(plans[1].mayan_ids, vec![4]);
-        assert_eq!(plans[1].status, Status::Filed);
+        assert_eq!(plans[1].status, Status::Confirmed);
     }
 }

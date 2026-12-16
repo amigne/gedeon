@@ -407,16 +407,33 @@ pub async fn update_category(pool: &PgPool, id: Uuid, input: CategoryInput) -> R
     }
     set_category_fields(&mut tx, id, &input.fields).await?;
     tx.commit().await?;
+    // Champs obligatoires peut-être changés : les documents non confirmés de cette
+    // catégorie sont recalculés ; les documents confirmés restent tels quels (filtre
+    // « champs obligatoires manquants », F-64).
+    crate::candidates::enqueue_recompute(pool, &format!("d.category_id = '{id}'")).await?;
     get_category(pool, id).await
 }
 
 /// Supprime une catégorie ; ses documents deviennent « sans catégorie » et, s'ils
-/// étaient classés, repassent « à classer » (un document classé a une catégorie).
+/// étaient confirmés ou auto-confirmés, repassent « non confirmé » (un document
+/// confirmé a une catégorie) ; les autres sont recalculés.
 pub async fn delete_category(pool: &PgPool, id: Uuid) -> Result<()> {
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "UPDATE documents SET status = 'inbox', updated_at = now()
-         WHERE category_id = $1 AND status = 'filed'",
+        "INSERT INTO jobs (kind, document_id, priority)
+         SELECT $2, d.id, $3 FROM documents d
+         WHERE d.category_id = $1 AND d.deleted_at IS NULL
+         ON CONFLICT (kind, document_id) WHERE status = 'queued' DO NOTHING",
+    )
+    .bind(id)
+    .bind(crate::jobs::RECOMPUTE)
+    .bind(crate::jobs::PRIORITY_BACKGROUND)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE documents SET status = 'unconfirmed', confirmed_at = NULL, confirmed_by = NULL,
+                confirmed_by_name = NULL, updated_at = now()
+         WHERE category_id = $1 AND status <> 'unconfirmed'",
     )
     .bind(id)
     .execute(&mut *tx)
@@ -585,6 +602,12 @@ pub async fn merge_correspondents(
         .bind(target)
         .execute(&mut *tx)
         .await?;
+    // Candidats réattribués aussi, sans toucher à l'état des documents (F-64).
+    sqlx::query("UPDATE document_candidates SET correspondent_id = $2 WHERE correspondent_id = $1")
+        .bind(source)
+        .bind(target)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "UPDATE correspondent_aliases SET correspondent_id = $2 WHERE correspondent_id = $1",
     )
@@ -746,6 +769,11 @@ pub async fn merge_tags(pool: &PgPool, source: Uuid, target: Uuid) -> Result<Tag
     .bind(target)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("UPDATE document_candidates SET tag_id = $2 WHERE tag_id = $1")
+        .bind(source)
+        .bind(target)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM tags WHERE id = $1")
         .bind(source)
         .execute(&mut *tx)

@@ -98,9 +98,10 @@ pub struct Report {
 
 fn status_name(s: Status) -> &'static str {
     match s {
-        Status::Inbox => "à classer",
-        Status::Filed => "classé",
-        Status::Review => "à vérifier",
+        Status::Unconfirmed => "non confirmé",
+        Status::Auto => "auto-confirmé",
+        Status::Sample => "à contrôler",
+        Status::Confirmed => "confirmé",
     }
 }
 

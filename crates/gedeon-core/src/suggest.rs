@@ -1,8 +1,7 @@
 //! Suggestions de classement (F-13) : règles configurables, correspondants
 //! reconnus dans le texte, similarité avec les documents déjà classés.
 //!
-//! Les suggestions ne modifient jamais le document : l'interface les propose,
-//! l'utilisateur valide.
+//! Les suggestions deviennent des valeurs candidates de Gedeon (F-64).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
@@ -13,10 +12,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use crate::catalog;
 use crate::qrbill::QrBill;
 use crate::text::{count_words, fold};
 use crate::{Error, Result};
+use crate::{candidates, catalog};
 
 // --- Règles ----------------------------------------------------------------------
 
@@ -346,7 +345,7 @@ pub async fn compute(
     {
         let rows: Vec<(Uuid, i64)> = sqlx::query_as(
             "SELECT category_id, count(*) FROM documents
-                 WHERE correspondent_id = $1 AND status = 'filed' AND deleted_at IS NULL
+                 WHERE correspondent_id = $1 AND status = 'confirmed' AND deleted_at IS NULL
                    AND category_id IS NOT NULL
                  GROUP BY category_id ORDER BY count(*) DESC",
         )
@@ -366,6 +365,63 @@ pub async fn compute(
         }
     }
     Ok(s)
+}
+
+/// Méthode de Gedeon d'après le motif d'une suggestion.
+fn method_of(reason: &str) -> &'static str {
+    if reason.starts_with("règle") {
+        "rule"
+    } else if reason.starts_with("créancier") || reason == "QR-facture" {
+        "qr"
+    } else if reason.starts_with("nom trouvé") {
+        "name"
+    } else if reason.starts_with("date trouvée") {
+        "date"
+    } else if reason.contains("documents semblables") {
+        "similar"
+    } else if reason.contains("documents classés") {
+        "habit"
+    } else {
+        "gedeon"
+    }
+}
+
+/// Confiance des méthodes de Gedeon.
+pub const GEDEON_CONFIDENCE: f32 = 0.5;
+
+/// Candidats de Gedeon tirés des suggestions. Le montant de la QR-facture est
+/// proposé pour chaque champ « montant » (`monetary`) : seuls ceux de la catégorie
+/// retenue sont écrits sur le document.
+pub fn to_candidates(s: &Suggestions, monetary: &[Uuid]) -> Vec<candidates::New> {
+    use candidates::{Key, New, Source, Val};
+    let reason = |k: &str| s.reasons.get(k).cloned().unwrap_or_default();
+    let new = |key: Key, value: Val, k: &str| {
+        let r = reason(k);
+        New::new(key, value, Source::Gedeon, method_of(&r), GEDEON_CONFIDENCE).because(r)
+    };
+    let mut out = Vec::new();
+    if let Some(c) = s.category_id {
+        out.push(new(Key::Category, Val::Id(c), "category_id"));
+    }
+    if let Some(c) = s.correspondent_id {
+        out.push(new(Key::Correspondent, Val::Id(c), "correspondent_id"));
+    }
+    if let Some(d) = s.document_date {
+        out.push(new(Key::Date, Val::Date(d), "document_date"));
+    }
+    for t in &s.tag_ids {
+        out.push(new(Key::Tag(*t), Val::Tag(true), "tag_ids"));
+    }
+    if let Some(a) = &s.amount {
+        for f in monetary {
+            out.push(new(
+                Key::Custom(*f),
+                Val::Json(serde_json::Value::String(a.clone())),
+                "amount",
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

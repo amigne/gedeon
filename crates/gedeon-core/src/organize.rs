@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::documents::{self, Incoming, IngestOptions, Status, Update};
+use crate::documents::{self, Incoming, IngestOptions, Update};
 use crate::extract::Tools;
 use crate::folders;
 use crate::jobs;
@@ -270,8 +270,21 @@ pub async fn merge(
     }
     documents::add_files(pool, storage, target, incoming, true).await?;
 
-    // 2. Étiquettes, dossiers et notes.
+    // 2. Étiquettes, dossiers et notes. Les étiquettes reprises deviennent des
+    //    valeurs finales de la cible (fusion demandée par un humain, F-64).
     let mut tx = pool.begin().await?;
+    let mut merged_tags: Vec<(crate::candidates::Key, crate::candidates::Val)> = Vec::new();
+    for d in &docs {
+        for t in &d.summary.tag_ids {
+            let key = crate::candidates::Key::Tag(*t);
+            if !target_doc.summary.tag_ids.contains(t)
+                && !merged_tags.iter().any(|(k, _)| *k == key)
+            {
+                merged_tags.push((key, crate::candidates::Val::Tag(true)));
+            }
+        }
+    }
+    crate::candidates::add_human(&mut tx, target, &merged_tags, None, "merge").await?;
     sqlx::query(
         "INSERT INTO document_tags (document_id, tag_id)
          SELECT $1, tag_id FROM document_tags WHERE document_id = ANY($2) ON CONFLICT DO NOTHING",
@@ -349,7 +362,6 @@ pub struct BulkUpdate {
     pub add_tag_ids: Vec<Uuid>,
     #[serde(default)]
     pub remove_tag_ids: Vec<Uuid>,
-    pub status: Option<Status>,
     /// Ajoute les documents à ce dossier.
     pub folder_id: Option<Uuid>,
 }
@@ -369,9 +381,15 @@ pub struct BulkResult {
 
 pub const MAX_BULK: usize = 500;
 
-/// Applique les mêmes modifications à chaque document ; un document refusé
-/// (champ obligatoire manquant…) n'empêche pas les autres.
-pub async fn bulk_update(pool: &PgPool, storage: &Storage, req: &BulkUpdate) -> Result<BulkResult> {
+/// Applique les mêmes modifications à chaque document (F-25) : les valeurs appliquées
+/// deviennent finales pour ces champs, sans valider les documents. Un document refusé
+/// n'empêche pas les autres.
+pub async fn bulk_update(
+    pool: &PgPool,
+    storage: &Storage,
+    req: &BulkUpdate,
+    actor: &crate::audit::Actor,
+) -> Result<BulkResult> {
     if req.ids.is_empty() || req.ids.len() > MAX_BULK {
         return Err(Error::Validation(format!(
             "sélection : 1 à {MAX_BULK} documents"
@@ -405,11 +423,10 @@ pub async fn bulk_update(pool: &PgPool, storage: &Storage, req: &BulkUpdate) -> 
         let upd = Update {
             category_id: req.category_id,
             correspondent_id: req.correspondent_id,
-            status: req.status,
             tag_ids,
             ..Default::default()
         };
-        match documents::update(pool, storage, *id, upd).await {
+        match documents::update(pool, storage, *id, upd, actor).await {
             Ok(_) => {
                 out.updated += 1;
                 updated.push(*id);
