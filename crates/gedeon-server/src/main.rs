@@ -70,6 +70,10 @@ enum Command {
         /// Écrit ici le fichier de configuration contenu dans la sauvegarde.
         #[arg(long)]
         config_out: Option<PathBuf>,
+        /// Restaure sans demander de confirmation (scripts). Le résumé de l'archive est
+        /// tout de même affiché.
+        #[arg(long)]
+        yes: bool,
     },
     /// Reconstruit la base à partir des metadata.json (perte de la base sans sauvegarde).
     Rebuild,
@@ -99,9 +103,10 @@ async fn main() -> anyhow::Result<()> {
         identity,
         key_out,
         config_out,
+        yes,
     } = cli.command
     {
-        return restore(&config, &pool, archive, identity, key_out, config_out).await;
+        return restore(&config, &pool, archive, identity, key_out, config_out, yes).await;
     }
     db::migrate(&pool).await.context("migration de la base")?;
     // Secrets écrits par une version antérieure (sans donnée associée) : rechiffrés
@@ -196,6 +201,7 @@ async fn restore(
     identity: PathBuf,
     key_out: Option<PathBuf>,
     config_out: Option<PathBuf>,
+    yes: bool,
 ) -> anyhow::Result<()> {
     let storage = Storage::new(&config.storage.data_dir);
     storage.init().await?;
@@ -211,6 +217,7 @@ async fn restore(
         &config.storage.data_dir,
         &config.security.secret_key_text()?,
         &opts,
+        &move |summary| confirm_restore(summary, yes),
     )
     .await
     .context("restauration")?;
@@ -546,6 +553,41 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
     }
     tracing::info!("worker arrêté");
     Ok(())
+}
+
+/// Affiche le résumé de l'archive et demande confirmation (sauf `--yes`). Une archive
+/// age peut être fabriquée par quiconque connaît la clé publique : vérifiez la date
+/// et les comptes administrateurs avant d'accepter.
+fn confirm_restore(s: &gedeon_core::restore::Summary, yes: bool) -> bool {
+    use std::io::{BufRead, IsTerminal, Write};
+    println!(
+        "Sauvegarde du {} (Gedeon {}), {} documents.",
+        s.created_at.format("%Y-%m-%d %H:%M UTC"),
+        s.gedeon_version,
+        s.documents
+    );
+    println!("Comptes administrateurs actifs :");
+    for (name, created) in &s.admins {
+        println!("  {name} (créé le {})", created.format("%Y-%m-%d"));
+    }
+    if s.admins.is_empty() {
+        println!("  (aucun)");
+    }
+    if yes {
+        return true;
+    }
+    if !std::io::stdin().is_terminal() {
+        eprintln!("Confirmation impossible sans terminal : relancez avec --yes.");
+        return false;
+    }
+    print!("Restaurer cette sauvegarde ? [o/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut answer);
+    matches!(
+        answer.trim().to_lowercase().as_str(),
+        "o" | "oui" | "y" | "yes"
+    )
 }
 
 /// Tâches d'entretien périodiques (toutes les heures).

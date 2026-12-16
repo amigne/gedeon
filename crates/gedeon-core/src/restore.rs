@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrate;
@@ -336,8 +337,29 @@ async fn prepare_schema(pool: &PgPool, wanted: &[i64]) -> Result<()> {
     Ok(())
 }
 
-/// Importe les tables exportées, puis recale les séquences.
-async fn import_tables(pool: &PgPool, db_dir: &Path, manifest: &Manifest) -> Result<u64> {
+/// Ce que contient une archive, montré avant de valider la restauration : une archive
+/// age ne prouve pas qui l'a produite (quiconque connaît la clé publique peut en
+/// fabriquer une), il faut donc pouvoir reconnaître la sienne.
+#[derive(Debug, Clone)]
+pub struct Summary {
+    pub created_at: DateTime<Utc>,
+    pub gedeon_version: String,
+    pub documents: i64,
+    /// Comptes administrateurs actifs de la sauvegarde : identifiant et date de création.
+    pub admins: Vec<(String, DateTime<Utc>)>,
+}
+
+/// Décision de restaurer, une fois le résumé de l'archive connu.
+pub type Confirm<'a> = &'a (dyn Fn(&Summary) -> bool + Send + Sync);
+
+/// Importe les tables exportées, puis recale les séquences. Rien n'est validé en base
+/// avant que `confirm` ait accepté le résumé de l'archive.
+async fn import_tables(
+    pool: &PgPool,
+    db_dir: &Path,
+    manifest: &Manifest,
+    confirm: Confirm<'_>,
+) -> Result<u64> {
     let mut conn = pool.acquire().await?;
     let existing = backup::public_tables(&mut conn).await?;
     let names: Vec<String> = manifest.tables.iter().map(|t| t.name.clone()).collect();
@@ -409,6 +431,21 @@ async fn import_tables(pool: &PgPool, db_dir: &Path, manifest: &Manifest) -> Res
     sqlx::query("UPDATE jobs SET status = 'queued', locked_at = NULL WHERE status = 'running'")
         .execute(&mut *tx)
         .await?;
+    let admins: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT username, created_at FROM users WHERE role = 'admin' AND NOT disabled
+         ORDER BY username",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let summary = Summary {
+        created_at: manifest.created_at,
+        gedeon_version: manifest.gedeon_version.clone(),
+        documents: manifest.documents,
+        admins,
+    };
+    if !confirm(&summary) {
+        return Err(Error::Validation("restauration annulée".into()));
+    }
     tx.commit().await?;
     Ok(rows)
 }
@@ -459,6 +496,7 @@ pub async fn restore(
     data_dir: &Path,
     current_key: &str,
     opts: &Options,
+    confirm: Confirm<'_>,
 ) -> Result<Report> {
     ensure_empty(pool, data_dir).await?;
     let work = storage.work_dir().await?;
@@ -476,17 +514,31 @@ pub async fn restore(
             let data = data_dir.to_path_buf();
             tokio::task::spawn_blocking(move || extract(&opts, &key, &db, &data)).await?
         };
+        // Cible vide au départ : en cas d'échec ou de refus, on retire ce qui a pu être
+        // extrait (la base, elle, n'est modifiée qu'à la validation de l'import).
+        let clean = || async {
+            let _ = tokio::fs::remove_dir_all(data_dir.join("documents")).await;
+            let _ = tokio::fs::remove_dir_all(data_dir.join("cache").join("thumbnails")).await;
+        };
         let extracted = match extracted {
             Ok(e) => e,
             Err(e) => {
-                // Cible vide au départ : on retire ce qui a pu être extrait.
-                let _ = tokio::fs::remove_dir_all(data_dir.join("documents")).await;
-                let _ = tokio::fs::remove_dir_all(data_dir.join("cache").join("thumbnails")).await;
+                clean().await;
                 return Err(e);
             }
         };
-        prepare_schema(pool, &extracted.manifest.migrations).await?;
-        let rows = import_tables(pool, &db_dir, &extracted.manifest).await?;
+        let imported = async {
+            prepare_schema(pool, &extracted.manifest.migrations).await?;
+            import_tables(pool, &db_dir, &extracted.manifest, confirm).await
+        }
+        .await;
+        let rows = match imported {
+            Ok(rows) => rows,
+            Err(e) => {
+                clean().await;
+                return Err(e);
+            }
+        };
         crate::db::migrate(pool).await?;
         let damaged = verify_files(pool, storage).await?;
         Ok(Report {

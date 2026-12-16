@@ -130,8 +130,17 @@ dossier de données sans documents. Elle n'écrase jamais de données existantes
    ```
 
    La commande déchiffre l'archive, vérifie son intégrité, recrée le schéma au niveau de la
-   sauvegarde, importe les tables, applique les migrations plus récentes puis contrôle
-   l'empreinte SHA-256 de chaque fichier.
+   sauvegarde et importe les tables. Avant de valider l'import, elle affiche la date de la
+   sauvegarde, le nombre de documents et les **comptes administrateurs** qu'elle contient,
+   et demande confirmation (`--yes` pour un script, sans terminal). Refusée, la
+   restauration ne laisse rien en base ni sur disque. Elle applique ensuite les migrations
+   plus récentes puis contrôle l'empreinte SHA-256 de chaque fichier.
+
+   **Restaurez une archive venue d'un emplacement de confiance.** age chiffre sans
+   authentifier l'émetteur : quiconque connaît la clé publique (elle n'est pas secrète)
+   peut fabriquer une archive valide, avec ses propres comptes et réglages. Vérifiez la
+   date et la liste des administrateurs avant de confirmer ; un compte inconnu signale une
+   archive substituée.
 
 4. La clé maîtresse de la nouvelle installation diffère de celle de la sauvegarde :
    `--key-out` l'a écrite dans `./restore/secret_key`. Remplacez `secrets/secret_key` par ce

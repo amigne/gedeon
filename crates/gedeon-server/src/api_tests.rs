@@ -2429,6 +2429,7 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
         &data2,
         &key,
         &opts(&wrong_file, &report.archive, None),
+        &|_| true,
     )
     .await
     .unwrap_err();
@@ -2440,6 +2441,7 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
         &data2,
         &other_key,
         &opts(&id_file, &report.archive, None),
+        &|_| true,
     )
     .await
     .unwrap_err();
@@ -2456,11 +2458,42 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
             &storage2,
             &data2,
             &key,
-            &opts(&id_file, &tampered, None)
+            &opts(&id_file, &tampered, None),
+            &|_| true,
         )
         .await
         .is_err()
     );
+    assert!(!data2.join("documents").exists());
+
+    // Restauration refusée au vu du résumé (date, comptes administrateurs) : rien
+    // n'est importé ni ne reste sur disque.
+    let seen = std::sync::Mutex::new(None);
+    let e = restore::restore(
+        &target,
+        &storage2,
+        &data2,
+        &key,
+        &opts(&id_file, &report.archive, None),
+        &|s| {
+            *seen.lock().unwrap() = Some(s.clone());
+            false
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("annulée"), "{e}");
+    let summary = seen.into_inner().unwrap().expect("résumé présenté");
+    assert_eq!(summary.documents, 2);
+    assert_eq!(
+        summary
+            .admins
+            .iter()
+            .map(|a| a.0.as_str())
+            .collect::<Vec<_>>(),
+        ["admin"]
+    );
+    assert_eq!(table_count(&target, "users").await, 0);
     assert!(!data2.join("documents").exists());
 
     // Restauration réelle, avec extraction de la clé maîtresse.
@@ -2471,6 +2504,7 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
         &data2,
         &other_key,
         &opts(&id_file, &report.archive, Some(key_out.clone())),
+        &|_| true,
     )
     .await
     .unwrap();
@@ -2506,7 +2540,8 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
             &storage2,
             &data2,
             &key,
-            &opts(&id_file, &report.archive, None)
+            &opts(&id_file, &report.archive, None),
+            &|_| true,
         )
         .await
         .is_err()
@@ -2539,7 +2574,8 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
     // la base). Une entrée invalide (page 0) est écartée à la reconstruction.
     let f0_id: uuid::Uuid = f0.parse().unwrap();
     sqlx::query(
-        r#"UPDATE document_files SET reread = '{"1": "Texte relu", "0": "invalide"}' WHERE id = $1"#,
+        r#"UPDATE document_files SET reread = '{"1": "Texte relu", "0": "invalide"}',
+           mime_type = 'text/html' WHERE id = $1"#,
     )
     .bind(f0_id)
     .execute(&pool)
@@ -2559,8 +2595,24 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
         "{:?}",
         r.warnings
     );
-    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
-    assert!(r.warnings[0].contains("relue"), "{:?}", r.warnings);
+    // Type MIME de metadata.json faux (« text/html ») : redétecté d'après le contenu.
+    assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+    assert!(
+        r.warnings.iter().any(|w| w.contains("relue")),
+        "{:?}",
+        r.warnings
+    );
+    assert!(
+        r.warnings.iter().any(|w| w.contains("corrigé")),
+        "{:?}",
+        r.warnings
+    );
+    let mime: String = sqlx::query_scalar("SELECT mime_type FROM document_files WHERE id = $1")
+        .bind(f0_id)
+        .fetch_one(&fresh)
+        .await
+        .unwrap();
+    assert_eq!(mime, "application/pdf");
     let reread: Value = sqlx::query_scalar("SELECT reread FROM document_files WHERE id = $1")
         .bind(f0_id)
         .fetch_one(&fresh)

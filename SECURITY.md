@@ -161,6 +161,11 @@ Il ne protège pas contre :
 
 - Chiffrées avec age par clé publique, post-quantique recommandée. La clé privée ne
   réside jamais sur le serveur.
+- age n'authentifie pas l'émetteur d'une archive : quiconque connaît la clé publique peut
+  en fabriquer une. Avant d'importer, la restauration affiche la date de la sauvegarde et
+  ses comptes administrateurs, et demande confirmation. N'en restaurez qu'une venue d'un
+  emplacement de confiance. La reconstruction (`gedeon rebuild`) redétecte le type de
+  chaque fichier d'après son contenu au lieu de croire `metadata.json`.
 - L'export en clair de la base, le temps de la sauvegarde ou de la restauration, est
   écrit dans un dossier de travail en 0700 (fichiers en 0600), supprimé ensuite ou, après
   un arrêt brutal, au démarrage suivant du worker.

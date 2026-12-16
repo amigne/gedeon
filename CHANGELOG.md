@@ -54,6 +54,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   `secrets indéchiffrables…`) et le rechiffrement reprend au démarrage suivant. Une
   sauvegarde antérieure restaurée est rechiffrée de la même façon au démarrage. Un retour
   à une version précédente ne lit plus les secrets rechiffrés : il faudrait les ressaisir.
+- `gedeon restore` demande désormais confirmation après avoir affiché le résumé de
+  l'archive. Dans un script (sans terminal), ajoutez `--yes`.
 
 ### Ajouté
 
@@ -200,6 +202,13 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   sont créés en 0700 et l'export de la base qu'ils contiennent en 0600, au lieu de
   0755/0644. Les restes d'une sauvegarde interrompue sont supprimés au démarrage du worker
   (comportement existant, désormais documenté).
+- Restauration (issue #41) : age n'authentifie pas l'émetteur d'une archive. Avant de
+  valider l'import, `gedeon restore` affiche la date de la sauvegarde, le nombre de
+  documents et les comptes administrateurs qu'elle contient, et demande confirmation ;
+  refusée, elle ne laisse rien en base ni sur disque. La reconstruction redétecte le type
+  MIME de chaque fichier d'après son contenu (un type inconnu est écarté, un type
+  différent corrigé et signalé). La documentation demande une archive venue d'un
+  emplacement de confiance.
 
 ## [0.0.2] - 2026-12-14
 

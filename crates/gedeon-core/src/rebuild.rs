@@ -405,6 +405,21 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
                     .push(format!("{rel}/{} : fichier manquant", f.name));
                 continue;
             }
+            // Type redétecté d'après le contenu : celui de metadata.json n'est pas cru
+            // sur parole (fichier modifié, archive forgée).
+            let Some(mime) = sniff(&dir.join(&f.name), &f.original_name).await else {
+                report.warnings.push(format!(
+                    "{rel}/{} : type de fichier non reconnu, fichier ignoré",
+                    f.name
+                ));
+                continue;
+            };
+            if mime != f.mime_type {
+                report.warnings.push(format!(
+                    "{rel}/{} : type « {} » corrigé en « {mime} » d'après le contenu",
+                    f.name, f.mime_type
+                ));
+            }
             let ocr = match &f.ocr_name {
                 Some(o)
                     if ok_name(o) && tokio::fs::try_exists(dir.join(o)).await.unwrap_or(false) =>
@@ -413,7 +428,7 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
                 }
                 _ => None,
             };
-            files.push((f, sha, ocr));
+            files.push((f, sha, ocr, mime));
         }
         if files.is_empty() {
             report
@@ -504,7 +519,7 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
             .await?;
         }
 
-        for (pos, (f, sha, ocr)) in files.into_iter().enumerate() {
+        for (pos, (f, sha, ocr, mime)) in files.into_iter().enumerate() {
             let id = f.id.unwrap_or_else(Uuid::now_v7);
             let thumb = tokio::fs::try_exists(storage.thumbnail_path(id))
                 .await
@@ -526,7 +541,7 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
             .bind(i32::try_from(pos).unwrap_or(i32::MAX))
             .bind(&f.original_name)
             .bind(&f.name)
-            .bind(&f.mime_type)
+            .bind(mime)
             .bind(f.size)
             .bind(sha)
             .bind(meta.created_at)
@@ -679,4 +694,20 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
         .await?;
     tx.commit().await?;
     Ok(report)
+}
+
+/// Type MIME d'un fichier stocké, d'après ses premiers octets (types acceptés au dépôt).
+async fn sniff(path: &std::path::Path, original_name: &str) -> Option<&'static str> {
+    use tokio::io::AsyncReadExt;
+    let mut head = vec![0u8; 8192];
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let mut n = 0;
+    while n < head.len() {
+        match file.read(&mut head[n..]).await.ok()? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    head.truncate(n);
+    crate::storage::detect_mime(&head, original_name).map(|(m, _)| m)
 }
