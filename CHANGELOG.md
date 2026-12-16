@@ -22,6 +22,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   candidates à partir des valeurs, suggestions et propositions existantes, puis supprime
   les anciennes colonnes. Sauvegardez avant la mise à jour. Détails :
   [docs/exploitation.md](docs/exploitation.md#passage-au-modèle-des-candidats-migration-irréversible).
+- Le créancier d'une QR-facture n'est plus reconnu « contenu dans » un nom : seul un nom
+  ou un alias identique (sans accents, casse ni espaces) correspond ; sinon le
+  correspondant est créé. Ajoutez des alias si besoin.
 
 ### Ajouté
 
@@ -31,6 +34,10 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   Nouveaux états `non confirmé`, `auto-confirmé`, `à contrôler` et `confirmé` ; **Valider**
   (aussi en lot) et **Renvoyer à classer** ; réglage de l'auto-confirmation (activée par
   défaut, seuil 85 %, écart 30 points), journalisé.
+- **Candidats de Gedeon** (F-64, issue #9) : confiance réglable par règle (50 à 100 %,
+  75 % par défaut) ; QR-facture à 100 %, créancier comparé à l'identique et créé s'il est
+  absent (marque « créé automatiquement », filtre dans la liste des correspondants) ;
+  action d'administration « réappliquer les règles aux documents non confirmés ».
 - Commande `gedeon backup keygen` : génère une clé age post-quantique pour les
   sauvegardes, comme `age-keygen -pq`, sans installer age 1.3 (issue #1). La clé privée va
   dans un fichier (`-o`, mode 600, jamais écrasé) ou sur la sortie standard, la clé

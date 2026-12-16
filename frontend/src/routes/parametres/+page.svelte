@@ -71,6 +71,7 @@
 		correspondent_id: string;
 		tag_ids: string[];
 		enabled: boolean;
+		confidence: number;
 	};
 	let ruleEdit = $state<RuleForm | null>(null);
 	function editRule(r?: Rule) {
@@ -83,7 +84,8 @@
 					category_id: r.category_id ?? '',
 					correspondent_id: r.correspondent_id ?? '',
 					tag_ids: [...r.tag_ids],
-					enabled: r.enabled
+					enabled: r.enabled,
+					confidence: r.confidence
 				}
 			: {
 					id: null,
@@ -93,7 +95,8 @@
 					category_id: '',
 					correspondent_id: '',
 					tag_ids: [],
-					enabled: true
+					enabled: true,
+					confidence: 75
 				};
 	}
 	async function saveRule(e: SubmitEvent) {
@@ -106,7 +109,7 @@
 		};
 		const ok = await run(
 			ruleEdit.id ? api.put(`/rules/${ruleEdit.id}`, body) : api.post('/rules', body),
-			'Règle enregistrée. Elle s’applique aux prochains documents traités.'
+			'Règle enregistrée. Elle s’applique aux prochains documents traités ; pour les documents non confirmés, réappliquez les règles.'
 		);
 		if (ok) {
 			ruleEdit = null;
@@ -117,6 +120,27 @@
 		const ok = await ask({ title: `Supprimer la règle « ${r.name} » ?`, confirmLabel: 'Supprimer', danger: true });
 		if (ok && (await run(api.delete(`/rules/${r.id}`), 'Règle supprimée.'))) loadRules();
 	}
+	// Réappliquer les règles aux documents non confirmés : aperçu, puis tâche de fond.
+	let reapplyCount = $state<number | null>(null);
+	async function previewReapply() {
+		error = '';
+		notice = '';
+		try {
+			reapplyCount = (await api.get<{ documents: number }>('/rules/reapply')).documents;
+		} catch (e) {
+			error = errorMessage(e);
+		}
+	}
+	async function reapply() {
+		const n = reapplyCount;
+		reapplyCount = null;
+		await run(
+			api.post('/rules/reapply'),
+			`Règles réappliquées en tâche de fond à ${n} document${n === 1 ? '' : 's'} non confirmé${n === 1 ? '' : 's'}.`
+		);
+	}
+	let onlyAuto = $state(false);
+
 	function ruleTargets(r: Rule): string {
 		const parts = [];
 		if (r.category_id) parts.push(catalog.category(r.category_id)?.name ?? '?');
@@ -481,8 +505,9 @@
 	</div>
 {:else if tab === 'correspondents'}
 	<p class="muted">
-		Le correspondant est l’émetteur ou le destinataire d’un document. Les alias (variantes du nom) serviront
-		au classement automatique.
+		Le correspondant est l’émetteur ou le destinataire d’un document. Les alias (variantes du nom) servent au
+		classement automatique. Le créancier d’une QR-facture absent de la liste est créé automatiquement : revoyez-le
+		puis enregistrez-le pour retirer la marque.
 	</p>
 	{#if corrEdit}
 		<form class="card" onsubmit={saveCorrespondent}>
@@ -510,15 +535,29 @@
 			{/if}
 		</form>
 	{:else}
-		<button onclick={() => editCorrespondent()}>Nouveau correspondant</button>
+		<div class="row">
+			<button onclick={() => editCorrespondent()}>Nouveau correspondant</button>
+			<label class="inline"
+				><input type="checkbox" bind:checked={onlyAuto} />Créés automatiquement seulement ({catalog.correspondents.filter(
+					(c) => c.auto_created
+				).length})</label
+			>
+		</div>
 	{/if}
 	<div class="card table-wrap">
 		<table>
 			<thead><tr><th>Nom</th><th>Alias</th><th>Documents</th><th></th></tr></thead>
 			<tbody>
-				{#each catalog.correspondents as c (c.id)}
+				{#each catalog.correspondents.filter((c) => !onlyAuto || c.auto_created) as c (c.id)}
 					<tr>
-						<td><a href="/documents?correspondent_id={c.id}">{c.name}</a></td>
+						<td
+							><a href="/documents?correspondent_id={c.id}">{c.name}</a>
+							{#if c.auto_created}<span
+									class="badge"
+									title="Créé par Gedeon (QR-facture ou IA) ; la marque disparaît une fois le correspondant modifié."
+									>créé automatiquement</span
+								>{/if}</td
+						>
 						<td class="muted">{c.aliases.join(', ')}</td>
 						<td>{c.document_count}</td>
 						<td>
@@ -551,9 +590,10 @@
 	<AiSettings />
 {:else if tab === 'rules'}
 	<p class="muted">
-		Les règles proposent une catégorie, un correspondant ou des étiquettes quand un document est traité. Elles
-		ne classent rien d’elles-mêmes : les propositions sont pré-remplies, vous validez. Les correspondants sont
-		aussi reconnus par leur nom et leurs alias, sans règle.
+		Les règles proposent une catégorie, un correspondant ou des étiquettes quand un document est traité, avec
+		leur confiance. Une règle modifiée ne s’applique qu’aux prochains documents traités, sauf si un administrateur
+		la réapplique aux documents non confirmés. Les correspondants sont aussi reconnus par leur nom et leurs
+		alias, sans règle.
 	</p>
 	{#if ruleEdit}
 		<form class="card" onsubmit={saveRule}>
@@ -596,6 +636,14 @@
 					{#each catalog.tags as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
 				</select>
 			</label>
+			<label
+				>Confiance (%)
+				<input type="number" min="50" max="100" step="1" bind:value={ruleEdit.confidence} required />
+				<span class="muted small"
+					>Score des valeurs proposées par la règle : 75 % par défaut. À 85 % et plus, elles peuvent suffire à
+					l’auto-confirmation.</span
+				>
+			</label>
 			<label class="inline"><input type="checkbox" bind:checked={ruleEdit.enabled} />Active</label>
 			<div class="row">
 				<button>Enregistrer</button>
@@ -603,17 +651,33 @@
 			</div>
 		</form>
 	{:else}
-		<button onclick={() => editRule()}>Nouvelle règle</button>
+		<div class="row">
+			<button onclick={() => editRule()}>Nouvelle règle</button>
+			{#if session.user?.role === 'admin'}
+				<button class="secondary" onclick={previewReapply}>Réappliquer les règles aux documents non confirmés…</button>
+			{/if}
+		</div>
+		{#if reapplyCount !== null}
+			<div class="card info row">
+				<span
+					>{reapplyCount} document{reapplyCount === 1 ? '' : 's'} non confirmé{reapplyCount === 1 ? '' : 's'} :
+					leurs propositions de Gedeon seront recalculées en tâche de fond. Les documents confirmés ne changent pas.</span
+				>
+				<button disabled={reapplyCount === 0} onclick={reapply}>Réappliquer</button>
+				<button class="secondary" onclick={() => (reapplyCount = null)}>Annuler</button>
+			</div>
+		{/if}
 	{/if}
 	<div class="card table-wrap">
 		<table>
-			<thead><tr><th>Nom</th><th>Condition</th><th>Propose</th><th></th></tr></thead>
+			<thead><tr><th>Nom</th><th>Condition</th><th>Propose</th><th>Confiance</th><th></th></tr></thead>
 			<tbody>
 				{#each rules as r (r.id)}
 					<tr class:disabled={!r.enabled}>
 						<td>{r.name}{r.enabled ? '' : ' (inactive)'}</td>
 						<td><span class="muted">{ruleKindLabels[r.kind]} :</span> <code>{r.pattern}</code></td>
 						<td>{ruleTargets(r)}</td>
+						<td>{r.confidence} %</td>
 						<td>
 							<div class="row">
 								<button class="secondary small" onclick={() => editRule(r)}>Modifier</button>
@@ -622,7 +686,7 @@
 						</td>
 					</tr>
 				{:else}
-					<tr><td colspan="4" class="muted">Aucune règle.</td></tr>
+					<tr><td colspan="5" class="muted">Aucune règle.</td></tr>
 				{/each}
 			</tbody>
 		</table>

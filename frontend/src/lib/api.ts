@@ -75,6 +75,8 @@ export interface Correspondent {
 	notes: string;
 	aliases: string[];
 	document_count: number;
+	/** Créé par Gedeon (QR-facture, IA), pas encore revu. */
+	auto_created: boolean;
 }
 
 export interface Tag {
@@ -308,6 +310,8 @@ export interface Rule {
 	tag_ids: string[];
 	enabled: boolean;
 	position: number;
+	/** Confiance des candidats de la règle, en pour cent (50 à 100). */
+	confidence: number;
 }
 
 export interface JobStats {

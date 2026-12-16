@@ -587,6 +587,7 @@ mod tests {
                 notes: String::new(),
                 aliases: vec!["EDL SA".into()],
                 document_count: 0,
+                auto_created: false,
             }],
             tags,
             "",
