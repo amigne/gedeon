@@ -7515,3 +7515,65 @@ async fn f64_echantillon_et_garde_fou(pool: PgPool) {
         ]
     );
 }
+
+/// F-64 : confiances des sources réglables, appliquées aux documents non confirmés.
+#[sqlx::test(migrations = "../../migrations")]
+async fn f64_confiances_des_sources(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut a = Client::with_storage(&pool, dir.path());
+    a.login("admin", PASSWORD, None).await;
+
+    let r = a.get("/settings/classification").await.body;
+    assert_eq!(
+        [
+            &r["conf_arrival"],
+            &r["conf_qr"],
+            &r["conf_import"],
+            &r["conf_text"]
+        ],
+        [&json!(100), &json!(100), &json!(75), &json!(50)]
+    );
+    let up = a
+        .upload("/documents", &[("d.txt", b"Facture du 14.03.2025")], &[])
+        .await;
+    let id = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    run_worker_once(&pool, dir.path()).await;
+    let date_conf = |d: &Value| {
+        active_candidates(d, "date")
+            .iter()
+            .find(|c| c["source"] == "gedeon")
+            .map(|c| c["confidence"].as_f64().unwrap())
+    };
+    let d = a.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(date_conf(&d), Some(0.5), "{}", d["candidates"]);
+
+    let bad = a
+        .send(
+            "PUT",
+            "/settings/classification",
+            Some(json!({ "auto_confirm": true, "threshold": 85, "gap": 30, "conf_text": 101 })),
+            true,
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let r = a
+        .send(
+            "PUT",
+            "/settings/classification",
+            Some(json!({ "auto_confirm": true, "threshold": 85, "gap": 30, "conf_text": 60 })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["conf_text"], 60);
+    let d = a.get(&format!("/documents/{id}")).await.body;
+    assert!((date_conf(&d).unwrap() - 0.6).abs() < 1e-6);
+    let audit: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'classification.source_confidences_changed'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit, 1);
+}

@@ -254,6 +254,8 @@ fn document_dirs(root: &Path) -> Result<Vec<(String, Uuid)>> {
 /// Reconstruit la base depuis l'arborescence. La base ne doit contenir ni document
 /// ni dossier (un compte administrateur et le catalogue initial peuvent exister).
 pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Result<Report> {
+    // Valeurs importées sans origine connue : confiance réglée de l'import.
+    let import_conf = candidates::pct(candidates::settings(pool).await?.conf_import);
     for t in ["documents", "folders"] {
         let used: bool = sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM {t})"))
             .fetch_one(pool)
@@ -330,7 +332,7 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
         // Valeurs sans origine connue (fichier antérieur à F-64) : humaines si le
         // document est confirmé ou n'a pas été importé, importées sinon.
         let fallback = if status != "confirmed" && !meta.external_refs.is_empty() {
-            (candidates::Source::Import, 0.75)
+            (candidates::Source::Import, import_conf)
         } else {
             (candidates::Source::Human, 1.0)
         };

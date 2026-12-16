@@ -1,4 +1,5 @@
 export * from './api';
+export { texts } from './texts';
 export { session } from './session.svelte';
 export { catalog } from './catalog.svelte';
 export { ask, askText, dialog } from './dialog.svelte';
