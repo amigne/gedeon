@@ -204,6 +204,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Sécurité
 
+- `SECURITY.md` : la QR-facture comptée comme preuve à 100 % est décrite comme risque
+  accepté (créancier et IBAN choisis par l'émetteur ; Gedeon n'exécute aucun paiement)
+  (#63).
 - Outils externes (OCR, rendu PDF, conversion HEIC) bornés (issue #29) : chacun est lancé
   sous `prlimit`, avec 2 Gio de mémoire par processus (RLIMIT_DATA) et un temps de calcul
   égal au délai de traitement ; `mem_limit` et `pids_limit` sur le serveur web et le

@@ -196,7 +196,8 @@ Il ne protège pas contre :
   sans passer sous les yeux de l'utilisateur. Le tirage « à contrôler » (100 % des
   premiers documents, puis 10 %, puis 2 %) et le garde-fou (auto-confirmation suspendue
   au-delà de 5 % d'erreurs) en limitent la portée ; les documents auto-confirmés restent
-  distingués des documents confirmés.
+  distingués des documents confirmés. La QR-facture fait l'objet d'un risque accepté,
+  décrit dans **Limites connues**.
 
 **Secrets**
 
@@ -275,6 +276,20 @@ Il ne protège pas contre :
   `Authentication-Results` du serveur de réception. Sans ces en-têtes, seule l'adresse
   `From`, falsifiable, est vérifiée. Réservez la boîte surveillée à Gedeon et gardez sa
   liste d'expéditeurs courte.
+
+- **QR-facture, preuve à 100 % (risque accepté).** La QR-facture est lue sans OCR : son
+  contenu (créancier, IBAN, montant) est exact, mais il est choisi par celui qui l'émet.
+  Gedeon la compte comme une preuve sûre (100 %, réglable) : le correspondant dont le nom
+  ou un alias est identique au créancier est retenu, sans vérifier que l'IBAN lui est déjà
+  connu, et le document peut être auto-confirmé avec ce seul appui pour le
+  correspondant. Une règle IBAN se déclenche sur n'importe quel IBAN du texte, même si la
+  QR-facture désigne un autre compte. Un document piégé peut donc être classé chez un
+  correspondant connu, avec un rappel d'échéance, alors que sa QR-facture désigne le
+  compte d'un tiers. Ce risque est accepté : Gedeon classe des documents, il n'exécute
+  aucun paiement, et vérifier le bénéficiaire reste l'affaire de l'application bancaire
+  au moment de payer. Pour le réduire : baissez la confiance de la QR-facture dans les
+  réglages du classement, ou gardez une liste d'expéditeurs courte (voir
+  **Authentification des courriels**).
 
 ## Recommandations de déploiement
 
