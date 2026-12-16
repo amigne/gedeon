@@ -148,6 +148,14 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Mise à jour automatique de l'extension pgvector au démarrage (`ALTER EXTENSION vector
   UPDATE`) quand l'image de la base en apporte une version plus récente ; testée par
   `scripts/test-upgrade-db.sh` depuis pgvector 0.8.1.
+- **Description des catégories** (F-24, issue #17) : description facultative par
+  catégorie (une ligne, 300 caractères au plus, validée par le serveur), saisie dans
+  **Paramètres › Catégories**. Elle suit le nom de la catégorie dans le catalogue envoyé
+  à l'IA (F-60), neutralisée comme les noms, pour départager des catégories voisines
+  (Information et Courrier, Quittance et Ticket de caisse…). Migration instantanée (une
+  colonne facultative). `gedeon-migrate-mayan` : section facultative `[categories]` du
+  fichier de correspondances, pour créer des catégories ou compléter leur description.
+  `metadata.json` est inchangé.
 
 ### Modifié
 

@@ -60,6 +60,7 @@ fn catalog() -> Catalog {
     let cat = |n, name: &str, f: &[u128]| Category {
         id: id(n),
         name: name.into(),
+        description: None,
         fields: cf(f),
         document_count: 0,
     };

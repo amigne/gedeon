@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::config::CategoryRule;
 use crate::mapping::{Folder, Origin};
 use crate::plan::{Note, NoteField, Planned};
 
@@ -25,6 +26,8 @@ pub const SOURCE: &str = "mayan";
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct CatalogCounts {
     pub categories: usize,
+    /// Descriptions de catégorie écrites (section `[categories]`).
+    pub descriptions: usize,
     pub correspondents: usize,
     pub aliases: usize,
     pub tags: usize,
@@ -40,6 +43,8 @@ pub struct Catalog {
     pub tags: HashMap<String, Uuid>,
     pub fields: HashMap<String, Field>,
     pub folders: HashMap<String, Uuid>,
+    /// Catégories ayant déjà une description.
+    pub described: std::collections::HashSet<Uuid>,
 }
 
 impl Catalog {
@@ -63,11 +68,25 @@ impl Catalog {
         for f in catalog::list_fields(pool).await? {
             c.fields.entry(fold(&f.name)).or_insert(f);
         }
+        c.described = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM categories WHERE description IS NOT NULL",
+        )
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
         Ok(c)
     }
 
-    /// Éléments du catalogue nécessaires aux documents planifiés et absents de Gedeon.
-    pub fn missing(&self, plans: &[&Planned], aliases: &BTreeMap<String, Vec<String>>) -> Missing {
+    /// Éléments du catalogue nécessaires aux documents planifiés et absents de Gedeon,
+    /// catégories déclarées dans `[categories]` comprises (avec leur description, si
+    /// la catégorie n'en a pas encore).
+    pub fn missing(
+        &self,
+        plans: &[&Planned],
+        aliases: &BTreeMap<String, Vec<String>>,
+        categories: &BTreeMap<String, CategoryRule>,
+    ) -> Missing {
         let mut m = Missing::default();
         let push = |list: &mut Vec<String>, map: &HashMap<String, Uuid>, name: &str| {
             if !map.contains_key(&fold(name)) && !list.iter().any(|x| fold(x) == fold(name)) {
@@ -109,6 +128,23 @@ impl Catalog {
                 {
                     push(&mut m.correspondents, &self.correspondents, c);
                 }
+            }
+        }
+        for (name, rule) in categories {
+            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            push(&mut m.categories, &self.categories, &name);
+            // Description déjà validée au chargement du fichier.
+            let description = catalog::clean_category_description(rule.description.as_deref())
+                .ok()
+                .flatten();
+            let described = self
+                .categories
+                .get(&fold(&name))
+                .is_some_and(|id| self.described.contains(id));
+            if let Some(d) = description
+                && !described
+            {
+                m.descriptions.push((name, d));
             }
         }
         for (canonical, variants) in aliases {
@@ -162,6 +198,25 @@ impl Catalog {
                     .await?
                 };
                 map.insert(fold(name), id);
+            }
+        }
+        // Description écrite seulement là où il n'y en a pas encore : celle saisie dans
+        // Gedeon l'emporte, et une nouvelle exécution ne change rien.
+        for (name, description) in &m.descriptions {
+            let Some(id) = self.categories.get(&fold(name)).copied() else {
+                continue;
+            };
+            let n = sqlx::query(
+                "UPDATE categories SET description = $2 WHERE id = $1 AND description IS NULL",
+            )
+            .bind(id)
+            .bind(description)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if n == 1 {
+                self.described.insert(id);
+                counts.descriptions += 1;
             }
         }
         for f in &m.folders {
@@ -234,12 +289,16 @@ pub struct Missing {
     pub fields: Vec<(String, FieldKind)>,
     #[serde(skip)]
     pub aliases: Vec<(String, String)>,
+    /// Catégorie → description à écrire.
+    #[serde(skip)]
+    pub descriptions: Vec<(String, String)>,
 }
 
 impl Missing {
     pub fn counts(&self) -> CatalogCounts {
         CatalogCounts {
             categories: self.categories.len(),
+            descriptions: self.descriptions.len(),
             correspondents: self.correspondents.len(),
             aliases: self.aliases.len(),
             tags: self.tags.len(),

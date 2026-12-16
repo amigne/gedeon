@@ -186,11 +186,21 @@
 	}
 
 	// --- Catégories ---
-	let catEdit = $state<{ id: string | null; name: string; fields: CategoryField[] } | null>(null);
+	let catEdit = $state<{
+		id: string | null;
+		name: string;
+		description: string;
+		fields: CategoryField[];
+	} | null>(null);
 	function editCategory(c?: Category) {
 		catEdit = c
-			? { id: c.id, name: c.name, fields: c.fields.map((f) => ({ ...f })) }
-			: { id: null, name: '', fields: [] };
+			? {
+					id: c.id,
+					name: c.name,
+					description: c.description ?? '',
+					fields: c.fields.map((f) => ({ ...f }))
+				}
+			: { id: null, name: '', description: '', fields: [] };
 	}
 	function toggleField(fid: string) {
 		if (!catEdit) return;
@@ -201,7 +211,11 @@
 	async function saveCategory(e: SubmitEvent) {
 		e.preventDefault();
 		if (!catEdit) return;
-		const body = { name: catEdit.name, fields: catEdit.fields };
+		const body = {
+			name: catEdit.name,
+			description: catEdit.description.trim() || null,
+			fields: catEdit.fields
+		};
 		const ok = await run(
 			catEdit.id ? api.put(`/categories/${catEdit.id}`, body) : api.post('/categories', body),
 			'Catégorie enregistrée.'
@@ -357,6 +371,15 @@
 	{#if catEdit}
 		<form class="card" onsubmit={saveCategory}>
 			<label>Nom <input bind:value={catEdit.name} required maxlength="100" /></label>
+			<label
+				>Description (facultative)
+				<textarea rows="2" bind:value={catEdit.description} maxlength="300"></textarea>
+			</label>
+			<p class="muted small">
+				Ce que recouvre la catégorie, surtout face à une catégorie voisine (par exemple : « communication
+				collective non nominative, comme une circulaire d’école »). Transmise à l’IA avec le catalogue ;
+				300 caractères au plus, sur une ligne.
+			</p>
 			<span class="label">Champs proposés</span>
 			<ul class="plain">
 				{#each catalog.fields as f (f.id)}
@@ -404,7 +427,10 @@
 			<tbody>
 				{#each catalog.categories as c (c.id)}
 					<tr>
-						<td>{c.name}</td>
+						<td>
+							{c.name}
+							{#if c.description}<div class="muted small">{c.description}</div>{/if}
+						</td>
 						<td class="muted">
 							{c.fields
 								.map((f) => (catalog.field(f.field_id)?.name ?? '?') + (f.required ? ' *' : ''))

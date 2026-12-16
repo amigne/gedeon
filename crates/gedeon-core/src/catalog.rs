@@ -292,6 +292,8 @@ pub struct CategoryField {
 pub struct Category {
     pub id: Uuid,
     pub name: String,
+    /// Ce que recouvre la catégorie (une ligne, transmise à l'IA) ; absente : `None`.
+    pub description: Option<String>,
     /// Champs proposés, dans l'ordre d'affichage.
     pub fields: Vec<CategoryField>,
     pub document_count: i64,
@@ -301,12 +303,36 @@ pub struct Category {
 pub struct CategoryInput {
     pub name: String,
     #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
     pub fields: Vec<CategoryField>,
 }
 
+/// Longueur maximale de la description d'une catégorie, en caractères.
+pub const CATEGORY_DESCRIPTION_MAX: usize = 300;
+
+/// Description d'une catégorie : sur une ligne, espaces réduits, 300 caractères au
+/// plus ; vide ou absente : `None`.
+pub fn clean_category_description(raw: Option<&str>) -> Result<Option<String>> {
+    let d = raw
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if d.is_empty() {
+        return Ok(None);
+    }
+    if d.chars().count() > CATEGORY_DESCRIPTION_MAX {
+        return Err(Error::Validation(format!(
+            "description de la catégorie : {CATEGORY_DESCRIPTION_MAX} caractères au maximum"
+        )));
+    }
+    Ok(Some(d))
+}
+
 pub async fn list_categories(pool: &PgPool) -> Result<Vec<Category>> {
-    let rows: Vec<(Uuid, String, i64)> = sqlx::query_as(
-        "SELECT c.id, c.name,
+    let rows: Vec<(Uuid, String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT c.id, c.name, c.description,
                 (SELECT count(*) FROM documents d WHERE d.category_id = c.id AND d.deleted_at IS NULL)
          FROM categories c ORDER BY lower(c.name)",
     )
@@ -319,7 +345,7 @@ pub async fn list_categories(pool: &PgPool) -> Result<Vec<Category>> {
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, name, document_count)| Category {
+        .map(|(id, name, description, document_count)| Category {
             fields: links
                 .iter()
                 .filter(|(c, _, _, _)| *c == id)
@@ -331,6 +357,7 @@ pub async fn list_categories(pool: &PgPool) -> Result<Vec<Category>> {
                 .collect(),
             id,
             name,
+            description,
             document_count,
         })
         .collect())
@@ -382,11 +409,13 @@ async fn set_category_fields(
 
 pub async fn create_category(pool: &PgPool, input: CategoryInput) -> Result<Category> {
     let name = clean_name(&input.name, 100, "nom de catégorie")?;
+    let description = clean_category_description(input.description.as_deref())?;
     let id = Uuid::now_v7();
     let mut tx = pool.begin().await?;
-    sqlx::query("INSERT INTO categories (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO categories (id, name, description) VALUES ($1, $2, $3)")
         .bind(id)
         .bind(&name)
+        .bind(&description)
         .execute(&mut *tx)
         .await
         .map_err(|e| unique_violation(e, "la catégorie", &name))?;
@@ -397,10 +426,12 @@ pub async fn create_category(pool: &PgPool, input: CategoryInput) -> Result<Cate
 
 pub async fn update_category(pool: &PgPool, id: Uuid, input: CategoryInput) -> Result<Category> {
     let name = clean_name(&input.name, 100, "nom de catégorie")?;
+    let description = clean_category_description(input.description.as_deref())?;
     let mut tx = pool.begin().await?;
-    let n = sqlx::query("UPDATE categories SET name = $2 WHERE id = $1")
+    let n = sqlx::query("UPDATE categories SET name = $2, description = $3 WHERE id = $1")
         .bind(id)
         .bind(&name)
+        .bind(&description)
         .execute(&mut *tx)
         .await
         .map_err(|e| unique_violation(e, "la catégorie", &name))?
@@ -913,6 +944,27 @@ pub async fn merge_tags(pool: &PgPool, source: Uuid, target: Uuid) -> Result<Tag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn description_de_categorie() {
+        assert_eq!(clean_category_description(None).unwrap(), None);
+        assert_eq!(clean_category_description(Some("  \n ")).unwrap(), None);
+        assert_eq!(
+            clean_category_description(Some(" Communication\ncollective,  non nominative "))
+                .unwrap(),
+            Some("Communication collective, non nominative".into())
+        );
+        // 300 caractères (et non octets) au plus, après réduction des espaces.
+        let max = "é".repeat(CATEGORY_DESCRIPTION_MAX);
+        assert_eq!(
+            clean_category_description(Some(&format!(" {max}  "))).unwrap(),
+            Some(max.clone())
+        );
+        assert!(matches!(
+            clean_category_description(Some(&format!("{max}x"))),
+            Err(Error::Validation(_))
+        ));
+    }
 
     fn field(kind: FieldKind, options: Value) -> Field {
         Field {
