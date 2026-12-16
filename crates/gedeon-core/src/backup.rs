@@ -63,6 +63,9 @@ pub struct Report {
     /// Fichiers disparus pendant la sauvegarde (purge simultanée).
     pub files_vanished: u64,
     pub pruned: Vec<String>,
+    /// Empreinte SHA-256 de l'archive chiffrée, en hexadécimal : journalisée, elle se
+    /// compare à celle qu'affiche `gedeon restore` (issue #70).
+    pub sha256: String,
 }
 
 /// Archive présente dans le dossier des sauvegardes.
@@ -362,7 +365,7 @@ pub async fn create(
             tables: manifest.tables.iter().map(|t| t.name.clone()).collect(),
             data_dir: data_dir.clone(),
         };
-        let (archived, vanished) =
+        let (archived, vanished, sha256) =
             tokio::task::spawn_blocking(move || write_archive(&input)).await??;
         let size = tokio::fs::metadata(&target).await?.len();
         let pruned = prune(&config.backup).await?;
@@ -373,6 +376,7 @@ pub async fn create(
             files_archived: archived,
             files_vanished: vanished,
             pruned,
+            sha256,
         })
     }
     .await;
@@ -393,8 +397,28 @@ fn header(size: u64, mode: u32) -> tar::Header {
     h
 }
 
-/// Écrit l'archive chiffrée dans un fichier temporaire, puis la renomme.
-fn write_archive(input: &ArchiveInput) -> Result<(u64, u64)> {
+/// Fichier dont l'empreinte SHA-256 est calculée au fil de l'écriture.
+struct HashingWriter<W> {
+    inner: W,
+    hasher: sha2::Sha256,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Écrit l'archive chiffrée dans un fichier temporaire, puis la renomme. Retourne les
+/// fichiers archivés et disparus, et l'empreinte SHA-256 de l'archive.
+fn write_archive(input: &ArchiveInput) -> Result<(u64, u64, String)> {
     use std::os::unix::fs::OpenOptionsExt;
     let part = input.target.with_extension("age.part");
     let file = std::fs::OpenOptions::new()
@@ -402,7 +426,7 @@ fn write_archive(input: &ArchiveInput) -> Result<(u64, u64)> {
         .create_new(true)
         .mode(0o600)
         .open(&part)?;
-    let result = (|| -> Result<(u64, u64)> {
+    let result = (|| -> Result<(u64, u64, String)> {
         let encryptor = age::Encryptor::with_recipients(
             input
                 .recipients
@@ -410,7 +434,11 @@ fn write_archive(input: &ArchiveInput) -> Result<(u64, u64)> {
                 .map(|r| r.as_ref() as &dyn age::Recipient),
         )
         .map_err(|e| Error::Crypto(e.to_string()))?;
-        let encrypted = encryptor.wrap_output(BufWriter::with_capacity(1 << 20, file))?;
+        let hashed = HashingWriter {
+            inner: file,
+            hasher: sha2::Digest::new(),
+        };
+        let encrypted = encryptor.wrap_output(BufWriter::with_capacity(1 << 20, hashed))?;
         let compressed = zstd::Encoder::new(encrypted, 3)?;
         let mut tar = tar::Builder::new(compressed);
         tar.follow_symlinks(false);
@@ -457,11 +485,13 @@ fn write_archive(input: &ArchiveInput) -> Result<(u64, u64)> {
         let compressed = tar.into_inner()?;
         let encrypted = compressed.finish()?;
         let buffered = encrypted.finish()?;
-        let file = buffered
+        let hashed = buffered
             .into_inner()
             .map_err(|e| Error::Io(e.into_error()))?;
-        file.sync_all()?;
-        Ok((archived, vanished))
+        hashed.inner.sync_all()?;
+        let digest = sha2::Digest::finalize(hashed.hasher);
+        let sha256 = digest.iter().map(|b| format!("{b:02x}")).collect();
+        Ok((archived, vanished, sha256))
     })();
     match result {
         Ok(counts) => {
