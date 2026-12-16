@@ -19,6 +19,26 @@ use uuid::Uuid;
 
 use crate::{Error, Result};
 
+/// Crée un dossier (et ses parents manquants) accessible au seul propriétaire (0700).
+pub async fn create_private_dir(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .await?;
+    Ok(())
+}
+
+/// Crée un fichier neuf lisible par son seul propriétaire (0600) ; erreur s'il existe.
+pub fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
 /// Nombre d'octets conservés pour identifier le type réel du fichier.
 const SNIFF_LEN: usize = 8192;
 
@@ -84,9 +104,11 @@ impl Storage {
 
     /// Dossier de travail temporaire (sur le même disque que les documents,
     /// pour des déplacements atomiques). À supprimer avec `remove_work_dir`.
+    /// Accessible au seul compte de Gedeon (0700) : il peut contenir l'export de la
+    /// base pendant une sauvegarde ou une restauration.
     pub async fn work_dir(&self) -> Result<PathBuf> {
         let dir = self.tmp_dir().join(format!("work-{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).await?;
+        create_private_dir(&dir).await?;
         Ok(dir)
     }
 
@@ -444,6 +466,32 @@ mod tests {
             None
         );
         assert_eq!(detect_mime(b"<html><script>", "page.html"), None);
+    }
+
+    #[tokio::test]
+    async fn dossier_de_travail_prive_et_nettoye() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::new(dir.path());
+        s.init().await.unwrap();
+        let work = s.work_dir().await.unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&work), 0o700);
+        // Export de la base (sauvegarde, restauration) : dossier 0700, fichiers 0600.
+        let db = work.join("db");
+        create_private_dir(&db).await.unwrap();
+        assert_eq!(mode(&db), 0o700);
+        let copy = db.join("users.copy");
+        drop(create_private_file(&copy).unwrap());
+        assert_eq!(mode(&copy), 0o600);
+        // Jamais d'écrasement d'un fichier existant.
+        assert!(create_private_file(&copy).is_err());
+        // Restes d'un arrêt brutal : supprimés au démarrage du worker.
+        let other = dir.path().join("tmp/televersement");
+        std::fs::write(&other, b"x").unwrap();
+        s.clean_work_dirs().await.unwrap();
+        assert!(!work.exists());
+        assert!(other.exists());
     }
 
     #[tokio::test]

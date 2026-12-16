@@ -7858,3 +7858,150 @@ async fn f64_ia_document_migre(pool: PgPool) {
         "importé avant l'activation : fonds existant"
     );
 }
+
+/// Secrets d'une version antérieure (chiffrés sans donnée associée) : rechiffrés une
+/// fois au démarrage, liés ensuite à leur emplacement (#38).
+#[sqlx::test(migrations = "../../migrations")]
+async fn secrets_rechiffres_et_lies_a_leur_emplacement(pool: PgPool) {
+    use gedeon_core::crypto::{SecretBox, Slot};
+    use gedeon_core::db::{Reseal, reseal_secrets};
+    let secrets = SecretBox::from_bytes([7; 32]);
+    let alice = user(&pool, "alice", Role::Admin).await;
+    let bob = user(&pool, "bob", Role::Editor).await;
+    // État laissé par une version antérieure (ou une sauvegarde restaurée).
+    let totp = gedeon_core::totp::generate_secret();
+    sqlx::query("UPDATE users SET totp_secret = $2, totp_pending = $3 WHERE id = $1")
+        .bind(alice.id)
+        .bind(secrets.seal_legacy(&totp))
+        .bind(secrets.seal_legacy(b"en attente"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let source = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO sources (id, kind, name, enabled, secret) VALUES ($1, 'imap', 'Courriel', false, $2)",
+    )
+    .bind(source)
+    .bind(secrets.seal_legacy(b"mdp-imap"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE smtp_settings SET username = 'ged', secret = $1")
+        .bind(secrets.seal_legacy(b"mdp-smtp"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE ai_settings SET secret = $1")
+        .bind(secrets.seal_legacy(b"sk-cle"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let read = |sql: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Vec<u8>>(sql)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let old_smtp = read("SELECT secret FROM smtp_settings").await;
+    // Ancien format : refusé tel quel.
+    assert!(secrets.open(&old_smtp, Slot::SmtpPassword).is_err());
+
+    // Une autre clé maîtresse ne déchiffre rien : rien n'est rechiffré ni perdu, et le
+    // rechiffrement reprendra au démarrage suivant.
+    let wrong = SecretBox::from_bytes([8; 32]);
+    let r = reseal_secrets(&pool, &wrong).await.unwrap();
+    assert_eq!(
+        r,
+        Reseal {
+            resealed: 0,
+            failed: 5
+        }
+    );
+    assert_eq!(read("SELECT secret FROM smtp_settings").await, old_smtp);
+
+    let r = reseal_secrets(&pool, &secrets).await.unwrap();
+    assert_eq!(
+        r,
+        Reseal {
+            resealed: 5,
+            failed: 0
+        }
+    );
+    let done: bool = sqlx::query_scalar("SELECT resealed FROM secrets_format")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(done);
+    let smtp = read("SELECT secret FROM smtp_settings").await;
+    assert_eq!(
+        secrets.open(&smtp, Slot::SmtpPassword).unwrap(),
+        b"mdp-smtp"
+    );
+    let ai = read("SELECT secret FROM ai_settings").await;
+    assert_eq!(secrets.open(&ai, Slot::AiApiKey).unwrap(), b"sk-cle");
+    let imap = read("SELECT secret FROM sources").await;
+    assert_eq!(
+        secrets.open(&imap, Slot::SourcePassword(source)).unwrap(),
+        b"mdp-imap"
+    );
+    let a = accounts::get(&pool, alice.id).await.unwrap();
+    assert_eq!(
+        secrets
+            .open(a.totp_secret.as_ref().unwrap(), Slot::TotpSecret(alice.id))
+            .unwrap(),
+        totp
+    );
+    assert_eq!(
+        secrets
+            .open(
+                a.totp_pending.as_ref().unwrap(),
+                Slot::TotpPending(alice.id)
+            )
+            .unwrap(),
+        b"en attente"
+    );
+    // Code TOTP valide après rechiffrement.
+    let code = totp_code(&gedeon_core::totp::secret_base32(&totp), 0);
+    assert!(
+        accounts::check_totp(&pool, &secrets, &a, &code)
+            .await
+            .unwrap()
+    );
+
+    // Chiffré recopié sur un autre emplacement : refusé.
+    sqlx::query("UPDATE users SET totp_secret = $2 WHERE id = $1")
+        .bind(bob.id)
+        .bind(a.totp_secret.as_ref().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let b = accounts::get(&pool, bob.id).await.unwrap();
+    assert!(
+        accounts::check_totp(&pool, &secrets, &b, &code)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE smtp_settings SET secret = (SELECT secret FROM ai_settings)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let moved = read("SELECT secret FROM smtp_settings").await;
+    assert!(secrets.open(&moved, Slot::SmtpPassword).is_err());
+
+    // Rechiffrement terminé : un chiffré à l'ancien format écrit ensuite (base
+    // modifiée, sauvegarde forgée) n'est plus jamais accepté ni rechiffré.
+    sqlx::query("UPDATE smtp_settings SET secret = $1")
+        .bind(secrets.seal_legacy(b"injecte"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        reseal_secrets(&pool, &secrets).await.unwrap(),
+        Reseal::default()
+    );
+    let injected = read("SELECT secret FROM smtp_settings").await;
+    assert!(secrets.open(&injected, Slot::SmtpPassword).is_err());
+}

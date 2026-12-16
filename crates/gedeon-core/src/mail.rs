@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use crate::crypto::SecretBox;
+use crate::crypto::{Redacted, SecretBox, Slot};
 use crate::{Error, Result};
 
 /// Destinataires au plus par envoi.
@@ -114,7 +114,7 @@ impl From<&Row> for Settings {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsInput {
     pub host: String,
@@ -130,6 +130,22 @@ pub struct SettingsInput {
     #[serde(default)]
     pub password: Option<String>,
     pub max_total_mb: u32,
+}
+
+// Écrit à la main : le mot de passe n'apparaît jamais dans une trace.
+impl std::fmt::Debug for SettingsInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettingsInput")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("from_address", &self.from_address)
+            .field("from_name", &self.from_name)
+            .field("username", &self.username)
+            .field("password", &Redacted(&self.password))
+            .field("max_total_mb", &self.max_total_mb)
+            .finish()
+    }
 }
 
 async fn row(pool: &PgPool) -> Result<Row> {
@@ -270,7 +286,7 @@ pub async fn save(pool: &PgPool, secrets: &SecretBox, input: &SettingsInput) -> 
                 if p.is_empty() || p.len() > 1000 {
                     return Err(Error::Validation("mot de passe SMTP invalide".into()));
                 }
-                Some(secrets.seal(p.as_bytes())?)
+                Some(secrets.seal(p.as_bytes(), Slot::SmtpPassword)?)
             }
             // Le mot de passe enregistré ne suit pas un changement de serveur ou
             // d'identifiant : sinon, il partirait vers un serveur qu'il ne vise pas.
@@ -396,7 +412,7 @@ impl Mailer {
                 .secret
                 .as_deref()
                 .ok_or_else(|| Error::Mail("mot de passe SMTP manquant".into()))?;
-            let password = String::from_utf8(self.secrets.open(secret)?)
+            let password = String::from_utf8(self.secrets.open(secret, Slot::SmtpPassword)?)
                 .map_err(|_| Error::Mail("mot de passe SMTP illisible".into()))?;
             b = b.credentials(Credentials::new(r.username.clone(), password));
         }

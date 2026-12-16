@@ -104,6 +104,24 @@ async fn main() -> anyhow::Result<()> {
         return restore(&config, &pool, archive, identity, key_out, config_out).await;
     }
     db::migrate(&pool).await.context("migration de la base")?;
+    // Secrets écrits par une version antérieure (sans donnée associée) : rechiffrés
+    // une fois, avant tout usage.
+    let reseal = db::reseal_secrets(&pool, &config.security.secret_box()?)
+        .await
+        .context("rechiffrement des secrets")?;
+    if reseal.resealed > 0 {
+        tracing::info!(
+            secrets = reseal.resealed,
+            "secrets rechiffrés au nouveau format"
+        );
+    }
+    if reseal.failed > 0 {
+        tracing::warn!(
+            secrets = reseal.failed,
+            "secrets indéchiffrables avec la clé maîtresse configurée : nouvel essai au \
+             prochain démarrage"
+        );
+    }
 
     match cli.command {
         Command::Migrate => {

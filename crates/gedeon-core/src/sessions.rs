@@ -22,7 +22,7 @@ pub struct SessionPolicy {
     pub absolute: Duration,
 }
 
-#[derive(Debug, Clone, FromRow, Serialize)]
+#[derive(Clone, FromRow, Serialize)]
 pub struct Session {
     pub id: Uuid,
     pub user_id: Uuid,
@@ -33,6 +33,22 @@ pub struct Session {
     pub created_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+}
+
+// Écrit à la main : le jeton anti-CSRF n'apparaît jamais dans une trace.
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("id", &self.id)
+            .field("user_id", &self.user_id)
+            .field("csrf_token", &crate::crypto::Redacted(&self.csrf_token))
+            .field("ip", &self.ip)
+            .field("user_agent", &self.user_agent)
+            .field("created_at", &self.created_at)
+            .field("last_seen_at", &self.last_seen_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Ouvre une session et retourne le jeton à confier au navigateur.

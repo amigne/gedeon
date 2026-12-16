@@ -244,8 +244,9 @@ pub async fn public_tables(conn: &mut sqlx::PgConnection) -> Result<Vec<String>>
 }
 
 /// Exporte la base dans `dir` (un fichier par table), dans un instantané cohérent.
+/// Export en clair : dossier en 0700, fichiers en 0600.
 async fn dump_database(pool: &PgPool, dir: &Path, version: &str) -> Result<Manifest> {
-    tokio::fs::create_dir_all(dir).await?;
+    crate::storage::create_private_dir(dir).await?;
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
@@ -266,7 +267,8 @@ async fn dump_database(pool: &PgPool, dir: &Path, version: &str) -> Result<Manif
             continue;
         }
         let path = dir.join(format!("{name}.copy"));
-        let mut out = tokio::io::BufWriter::new(tokio::fs::File::create(&path).await?);
+        let file = tokio::fs::File::from_std(crate::storage::create_private_file(&path)?);
+        let mut out = tokio::io::BufWriter::new(file);
         let mut rows = 0u64;
         {
             let mut stream = tx

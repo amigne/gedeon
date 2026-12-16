@@ -118,7 +118,14 @@ fn extract(opts: &Options, current_key: &str, db_dir: &Path, data_dir: &Path) ->
     let mut key_written = None;
     let mut config_written = None;
     let mut files = 0u64;
-    std::fs::create_dir_all(db_dir)?;
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        // Export de la base en clair : dossier en 0700, fichiers en 0600.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(db_dir)?;
+    }
     for entry in tar.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
@@ -194,7 +201,8 @@ fn extract(opts: &Options, current_key: &str, db_dir: &Path, data_dir: &Path) ->
             if table.contains('/') {
                 return Err(invalid(format!("entrée inattendue : {name}")));
             }
-            let mut out = std::fs::File::create(db_dir.join(format!("{table}.copy")))?;
+            let mut out =
+                crate::storage::create_private_file(&db_dir.join(format!("{table}.copy")))?;
             std::io::copy(&mut entry, &mut out)?;
             continue;
         }

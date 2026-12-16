@@ -46,6 +46,14 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   [docs/exploitation.md](docs/exploitation.md#limites-de-mémoire-et-de-processus).
 - Les images de plus de 100 Mpx ne sont plus analysées : leur traitement échoue avec
   « image trop grande ». Réduisez leur résolution et déposez-les de nouveau.
+- **Secrets rechiffrés au premier démarrage** : une migration ajoute la table
+  `secrets_format`, puis Gedeon rechiffre une fois les secrets en base (TOTP, mots de
+  passe IMAP et SMTP, clé d'API de l'IA) au nouveau format, lié à leur emplacement. Le
+  journal l'indique (`secrets rechiffrés au nouveau format`). Rien à faire, mais gardez la
+  même clé maîtresse : avec une autre clé, les secrets restent tels quels (avertissement
+  `secrets indéchiffrables…`) et le rechiffrement reprend au démarrage suivant. Une
+  sauvegarde antérieure restaurée est rechiffrée de la même façon au démarrage. Un retour
+  à une version précédente ne lit plus les secrets rechiffrés : il faudrait les ressaisir.
 
 ### Ajouté
 
@@ -178,6 +186,20 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Sessions (issue #44) : se reconnecter depuis le même navigateur ferme l'ancienne
   session ; changer de mot de passe, activer ou désactiver la double authentification
   renouvelle le jeton de la session courante et son jeton anti-CSRF.
+- Secrets chiffrés liés à leur emplacement (issue #38) : la table, la colonne et la ligne
+  servent de donnée associée au chiffrement (ChaCha20-Poly1305). Un secret chiffré
+  recopié sur un autre compte ou dans une autre colonne (par exemple le secret TOTP d'un
+  compte sur celui d'un administrateur, ou la clé d'API à la place du mot de passe SMTP)
+  ne se déchiffre plus. Les secrets existants sont rechiffrés au démarrage, une seule
+  fois ; l'ancien format est ensuite refusé.
+- Mots de passe, clé d'API, haché du mot de passe, secrets TOTP et jeton anti-CSRF
+  masqués dans l'affichage de débogage des structures (issue #39) : une trace ou une
+  panique ne peut plus les écrire dans les journaux. Une erreur de téléchargement du
+  modèle sémantique ne contient plus l'adresse du miroir (ni d'éventuels identifiants).
+- Sauvegarde et restauration (issue #42) : les dossiers de travail (`/data/tmp/work-*`)
+  sont créés en 0700 et l'export de la base qu'ils contiennent en 0600, au lieu de
+  0755/0644. Les restes d'une sauvegarde interrompue sont supprimés au démarrage du worker
+  (comportement existant, désormais documenté).
 
 ## [0.0.2] - 2026-12-14
 
