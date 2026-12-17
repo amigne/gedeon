@@ -118,14 +118,33 @@ pub fn parse(payload: &str) -> Option<QrBill> {
     })
 }
 
-/// Cherche une QR-facture dans une image (PNG en niveaux de gris).
+/// Côté maximal d'une image décodée pour la recherche de QR-facture, en pixels : le
+/// rendu est limité à 16 Mpx (voir `extract::render_page`), une page très allongée
+/// comprise.
+const MAX_DECODE_SIDE: u32 = 16_384;
+/// Mémoire maximale allouée par le décodage d'une image (issue #72) : le rendu en
+/// niveaux de gris de 16 Mpx en demande 16 Mio.
+const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+
+/// Cherche une QR-facture dans une image (PNG en niveaux de gris). Le décodage est
+/// borné explicitement ([`MAX_DECODE_SIDE`], [`MAX_DECODE_ALLOC`]), au cas où le rendu
+/// dépasserait la taille attendue.
 pub fn decode_image(path: &Path) -> Option<QrBill> {
-    let img = image::open(path).ok()?.to_luma8();
-    decode_luma(&img)
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    let mut reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    let img = reader.decode().ok()?.into_luma8();
+    decode_luma(img)
 }
 
-pub fn decode_luma(img: &image::GrayImage) -> Option<QrBill> {
-    let mut prepared = rqrr::PreparedImage::prepare(img.clone());
+pub fn decode_luma(img: image::GrayImage) -> Option<QrBill> {
+    let mut prepared = rqrr::PreparedImage::prepare(img);
     prepared
         .detect_grids()
         .into_iter()
@@ -217,8 +236,33 @@ mod tests {
                     == qrcode::Color::Dark;
             image::Luma([if dark { 0 } else { 255 }])
         });
-        let b = decode_luma(&img).expect("QR-facture décodée");
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("page.png");
+        img.save(&png).unwrap();
+        assert_eq!(
+            decode_image(&png)
+                .expect("QR-facture lue dans le PNG")
+                .creditor
+                .name,
+            "Robert Schneider AG"
+        );
+        let b = decode_luma(img).expect("QR-facture décodée");
         assert_eq!(b.creditor.name, "Robert Schneider AG");
+    }
+
+    #[test]
+    fn image_demesuree_refusee() {
+        // Plus large que le côté maximal : refusée sans être décodée (issue #72).
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("large.png");
+        image::GrayImage::new(MAX_DECODE_SIDE + 1, 1)
+            .save(&png)
+            .unwrap();
+        assert!(decode_image(&png).is_none());
+        // 9 000 × 9 000 : sous le côté maximal, au-delà de la mémoire permise.
+        let png = dir.path().join("lourde.png");
+        image::GrayImage::new(9_000, 9_000).save(&png).unwrap();
+        assert!(decode_image(&png).is_none());
     }
 
     #[test]

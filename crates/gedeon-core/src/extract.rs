@@ -345,6 +345,7 @@ impl Tools {
             "pdftoppm",
             &[
                 "-jpeg".as_ref(),
+                "-cropbox".as_ref(),
                 "-jpegopt".as_ref(),
                 quality_s.as_ref(),
                 "-f".as_ref(),
@@ -436,6 +437,10 @@ impl Tools {
             &[
                 "-png".as_ref(),
                 "-gray".as_ref(),
+                // Boîte mesurée par `pdfinfo` (CropBox) : sans cette option, pdftoppm
+                // rend la MediaBox, qui peut être bien plus grande et déjouer le
+                // plafond de pixels (issue #72).
+                "-cropbox".as_ref(),
                 flag.as_ref(),
                 value.as_ref(),
                 "-f".as_ref(),

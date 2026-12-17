@@ -566,7 +566,7 @@ pub async fn create(
     } else {
         file.filename.clone()
     };
-    let Some((mime, ext)) = storage::detect_mime(&staged.head, &name) else {
+    let Some((mime, ext)) = storage::detect_mime(&staged.head, staged.text, &name) else {
         staged.discard().await;
         bail!("type de fichier non pris en charge ({})", file.mimetype);
     };
@@ -618,6 +618,10 @@ pub async fn create(
     let stored = storage::stored_name(0, &name, ext);
     let size = i64::try_from(staged.size).unwrap_or(i64::MAX);
     let sha = staged.sha256;
+    let charset = (mime == "text/plain")
+        .then_some(staged.text)
+        .flatten()
+        .map(gedeon_core::plaintext::Charset::name);
     let category = p
         .category
         .as_ref()
@@ -651,8 +655,8 @@ pub async fn create(
         .await?;
         sqlx::query(
             "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
-                mime_type, size, sha256, text_content, created_at)
-             VALUES ($1, $2, 0, $3, $4, $5, $6, $7, $8, $9)",
+                mime_type, size, sha256, text_content, created_at, charset)
+             VALUES ($1, $2, 0, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(Uuid::now_v7())
         .bind(id)
@@ -663,6 +667,7 @@ pub async fn create(
         .bind(sha.as_slice())
         .bind(text)
         .bind(created)
+        .bind(charset)
         .execute(&mut *tx)
         .await?;
         for (field_id, value) in &values {

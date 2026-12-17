@@ -48,6 +48,9 @@ pub struct DocumentFile {
     pub has_thumbnail: bool,
     pub processed_at: Option<DateTime<Utc>>,
     pub process_error: Option<String>,
+    /// Encodage d'un fichier texte (`utf-8`, `windows-1252`), trouvé au dépôt.
+    #[serde(skip)]
+    pub charset: Option<String>,
 }
 
 fn hex<S: serde::Serializer>(bytes: &[u8], s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -834,6 +837,16 @@ struct Accepted {
     ext: &'static str,
 }
 
+impl Accepted {
+    /// Encodage à enregistrer : fichiers texte seulement.
+    fn charset(&self) -> Option<&'static str> {
+        (self.mime == "text/plain")
+            .then_some(self.staged.text)
+            .flatten()
+            .map(crate::plaintext::Charset::name)
+    }
+}
+
 /// Contrôle type et doublons ; retourne les fichiers acceptés.
 async fn screen(
     pool: &PgPool,
@@ -844,7 +857,9 @@ async fn screen(
     let mut accepted = Vec::new();
     let mut seen: Vec<[u8; 32]> = Vec::new();
     for f in files {
-        let Some((mime, ext)) = storage::detect_mime(&f.staged.head, &f.original_name) else {
+        let Some((mime, ext)) =
+            storage::detect_mime(&f.staged.head, f.staged.text, &f.original_name)
+        else {
             out.rejected.push(Rejected {
                 name: f.original_name,
                 reason: "type de fichier non pris en charge (PDF, images, texte, DOCX, ODT)".into(),
@@ -936,12 +951,13 @@ async fn attach(
         let stored = storage::stored_name(position, &f.original_name, f.ext);
         let size = i64::try_from(f.staged.size).unwrap_or(i64::MAX);
         let sha = f.staged.sha256;
+        let charset = f.charset();
         storage.commit(f.staged, rel_dir, &stored).await?;
         placed.push(stored.clone());
         sqlx::query(
             "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
-                                         mime_type, size, sha256)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                                         mime_type, size, sha256, charset)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(Uuid::now_v7())
         .bind(document_id)
@@ -951,6 +967,7 @@ async fn attach(
         .bind(f.mime)
         .bind(size)
         .bind(sha.as_slice())
+        .bind(charset)
         .execute(&mut **tx)
         .await?;
     }

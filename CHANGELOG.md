@@ -36,6 +36,10 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   authentification commencée avant la mise à jour est à recommencer. Derrière un reverse
   proxy, vérifiez qu'il écrase ou complète l'en-tête `X-Forwarded-For` (voir
   [docs/installation.md](docs/installation.md)).
+- **Fichiers texte** : une migration instantanée ajoute la colonne `charset` à
+  `document_files`. Un fichier texte qui contient un caractère de contrôle (séquences
+  d'échappement d'un journal coloré, par exemple) au-delà de ses 8 premiers Kio, ou
+  n'importe où en UTF-8, est désormais refusé au dépôt.
 - **Limites de mémoire** : récupérez le nouveau `compose.yaml`. Il plafonne la mémoire
   du serveur web à 1 Go et celle du worker à 4 Go (`mem_limit`), et le nombre de
   processus à 512 par conteneur (`pids_limit`). Ce sont des maximums, pas des
@@ -217,6 +221,18 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Rendu des pages pour la QR-facture limité à 16 Mpx : la résolution baisse pour une page
   démesurée (`MediaBox` de plusieurs mètres) ; les pages A4 et A3 sont rendues à 250 dpi
   comme avant (issue #29).
+- Rendu des pages pour la QR-facture (issue #72) : `pdftoppm` rend la `CropBox`, celle
+  que mesure `pdfinfo`, et non la `MediaBox`, qui pouvait être bien plus grande et
+  déjouer le plafond de 16 Mpx ; le décodage du rendu est borné (côté de 16 384 pixels,
+  64 Mio). Les vignettes et images de pages rendent aussi la `CropBox`.
+- Images TIFF (issue #73) : les dimensions de chaque page sont lues quel que soit leur
+  type entier (BYTE, SLONG…), et une page dont la largeur ou la hauteur est illisible
+  fait refuser le fichier au lieu d'être ignorée.
+- Fichiers texte (issue #74) : examinés en entier au dépôt, et non sur leurs 8 premiers
+  Kio ; un caractère de contrôle (hors tabulation, sauts de ligne et de page) est refusé
+  aussi en UTF-8. L'encodage trouvé est enregistré en base et sert à afficher
+  l'original sans le relire ; le rendu PDF ne produit plus les lignes au-delà de la
+  limite de pages.
 - Version OCR d'un fichier : son chemin est construit à partir du nom validé, comme celui
   de l'original ; un nom invalide lu en base est refusé (issue #40).
 - Verrouillage d'un compte (issue #24) : un inconnu ne peut plus bloquer un compte en

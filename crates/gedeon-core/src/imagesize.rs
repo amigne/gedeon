@@ -168,25 +168,56 @@ fn tiff<R: Read + Seek>(r: &mut R) -> Result<Option<(u64, u64)>> {
         let Some(entries) = read_at(r, next.saturating_add(count_len), len + offset_len) else {
             return Ok(None);
         };
+        let unreadable = || {
+            Error::Processing(
+                "image TIFF illisible : largeur ou hauteur d'une page absente ou invalide".into(),
+            )
+        };
         let (mut w, mut h) = (None, None);
         for e in entries[..len].chunks_exact(entry_len) {
+            let tag = u16_(e);
+            if tag != 256 && tag != 257 {
+                continue;
+            }
+            let count = if big { u64_(&e[4..]) } else { u32_(&e[4..]) };
             let value = &e[if big { 12 } else { 8 }..];
-            // Types SHORT (3), LONG (4) ou LONG8 (16) ; valeur unique dans l'entrée.
-            let v = match u16_(&e[2..]) {
-                3 => Some(u16_(value)),
-                4 => Some(u32_(value)),
-                16 if big => Some(u64_(value)),
+            // Tout type entier accepté par libtiff (issue #73), valeur unique : BYTE (1),
+            // SHORT (3), LONG (4), SBYTE (6), SSHORT (8), SLONG (9), IFD (13), LONG8
+            // (16), SLONG8 (17), IFD8 (18). Les types signés négatifs sont refusés.
+            let v = match (count, u16_(&e[2..])) {
+                (1, 1) => Some(u64::from(value[0])),
+                (1, 6) => u64::try_from(i8::from_ne_bytes([value[0]])).ok(),
+                (1, 3) => Some(u16_(value)),
+                (1, 8) => u64::try_from(u16_(value) as u16 as i16).ok(),
+                (1, 4 | 13) => Some(u32_(value)),
+                (1, 9) => u64::try_from(u32_(value) as u32 as i32).ok(),
+                (1, t @ (16..=18)) => {
+                    // 8 octets : dans l'entrée en BigTIFF, à l'adresse indiquée sinon.
+                    let raw = if big {
+                        Some(u64_(value))
+                    } else {
+                        read_at(r, u32_(value), 8).map(|b| u64_(&b))
+                    };
+                    match (t, raw) {
+                        (17, Some(v)) => u64::try_from(v as i64).ok(),
+                        (_, raw) => raw,
+                    }
+                }
                 _ => None,
             };
-            match u16_(e) {
-                256 => w = v,
-                257 => h = v,
-                _ => {}
+            let v = v.ok_or_else(unreadable)?;
+            if tag == 256 {
+                w = Some(v);
+            } else {
+                h = Some(v);
             }
         }
-        if let (Some(w), Some(h)) = (w, h) {
-            best = larger(best, (w, h));
-        }
+        // Page sans largeur ou hauteur : refusée plutôt qu'ignorée, l'outil qui la
+        // décoderait pouvant la lire autrement.
+        let (Some(w), Some(h)) = (w, h) else {
+            return Err(unreadable());
+        };
+        best = larger(best, (w, h));
         let tail = &entries[len..];
         next = if big { u64_(tail) } else { u32_(tail) };
     }
@@ -332,6 +363,47 @@ mod tests {
         b[n - 4..].copy_from_slice(&8u32.to_le_bytes());
         assert!(tiff(&mut Cursor::new(b)).is_err());
         assert_eq!(tiff(&mut Cursor::new(b"II*\0".to_vec())).unwrap(), None);
+    }
+
+    /// Remplace le type de la balise `tag` de la page `page` (la n-ième IFD de
+    /// `tiff_bytes`, entrées LONG), et sa valeur.
+    fn retype(b: &mut [u8], page: usize, tag: u16, kind: u16, value: [u8; 4]) {
+        let ifd = 8 + page * (2 + 2 * 12 + 4);
+        let entry = ifd + 2 + if tag == 256 { 0 } else { 12 };
+        assert_eq!(u16::from_le_bytes([b[entry], b[entry + 1]]), tag);
+        b[entry + 2..entry + 4].copy_from_slice(&kind.to_le_bytes());
+        b[entry + 8..entry + 12].copy_from_slice(&value);
+    }
+
+    #[test]
+    fn tiff_types_entiers() {
+        // Page 2 géante déclarée en SLONG (9) : lue, donc refusée par le plafond
+        // (issue #73), au lieu d'être sautée.
+        let mut b = tiff_bytes(true, &[(10, 10), (12_000, 12_000)]);
+        retype(&mut b, 1, 256, 9, 12_000i32.to_le_bytes());
+        assert_eq!(tiff(&mut Cursor::new(b)).unwrap(), Some((12_000, 12_000)));
+        // BYTE, SSHORT et IFD.
+        let mut b = tiff_bytes(true, &[(1, 1)]);
+        retype(&mut b, 0, 256, 1, [200, 0, 0, 0]);
+        retype(&mut b, 0, 257, 8, [0x10, 0x27, 0, 0]);
+        assert_eq!(tiff(&mut Cursor::new(b)).unwrap(), Some((200, 10_000)));
+        let mut b = tiff_bytes(true, &[(1, 1)]);
+        retype(&mut b, 0, 256, 13, 7u32.to_le_bytes());
+        assert_eq!(tiff(&mut Cursor::new(b)).unwrap(), Some((7, 1)));
+        // Valeur négative, type inconnu ou valeur multiple : refusés.
+        for (kind, value) in [(9, (-5i32).to_le_bytes()), (2, *b"abc\0"), (11, [0; 4])] {
+            let mut b = tiff_bytes(true, &[(10, 10), (10, 10)]);
+            retype(&mut b, 1, 257, kind, value);
+            assert!(tiff(&mut Cursor::new(b)).is_err(), "type {kind}");
+        }
+        let mut b = tiff_bytes(true, &[(10, 10)]);
+        b[8 + 2 + 4..8 + 2 + 8].copy_from_slice(&2u32.to_le_bytes());
+        assert!(tiff(&mut Cursor::new(b)).is_err());
+        // Page sans hauteur (balise remplacée par une autre) : refusée.
+        let mut b = tiff_bytes(true, &[(10, 10), (10, 10)]);
+        let entry = 8 + (2 + 2 * 12 + 4) + 2 + 12;
+        b[entry..entry + 2].copy_from_slice(&258u16.to_le_bytes());
+        assert!(tiff(&mut Cursor::new(b)).is_err());
     }
 
     #[test]

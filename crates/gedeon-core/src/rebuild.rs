@@ -407,7 +407,7 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
             }
             // Type redétecté d'après le contenu : celui de metadata.json n'est pas cru
             // sur parole (fichier modifié, archive forgée).
-            let Some(mime) = sniff(&dir.join(&f.name), &f.original_name).await else {
+            let Some((mime, charset)) = sniff(&dir.join(&f.name), &f.original_name).await else {
                 report.warnings.push(format!(
                     "{rel}/{} : type de fichier non reconnu, fichier ignoré",
                     f.name
@@ -428,7 +428,7 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
                 }
                 _ => None,
             };
-            files.push((f, sha, ocr, mime));
+            files.push((f, sha, ocr, mime, charset));
         }
         if files.is_empty() {
             report
@@ -519,7 +519,7 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
             .await?;
         }
 
-        for (pos, (f, sha, ocr, mime)) in files.into_iter().enumerate() {
+        for (pos, (f, sha, ocr, mime, charset)) in files.into_iter().enumerate() {
             let id = f.id.unwrap_or_else(Uuid::now_v7);
             let thumb = tokio::fs::try_exists(storage.thumbnail_path(id))
                 .await
@@ -533,8 +533,9 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
             }
             sqlx::query(
                 "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
-                    mime_type, size, sha256, created_at, ocr_name, page_count, has_thumbnail, reread)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                    mime_type, size, sha256, created_at, ocr_name, page_count, has_thumbnail, reread,
+                    charset)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
             )
             .bind(id)
             .bind(meta.id)
@@ -549,6 +550,7 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
             .bind(f.page_count)
             .bind(thumb)
             .bind(reread)
+            .bind(charset)
             .execute(&mut *tx)
             .await?;
             report.files += 1;
@@ -697,17 +699,31 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
 }
 
 /// Type MIME d'un fichier stocké, d'après ses premiers octets (types acceptés au dépôt).
-async fn sniff(path: &std::path::Path, original_name: &str) -> Option<&'static str> {
+async fn sniff(
+    path: &std::path::Path,
+    original_name: &str,
+) -> Option<(&'static str, Option<&'static str>)> {
     use tokio::io::AsyncReadExt;
-    let mut head = vec![0u8; 8192];
-    let mut file = tokio::fs::File::open(path).await.ok()?;
-    let mut n = 0;
-    while n < head.len() {
-        match file.read(&mut head[n..]).await.ok()? {
-            0 => break,
-            k => n += k,
-        }
-    }
-    head.truncate(n);
-    crate::storage::detect_mime(&head, original_name).map(|(m, _)| m)
+    let file = tokio::fs::File::open(path).await.ok()?;
+    // Le fichier entier (5 Mo au plus) départage un texte d'un fichier binaire ; le
+    // début suffit pour les autres types.
+    let mut bytes = Vec::new();
+    file.take(crate::plaintext::MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    let text = if bytes.len() > crate::plaintext::MAX_BYTES {
+        None
+    } else {
+        crate::plaintext::charset(&bytes)
+    };
+    let head = &bytes[..bytes.len().min(8192)];
+    let (mime, _) = crate::storage::detect_mime(head, text, original_name)?;
+    Some((
+        mime,
+        (mime == "text/plain")
+            .then_some(text)
+            .flatten()
+            .map(crate::plaintext::Charset::name),
+    ))
 }
