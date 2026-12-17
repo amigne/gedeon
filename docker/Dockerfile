@@ -3,7 +3,7 @@
 # Dependabot (.github/dependabot.yml) propose les nouvelles empreintes.
 
 # --- Frontend -----------------------------------------------------------------
-FROM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS frontend
+FROM node:25-trixie-slim@sha256:aabbe39553d15ede8a97cc60c9e1a97034ff772afcf696ea42b94e7f5f2ec71b AS frontend
 # pnpm par Corepack : version et empreinte SHA-512 de l'archive fixées par le champ
 # packageManager de frontend/package.json, vérifiées au téléchargement.
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
