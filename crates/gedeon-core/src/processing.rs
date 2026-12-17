@@ -86,6 +86,14 @@ impl Processor {
             (jobs::RECOMPUTE, Some(id)) => {
                 candidates::recompute(&self.pool, &self.storage, id).await
             }
+            (jobs::GENERATE_TITLE, Some(id)) => {
+                if crate::titles::refresh(&self.pool, id, &crate::audit::Actor::default(), false)
+                    .await?
+                {
+                    documents::sync_metadata(&self.pool, &self.storage, id).await?;
+                }
+                Ok(())
+            }
             (jobs::SYNC_METADATA, Some(id)) => {
                 match documents::sync_metadata(&self.pool, &self.storage, id).await {
                     Err(Error::NotFound) => Ok(()),

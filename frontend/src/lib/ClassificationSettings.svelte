@@ -44,7 +44,19 @@
 		suspended_at: string | null;
 	}
 
+	/** Titre automatique d'après un modèle (issue #91). */
+	interface TitleSettings {
+		template: string;
+		date_format: string;
+		suggested: string;
+		eligible: number;
+	}
+
 	let data = $state<Settings | null>(null);
+	let title = $state<TitleSettings | null>(null);
+	let titleForm = $state({ template: '', date_format: '' });
+	let titleError = $state('');
+	let titleNotice = $state('');
 	let form = $state<Omit<Settings, 'sampling_since' | 'suspended_at'> | null>(null);
 	let stats = $state<Stats | null>(null);
 	let error = $state('');
@@ -71,8 +83,49 @@
 			.then(fill)
 			.catch((e) => (error = errorMessage(e)));
 		loadStats();
+		api
+			.get<TitleSettings>('/settings/title')
+			.then(fillTitle)
+			.catch((e) => (titleError = errorMessage(e)));
 		catalog.load();
 	});
+
+	function fillTitle(t: TitleSettings) {
+		title = t;
+		titleForm = { template: t.template, date_format: t.date_format };
+	}
+
+	async function saveTitle(e: SubmitEvent) {
+		e.preventDefault();
+		titleError = '';
+		titleNotice = '';
+		busy = true;
+		try {
+			fillTitle(await api.put<TitleSettings>('/settings/title', titleForm));
+			titleNotice = titleForm.template ? 'Modèle enregistré.' : 'Titre automatique désactivé.';
+		} catch (e) {
+			titleError = errorMessage(e);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function applyTitle() {
+		if (!title) return;
+		const ok = await ask({
+			title: 'Appliquer le modèle aux documents existants ?',
+			message: `${title.eligible} ${title.eligible > 1 ? 'documents dont le titre est encore celui du fichier (ou déjà calculé) recevront' : 'document dont le titre est encore celui du fichier (ou déjà calculé) recevra'} un titre d’après le modèle, en tâche de fond. Les titres saisis ou importés ne sont pas touchés. Chaque changement est inscrit au journal.`,
+			confirmLabel: 'Appliquer'
+		});
+		if (!ok) return;
+		titleError = '';
+		try {
+			const r = await api.post<{ queued: number }>('/settings/title/apply', {});
+			titleNotice = `${r.queued} ${r.queued > 1 ? 'documents mis' : 'document mis'} en file.`;
+		} catch (e) {
+			titleError = errorMessage(e);
+		}
+	}
 
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
@@ -222,6 +275,45 @@
 			tolérées sur les 100 derniers contrôles, l’auto-confirmation est suspendue et les administrateurs sont prévenus.
 		</p>
 		<button disabled={busy}>Enregistrer</button>
+	</form>
+{/if}
+
+{#if title}
+	<form class="card" onsubmit={saveTitle}>
+		<h2>Titre automatique</h2>
+		{#if titleError}<p class="error">{titleError}</p>{/if}
+		{#if titleNotice}<p class="success">{titleNotice}</p>{/if}
+		<p class="muted small">
+			Une fois les valeurs d’un document arrêtées (auto-confirmation ou validation), son titre est calculé d’après le
+			modèle, puis recalculé si la catégorie, le correspondant ou la date sont corrigés. Seul un titre tiré du nom du
+			fichier, ou déjà calculé, est remplacé : un titre saisi ou importé reste. Variables :
+			<code>{'{correspondant}'}</code>, <code>{'{catégorie}'}</code>, <code>{'{date}'}</code> ; une variable sans
+			valeur disparaît avec son séparateur. Modèle vide : fonction désactivée.
+		</p>
+		<div class="grid2">
+			<label
+				>Modèle
+				<input bind:value={titleForm.template} maxlength="200" placeholder={title.suggested} />
+			</label>
+			<label
+				>Format de la date
+				<input bind:value={titleForm.date_format} maxlength="50" placeholder="JJ.MM.AAAA" />
+			</label>
+		</div>
+		<p class="muted small">Date : <code>JJ</code> jour, <code>MM</code> mois, <code>MMMM</code> mois en lettres, <code>AAAA</code> ou <code>AA</code> année.</p>
+		<div class="row">
+			<button disabled={busy}>Enregistrer le modèle</button>
+			{#if !titleForm.template}
+				<button type="button" class="secondary" onclick={() => (titleForm.template = title?.suggested ?? '')}
+					>Proposer un modèle</button
+				>
+			{/if}
+			{#if title.template}
+				<button type="button" class="secondary" disabled={busy || !title.eligible} onclick={applyTitle}
+					>Appliquer aux documents existants ({title.eligible})</button
+				>
+			{/if}
+		</div>
 	</form>
 {/if}
 

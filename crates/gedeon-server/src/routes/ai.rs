@@ -25,6 +25,8 @@ pub fn router() -> Router<AppState> {
             get(read_classification).put(save_classification),
         )
         .route("/settings/classification/stats", get(classification_stats))
+        .route("/settings/title", get(read_title).put(save_title))
+        .route("/settings/title/apply", post(apply_title))
         .route(
             "/settings/classification/resume",
             post(classification_resume),
@@ -64,6 +66,34 @@ async fn save_classification(
     Ok(Json(
         gedeon_core::candidates::save_settings(&s.pool, &input, &auth.actor()).await?,
     ))
+}
+
+/// Titre automatique d'après un modèle (issue #91).
+async fn read_title(
+    State(s): State<AppState>,
+    _: Admin,
+) -> ApiResult<Json<gedeon_core::titles::View>> {
+    Ok(Json(gedeon_core::titles::view(&s.pool).await?))
+}
+
+async fn save_title(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+    Json(input): Json<gedeon_core::titles::Settings>,
+) -> ApiResult<Json<gedeon_core::titles::View>> {
+    Ok(Json(
+        gedeon_core::titles::save_settings(&s.pool, &input, &auth.actor()).await?,
+    ))
+}
+
+/// Applique le modèle aux documents existants dont le titre est par défaut ou
+/// généré (en tâche de fond).
+async fn apply_title(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+) -> ApiResult<Json<serde_json::Value>> {
+    let queued = gedeon_core::titles::apply_all(&s.pool, &auth.actor()).await?;
+    Ok(Json(json!({ "queued": queued })))
 }
 
 /// Échantillon « à contrôler » : taux d'erreur, palier, garde-fou.

@@ -119,6 +119,10 @@ pub struct ExternalRef {
 pub struct Detail {
     #[serde(flatten)]
     pub summary: Summary,
+    /// Origine du titre : `file`, `generated`, `user` ou `import` (issue #91).
+    pub title_source: String,
+    /// Titre que donnerait le modèle, s'il en est réglé un et qu'il diffère du titre.
+    pub title_proposal: Option<String>,
     pub notes: String,
     pub source: String,
     pub created_by: Option<Uuid>,
@@ -208,14 +212,15 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
     .fetch_one(pool)
     .await?;
     #[allow(clippy::type_complexity)]
-    let (confirmed_at, confirmed_by, returned, split_after, ai_pending): (
+    let (confirmed_at, confirmed_by, returned, split_after, ai_pending, title_source): (
         Option<DateTime<Utc>>,
         Option<String>,
         bool,
         Vec<i32>,
         bool,
+        String,
     ) = sqlx::query_as(
-        "SELECT confirmed_at, confirmed_by_name, returned, ai_split_after, ai_pending
+        "SELECT confirmed_at, confirmed_by_name, returned, ai_split_after, ai_pending, title_source
          FROM documents WHERE id = $1",
     )
     .bind(id)
@@ -261,8 +266,11 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
     .bind(id)
     .fetch_all(pool)
     .await?;
+    let title_proposal = crate::titles::proposal(pool, id).await?;
     Ok(Detail {
         summary,
+        title_source,
+        title_proposal,
         notes,
         source,
         created_by,
@@ -828,6 +836,9 @@ pub struct IngestOptions<'a> {
     pub allow_duplicates: bool,
     /// Priorité du traitement (OCR…) dans la file de tâches.
     pub priority: i16,
+    /// Origine du titre donné ; `None` : `user` si un titre est donné, sinon `file`
+    /// (titre tiré du nom du premier fichier).
+    pub title_source: Option<crate::titles::Source>,
 }
 
 struct Accepted {
@@ -922,20 +933,6 @@ async fn screen(
     Ok(accepted)
 }
 
-fn default_title(original_name: &str) -> String {
-    let stem = std::path::Path::new(original_name)
-        .file_stem()
-        .map(|s| s.to_string_lossy().replace(['_', '-'], " "))
-        .unwrap_or_default();
-    let t = stem.split_whitespace().collect::<Vec<_>>().join(" ");
-    let t: String = t.chars().take(300).collect();
-    if t.is_empty() {
-        "Document sans titre".into()
-    } else {
-        t
-    }
-}
-
 /// Place les fichiers sur disque puis les enregistre en base.
 async fn attach(
     tx: &mut sqlx::Transaction<'_, Postgres>,
@@ -1007,17 +1004,23 @@ pub async fn ingest_with_companions(
     let id = Uuid::now_v7();
     let now = Utc::now();
     let rel_dir = Storage::document_rel_dir(id, now);
-    let title = opts
+    let given: Option<String> = opts
         .title
         .map(str::trim)
         .filter(|t| !t.is_empty())
-        .map(|t| t.chars().take(300).collect())
-        .unwrap_or_else(|| default_title(&accepted[0].original_name));
+        .map(|t| t.chars().take(300).collect());
+    let title_source = opts.title_source.unwrap_or(if given.is_some() {
+        crate::titles::Source::User
+    } else {
+        crate::titles::Source::File
+    });
+    let title = given.unwrap_or_else(|| crate::titles::default_title(&accepted[0].original_name));
 
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "INSERT INTO documents (id, title, storage_path, source, created_by, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $6)",
+        "INSERT INTO documents (id, title, storage_path, source, created_by, created_at, updated_at,
+                                title_source)
+         VALUES ($1, $2, $3, $4, $5, $6, $6, $7)",
     )
     .bind(id)
     .bind(&title)
@@ -1025,6 +1028,7 @@ pub async fn ingest_with_companions(
     .bind(opts.source)
     .bind(opts.created_by)
     .bind(now)
+    .bind(title_source.as_str())
     .execute(&mut *tx)
     .await?;
     let mut placed = Vec::new();
@@ -1266,6 +1270,12 @@ pub async fn update(
         }
         None => current.summary.title.clone(),
     };
+    // Titre modifié par un humain : il n'est plus remplacé par le modèle (issue #91).
+    let title_source = if title == current.summary.title {
+        current.title_source.clone()
+    } else {
+        crate::titles::Source::User.as_str().to_owned()
+    };
     let notes = upd.notes.clone().unwrap_or_else(|| current.notes.clone());
 
     // Valeurs modifiées : candidats humains.
@@ -1326,12 +1336,16 @@ pub async fn update(
 
     let confirmed = current.summary.status == Status::Confirmed;
     let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE documents SET title = $2, notes = $3, updated_at = now() WHERE id = $1")
-        .bind(id)
-        .bind(&title)
-        .bind(&notes)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE documents SET title = $2, notes = $3, title_source = $4, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&title)
+    .bind(&notes)
+    .bind(&title_source)
+    .execute(&mut *tx)
+    .await?;
     candidates::add_human(&mut tx, id, &human, actor.user_id, "")
         .await
         .map_err(fk_error)?;
@@ -1342,6 +1356,8 @@ pub async fn update(
     }
     tx.commit().await?;
     if confirmed {
+        // Valeurs corrigées : titre recalculé s'il vient du modèle ou du fichier.
+        crate::titles::refresh(pool, id, actor, false).await?;
         sync_metadata(pool, storage, id).await?;
     } else {
         candidates::recompute(pool, storage, id).await?;
@@ -1559,6 +1575,8 @@ pub async fn confirm(
         };
         crate::sampling::checked(pool, id, &finals, actor).await?;
     }
+    // Valeurs arrêtées : titre d'après le modèle (issue #91).
+    crate::titles::refresh(pool, id, actor, false).await?;
     sync_metadata(pool, storage, id).await?;
     Ok(status)
 }
@@ -1883,6 +1901,7 @@ pub async fn export_metadata(pool: &PgPool, id: Uuid) -> Result<Value> {
         "format": "gedeon-metadata/1",
         "id": d.summary.id,
         "title": d.summary.title,
+        "title_source": d.title_source,
         "status": d.summary.status,
         "confirmed_at": d.confirmed_at,
         "confirmed_by": d.confirmed_by,
@@ -2009,11 +2028,14 @@ mod tests {
     #[test]
     fn titres_par_defaut() {
         assert_eq!(
-            default_title("2024-03-15_facture_EDF.pdf"),
+            crate::titles::default_title("2024-03-15_facture_EDF.pdf"),
             "2024 03 15 facture EDF"
         );
-        assert_eq!(default_title(""), "Document sans titre");
-        assert_eq!(default_title("___.pdf"), "Document sans titre");
+        assert_eq!(crate::titles::default_title(""), "Document sans titre");
+        assert_eq!(
+            crate::titles::default_title("___.pdf"),
+            "Document sans titre"
+        );
     }
 
     #[test]

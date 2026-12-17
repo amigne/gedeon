@@ -41,6 +41,7 @@ pub fn router(max_request_bytes: usize) -> Router<AppState> {
         .route("/confirm", post(confirm_many))
         .route("/{id}/confirm", post(confirm))
         .route("/{id}/unconfirm", post(unconfirm))
+        .route("/{id}/title/generate", post(generate_title))
         .route("/archive", get(archive_selection))
         .route("/{id}/links", post(link))
         .route("/{id}/links/{other}", delete(unlink))
@@ -193,6 +194,7 @@ async fn upload(
                 created_by: Some(auth.user.id),
                 allow_duplicates: form.allow_duplicates,
                 priority: gedeon_core::jobs::PRIORITY_INTERACTIVE,
+                title_source: None,
             },
         )
         .await?;
@@ -248,6 +250,18 @@ async fn confirm(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Detail>> {
     documents::confirm(&s.pool, &s.storage, id, &auth.actor()).await?;
+    Ok(Json(documents::get(&s.pool, id).await?))
+}
+
+/// Titre d'après le modèle (issue #91), demandé sur la fiche : remplace aussi un
+/// titre saisi ou importé.
+async fn generate_title(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Detail>> {
+    gedeon_core::titles::refresh(&s.pool, id, &auth.actor(), true).await?;
+    documents::sync_metadata(&s.pool, &s.storage, id).await?;
     Ok(Json(documents::get(&s.pool, id).await?))
 }
 

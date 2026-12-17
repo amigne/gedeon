@@ -653,6 +653,7 @@ impl Runner {
                 created_by: None,
                 allow_duplicates: false,
                 priority: PRIORITY_SOURCE,
+                title_source: None,
             },
         )
         .await?;

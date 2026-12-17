@@ -40,6 +40,7 @@ pub mod sources;
 pub mod storage;
 pub mod suggest;
 pub mod text;
+pub mod titles;
 pub mod totp;
 
 pub use error::{Error, Result};

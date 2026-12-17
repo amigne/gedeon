@@ -25,6 +25,8 @@ pub const RECOMPUTE: &str = "recompute";
 pub const REAPPLY_RULES: &str = "reapply_rules";
 /// Réécriture du `metadata.json` d'un document (après une migration de la base).
 pub const SYNC_METADATA: &str = "sync_metadata";
+/// Titre d'après le modèle (issue #91), demandé pour les documents existants.
+pub const GENERATE_TITLE: &str = "generate_title";
 
 /// Priorités (plus petit = plus urgent).
 pub const PRIORITY_INTERACTIVE: i16 = 10;

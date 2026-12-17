@@ -14,6 +14,7 @@ use crate::folders;
 use crate::jobs;
 use crate::shipments;
 use crate::storage::Storage;
+use crate::titles;
 use crate::{Error, Result};
 
 fn deserialize_some<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
@@ -34,7 +35,8 @@ async fn new_document_from(
     storage: &Storage,
     path: &std::path::Path,
     original_name: String,
-    title: String,
+    // Titre et son origine (issue #91).
+    (title, title_source): (String, titles::Source),
     source: &str,
     created_by: Option<Uuid>,
 ) -> Result<Uuid> {
@@ -52,6 +54,7 @@ async fn new_document_from(
             created_by,
             allow_duplicates: true,
             priority: jobs::PRIORITY_INTERACTIVE,
+            title_source: Some(title_source),
         },
     )
     .await?;
@@ -133,6 +136,13 @@ pub async fn split(
                 .map_or(0, |n| usize::try_from(n).unwrap_or(0)),
         };
         let ranges = ranges(&req.after_pages, pages)?;
+        // Titre des morceaux : celui de l'original numéroté ; un titre tiré du fichier
+        // ou généré reste remplaçable par le modèle (issue #91).
+        let split_source = match titles::Source::parse(&doc.title_source) {
+            Some(titles::Source::File | titles::Source::Generated) => titles::Source::File,
+            Some(titles::Source::Import) => titles::Source::Import,
+            _ => titles::Source::User,
+        };
         let parts = tools.split_pdf(&work, &source, &ranges).await?;
         let n = parts.len();
         let mut created = Vec::with_capacity(n);
@@ -148,7 +158,16 @@ pub async fn split(
                 .take(300)
                 .collect();
             created.push(
-                new_document_from(pool, storage, part, name, title, "split", created_by).await?,
+                new_document_from(
+                    pool,
+                    storage,
+                    part,
+                    name,
+                    (title, split_source),
+                    "split",
+                    created_by,
+                )
+                .await?,
             );
         }
         Ok::<_, Error>(created)
@@ -204,7 +223,7 @@ pub async fn detach_file(
         storage,
         &path,
         file.original_name.clone(),
-        title,
+        (title, titles::Source::File),
         "detach",
         created_by,
     )

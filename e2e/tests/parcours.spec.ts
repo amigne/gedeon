@@ -380,7 +380,7 @@ test('recherche par le sens désactivée par défaut ; réglages du classement a
 	const field = page.getByLabel('Garde-fou : erreurs tolérées (%)');
 	await expect(field).toHaveValue('5');
 	await field.fill('6');
-	await page.getByRole('button', { name: 'Enregistrer' }).click();
+	await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
 	await expect(page.getByText('Réglages enregistrés.')).toBeVisible();
 	const saved = await (await page.request.get('/api/v1/settings/classification')).json();
 	expect(saved.guard_errors).toBe(6);
@@ -390,6 +390,24 @@ test('recherche par le sens désactivée par défaut ; réglages du classement a
 		headers: { 'x-csrf-token': me.csrf_token }
 	});
 	expect(back.status()).toBe(200);
+
+	// Titre automatique (issue #91) : désactivé par défaut, modèle proposé puis enregistré.
+	await expect(page.getByRole('heading', { name: 'Titre automatique' })).toBeVisible();
+	const model = page.getByLabel('Modèle', { exact: true });
+	await expect(model).toHaveValue('');
+	await page.getByRole('button', { name: 'Proposer un modèle' }).click();
+	await expect(model).toHaveValue('{correspondant} : {catégorie} {date}');
+	await page.getByRole('button', { name: 'Enregistrer le modèle' }).click();
+	await expect(page.getByText('Modèle enregistré.')).toBeVisible();
+	await expect(page.getByRole('button', { name: /Appliquer aux documents existants/ })).toBeVisible();
+	const title = await (await page.request.get('/api/v1/settings/title')).json();
+	expect(title.template).toBe('{correspondant} : {catégorie} {date}');
+	// Remis à vide : les autres parcours gardent les titres tirés des fichiers.
+	const off = await page.request.put('/api/v1/settings/title', {
+		data: { template: '', date_format: 'JJ.MM.AAAA' },
+		headers: { 'x-csrf-token': me.csrf_token }
+	});
+	expect(off.status()).toBe(200);
 });
 
 test('classification par l’IA : réglages, proposition automatique et manuelle (faux fournisseur)', async ({

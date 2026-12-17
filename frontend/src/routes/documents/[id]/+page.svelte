@@ -499,6 +499,11 @@
 		await act(api.delete(`/documents/${id}/files/${fid}`), 'Fichier retiré et placé dans la corbeille.');
 	}
 
+	/** Titre d'après le modèle, même si le titre en place a été saisi (issue #91). */
+	function generateTitle() {
+		act(api.post(`/documents/${id}/title/generate`, {}), 'Titre calculé d’après le modèle.');
+	}
+
 	async function act(p: Promise<unknown>, text: string) {
 		error = '';
 		try {
@@ -759,6 +764,16 @@
 					>Titre
 					<input bind:value={form.title} required maxlength="300" disabled={readonly} />
 				</label>
+				{#if doc.title_proposal && !doc.deleted_at}
+					<p class="muted small title-hint">
+						Titre selon le modèle : « {doc.title_proposal} »{#if doc.status === 'unconfirmed' && ['file', 'generated'].includes(doc.title_source)}&nbsp;(appliqué à la confirmation){/if}
+						{#if canWrite}
+							<button type="button" class="secondary small" onclick={generateTitle}>Appliquer ce titre</button>
+						{/if}
+					</p>
+				{:else if doc.title_source === 'generated'}
+					<p class="muted small title-hint">Titre calculé d’après le modèle.</p>
+				{/if}
 				<div class="grid2">
 					<label
 						>Catégorie
@@ -1199,6 +1214,9 @@
 	.folder summary {
 		cursor: pointer;
 		align-items: center;
+	}
+	.title-hint {
+		margin: -0.5rem 0 0.75rem;
 	}
 	.folder-title {
 		font-weight: 600;

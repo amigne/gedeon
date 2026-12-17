@@ -652,8 +652,8 @@ pub async fn create(
         let mut tx = pool.begin().await?;
         sqlx::query(
             "INSERT INTO documents (id, title, category_id, correspondent_id, document_date, notes,
-                status, content, storage_path, source, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                status, content, storage_path, source, created_at, updated_at, title_source)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'import')",
         )
         .bind(id)
         .bind(&p.title)
