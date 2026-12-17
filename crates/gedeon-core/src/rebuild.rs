@@ -61,6 +61,9 @@ struct Meta {
     source: Option<String>,
     #[serde(default)]
     external_refs: Vec<crate::documents::ExternalRef>,
+    /// Origine du titre (issue #91) ; absente des fichiers écrits avant.
+    #[serde(default)]
+    title_source: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     deleted_at: Option<DateTime<Utc>>,
@@ -437,10 +440,22 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
             continue;
         }
 
+        // Origine du titre : celle du fichier, sinon déduite avec prudence.
+        let title_source = meta
+            .title_source
+            .as_deref()
+            .and_then(crate::titles::Source::parse)
+            .unwrap_or_else(|| {
+                crate::titles::infer(
+                    &title,
+                    meta.files.first().map(|f| f.original_name.as_str()),
+                    meta.source.as_deref() == Some("mayan") || !meta.external_refs.is_empty(),
+                )
+            });
         sqlx::query(
             "INSERT INTO documents (id, title, category_id, correspondent_id, document_date, notes,
-                status, storage_path, source, created_at, updated_at, deleted_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7::document_status, $8, $9, $10, $11, $12)",
+                status, storage_path, source, created_at, updated_at, deleted_at, title_source)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::document_status, $8, $9, $10, $11, $12, $13)",
         )
         .bind(meta.id)
         .bind(&title)
@@ -454,6 +469,7 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
         .bind(meta.created_at)
         .bind(meta.updated_at)
         .bind(meta.deleted_at)
+        .bind(title_source.as_str())
         .execute(&mut *tx)
         .await?;
         report.documents += 1;

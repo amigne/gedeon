@@ -7687,6 +7687,217 @@ async fn f64_migration_du_schema(pool: PgPool) {
     assert_eq!(amount, "12.50");
 }
 
+/// Titre automatique d'après un modèle (issue #91) : désactivé par défaut, appliqué
+/// aux documents existants, recalculé après correction tant que le titre n'a pas été
+/// modifié par un humain, généré à la confirmation, forcé depuis la fiche.
+#[sqlx::test(migrations = "../../migrations")]
+async fn titre_automatique_d_apres_un_modele(pool: PgPool) {
+    const FACTURE: &str = "00000000-0000-7000-8000-000000000101";
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "eve", Role::Editor).await;
+    let mut a = Client::with_storage(&pool, dir.path());
+    a.login("admin", PASSWORD, None).await;
+    let mut e = Client::with_storage(&pool, dir.path());
+    e.login("eve", PASSWORD, None).await;
+
+    let r = a.get("/settings/title").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["template"], "");
+    assert_eq!(r.body["date_format"], "JJ.MM.AAAA");
+    assert_eq!(r.body["suggested"], "{correspondant} : {catégorie} {date}");
+    assert_eq!(e.get("/settings/title").await.status, StatusCode::FORBIDDEN);
+
+    let garage = uuid::Uuid::now_v7();
+    let atelier = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO correspondents (id, name) VALUES ($1, 'Garage'), ($2, 'Atelier')")
+        .bind(garage)
+        .bind(atelier)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let values = json!({ "category_id": FACTURE, "correspondent_id": garage, "document_date": "2026-03-01" });
+
+    // Sans modèle : le titre tiré du fichier reste.
+    let up = e
+        .upload("/documents", &[("scan_0001.txt", b"Texte un")], &[])
+        .await;
+    let id = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(up.body["documents"][0]["title_source"], "file");
+    run_worker_once(&pool, dir.path()).await;
+    let r = e
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(values.clone()),
+            true,
+        )
+        .await;
+    assert_eq!(r.body["status"], "auto");
+    assert_eq!(r.body["title"], "scan 0001");
+    assert!(r.body["title_proposal"].is_null());
+
+    // Modèle invalide refusé ; réglage réservé aux administrateurs.
+    for bad in [
+        json!({ "template": "{inconnue}", "date_format": "JJ.MM.AAAA" }),
+        json!({ "template": "{date", "date_format": "JJ.MM.AAAA" }),
+        json!({ "template": "{date}", "date_format": "xyz" }),
+    ] {
+        let r = a.send("PUT", "/settings/title", Some(bad), true).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    }
+    let model =
+        json!({ "template": "{correspondant} : {catégorie} {date}", "date_format": "JJ.MM.AAAA" });
+    assert_eq!(
+        e.send("PUT", "/settings/title", Some(model.clone()), true)
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let r = a.send("PUT", "/settings/title", Some(model), true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["eligible"], 1);
+    let d = e.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(d["title_proposal"], "Garage : Facture 01.03.2026");
+
+    // Documents existants : en tâche de fond.
+    let r = a.post("/settings/title/apply", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["queued"], 1);
+    run_worker_once(&pool, dir.path()).await;
+    let d = e.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(d["title"], "Garage : Facture 01.03.2026");
+    assert_eq!(d["title_source"], "generated");
+    assert!(d["title_proposal"].is_null());
+    let meta_path = files_on_disk(dir.path())
+        .into_iter()
+        .find(|p| p.contains(&id) && p.ends_with("metadata.json"))
+        .unwrap();
+    let meta = || -> Value {
+        serde_json::from_slice(&std::fs::read(dir.path().join(&meta_path)).unwrap()).unwrap()
+    };
+    assert_eq!(meta()["title"], "Garage : Facture 01.03.2026");
+    assert_eq!(meta()["title_source"], "generated");
+
+    // Correction d'une valeur : titre recalculé ; le formulaire renvoie le titre en
+    // place, ce qui ne vaut pas modification.
+    let r = e
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({ "title": "Garage : Facture 01.03.2026", "correspondent_id": atelier })),
+            true,
+        )
+        .await;
+    assert_eq!(
+        r.body["title"], "Atelier : Facture 01.03.2026",
+        "{}",
+        r.body
+    );
+    assert_eq!(meta()["title"], "Atelier : Facture 01.03.2026");
+
+    // Titre modifié par un humain : plus jamais remplacé automatiquement.
+    let r = e
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({ "title": "Révision de la voiture" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.body["title_source"], "user");
+    let r = e
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({ "document_date": "2026-03-02" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.body["title"], "Révision de la voiture");
+    assert_eq!(r.body["title_proposal"], "Atelier : Facture 02.03.2026");
+    // … sauf demande explicite sur la fiche.
+    let r = e
+        .post(&format!("/documents/{id}/title/generate"), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["title"], "Atelier : Facture 02.03.2026");
+    assert_eq!(r.body["title_source"], "generated");
+
+    // Titre donné au dépôt : choisi, gardé.
+    let up = e
+        .upload(
+            "/documents",
+            &[("scan_0002.txt", b"Texte deux")],
+            &[("mode", "single"), ("title", "Mon contrat")],
+        )
+        .await;
+    let chosen = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(up.body["documents"][0]["title_source"], "user");
+
+    // Confirmation humaine (auto-confirmation désactivée) ; valeur manquante : la
+    // variable et son séparateur disparaissent.
+    a.send(
+        "PUT",
+        "/settings/classification",
+        Some(json!({ "auto_confirm": false, "threshold": 85, "gap": 30 })),
+        true,
+    )
+    .await;
+    let up = e
+        .upload("/documents", &[("scan_0003.txt", b"Texte trois")], &[])
+        .await;
+    let third = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    run_worker_once(&pool, dir.path()).await;
+    for doc in [&chosen, &third] {
+        let r = e
+            .send(
+                "PATCH",
+                &format!("/documents/{doc}"),
+                Some(json!({ "category_id": FACTURE, "document_date": "2026-10-14" })),
+                true,
+            )
+            .await;
+        assert_eq!(r.body["status"], "unconfirmed");
+        assert_eq!(confirm(&mut e, doc).await.status, StatusCode::OK);
+    }
+    let d = e.get(&format!("/documents/{third}")).await.body;
+    assert_eq!(d["title"], "Facture 14.10.2026");
+    assert_eq!(d["title_source"], "generated");
+    assert_eq!(
+        e.get(&format!("/documents/{chosen}")).await.body["title"],
+        "Mon contrat"
+    );
+
+    // Traçabilité.
+    let generated: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT target, details FROM audit_log WHERE action = 'document.title_generated' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(generated.len(), 4);
+    assert_eq!(generated[0].0, id);
+    assert_eq!(generated[0].1["from"], "scan 0001");
+    assert_eq!(generated[3].0, third);
+    // Modèle vidé : fonction désactivée, génération forcée refusée.
+    a.send(
+        "PUT",
+        "/settings/title",
+        Some(json!({ "template": "", "date_format": "" })),
+        true,
+    )
+    .await;
+    let r = e
+        .post(&format!("/documents/{chosen}/title/generate"), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        a.post("/settings/title/apply", json!({})).await.status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
 /// Réglage « auto-confirmation » : activé par défaut, journalisé ; désactivé, aucun
 /// document ne dépasse « non confirmé » ; réactivé, les documents sont recalculés.
 #[sqlx::test(migrations = "../../migrations")]

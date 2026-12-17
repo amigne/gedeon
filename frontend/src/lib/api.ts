@@ -311,6 +311,10 @@ export interface DocumentDetail extends DocumentSummary {
 	read_quality: number | null;
 	/** Identifiants d'origine (document importé d'un autre logiciel). */
 	external_refs: { system: string; external_id: string }[];
+	/** Origine du titre : nom du fichier, modèle, saisi par un humain, importé. */
+	title_source: 'file' | 'generated' | 'user' | 'import';
+	/** Titre que donnerait le modèle, s'il diffère du titre en place. */
+	title_proposal: string | null;
 }
 
 export interface SplitResult {

@@ -111,8 +111,27 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - **Retrait d'un fichier** : un fichier retiré d'un document n'est plus supprimé
   aussitôt ; il part dans la corbeille comme un document à part et y suit le délai de
   purge habituel.
+- **Titre automatique** (issue #91) : migration rapide. Deux colonnes de réglage et une
+  colonne `documents.title_source` (origine du titre) ; seule cette colonne est écrite
+  pour les documents existants : `import` pour ceux de `gedeon-migrate-mayan` (ou ayant
+  un identifiant d'origine), `file` si le titre est exactement celui tiré du nom du
+  premier fichier, `user` sinon. Aucun titre n'est modifié, aucun traitement n'est
+  relancé, et la fonction reste **désactivée** (modèle vide) tant qu'un administrateur
+  ne règle pas de modèle. Les `metadata.json` existants ne reçoivent `title_source`
+  qu'à leur prochaine réécriture ; `gedeon rebuild` déduit l'origine des anciens
+  fichiers avec la même prudence.
 
 ### Ajouté
+
+- **Titre automatique d'après un modèle** (issue #91), réglé dans **Paramètres ›
+  Classement automatique** : par exemple `{correspondant} : {catégorie} {date}` donne
+  « EDL SA : Facture 14.10.2026 ». Calculé à l'auto-confirmation et à la validation, puis
+  recalculé après correction de la catégorie, du correspondant ou de la date, tant que le
+  titre est celui du nom du fichier ou déjà calculé ; un titre saisi ou importé n'est
+  jamais remplacé, sauf par **Appliquer ce titre** sur la fiche. Action « Appliquer aux
+  documents existants » (en tâche de fond). Génération inscrite au journal
+  (`document.title_generated`) ; `metadata.json` indique l'origine du titre
+  (`title_source`).
 
 - `.env.example` : modèle commenté du fichier `.env` (`cp .env.example .env`), avec
   toutes les variables de `compose.yaml`.

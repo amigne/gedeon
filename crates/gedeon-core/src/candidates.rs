@@ -997,6 +997,10 @@ pub async fn recompute(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()>
         )
         .await?;
     }
+    // Valeurs arrêtées (ou corrigées) : titre d'après le modèle (issue #91).
+    if matches!(new_status, Status::Auto | Status::Sample) {
+        crate::titles::refresh(pool, id, &Actor::default(), false).await?;
+    }
     crate::documents::sync_metadata(pool, storage, id).await
 }
 
