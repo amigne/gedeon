@@ -258,6 +258,14 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   import pour être proposé par l'IA, puis auto-confirmé ou tiré « à contrôler ». En
   arrière-plan, l'IA, le rattrapage et les réévaluations (reprise, réactivation, nouveau
   palier) passent en priorité intermédiaire, devant l'OCR de masse.
+- Liste des documents (issue #101) : recherche en deux temps, liste sans fin et filtres
+  appliqués à l'affichage. Les résultats du plein texte s'affichent aussitôt ; ceux
+  trouvés seulement par le sens arrivent ensuite, à la suite, sans réordonner ce qui est
+  à l'écran. La pagination « Précédents / Suivants » laisse place à un chargement au
+  défilement, par lots de 50. Un filtre qui restreint la liste s'applique d'abord aux
+  documents déjà chargés, puis le serveur complète. Au retour depuis une fiche, la liste
+  et la position sont retrouvées. API : paramètre `meaning=true` (documents trouvés par
+  le sens seulement) ; la recherche hybride reste disponible.
 - `scripts/test-upgrade-db.sh` exige l'image à tester (`GEDEON_IMAGE`) ; `scripts/e2e.sh`
   construit par défaut l'image `gedeon:e2e`, et non plus `gedeon:local`.
 

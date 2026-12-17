@@ -401,6 +401,10 @@ pub struct ListFilter {
     pub trash: bool,
     /// Recherche par le sens (F-34) : `false` revient au plein texte seul.
     pub semantic: Option<bool>,
+    /// Second temps de la recherche (issue #101) : seulement les documents trouvés par
+    /// le sens et pas par le plein texte.
+    #[serde(default)]
+    pub meaning: bool,
     /// Par défaut : pertinence s'il y a une recherche, sinon ajout récent.
     pub sort: Option<Sort>,
     pub limit: Option<i64>,
@@ -796,6 +800,70 @@ pub async fn list_with(
         total,
         items,
         semantic: None,
+    })
+}
+
+/// Second temps de la recherche (issue #101) : documents proches par le sens que le
+/// plein texte ne trouve pas, filtres appliqués, les plus proches d'abord (ou selon le
+/// tri demandé). Ils s'ajoutent à la suite des résultats du plein texte.
+pub async fn list_meaning(pool: &PgPool, f: &ListFilter, v: &QueryVector) -> Result<Page> {
+    let Some(s) = Search::from(f.q.as_deref()) else {
+        return Ok(Page {
+            total: 0,
+            items: Vec::new(),
+            semantic: None,
+        });
+    };
+    let mut tx = pool.begin().await?;
+    if s.fuzzy {
+        sqlx::query("SET LOCAL pg_trgm.word_similarity_threshold = 0.5")
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("SET LOCAL hnsw.ef_search = 200")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL hnsw.iterative_scan = relaxed_order")
+        .execute(&mut *tx)
+        .await?;
+    // Documents trouvés par le sens seulement : filtres de la liste, sans la condition
+    // de recherche (ajoutée à la main : proche, et pas trouvé par le plein texte).
+    let from = |qb: &mut QueryBuilder<'_, Postgres>| {
+        qb.push(" FROM documents d CROSS JOIN s JOIN v ON v.document_id = d.id");
+        push_filters(qb, f, None, None);
+        qb.push(" AND v.sim >= ")
+            .push_bind(v.min_similarity)
+            .push(" AND NOT ");
+        push_text_match(qb, &s);
+    };
+    let mut count = QueryBuilder::<Postgres>::new("");
+    push_search_cte(&mut count, &s, Some((v, f)));
+    count.push("SELECT count(*)");
+    from(&mut count);
+    let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
+
+    let order = match f.sort.unwrap_or(Sort::Relevance) {
+        Sort::Relevance => " ORDER BY v.sim DESC, d.id",
+        Sort::Added => " ORDER BY d.created_at DESC, d.id DESC",
+        Sort::AddedAsc => " ORDER BY d.created_at, d.id",
+        Sort::Date => " ORDER BY d.document_date DESC NULLS LAST, d.created_at DESC",
+        Sort::Title => " ORDER BY lower(d.title), d.id",
+    };
+    let mut qb = QueryBuilder::<Postgres>::new("");
+    push_search_cte(&mut qb, &s, Some((v, f)));
+    qb.push(summary_columns!()).push(", v.sim AS rank");
+    from(&mut qb);
+    qb.push(order)
+        .push(" LIMIT ")
+        .push_bind(f.limit.unwrap_or(50).clamp(1, 500))
+        .push(" OFFSET ")
+        .push_bind(f.offset.unwrap_or(0).max(0));
+    let items = qb.build_query_as::<Summary>().fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Page {
+        total,
+        items,
+        semantic: Some(true),
     })
 }
 

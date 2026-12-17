@@ -643,3 +643,45 @@ async function latin1Text(page: Page) {
 	expect(original.headers()['content-type']).toBe('text/plain; charset=windows-1252');
 	expect(Buffer.compare(await original.body(), latin1)).toBe(0);
 }
+
+test('liste sans fin et filtre appliqué à la liste chargée (issue #101)', async ({ page }) => {
+	await login(page, ADMIN, PASSWORD);
+	const word = unique('Lot');
+	await page.goto('/documents');
+	await page.locator('input[type="file"]').setInputFiles(
+		Array.from({ length: 55 }, (_, i) => ({
+			name: `piece ${word} ${i}.txt`,
+			mimeType: 'text/plain',
+			buffer: Buffer.from(`Pièce fictive numéro ${i} du lot ${word}`)
+		}))
+	);
+	await expect(page.getByText('55 documents ajoutés')).toBeVisible();
+
+	// Par lots de 50 : la suite se charge au défilement, sans pagination.
+	await page.goto(`/documents?q=${word}`);
+	await expect(page.getByText('55 documents')).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Suivants' })).toHaveCount(0);
+	const rows = page.locator('tbody tr');
+	await expect(rows.first()).toBeVisible();
+	await page.mouse.wheel(0, 100000);
+	await expect(rows).toHaveCount(55);
+
+	// Trois documents classés « Facture » : le filtre restreint la liste chargée.
+	const list = await (await page.request.get(`/api/v1/documents?q=${word}&semantic=false&limit=3`)).json();
+	const me = await (await page.request.get('/api/v1/auth/me')).json();
+	for (const d of list.items) {
+		const r = await page.request.patch(`/api/v1/documents/${d.id}`, {
+			data: { category_id: '00000000-0000-7000-8000-000000000101' },
+			headers: { 'x-csrf-token': me.csrf_token }
+		});
+		expect(r.status()).toBe(200);
+	}
+	await page.reload();
+	await expect(page.getByText('55 documents')).toBeVisible();
+	await page.getByLabel('Catégorie').first().selectOption({ label: 'Facture' });
+	await expect(rows).toHaveCount(3);
+	await expect(page.getByText('3 documents')).toBeVisible();
+	// Filtre retiré : nouvelle requête, la liste complète revient.
+	await page.getByLabel('Catégorie').first().selectOption({ label: 'Toutes les catégories' });
+	await expect(page.getByText('55 documents')).toBeVisible();
+});
