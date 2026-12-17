@@ -40,6 +40,9 @@
 		recent_checks: number;
 		recent_errors: number;
 		recent_by_field: Rate[];
+		held: boolean;
+		needed: number;
+		checked_since: number;
 		decisive: string[];
 		guard_min: number;
 		by_field: Rate[];
@@ -218,6 +221,17 @@
 	</div>
 {/if}
 
+{#if stats?.held && !data?.suspended_at}
+	<div class="card warning">
+		<p>
+			<strong>Auto-confirmation en attente</strong> : {stats.checked_since} sur {stats.needed} documents « à contrôler »
+			validés depuis la dernière activation. D’ici là, un document qui n’est pas tiré au sort reste non confirmé ; il
+			sera réévalué automatiquement une fois ces contrôles validés.
+		</p>
+		<a href="/documents?status=sample">Documents à contrôler</a>
+	</div>
+{/if}
+
 {#if form}
 	<form class="card" onsubmit={save}>
 		<h2>Auto-confirmation</h2>
@@ -287,7 +301,8 @@
 		</div>
 		<p class="muted small">
 			Les paliers et le décompte du garde-fou repartent de zéro à chaque activation de l’auto-confirmation et à chaque
-			reprise. Le garde-fou porte sur la catégorie, le correspondant et la date, champ par champ, parmi les 100 derniers
+			reprise. Tant que les premiers contrôles (20, ou moins si le premier palier est plus court) ne sont pas validés,
+			aucun document n’est auto-confirmé hors échantillon : les documents retenus sont réévalués ensuite. Le garde-fou porte sur la catégorie, le correspondant et la date, champ par champ, parmi les 100 derniers
 			contrôles : au-delà des erreurs tolérées, et à partir de 20 contrôles, l’auto-confirmation est suspendue et les
 			administrateurs sont prévenus. Les étiquettes et les champs de la catégorie sont mesurés sans suspendre ; une valeur
 			laissée vide puis remplie est comptée à part, et une étiquette technique ou supprimée n’est pas mesurée.

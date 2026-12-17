@@ -54,6 +54,30 @@ async fn drawn(db: &mut PgConnection, s: &Settings) -> Result<i64> {
     )
 }
 
+/// Contrôles validés nécessaires depuis la dernière relance avant toute
+/// auto-confirmation hors échantillon : le minimum du garde-fou, au plus le premier
+/// palier (issue #85).
+pub fn needed(s: &Settings) -> i64 {
+    GUARD_MIN.min(i64::from(s.sample_full))
+}
+
+/// Contrôles validés depuis la dernière relance (activation ou reprise).
+async fn checked_since(db: &mut PgConnection, s: &Settings) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM sample_controls WHERE checked_at IS NOT NULL AND checked_at >= $1",
+    )
+    .bind(s.sampling_since)
+    .fetch_one(&mut *db)
+    .await?)
+}
+
+/// Auto-confirmation retenue (issue #85) : tant que le premier palier n'est pas assez
+/// contrôlé, un document qui serait auto-confirmé sans être tiré reste non confirmé.
+/// Il est réévalué quand le nombre de contrôles requis est atteint.
+pub async fn held(db: &mut PgConnection, s: &Settings) -> Result<bool> {
+    Ok(checked_since(db, s).await? < needed(s))
+}
+
 /// Tirage pour un document qui serait auto-confirmé : `true`, il passe à contrôler.
 pub async fn draw(db: &mut PgConnection, s: &Settings) -> Result<bool> {
     let p = rate(s, drawn(db, s).await?);
@@ -289,7 +313,24 @@ pub async fn checked(pool: &PgPool, id: Uuid, finals: &Finals, actor: &Actor) ->
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    guard(pool).await
+    guard(pool).await?;
+    release(pool).await
+}
+
+/// Premier palier assez contrôlé (exactement le nombre requis, pour ne le faire
+/// qu'une fois) : les documents retenus sont réévalués (issue #85).
+async fn release(pool: &PgPool) -> Result<()> {
+    let s = crate::candidates::settings(pool).await?;
+    if !s.auto_active() || needed(&s) == 0 {
+        return Ok(());
+    }
+    let mut conn = pool.acquire().await?;
+    if checked_since(&mut conn, &s).await? == needed(&s) {
+        drop(conn);
+        crate::candidates::enqueue_recompute(pool, "NOT d.returned AND d.status = 'unconfirmed'")
+            .await?;
+    }
+    Ok(())
 }
 
 /// Compare la valeur retenue automatiquement à la valeur confirmée :
@@ -432,6 +473,11 @@ pub struct Stats {
     pub recent_errors: i64,
     /// Fenêtre du garde-fou, par champ.
     pub recent_by_field: Vec<Rate>,
+    /// Auto-confirmation retenue jusqu'à `needed` contrôles validés depuis la dernière
+    /// relance (`checked_since`).
+    pub held: bool,
+    pub needed: i64,
+    pub checked_since: i64,
     /// Champs décisifs et nombre minimal de contrôles avant suspension.
     pub decisive: [&'static str; 3],
     pub guard_min: i64,
@@ -449,6 +495,7 @@ pub async fn stats(pool: &PgPool) -> Result<Stats> {
     let s = crate::candidates::settings(pool).await?;
     let mut conn = pool.acquire().await?;
     let drawn = drawn(&mut conn, &s).await?;
+    let checked_since = checked_since(&mut conn, &s).await?;
     let (checks, errors): (i64, i64) = sqlx::query_as(
         "SELECT count(*), count(*) FILTER (WHERE error) FROM sample_controls
          WHERE checked_at IS NOT NULL",
@@ -515,6 +562,9 @@ pub async fn stats(pool: &PgPool) -> Result<Stats> {
         recent_checks,
         recent_errors,
         recent_by_field,
+        held: s.auto_active() && checked_since < needed(&s),
+        needed: needed(&s),
+        checked_since,
         decisive: DECISIVE,
         guard_min: GUARD_MIN,
         by_field,

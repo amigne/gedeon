@@ -8500,7 +8500,9 @@ async fn f64_echantillon_et_garde_fou(pool: PgPool) {
     for id in &ids {
         st.push(status(a.get(&format!("/documents/{id}")).await.body));
     }
-    assert_eq!(st, ["sample", "sample", "auto"]);
+    // Le troisième n'est pas tiré, mais le premier palier n'est pas encore contrôlé :
+    // retenu (issue #85).
+    assert_eq!(st, ["sample", "sample", "unconfirmed"]);
     let s = a.get("/settings/classification/stats").await.body;
     assert_eq!(
         (&s["drawn"], &s["rate"], &s["pending"]),
@@ -8893,6 +8895,135 @@ async fn i95_mesure_des_etiquettes_et_valeurs_manquantes(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(auto, json!([]));
+}
+
+/// Document de test avec catégorie, correspondant et date proposés par l'import (sûrs).
+async fn document_sur(
+    a: &mut Client,
+    pool: &PgPool,
+    dir: &std::path::Path,
+    i: usize,
+    correspondent: uuid::Uuid,
+) -> String {
+    const FACTURE: &str = "00000000-0000-7000-8000-000000000101";
+    let text = format!("Texte sûr {i}");
+    let up = a
+        .upload(
+            "/documents",
+            &[(&format!("s{i}.txt"), text.as_bytes())],
+            &[],
+        )
+        .await;
+    let id = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    run_worker_once(pool, dir).await;
+    sqlx::query(
+        "INSERT INTO document_candidates
+             (id, document_id, field, category_id, correspondent_id, date_value, source, method, confidence)
+         VALUES (uuidv7(), $1::uuid, 'category', $2::uuid, NULL, NULL, 'import', 'test', 0.9),
+                (uuidv7(), $1::uuid, 'correspondent', NULL, $3, NULL, 'import', 'test', 0.9),
+                (uuidv7(), $1::uuid, 'date', NULL, NULL, '2026-11-03', 'import', 'test', 0.9)",
+    )
+    .bind(&id)
+    .bind(FACTURE)
+    .bind(correspondent)
+    .execute(pool)
+    .await
+    .unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir);
+    gedeon_core::candidates::recompute(pool, &storage, id.parse().unwrap())
+        .await
+        .unwrap();
+    id
+}
+
+/// Issues #84 et #85 : réactiver l'auto-confirmation réévalue les documents non
+/// confirmés ; au-delà du premier palier, l'auto-confirmation attend que les contrôles
+/// requis soient validés, puis réévalue les documents retenus.
+#[sqlx::test(migrations = "../../migrations")]
+async fn i85_retenue_avant_controle_du_premier_palier(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut a = Client::with_storage(&pool, dir.path());
+    a.login("admin", PASSWORD, None).await;
+    let k = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO correspondents (id, name) VALUES ($1, 'Garage')")
+        .bind(k)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let settings = |auto: bool| {
+        json!({ "auto_confirm": auto, "threshold": 85, "gap": 30, "sample_full": 2,
+                "sample_mid_until": 0, "sample_rate": 0 })
+    };
+    // Auto-confirmation désactivée (import massif) : tout reste non confirmé.
+    let r = a
+        .send(
+            "PUT",
+            "/settings/classification",
+            Some(settings(false)),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        ids.push(document_sur(&mut a, &pool, dir.path(), i, k).await);
+    }
+    let status = |v: Value| v["status"].as_str().unwrap().to_owned();
+    for id in &ids {
+        assert_eq!(
+            status(a.get(&format!("/documents/{id}")).await.body),
+            "unconfirmed"
+        );
+    }
+
+    // Réactivation (#84) : les documents sont réévalués ; les deux premiers sont tirés,
+    // les autres retenus faute de contrôles validés (#85).
+    let r = a
+        .send(
+            "PUT",
+            "/settings/classification",
+            Some(settings(true)),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    run_worker_once(&pool, dir.path()).await;
+    let mut st = Vec::new();
+    for id in &ids {
+        st.push(status(a.get(&format!("/documents/{id}")).await.body));
+    }
+    st.sort();
+    assert_eq!(st, ["sample", "sample", "unconfirmed", "unconfirmed"]);
+    let s = a.get("/settings/classification/stats").await.body;
+    assert_eq!(
+        (&s["held"], &s["needed"], &s["checked_since"]),
+        (&json!(true), &json!(2), &json!(0))
+    );
+
+    // Les deux contrôles validés : les documents retenus sont réévalués et
+    // auto-confirmés.
+    let mut samples = Vec::new();
+    for id in &ids {
+        if status(a.get(&format!("/documents/{id}")).await.body) == "sample" {
+            samples.push(id.clone());
+        }
+    }
+    for id in &samples {
+        let r = a
+            .send("POST", &format!("/documents/{id}/confirm"), None, true)
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    run_worker_once(&pool, dir.path()).await;
+    for id in ids.iter().filter(|id| !samples.contains(id)) {
+        assert_eq!(
+            status(a.get(&format!("/documents/{id}")).await.body),
+            "auto"
+        );
+    }
+    let s = a.get("/settings/classification/stats").await.body;
+    assert_eq!(s["held"], false);
 }
 
 /// F-64 : confiances des sources réglables, appliquées aux documents non confirmés.

@@ -233,6 +233,14 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   d'ajout (#92). Liste des documents : la colonne « Date » suit le titre, et « Ajouté le »
   passe en retrait, sans l'heure (visible en infobulle). Dans la corbeille, « Supprimé le »
   reste en évidence.
+- **Auto-confirmation retenue avant les premiers contrôles** (issue #85) : après une
+  activation ou une reprise, un document qui serait auto-confirmé sans être tiré au sort
+  reste « non confirmé » tant que 20 contrôles (ou le premier palier, s'il est plus
+  court) ne sont pas validés. Il est réévalué en tâche de fond dès que ce nombre est
+  atteint. Un import massif n'est donc plus auto-confirmé avant le moindre contrôle.
+  L'avancement est affiché dans **Paramètres › Classement automatique**. La réévaluation
+  des documents non confirmés à la réactivation de l'auto-confirmation (issue #84) est
+  documentée et testée.
 - **Garde-fou de l'auto-confirmation** (issue #95) : il mesure l'erreur champ par champ
   et ne suspend que sur la catégorie, le correspondant ou la date, au-delà du seuil en
   pourcentage et à partir de 20 contrôles (et non plus sur un nombre d'erreurs fixe
