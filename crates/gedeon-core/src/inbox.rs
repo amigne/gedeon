@@ -10,7 +10,7 @@ use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
@@ -75,31 +75,55 @@ fn open_dir_nofollow<Fd: std::os::fd::AsFd>(at: Fd, name: &CStr) -> rustix::io::
 
 impl WatchDir {
     /// Ouvre `root/sub`. Refusé si ce chemin contient un lien symbolique (au-delà de
-    /// `root`, choisi par l'administrateur) ou sort de `root`.
+    /// `root`, choisi par l'administrateur) ou sort de `root`. Le sous-dossier est
+    /// ouvert composant par composant, chacun relativement au descripteur du précédent
+    /// et sans suivre de lien (`O_NOFOLLOW` sur chaque composant) : un composant
+    /// intermédiaire remplacé par un lien n'est jamais suivi, et aucune vérification
+    /// préalable par chemin ne peut être déjouée entre le contrôle et l'ouverture
+    /// (issue #64).
     pub fn open(root: &Path, sub: &Path) -> Result<Self> {
         let wanted = root.join(sub);
         let missing = || Error::Processing(format!("dossier introuvable : {}", wanted.display()));
-        let root = std::fs::canonicalize(root).map_err(|_| missing())?;
-        let expected: PathBuf = root.join(sub);
-        let real = std::fs::canonicalize(&expected).map_err(|_| missing())?;
-        if real != expected || !real.starts_with(&root) {
+        let refused = |e: Errno| {
+            Error::Processing(if e == Errno::LOOP || e == Errno::NOTDIR {
+                format!(
+                    "dossier surveillé refusé : {} est (ou passe par) un lien symbolique",
+                    wanted.display()
+                )
+            } else if e == Errno::NOENT {
+                format!("dossier introuvable : {}", wanted.display())
+            } else {
+                format!(
+                    "dossier surveillé refusé : {} ({})",
+                    wanted.display(),
+                    io_err(e)
+                )
+            })
+        };
+        let mut fd = rustix::fs::open(
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| missing())?;
+        let mut components = 0;
+        for c in sub.components() {
+            let std::path::Component::Normal(name) = c else {
+                return Err(Error::Processing(format!(
+                    "dossier surveillé refusé : {} sort de la racine",
+                    wanted.display()
+                )));
+            };
+            let name = CString::new(name.as_encoded_bytes()).map_err(|_| missing())?;
+            fd = open_dir_nofollow(&fd, &name).map_err(refused)?;
+            components += 1;
+        }
+        if components == 0 {
             return Err(Error::Processing(format!(
-                "dossier surveillé refusé : {} est (ou passe par) un lien symbolique",
+                "dossier surveillé refusé : {} est la racine elle-même",
                 wanted.display()
             )));
         }
-        let fd = rustix::fs::open(
-            &real,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| {
-            Error::Processing(format!(
-                "dossier surveillé refusé : {} ({})",
-                wanted.display(),
-                io_err(e)
-            ))
-        })?;
         Ok(Self { fd })
     }
 
@@ -277,6 +301,54 @@ mod tests {
         let link_root = root.path().join("racine");
         symlink(real.path(), &link_root).unwrap();
         assert!(WatchDir::open(&link_root, Path::new("scan")).is_ok());
+        // Sous-dossier à plusieurs composants, sans lien : accepté ; sortie de la
+        // racine ou racine elle-même : refusées.
+        std::fs::create_dir_all(real.path().join("scan/famille")).unwrap();
+        assert!(WatchDir::open(real.path(), Path::new("scan/famille")).is_ok());
+        assert!(WatchDir::open(real.path(), Path::new("scan/../scan")).is_err());
+        assert!(WatchDir::open(real.path(), Path::new("")).is_err());
+    }
+
+    #[test]
+    fn composant_intermediaire_remplace_pendant_l_ouverture() {
+        // Course de l'issue #64 : un composant intermédiaire est échangé en boucle
+        // contre un lien vers un autre dossier. Aucune ouverture ne doit aboutir hors
+        // du vrai sous-dossier.
+        let root = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(target.path().join("famille")).unwrap();
+        std::fs::write(target.path().join("famille/document.pdf"), b"%PDF").unwrap();
+        std::fs::create_dir_all(root.path().join("scans/famille")).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let swapper = {
+            let (root, target, stop) = (
+                root.path().to_owned(),
+                target.path().to_owned(),
+                stop.clone(),
+            );
+            std::thread::spawn(move || {
+                let (real, link, tmp) = (root.join("scans"), root.join("lien"), root.join("vrai"));
+                symlink(&target, &link).unwrap();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    // scans ↔ lien, par renommages (le lien prend la place du dossier).
+                    let _ = std::fs::rename(&real, &tmp);
+                    let _ = std::fs::rename(&link, &real);
+                    let _ = std::fs::rename(&real, &link);
+                    let _ = std::fs::rename(&tmp, &real);
+                }
+            })
+        };
+        for _ in 0..2000 {
+            if let Ok(dir) = WatchDir::open(root.path(), Path::new("scans/famille")) {
+                let names = dir.list(10, |_| false).unwrap();
+                assert!(
+                    names.iter().all(|e| e.display != "document.pdf"),
+                    "lien suivi"
+                );
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        swapper.join().unwrap();
     }
 
     #[test]

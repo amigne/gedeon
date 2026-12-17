@@ -43,6 +43,14 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - **Correspondants** : créer ou renommer un correspondant avec le nom ou l'alias d'un
   autre (sans accents, casse ni espaces) est désormais refusé. Les correspondants
   existants ne changent pas ; fusionnez les doublons si besoin.
+- **Boîtes IMAP** : par défaut, seuls les messages dont le serveur de réception
+  authentifie l'expéditeur sont importés (`dmarc=pass` pour le domaine du `From`, ou
+  SPF/DKIM alignés sur ce domaine) ; un message sans verdict, ou à plusieurs `From`, est
+  ignoré avec son motif dans le rapport de la source. Si un expéditeur légitime est
+  refusé, décochez **Exiger un expéditeur authentifié** dans les réglages de la boîte
+  (**Paramètres › Sources** ; réglage par boîte, activé par défaut, y compris pour les
+  boîtes existantes ; [docs/installation.md](docs/installation.md)). Modifier le serveur, le port ou
+  l'identifiant d'une boîte IMAP demande désormais de ressaisir son mot de passe.
 - **Limites de mémoire** : récupérez le nouveau `compose.yaml`. Il plafonne la mémoire
   du serveur web à 1 Go et celle du worker à 4 Go (`mem_limit`), et le nombre de
   processus à 512 par conteneur (`pids_limit`). Ce sont des maximums, pas des
@@ -236,6 +244,21 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   aussi en UTF-8. L'encodage trouvé est enregistré en base et sert à afficher
   l'original sans le relire ; le rendu PDF ne produit plus les lignes au-delà de la
   limite de pages.
+- Boîtes IMAP, authentification de l'expéditeur (issues #61 et #62) : par défaut, un
+  message n'est importé que si le serveur de réception l'authentifie pour le domaine de
+  son `From` (`dmarc=pass` avec `header.from` égal à ce domaine, `spf=pass` avec
+  `smtp.mailfrom` aligné, ou `dkim=pass` avec `header.d` aligné) ; un `From` falsifié
+  envoyé depuis un domaine au SPF valide n'est plus accepté. Réglage par boîte,
+  modifiable par un administrateur dans l'interface (« Exiger un expéditeur
+  authentifié », activé par défaut) et journalisé. Dans tous les cas, un message à plusieurs
+  `From` ou plusieurs adresses, un `dmarc=pass` pour un autre domaine, et un en-tête du
+  serveur de confiance illisible (au lieu de passer à un en-tête plus bas) sont refusés.
+- Boîtes IMAP (issue #66) : le mot de passe enregistré ne suit plus un changement de
+  serveur, de port ou d'identifiant ; il doit être ressaisi, comme pour SMTP.
+- Dossiers surveillés (issue #64) : le sous-dossier est ouvert composant par composant,
+  relativement au descripteur du précédent et sans suivre de lien, au lieu d'un contrôle
+  par `canonicalize` suivi d'une ouverture par chemin : un composant intermédiaire
+  remplacé par un lien entre les deux n'est plus suivi.
 - Version OCR d'un fichier : son chemin est construit à partir du nom validé, comme celui
   de l'original ; un nom invalide lu en base est refusé (issue #40).
 - Verrouillage d'un compte (issue #24) : un inconnu ne peut plus bloquer un compte en

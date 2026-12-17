@@ -106,6 +106,12 @@ pub struct Source {
     /// Boîte IMAP : identifiant du serveur de réception de confiance (authserv-id,
     /// RFC 8601) dont l'en-tête `Authentication-Results` fait foi.
     pub trusted_authserv_id: Option<String>,
+    /// Boîte IMAP : n'importer que les messages dont le serveur de réception authentifie
+    /// l'expéditeur (`dmarc=pass` pour le domaine du `From`, ou `spf=pass` / `dkim=pass`
+    /// alignés sur ce domaine). `false` : seuls les échecs explicites sont refusés, la
+    /// liste des expéditeurs autorisés reste alors la seule barrière contre un `From`
+    /// falsifié (issue #61). Réglé par un administrateur, activé par défaut.
+    pub require_authenticated_sender: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -124,6 +130,9 @@ pub struct SourceInput {
     /// Boîte IMAP : serveur de confiance (authserv-id) ; absent ou vide = aucun.
     #[serde(default)]
     pub trusted_authserv_id: Option<String>,
+    /// Boîte IMAP : exiger un expéditeur authentifié ; absent = oui.
+    #[serde(default = "yes")]
+    pub require_authenticated_sender: bool,
 }
 
 // Écrit à la main : le mot de passe n'apparaît jamais dans une trace.
@@ -294,7 +303,7 @@ async fn check_tags(pool: &PgPool, tags: &[Uuid]) -> Result<()> {
 
 const SELECT: &str = "SELECT id, kind, name, enabled, settings, secret, tag_ids, interval_secs,
     run_requested, last_run_at, last_ok_at, last_error, last_report, created_at,
-    trusted_authserv_id FROM sources";
+    trusted_authserv_id, require_authenticated_sender FROM sources";
 
 fn finish(mut s: Source) -> Source {
     s.has_password = s.secret.is_some();
@@ -396,7 +405,8 @@ pub async fn create(pool: &PgPool, secrets: &SecretBox, input: &SourceInput) -> 
     };
     sqlx::query(
         "INSERT INTO sources (id, kind, name, enabled, settings, secret, tag_ids, interval_secs,
-         trusted_authserv_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+         trusted_authserv_id, require_authenticated_sender)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(id)
     .bind(input.kind)
@@ -407,6 +417,7 @@ pub async fn create(pool: &PgPool, secrets: &SecretBox, input: &SourceInput) -> 
     .bind(&input.tag_ids)
     .bind(interval)
     .bind(&trusted)
+    .bind(input.require_authenticated_sender)
     .execute(pool)
     .await
     .map_err(|e| conflict(e, &name))?;
@@ -429,11 +440,29 @@ pub async fn update(
     check_tags(pool, &input.tag_ids).await?;
     let secret = match (input.kind, input.password.as_deref()) {
         (SourceKind::Imap, Some(p)) => Some(seal_password(secrets, id, p)?),
+        // Le mot de passe enregistré ne suit pas un changement de serveur, de port ou
+        // d'identifiant : sinon, il partirait vers un serveur qu'il ne vise pas (issue
+        // #66, même règle que pour SMTP).
+        (SourceKind::Imap, None) => {
+            let server = |v: &serde_json::Value| {
+                serde_json::from_value::<ImapSettings>(v.clone())
+                    .ok()
+                    .map(|s| (s.host.to_lowercase(), s.port, s.username))
+            };
+            if current.secret.is_some() && server(&current.settings) != server(&settings) {
+                return Err(Error::Validation(
+                    "serveur, port ou identifiant modifié : ressaisissez le mot de passe IMAP"
+                        .into(),
+                ));
+            }
+            current.secret
+        }
         _ => current.secret,
     };
     sqlx::query(
         "UPDATE sources SET name = $2, enabled = $3, settings = $4, secret = $5, tag_ids = $6,
-         interval_secs = $7, trusted_authserv_id = $8 WHERE id = $1",
+         interval_secs = $7, trusted_authserv_id = $8, require_authenticated_sender = $9
+         WHERE id = $1",
     )
     .bind(id)
     .bind(&name)
@@ -443,6 +472,7 @@ pub async fn update(
     .bind(&input.tag_ids)
     .bind(interval)
     .bind(&trusted)
+    .bind(input.require_authenticated_sender)
     .execute(pool)
     .await
     .map_err(|e| conflict(e, &name))?;
@@ -905,7 +935,11 @@ impl Runner {
         raw: &[u8],
         report: &mut Report,
     ) -> Result<bool> {
-        let mail = parse_mail(raw, src.trusted_authserv_id.as_deref());
+        let mail = parse_mail(
+            raw,
+            src.trusted_authserv_id.as_deref(),
+            src.require_authenticated_sender,
+        );
         let sender = mail.from.clone().unwrap_or_default();
         if let Some(why) = &mail.spoofed {
             // L'adresse « From » se falsifie : le verdict du serveur de réception prime.
@@ -1232,8 +1266,9 @@ struct Mail {
 }
 
 /// Analyse un message. `trusted` : identifiant du serveur de réception de confiance
-/// (authserv-id), dont l'en-tête `Authentication-Results` fait foi.
-fn parse_mail(raw: &[u8], trusted: Option<&str>) -> Mail {
+/// (authserv-id), dont l'en-tête `Authentication-Results` fait foi ; `require` :
+/// expéditeur authentifié exigé (voir [`authentication_failure`]).
+fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
     use mail_parser::{HeaderForm, HeaderName, MessageParser, MimeHeaders};
 
     let Some(msg) = MessageParser::default().parse(raw) else {
@@ -1251,14 +1286,26 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>) -> Mail {
         .and_then(|a| a.first())
         .and_then(|a| a.address())
         .map(str::to_lowercase);
-    // En-têtes bruts, dans l'ordre du message : le plus haut d'abord.
+    // Plusieurs en-têtes `From`, ou plusieurs adresses : le serveur de réception a pu
+    // évaluer DMARC sur une autre adresse que celle retenue ici (issue #62).
+    let from_headers = msg.header_values(HeaderName::From).count();
+    let from_addresses = msg.from().map_or(0, |a| a.iter().count());
+    // En-têtes bruts, dans l'ordre du message : le plus haut d'abord. Un en-tête
+    // illisible garde sa place (valeur vide), pour ne pas laisser passer au suivant.
     let results: Vec<String> = msg
         .header_as(HeaderName::AuthenticationResults, HeaderForm::Raw)
         .into_iter()
-        .filter_map(|v| v.as_text().map(str::to_owned))
+        .map(|v| v.as_text().unwrap_or_default().to_owned())
         .collect();
-    let spoofed = trusted_results(&results, trusted)
-        .and_then(|r| authentication_failure(&r, from.as_deref()));
+    let spoofed = if from_headers > 1 || from_addresses > 1 {
+        Some("plusieurs expéditeurs dans l'en-tête « From »".into())
+    } else {
+        authentication_failure(
+            &trusted_results(&results, trusted),
+            from.as_deref(),
+            require,
+        )
+    };
     let subject: String = msg
         .subject()
         .unwrap_or("(sans objet)")
@@ -1455,17 +1502,39 @@ fn parse_auth_results(header: &str) -> Option<AuthResults> {
     })
 }
 
+/// En-tête `Authentication-Results` qui fait foi.
+#[derive(Debug)]
+enum Trusted {
+    Found(AuthResults),
+    /// Aucun en-tête du serveur de réception (ou du serveur de confiance).
+    Missing,
+    /// L'en-tête qui ferait foi ne s'analyse pas (valeur illisible) : on ne passe pas à
+    /// un en-tête plus bas, que l'expéditeur a pu écrire (issue #62).
+    Unreadable,
+}
+
 /// En-tête qui fait foi, parmi ceux du message (le plus haut d'abord) : celui du
 /// serveur de confiance s'il est indiqué (le premier dont l'authserv-id correspond),
 /// sinon le plus haut, ajouté par le serveur de réception. Les autres, que
-/// l'expéditeur peut avoir écrits lui-même, sont ignorés.
-fn trusted_results(headers: &[String], trusted: Option<&str>) -> Option<AuthResults> {
-    let mut parsed = headers.iter().map(|h| parse_auth_results(h));
+/// l'expéditeur peut avoir écrits lui-même, sont ignorés. Un en-tête illisible
+/// rencontré avant celui du serveur de confiance pourrait être le sien : le message
+/// est alors refusé.
+fn trusted_results(headers: &[String], trusted: Option<&str>) -> Trusted {
     match trusted {
-        Some(id) => parsed
-            .flatten()
-            .find(|r| r.authserv_id.eq_ignore_ascii_case(id)),
-        None => parsed.next().flatten(),
+        Some(id) => {
+            for h in headers {
+                match parse_auth_results(h) {
+                    Some(r) if r.authserv_id.eq_ignore_ascii_case(id) => return Trusted::Found(r),
+                    Some(_) => {}
+                    None => return Trusted::Unreadable,
+                }
+            }
+            Trusted::Missing
+        }
+        None => match headers.first() {
+            None => Trusted::Missing,
+            Some(h) => parse_auth_results(h).map_or(Trusted::Unreadable, Trusted::Found),
+        },
     }
 }
 
@@ -1485,31 +1554,74 @@ fn aligned(signer: &str, from: &str) -> bool {
     s == f || s.ends_with(&format!(".{f}")) || f.ends_with(&format!(".{s}"))
 }
 
-/// Verdict de l'en-tête qui fait foi, pour l'expéditeur `from` (adresse du `From`).
-/// `dmarc=fail` : refus ; `dmarc=pass` : accepté ; `spf=fail`/`softfail` sans
-/// signature DKIM valide alignée sur le domaine du `From` : refus. Sans en-tête de
-/// confiance, pas de verdict (accepté).
-fn authentication_failure(r: &AuthResults, from: Option<&str>) -> Option<String> {
-    let is = |method: &str, results: &[&str]| {
+/// Verdict de l'en-tête qui fait foi pour l'expéditeur `from` (adresse du `From`) ;
+/// `Some(motif)` : message refusé.
+///
+/// - `dmarc=fail` : refus. `dmarc=pass` n'est retenu que s'il porte sur le domaine du
+///   `From` (`header.from`) ; sur un autre domaine, le serveur a évalué un autre
+///   `From` que celui retenu ici (en-têtes multiples) : refus (issue #62).
+/// - `spf=fail`/`softfail` sans signature DKIM valide alignée sur le domaine du
+///   `From` : refus.
+/// - `require` (réglage `require_authenticated_sender` de la source, issue #61) : sans `dmarc=pass`
+///   pour le domaine du `From`, ni `spf=pass` dont `smtp.mailfrom` est aligné, ni
+///   `dkim=pass` dont `header.d` est aligné, refus ; de même sans en-tête du serveur
+///   de réception. Sinon, ces messages sont acceptés et la liste des expéditeurs
+///   autorisés reste seule juge.
+fn authentication_failure(t: &Trusted, from: Option<&str>, require: bool) -> Option<String> {
+    let r = match t {
+        Trusted::Unreadable => {
+            return Some("en-tête Authentication-Results du serveur de réception illisible".into());
+        }
+        Trusted::Missing if require => {
+            return Some("aucun verdict d'authentification du serveur de réception".into());
+        }
+        Trusted::Missing => return None,
+        Trusted::Found(r) => r,
+    };
+    let from = from.map(domain_of).unwrap_or_default();
+    let passes = |method: &str, prop: &str, ok: &dyn Fn(&str) -> bool| {
         r.results
             .iter()
-            .any(|m| m.method == method && results.contains(&m.result.as_str()))
+            .any(|m| m.method == method && m.result == "pass" && m.prop(prop).is_some_and(ok))
     };
-    if is("dmarc", &["fail"]) {
+    if r.results
+        .iter()
+        .any(|m| m.method == "dmarc" && m.result == "fail")
+    {
         return Some("DMARC".into());
     }
-    if is("dmarc", &["pass"]) {
+    let dmarc_pass = passes("dmarc", "header.from", &|d| {
+        !from.is_empty() && domain_of(d).eq_ignore_ascii_case(from)
+    });
+    if dmarc_pass {
         return None;
     }
-    let from = from.map(domain_of).unwrap_or_default();
-    let dkim_aligned = r.results.iter().any(|m| {
-        m.method == "dkim"
+    // `dmarc=pass` pour un autre domaine : refus. Sans `header.from`, le verdict ne dit
+    // pas sur quel domaine il porte : il n'est pas retenu.
+    let dmarc_elsewhere = r.results.iter().any(|m| {
+        m.method == "dmarc"
             && m.result == "pass"
-            && m.prop("header.d")
-                .is_some_and(|d| aligned(domain_of(d), from))
+            && m.prop("header.from")
+                .is_some_and(|d| !domain_of(d).eq_ignore_ascii_case(from))
     });
-    if is("spf", &["fail", "softfail"]) && !dkim_aligned {
+    if dmarc_elsewhere {
+        return Some("DMARC évalué pour un autre domaine que celui de l'expéditeur".into());
+    }
+    let dkim_aligned = passes("dkim", "header.d", &|d| aligned(domain_of(d), from));
+    let spf_aligned = passes("spf", "smtp.mailfrom", &|d| aligned(domain_of(d), from));
+    let spf_failed = r
+        .results
+        .iter()
+        .any(|m| m.method == "spf" && matches!(m.result.as_str(), "fail" | "softfail"));
+    if spf_failed && !dkim_aligned {
         return Some("SPF, sans signature DKIM valide du domaine de l'expéditeur".into());
+    }
+    if require && !dkim_aligned && !spf_aligned {
+        return Some(
+            "expéditeur non authentifié (ni DMARC, ni SPF ou DKIM alignés sur le domaine \
+             de l'adresse « From »)"
+                .into(),
+        );
     }
     None
 }
@@ -1520,8 +1632,18 @@ mod tests {
 
     /// Verdict d'une suite d'en-têtes (le plus haut d'abord) pour l'expéditeur `from`.
     fn verdict(headers: &[&str], trusted: Option<&str>, from: &str) -> Option<String> {
+        verdict_with(headers, trusted, from, false)
+    }
+
+    /// Verdict, expéditeur authentifié exigé ou non.
+    fn verdict_with(
+        headers: &[&str],
+        trusted: Option<&str>,
+        from: &str,
+        require: bool,
+    ) -> Option<String> {
         let h: Vec<String> = headers.iter().map(|s| (*s).to_owned()).collect();
-        trusted_results(&h, trusted).and_then(|r| authentication_failure(&r, Some(from)))
+        authentication_failure(&trusted_results(&h, trusted), Some(from), require)
     }
 
     #[test]
@@ -1607,9 +1729,16 @@ mod tests {
             Some("DMARC")
         );
         assert_eq!(
-            verdict(&["mx.example.ch; spf=fail; dmarc=pass"], None, from),
+            verdict(
+                &["mx.example.ch; spf=fail; dmarc=pass header.from=Banque.Example.com"],
+                None,
+                from
+            ),
             None
         );
+        // « dmarc=pass » sans header.from : on ne sait pas sur quel domaine il porte,
+        // il n'est pas retenu (issue #62).
+        assert!(verdict(&["mx.example.ch; spf=fail; dmarc=pass"], None, from).is_some());
         // En-tête « pass » injecté plus bas par l'expéditeur : ignoré.
         assert!(
             verdict(
@@ -1679,6 +1808,97 @@ mod tests {
     }
 
     #[test]
+    fn expediteur_authentifie_exige() {
+        // Issue #61 : SPF valide pour le domaine de l'attaquant, pas de DMARC.
+        let from = "factures@fournisseur.example";
+        let spoof = ["mx.example.ch; spf=pass smtp.mailfrom=x@attaquant.example; dmarc=none"];
+        assert_eq!(
+            verdict_with(&spoof, None, from, false),
+            None,
+            "réglage désactivé"
+        );
+        assert!(verdict_with(&spoof, None, from, true).is_some());
+        // Sans en-tête du serveur de réception : refusé si exigé.
+        assert!(verdict_with(&[], None, from, true).is_some());
+        assert!(
+            verdict_with(
+                &["autre.example; dmarc=pass"],
+                Some("mx.example.ch"),
+                from,
+                true
+            )
+            .is_some()
+        );
+        // Authentifications acceptées : DMARC pour le domaine du From, SPF ou DKIM alignés.
+        for ok in [
+            "mx.example.ch; dmarc=pass header.from=fournisseur.example",
+            "mx.example.ch; spf=pass smtp.mailfrom=bounce@mail.fournisseur.example",
+            "mx.example.ch; spf=neutral; dkim=pass header.d=fournisseur.example",
+        ] {
+            assert_eq!(verdict_with(&[ok], None, from, true), None, "{ok}");
+        }
+        // Signature DKIM d'un autre domaine : pas une authentification.
+        assert!(
+            verdict_with(
+                &["mx.example.ch; dkim=pass header.d=attaquant.example"],
+                None,
+                from,
+                true
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn from_multiples_et_dmarc_d_un_autre_domaine() {
+        // Issue #62 : DMARC évalué sur un autre From que celui retenu.
+        let from = "factures@fournisseur.example";
+        let other = ["mx.example.ch; dkim=pass header.d=attaquant.example; \
+                      dmarc=pass header.from=attaquant.example"];
+        assert!(verdict(&other, None, from).is_some());
+        // Deux en-têtes From, ou deux adresses : refusé.
+        for from_lines in [
+            "From: x@attaquant.example\r\nFrom: factures@fournisseur.example\r\n",
+            "From: x@attaquant.example, factures@fournisseur.example\r\n",
+        ] {
+            let raw = format!(
+                "Authentication-Results: mx.example.ch; dmarc=pass header.from=attaquant.example\r\n\
+                 {from_lines}Subject: Facture\r\n\r\nCorps\r\n"
+            );
+            assert_eq!(
+                parse_mail(raw.as_bytes(), None, false).spoofed.as_deref(),
+                Some("plusieurs expéditeurs dans l'en-tête « From »"),
+                "{from_lines}"
+            );
+        }
+        // En-tête de confiance illisible : on ne passe pas au suivant.
+        assert_eq!(
+            verdict(
+                &[
+                    "",
+                    "mx.example.ch; dmarc=pass header.from=fournisseur.example"
+                ],
+                Some("mx.example.ch"),
+                from
+            )
+            .as_deref(),
+            Some("en-tête Authentication-Results du serveur de réception illisible")
+        );
+        // Un en-tête d'un autre serveur, lisible, au-dessus : sauté comme avant.
+        assert_eq!(
+            verdict(
+                &[
+                    "relais; spf=fail",
+                    "mx.example.ch; dmarc=pass header.from=fournisseur.example"
+                ],
+                Some("mx.example.ch"),
+                from
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn serveur_de_confiance() {
         let from = "releve@banque.example.com";
         let trusted = Some("MX.example.ch");
@@ -1710,7 +1930,7 @@ mod tests {
         );
         for t in [None, trusted] {
             assert_eq!(
-                parse_mail(raw.as_bytes(), t).spoofed.as_deref(),
+                parse_mail(raw.as_bytes(), t, false).spoofed.as_deref(),
                 Some("SPF, sans signature DKIM valide du domaine de l'expéditeur")
             );
         }
@@ -1720,7 +1940,7 @@ mod tests {
             "Subject: Relevé\r\n\r\nCorps\r\n"
         );
         assert_eq!(
-            parse_mail(raw.as_bytes(), None).spoofed.as_deref(),
+            parse_mail(raw.as_bytes(), None, false).spoofed.as_deref(),
             Some("DMARC")
         );
         // Réglage validé et normalisé.
@@ -1790,7 +2010,7 @@ mod tests {
             "Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n",
             "--b--\r\n"
         );
-        let m = parse_mail(raw.as_bytes(), None);
+        let m = parse_mail(raw.as_bytes(), None, false);
         assert_eq!(m.from.as_deref(), Some("scan@example.org"));
         assert_eq!(m.subject, "Facture électricité");
         assert_eq!(m.date.as_deref(), Some("2025-03-14"));
