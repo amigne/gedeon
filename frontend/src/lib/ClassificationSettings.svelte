@@ -302,7 +302,7 @@
 		</div>
 		<p class="muted small">Date : <code>JJ</code> jour, <code>MM</code> mois, <code>MMMM</code> mois en lettres, <code>AAAA</code> ou <code>AA</code> année.</p>
 		<div class="row">
-			<button disabled={busy}>Enregistrer</button>
+			<button disabled={busy}>Enregistrer le modèle</button>
 			{#if !titleForm.template}
 				<button type="button" class="secondary" onclick={() => (titleForm.template = title?.suggested ?? '')}
 					>Proposer un modèle</button
