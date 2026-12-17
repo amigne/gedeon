@@ -362,13 +362,24 @@ async fn remove_file(
     Writer(auth): Writer,
     Path((id, file_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    documents::remove_file(&s.pool, &s.storage, id, file_id).await?;
+    // Nom et empreinte du fichier retiré, pour le journal d'audit.
+    let (file, _) = documents::file(&s.pool, &s.storage, id, file_id).await?;
+    let sha256: String = file.sha256.iter().map(|b| format!("{b:02x}")).collect();
+    // Le fichier n'est pas effacé : il part à la corbeille, dans un document à part.
+    let trashed =
+        organize::remove_file_to_trash(&s.pool, &s.storage, id, file_id, Some(auth.user.id))
+            .await?;
     audit::record(
         &s.pool,
         &auth.actor(),
         "document.file_removed",
         Some(&id.to_string()),
-        json!({ "file": file_id }),
+        json!({
+            "file": file_id,
+            "name": file.original_name,
+            "sha256": sha256,
+            "trashed_document": trashed,
+        }),
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)

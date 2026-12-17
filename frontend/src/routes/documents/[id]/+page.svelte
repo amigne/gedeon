@@ -491,12 +491,12 @@
 	async function removeFile(fid: string, name: string) {
 		const ok = await ask({
 			title: 'Retirer le fichier ?',
-			message: `« ${name} » sera retiré de ce document et supprimé du disque.`,
+			message: `« ${name} » sera retiré de ce document et placé dans la corbeille, comme un document à part.`,
 			confirmLabel: 'Retirer',
 			danger: true
 		});
 		if (!ok) return;
-		await act(api.delete(`/documents/${id}/files/${fid}`), 'Fichier retiré.');
+		await act(api.delete(`/documents/${id}/files/${fid}`), 'Fichier retiré et placé dans la corbeille.');
 	}
 
 	async function act(p: Promise<unknown>, text: string) {

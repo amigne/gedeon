@@ -12,8 +12,21 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::auth::Admin;
-use crate::error::ApiResult;
+use crate::auth::{Admin, Auth};
+use crate::error::{ApiError, ApiResult};
+
+/// Mot de passe et double authentification de son propre compte : par « Mon compte »,
+/// qui demande le mot de passe actuel et renouvelle le jeton de la session. Les routes
+/// d'administration ne doivent pas permettre de contourner ces garanties avec une
+/// session volée (issue #69).
+fn not_self(auth: &Auth, id: Uuid) -> ApiResult<()> {
+    if auth.user.id == id {
+        return Err(ApiError::bad_request(
+            "pour votre propre compte, passez par « Mon compte » (mot de passe actuel demandé)",
+        ));
+    }
+    Ok(())
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -92,10 +105,10 @@ async fn reset_password(
     Path(id): Path<Uuid>,
     Json(req): Json<NewPassword>,
 ) -> ApiResult<StatusCode> {
+    not_self(&auth, id)?;
     let user = accounts::get(&state.pool, id).await?;
     accounts::set_password(&state.pool, id, req.new_password).await?;
-    // Garde la session de l'administrateur s'il modifie son propre compte.
-    sessions::delete_for_user(&state.pool, id, Some(auth.session.id)).await?;
+    sessions::delete_for_user(&state.pool, id, None).await?;
     audit::record(
         &state.pool,
         &auth.actor(),
@@ -130,8 +143,11 @@ async fn reset_totp(
     Admin(auth): Admin,
     Path(id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
+    not_self(&auth, id)?;
     let user = accounts::get(&state.pool, id).await?;
     accounts::disable_totp(&state.pool, id).await?;
+    // Sessions de l'utilisateur fermées, comme après un changement de mot de passe.
+    sessions::delete_for_user(&state.pool, id, None).await?;
     audit::record(
         &state.pool,
         &auth.actor(),

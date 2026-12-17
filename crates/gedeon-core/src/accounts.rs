@@ -368,6 +368,15 @@ pub async fn set_password(pool: &PgPool, id: Uuid, new_password: String) -> Resu
     .bind(hash)
     .execute(pool)
     .await?;
+    // Appareils connus et échecs oubliés, comme les sessions (issue #60).
+    sqlx::query("DELETE FROM known_devices WHERE user_id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM login_failures WHERE user_id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -400,6 +409,42 @@ pub struct LoginContext<'a> {
 #[derive(Debug, FromRow)]
 struct DeviceState {
     locked_until: Option<DateTime<Utc>>,
+}
+
+/// Origine d'un essai pour le compteur d'échecs hors appareil connu : adresse IPv4,
+/// préfixe /64 d'une adresse IPv6 (un hôte peut changer d'adresse dans son /64), ou
+/// « - » sans adresse connue.
+fn failure_source(ip: Option<IpAddr>) -> String {
+    match ip {
+        None => "-".into(),
+        Some(IpAddr::V4(v4)) => v4.to_string(),
+        Some(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => format!(
+                "{}/64",
+                std::net::Ipv6Addr::from_bits(v6.to_bits() & !((1u128 << 64) - 1))
+            ),
+        },
+    }
+}
+
+/// Le navigateur présente-t-il un jeton d'appareil connu du compte `username` ?
+/// (Dispense de la limitation par adresse, voir le serveur web.)
+pub async fn is_known_device(pool: &PgPool, username: &str, token: Option<&str>) -> Result<bool> {
+    let Some(h) = device_hash(token) else {
+        return Ok(false);
+    };
+    let Ok(username) = normalize_username(username) else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM known_devices k JOIN users u ON u.id = k.user_id
+                        WHERE k.token_hash = $1 AND u.username = $2 AND NOT u.disabled)",
+    )
+    .bind(h.as_slice())
+    .bind(username)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// Empreinte d'un jeton d'appareil plausible (les autres valeurs sont ignorées).
@@ -443,9 +488,19 @@ pub async fn authenticate(
         None => None,
     };
     let now = Utc::now();
+    // Hors appareil connu : verrou propre à l'adresse d'origine (issue #60), et non à
+    // tout le compte. Un inconnu qui multiplie les essais ne bloque que lui-même.
+    let source = failure_source(ctx.ip);
     let locked_until = match &device {
         Some((_, d)) => d.locked_until,
-        None => user.locked_until,
+        None => sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+            "SELECT locked_until FROM login_failures WHERE user_id = $1 AND source = $2",
+        )
+        .bind(user.id)
+        .bind(&source)
+        .fetch_optional(pool)
+        .await?
+        .flatten(),
     };
     if user.disabled || locked_until.is_some_and(|t| t > now) {
         return Ok(Login::Failed);
@@ -474,6 +529,11 @@ pub async fn authenticate(
     .bind(user.id)
     .execute(pool)
     .await?;
+    sqlx::query("DELETE FROM login_failures WHERE user_id = $1 AND source = $2")
+        .bind(user.id)
+        .bind(&source)
+        .execute(pool)
+        .await?;
     if let Some(h) = device_hash {
         sqlx::query(
             "UPDATE known_devices SET failed_logins = 0, locked_until = NULL,
@@ -491,7 +551,19 @@ pub async fn authenticate(
 /// réussie. Retourne le jeton à (re)placer dans le cookie : celui présenté s'il est
 /// valide, sinon un nouveau.
 pub async fn remember_device(pool: &PgPool, user_id: Uuid, token: Option<&str>) -> Result<String> {
-    let token = match token.filter(|t| device_hash(Some(t)).is_some()) {
+    // Jeton repris seulement s'il est déjà connu pour ce compte : un jeton choisi par
+    // un tiers (cookie posé chez la victime) n'est jamais adopté (issue #60).
+    let known = match device_hash(token) {
+        Some(h) => sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM known_devices WHERE token_hash = $1 AND user_id = $2)",
+        )
+        .bind(h.as_slice())
+        .bind(user_id)
+        .fetch_one(pool)
+        .await?,
+        None => false,
+    };
+    let token = match token.filter(|_| known) {
         Some(t) => t.to_owned(),
         None => random_token(),
     };
@@ -508,6 +580,14 @@ pub async fn remember_device(pool: &PgPool, user_id: Uuid, token: Option<&str>) 
 
 /// Oublie les appareils inutilisés depuis plus d'un an (tâche périodique).
 pub async fn purge_known_devices(pool: &PgPool) -> Result<u64> {
+    // Échecs par adresse oubliés 24 h après le dernier, verrou levé.
+    sqlx::query(
+        "DELETE FROM login_failures WHERE last_failed_at < $1
+           AND (locked_until IS NULL OR locked_until < now())",
+    )
+    .bind(Utc::now() - Duration::hours(FAILURES_FORGOTTEN_AFTER_HOURS))
+    .execute(pool)
+    .await?;
     Ok(
         sqlx::query("DELETE FROM known_devices WHERE last_used_at < $1")
             .bind(Utc::now() - Duration::days(KNOWN_DEVICE_DAYS))
@@ -570,9 +650,10 @@ fn lock_minutes(failures: i32) -> Option<i64> {
     Some(2_i64.pow(exp).min(MAX_LOCK_MINUTES))
 }
 
-/// Compte un échec, pour l'appareil connu s'il y en a un, sinon pour le compte. Les
-/// échecs sont oubliés 24 h après le dernier. Au-delà du seuil, verrouille (l'appareil
-/// ou le compte) pour une durée croissante et l'inscrit au journal d'audit.
+/// Compte un échec, pour l'appareil connu s'il y en a un, sinon pour le couple (compte,
+/// adresse d'origine). Les échecs sont oubliés 24 h après le dernier. Au-delà du
+/// seuil, verrouille (l'appareil, ou le compte pour cette adresse) pour une durée
+/// croissante et l'inscrit au journal d'audit.
 async fn register_failure(
     pool: &PgPool,
     user: &User,
@@ -595,12 +676,14 @@ async fn register_failure(
         }
         None => {
             sqlx::query_scalar(
-                "UPDATE users SET last_failed_login_at = now(),
-                   failed_logins = CASE WHEN last_failed_login_at < $2 THEN 1
-                                        ELSE failed_logins + 1 END
-                 WHERE id = $1 RETURNING failed_logins",
+                "INSERT INTO login_failures (user_id, source, failed_logins) VALUES ($1, $2, 1)
+                 ON CONFLICT (user_id, source) DO UPDATE SET last_failed_at = now(),
+                   failed_logins = CASE WHEN login_failures.last_failed_at < $3 THEN 1
+                                        ELSE login_failures.failed_logins + 1 END
+                 RETURNING failed_logins",
             )
             .bind(user.id)
+            .bind(failure_source(ip))
             .bind(forget)
             .fetch_one(pool)
             .await?
@@ -622,11 +705,25 @@ async fn register_failure(
             .await?;
         }
         None => {
-            sqlx::query("UPDATE users SET locked_until = $2 WHERE id = $1")
-                .bind(user.id)
-                .bind(until)
-                .execute(pool)
-                .await?;
+            sqlx::query(
+                "UPDATE login_failures SET locked_until = $3 WHERE user_id = $1 AND source = $2",
+            )
+            .bind(user.id)
+            .bind(failure_source(ip))
+            .bind(until)
+            .execute(pool)
+            .await?;
+            // Affichage seulement (« verrouillé » dans l'administration) : le verrou
+            // ne porte que sur l'adresse d'origine.
+            sqlx::query(
+                "UPDATE users SET locked_until = $2, failed_logins = $3,
+                 last_failed_login_at = now() WHERE id = $1",
+            )
+            .bind(user.id)
+            .bind(until)
+            .bind(failures)
+            .execute(pool)
+            .await?;
         }
     }
     let actor = Actor {
@@ -642,7 +739,7 @@ async fn register_failure(
             "auth.account_locked"
         },
         Some(&user.username),
-        json!({ "failures": failures, "minutes": minutes }),
+        json!({ "failures": failures, "minutes": minutes, "source": failure_source(ip) }),
     )
     .await?;
     Ok(())
@@ -664,6 +761,10 @@ pub async fn unlock(pool: &PgPool, id: Uuid) -> Result<()> {
     .bind(id)
     .execute(pool)
     .await?;
+    sqlx::query("DELETE FROM login_failures WHERE user_id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

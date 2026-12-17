@@ -36,15 +36,22 @@ Il ne protège pas contre :
 - Double authentification TOTP facultative. La désactiver demande le mot de passe et un
   code valide. En cas de perte du téléphone, un administrateur de la machine la désactive
   en ligne de commande. Un code ne sert qu'une fois.
-- Limitation des tentatives par adresse IP (par préfixe /64 en IPv6) et verrouillage
-  temporaire du compte après 5 échecs (1 minute, puis le double à chaque échec, une heure
-  au plus). Les échecs sont oubliés 24 h après le dernier. La limitation couvre aussi la
+- Limitation des essais **échoués** : 10 par adresse IP et 100 par préfixe /64 en IPv6,
+  sur 5 minutes. Les connexions réussies ne comptent pas, et un navigateur qui présente
+  un cookie d'appareil connu du compte n'est pas limité. La limitation couvre aussi la
   vérification du mot de passe actuel et la confirmation de la double authentification.
+- Verrouillage temporaire après 5 échecs (1 minute, puis le double à chaque échec, une
+  heure au plus), oublié 24 h après le dernier échec. Il porte sur le couple (compte,
+  adresse d'origine) : adresse IPv4, ou préfixe /64 en IPv6. Un inconnu qui essaie des
+  mots de passe ne bloque que sa propre adresse, pas l'utilisateur légitime.
 - Appareils connus : un navigateur qui s'est déjà connecté avec succès à un compte garde
-  un cookie (un an) qui le dispense du verrou de ce compte, déclenché par des essais venus
-  d'ailleurs ; il a son propre compteur d'échecs. Un inconnu ne peut donc pas bloquer
-  durablement l'accès de l'utilisateur. Chaque verrouillage est inscrit au journal
-  d'audit.
+  un cookie (un an), avec son propre compteur d'échecs, indépendant de son adresse. Un
+  jeton présenté mais inconnu du compte n'est jamais adopté : un nouveau est émis. Un
+  changement ou une réinitialisation du mot de passe oublie tous les appareils connus du
+  compte. Chaque verrouillage est inscrit au journal d'audit, avec l'adresse d'origine.
+- Après 5 mots de passe actuels faux (changement de mot de passe, double
+  authentification), la session est fermée : une session volée ne permet pas de
+  chercher le mot de passe.
 - Au plus 4 vérifications de mot de passe (Argon2id) simultanées : une rafale de
   connexions ne peut pas épuiser la mémoire.
 - Activation de la double authentification : la confirmation expire après 10 minutes et
@@ -62,6 +69,10 @@ Il ne protège pas contre :
 - Rôles lecteur, éditeur et administrateur, vérifiés côté serveur avant toute lecture de
   la requête.
 - Un test automatique vérifie chaque route qui modifie des données.
+- Un administrateur ne réinitialise ni son propre mot de passe ni sa propre double
+  authentification par l'administration des comptes : il passe par **Mon compte**, qui
+  demande le mot de passe actuel. Réinitialiser le mot de passe ou retirer la double
+  authentification d'un compte ferme toutes ses sessions.
 
 **Documents**
 
@@ -70,6 +81,9 @@ Il ne protège pas contre :
 - Téléchargements servis avec `Content-Disposition`, `X-Content-Type-Options: nosniff` et
   une CSP `sandbox`. Chaque chemin de fichier, version OCR comprise, est construit à
   partir d'un nom validé (ni `/`, ni `\`, ni point initial), même lu en base.
+- Un fichier retiré d'un document part dans la corbeille comme un document à part
+  (restaurable pendant le délai de la corbeille) ; le journal d'audit garde son nom et
+  son empreinte.
 
 **Interface**
 
