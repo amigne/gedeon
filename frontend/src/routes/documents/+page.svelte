@@ -10,6 +10,7 @@
 		Dropzone,
 		errorMessage,
 		formatDate,
+		formatDateOnly,
 		formatDay,
 		highlight,
 		listQuery,
@@ -646,11 +647,11 @@
 					{/if}
 					<th class="thumb-col"></th>
 					<th>Titre</th>
+					<th>Date</th>
 					<th>Catégorie</th>
 					<th>Correspondant</th>
-					<th>Date</th>
 					<th>Étiquettes</th>
-					<th>{filters.trash ? 'Supprimé le' : 'Ajouté le'}</th>
+					<th class:muted={!filters.trash}>{filters.trash ? 'Supprimé le' : 'Ajouté le'}</th>
 				</tr>
 			</thead>
 			<tbody>
@@ -682,9 +683,9 @@
 								</p>
 							{/if}
 						</td>
+						<td class="nowrap">{formatDay(d.document_date)}</td>
 						<td>{catalog.category(d.category_id)?.name ?? ''}</td>
 						<td>{catalog.correspondent(d.correspondent_id)?.name ?? ''}</td>
-						<td class="nowrap">{formatDay(d.document_date)}</td>
 						<td>
 							<div class="row tags">
 								{#each d.tag_ids as id (id)}
@@ -693,7 +694,11 @@
 								{/each}
 							</div>
 						</td>
-						<td class="muted nowrap">{formatDate(d.deleted_at ?? d.created_at)}</td>
+						{#if d.deleted_at}
+							<td class="nowrap">{formatDate(d.deleted_at)}</td>
+						{:else}
+							<td class="muted nowrap" title={formatDate(d.created_at)}>{formatDateOnly(d.created_at)}</td>
+						{/if}
 					</tr>
 				{/each}
 			</tbody>
