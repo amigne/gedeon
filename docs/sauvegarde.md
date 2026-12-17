@@ -29,8 +29,8 @@ age -d -i cle-privee.txt gedeon-20261212-030000.tar.zst.age | zstd -d | tar -t
 ## Mise en place
 
 1. **Créez la paire de clés** avec `gedeon backup keygen`. La commande n'a besoin ni de
-   configuration ni de base de données : l'image de Gedeon suffit (versions postérieures
-   à la 0.0.2), sans rien installer d'autre. Lancez-la de préférence sur un poste
+   configuration ni de base de données : l'image de Gedeon suffit (à partir de la
+   0.0.3), sans rien installer d'autre. Lancez-la de préférence sur un poste
    personnel, car la clé privée ne doit pas rester sur le serveur. L'option `-o` écrit la
    clé privée directement dans un fichier créé en mode 600, dans le dossier courant monté
    dans le conteneur :

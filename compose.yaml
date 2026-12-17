@@ -29,7 +29,7 @@ name: gedeon
 
 x-gedeon: &gedeon
   # Relevée à chaque version (vérifié par .github/workflows/release.yml).
-  image: ${GEDEON_IMAGE:-ghcr.io/amigne/gedeon:0.0.2}
+  image: ${GEDEON_IMAGE:-ghcr.io/amigne/gedeon:0.0.3}
   # Les fichiers créés dans GEDEON_DATA_DIR appartiennent à cet utilisateur de l'hôte.
   user: "${GEDEON_UID:-1000}:${GEDEON_GID:-1000}"
   environment:
