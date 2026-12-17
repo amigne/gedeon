@@ -364,6 +364,7 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
                         octets = r.size,
                         documents = r.documents,
                         supprimees = r.pruned.len(),
+                        sha256 = %r.sha256,
                         "sauvegarde terminée"
                     ),
                     Ok(None) => {}
@@ -561,10 +562,16 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
 fn confirm_restore(s: &gedeon_core::restore::Summary, yes: bool) -> bool {
     use std::io::{BufRead, IsTerminal, Write};
     println!(
-        "Sauvegarde du {} (Gedeon {}), {} documents.",
+        "Sauvegarde du {} (Gedeon {}, date et version déclarées par l'archive), \
+         {} documents importés.",
         s.created_at.format("%Y-%m-%d %H:%M UTC"),
         s.gedeon_version,
         s.documents
+    );
+    println!(
+        "Empreinte SHA-256 de l'archive : {}\n  à comparer avec celle du journal du worker \
+         (« sauvegarde terminée », champ sha256) ou notée ailleurs à sa création.",
+        s.archive_sha256
     );
     println!("Comptes administrateurs actifs :");
     for (name, created) in &s.admins {

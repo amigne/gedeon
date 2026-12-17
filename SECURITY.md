@@ -221,9 +221,16 @@ Il ne protège pas contre :
 - Chiffrées avec age par clé publique, post-quantique recommandée. La clé privée ne
   réside jamais sur le serveur.
 - age n'authentifie pas l'émetteur d'une archive : quiconque connaît la clé publique peut
-  en fabriquer une. Avant d'importer, la restauration affiche la date de la sauvegarde et
-  ses comptes administrateurs, et demande confirmation. N'en restaurez qu'une venue d'un
-  emplacement de confiance. La reconstruction (`gedeon rebuild`) redétecte le type de
+  en fabriquer une. Avant d'importer, la restauration affiche la date et la version
+  déclarées par l'archive (débarrassées des caractères de contrôle), le nombre de
+  documents réellement importés, ses comptes administrateurs et l'**empreinte SHA-256**
+  de l'archive, et demande confirmation. Le worker journalise cette empreinte à la
+  création de chaque archive (« sauvegarde terminée ») : notée sur un autre support, elle
+  permet de reconnaître une archive substituée, ce que la date et les identifiants
+  (reproductibles par l'auteur d'une archive forgée) ne permettent pas. N'en restaurez
+  qu'une venue d'un emplacement de confiance. Avant la confirmation, rien n'est écrit hors
+  de la cible : la clé maîtresse (`--key-out`) et la configuration (`--config-out`, 1 Mio
+  au plus) sont écrites après ; le volume extrait est borné par la place libre. La reconstruction (`gedeon rebuild`) redétecte le type de
   chaque fichier d'après son contenu au lieu de croire `metadata.json`.
 - L'export en clair de la base, le temps de la sauvegarde ou de la restauration, est
   écrit dans un dossier de travail en 0700 (fichiers en 0600), supprimé ensuite ou, après

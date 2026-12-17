@@ -31,28 +31,45 @@ age -d -i cle-privee.txt gedeon-20261212-030000.tar.zst.age | zstd -d | tar -t
 1. **Créez la paire de clés** avec `gedeon backup keygen`. La commande n'a besoin ni de
    configuration ni de base de données : l'image de Gedeon suffit (versions postérieures
    à la 0.0.2), sans rien installer d'autre. Lancez-la de préférence sur un poste
-   personnel, car la clé privée ne doit pas rester sur le serveur :
+   personnel, car la clé privée ne doit pas rester sur le serveur. L'option `-o` écrit la
+   clé privée directement dans un fichier créé en mode 600, dans le dossier courant monté
+   dans le conteneur :
 
    ```bash
-   docker run --rm ghcr.io/amigne/gedeon:VERSION backup keygen > gedeon-sauvegarde.key
+   docker run --rm --log-driver none -v "$PWD:/out" -u "$(id -u):$(id -g)" \
+     ghcr.io/amigne/gedeon:VERSION backup keygen -o /out/gedeon-sauvegarde.key
    ```
 
-   Depuis le dossier de `compose.yaml`, la même commande s'écrit comme suit. L'option `-T`
-   n'attribue pas de terminal au conteneur : sans elle, la clé publique et le rappel
-   affichés à l'écran se mêleraient à la clé privée dans le fichier.
+   Depuis le dossier de `compose.yaml`, la même commande s'écrit :
 
    ```bash
-   docker compose run --rm -T app backup keygen > gedeon-sauvegarde.key
+   docker compose run --rm --no-deps -v "$PWD:/out" -u "$(id -u):$(id -g)" \
+     app backup keygen -o /out/gedeon-sauvegarde.key
+   ```
+
+   `-u` fait appartenir le fichier à votre compte ; `-o` refuse d'écraser un fichier
+   existant. La clé privée ne passe ni par l'écran ni par la sortie standard du
+   conteneur : elle ne peut pas rester dans le journal de Docker (pilotes `journald`,
+   `syslog` ou de collecte, qui gardent la sortie d'un conteneur même supprimé ;
+   `--log-driver none` l'écarte en plus pour `docker run`). La clé publique (`age1pq1…`)
+   s'affiche à l'écran, sur la sortie d'erreur, avec un rappel : la clé publique va dans
+   `GEDEON_BACKUP_RECIPIENTS`, la clé privée reste **hors** du serveur.
+
+   Sans `-o`, la clé privée part sur la sortie standard. Si vous la redirigez vers un
+   fichier, restreignez ses droits et écartez le journal de Docker, sans quoi le fichier
+   est créé lisible par tous (umask habituel) et la clé peut rester dans les journaux de
+   l'hôte :
+
+   ```bash
+   (umask 077; docker run --rm --log-driver none ghcr.io/amigne/gedeon:VERSION \
+     backup keygen > gedeon-sauvegarde.key)
    ```
 
    Si vous la lancez sur le serveur, copiez ensuite `gedeon-sauvegarde.key` sur un poste
    personnel et supprimez-le du serveur.
 
-   Avec le binaire, `gedeon backup keygen -o gedeon-sauvegarde.key` crée le fichier en
-   mode 600 et refuse d'écraser un fichier existant. La clé privée part dans le fichier,
-   au format de `age-keygen` ; la clé publique (`age1pq1…`) s'affiche à l'écran, sur la
-   sortie d'erreur, avec un rappel : la clé publique va dans `GEDEON_BACKUP_RECIPIENTS`,
-   la clé privée reste **hors** du serveur.
+   Avec le binaire, `gedeon backup keygen -o gedeon-sauvegarde.key` fait de même, sans
+   Docker.
 
    Si vous préférez l'outil `age` lui-même, `age-keygen -pq` (age 1.3 ou plus récent, que
    toutes les distributions ne fournissent pas encore) produit une clé équivalente :
@@ -145,17 +162,28 @@ dossier de données sans documents. Elle n'écrase jamais de données existantes
    ```
 
    La commande déchiffre l'archive, vérifie son intégrité, recrée le schéma au niveau de la
-   sauvegarde et importe les tables. Avant de valider l'import, elle affiche la date de la
-   sauvegarde, le nombre de documents et les **comptes administrateurs** qu'elle contient,
-   et demande confirmation (`--yes` pour un script, sans terminal). Refusée, la
-   restauration ne laisse rien en base ni sur disque. Elle applique ensuite les migrations
+   sauvegarde et importe les tables. Avant de valider l'import, elle affiche la date et la
+   version déclarées par l'archive, le nombre de documents importés, les **comptes
+   administrateurs** qu'elle contient et l'**empreinte SHA-256** de l'archive, et demande
+   confirmation (`--yes` pour un script, sans terminal). Refusée, la restauration ne
+   laisse rien en base ni sur disque, et n'écrit ni la clé maîtresse ni la configuration. Elle applique ensuite les migrations
    plus récentes puis contrôle l'empreinte SHA-256 de chaque fichier.
 
    **Restaurez une archive venue d'un emplacement de confiance.** age chiffre sans
    authentifier l'émetteur : quiconque connaît la clé publique (elle n'est pas secrète)
    peut fabriquer une archive valide, avec ses propres comptes et réglages. Vérifiez la
    date et la liste des administrateurs avant de confirmer ; un compte inconnu signale une
-   archive substituée.
+   archive substituée. Une archive forgée peut toutefois reprendre les vrais identifiants
+   du foyer : la seule preuve fiable est l'empreinte. Le worker l'écrit dans son journal à
+   chaque sauvegarde :
+
+   ```bash
+   docker compose logs worker | grep "sauvegarde terminée"
+   ```
+
+   Pour pouvoir la comparer après un sinistre, notez-la hors du serveur et du disque de
+   sauvegarde (gestionnaire de mots de passe, avec la clé privée), ou calculez-la au moment
+   où vous copiez l'archive ailleurs (`sha256sum gedeon-….tar.zst.age`).
 
 4. La clé maîtresse de la nouvelle installation diffère de celle de la sauvegarde :
    `--key-out` l'a écrite dans `./restore/secret_key`. Remplacez `secrets/secret_key` par ce

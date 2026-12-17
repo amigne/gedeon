@@ -332,6 +332,18 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   catégorie ni le correspondant ; un niveau élevé de l'IA réglé au seuil ou au-dessus
   laisse l'IA auto-confirmer seule ; la reprise par lots envoie tous les documents non
   confirmés choisis par ses filtres, pas seulement le fonds migré.
+- Restauration (issue #70) : le résumé à confirmer affiche l'empreinte SHA-256 de
+  l'archive, que le worker journalise désormais à chaque sauvegarde (« sauvegarde
+  terminée », champ `sha256`), le nombre de documents réellement importés au lieu de
+  celui du manifeste, et une version débarrassée des caractères de contrôle (séquences
+  ANSI, retours à la ligne). La clé maîtresse (`--key-out`) et la configuration
+  (`--config-out`, 1 Mio au plus) ne sont écrites qu'après la confirmation ; le volume
+  extrait est borné par la place libre.
+- `gedeon backup keygen` (issue #67) : la documentation passe par `-o`, dans un dossier
+  monté, au lieu d'une redirection de la sortie standard, qui créait la clé privée
+  lisible par tous (umask) et pouvait la laisser dans le journal de Docker (pilotes
+  `journald`, `syslog`…). La variante par redirection ajoute `umask 077` et
+  `--log-driver none`.
 
 ## [0.0.2] - 2026-12-14
 

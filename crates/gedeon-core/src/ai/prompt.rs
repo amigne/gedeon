@@ -166,7 +166,7 @@ const OPENING_BRACKETS: &[char] = &[
 
 /// Caractère de format invisible (catégorie Unicode Cf) : césure conditionnelle,
 /// espaces et liaisons sans chasse, marques et contrôles de direction, étiquettes…
-fn is_format(c: char) -> bool {
+pub(crate) fn is_format(c: char) -> bool {
     matches!(c,
         '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}' | '\u{890}'
         | '\u{891}' | '\u{8E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'

@@ -2721,14 +2721,15 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
     assert!(!data2.join("documents").exists());
 
     // Restauration refusée au vu du résumé (date, comptes administrateurs) : rien
-    // n'est importé ni ne reste sur disque.
+    // n'est importé ni ne reste sur disque, la clé maîtresse n'est pas écrite.
+    let refused_key = root.path().join("cle-refusee");
     let seen = std::sync::Mutex::new(None);
     let e = restore::restore(
         &target,
         &storage2,
         &data2,
-        &key,
-        &opts(&id_file, &report.archive, None),
+        &other_key,
+        &opts(&id_file, &report.archive, Some(refused_key.clone())),
         &|s| {
             *seen.lock().unwrap() = Some(s.clone());
             false
@@ -2739,6 +2740,28 @@ async fn sauvegarde_restauration_et_reconstruction(pool: PgPool) {
     assert!(e.to_string().contains("annulée"), "{e}");
     let summary = seen.into_inner().unwrap().expect("résumé présenté");
     assert_eq!(summary.documents, 2);
+    assert!(!refused_key.exists(), "clé écrite avant la confirmation");
+    // Empreinte de l'archive : celle que le worker a journalisée.
+    assert_eq!(summary.archive_sha256, report.sha256);
+    assert_eq!(report.sha256.len(), 64);
+    {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(std::fs::read(&report.archive).unwrap());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(report.sha256, hex);
+    }
+    // Chemin de sortie déjà occupé : refus avant toute extraction.
+    let e = restore::restore(
+        &target,
+        &storage2,
+        &data2,
+        &other_key,
+        &opts(&id_file, &report.archive, Some(id_file.clone())),
+        &|_| true,
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("existe déjà"), "{e}");
     assert_eq!(
         summary
             .admins
