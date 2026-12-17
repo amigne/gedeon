@@ -972,6 +972,11 @@ pub async fn recompute(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()>
         (true, _) if snap.measurable() && crate::sampling::draw(&mut tx, &s).await? => {
             Status::Sample
         }
+        // Premier palier pas encore assez contrôlé : retenu (issue #85), sauf s'il n'y
+        // a rien à mesurer (toutes les valeurs fixées par un humain).
+        (true, _) if snap.measurable() && crate::sampling::held(&mut tx, &s).await? => {
+            Status::Unconfirmed
+        }
         (true, _) => Status::Auto,
     };
     if new_status == Status::Sample && status != Status::Sample {
