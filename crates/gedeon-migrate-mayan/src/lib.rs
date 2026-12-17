@@ -252,6 +252,13 @@ pub async fn run(client: &Client, opts: Options<'_>) -> anyhow::Result<Report> {
         report.catalog = missing.counts();
     } else {
         report.catalog = catalog.create(opts.pool, &missing).await?;
+        // Étiquette de provenance : technique, le garde-fou ne la mesure pas (issue #88).
+        if !cfg.import.tag.trim().is_empty() {
+            sqlx::query("UPDATE tags SET technical = true WHERE lower(name) = lower($1)")
+                .bind(cfg.import.tag.trim())
+                .execute(opts.pool)
+                .await?;
+        }
     }
     if opts.dry_run {
         report.completed = to_complete.len();

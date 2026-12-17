@@ -458,6 +458,13 @@ async fn migration_complete(pool: PgPool) {
         tags_of(&pool, d1).await,
         vec!["Alice", "from:mayan", "Impôts:2024"]
     );
+    // Étiquette de provenance : technique, ignorée par le garde-fou (issue #88).
+    let technical: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM tags WHERE technical ORDER BY name")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(technical, ["from:mayan"]);
     let (cat, corr): (String, String) = sqlx::query_as(
         "SELECT c.name, k.name FROM documents d JOIN categories c ON c.id = d.category_id
          JOIN correspondents k ON k.id = d.correspondent_id WHERE d.id = $1",

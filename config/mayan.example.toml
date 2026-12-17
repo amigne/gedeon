@@ -18,7 +18,8 @@ concurrency = 4
 timeout_secs = 300
 
 [import]
-# Étiquette ajoutée à chaque document importé ("" : aucune).
+# Étiquette ajoutée à chaque document importé ("" : aucune). Marquée technique :
+# le garde-fou de l'auto-confirmation ne la mesure pas.
 tag = "from:mayan"
 # Tag sans règle : "tag" (repris tel quel) ou "ignore".
 unmatched_tags = "tag"

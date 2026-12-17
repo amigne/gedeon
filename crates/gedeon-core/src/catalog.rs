@@ -812,6 +812,9 @@ pub struct Tag {
     pub id: Uuid,
     pub name: String,
     pub color: Option<String>,
+    /// Étiquette technique (provenance d'un import…) : le garde-fou de
+    /// l'auto-confirmation ne la mesure pas (issue #88).
+    pub technical: bool,
     /// Famille déduite du nom (partie avant « : »).
     pub family: Option<String>,
     pub document_count: i64,
@@ -822,6 +825,9 @@ pub struct TagInput {
     pub name: String,
     #[serde(default)]
     pub color: Option<String>,
+    /// Absente : inchangée (création : non).
+    #[serde(default)]
+    pub technical: Option<bool>,
 }
 
 pub fn tag_family(name: &str) -> Option<String> {
@@ -858,8 +864,8 @@ fn clean_tag(input: &TagInput) -> Result<(String, Option<String>)> {
 }
 
 pub async fn list_tags(pool: &PgPool) -> Result<Vec<Tag>> {
-    let rows: Vec<(Uuid, String, Option<String>, i64)> = sqlx::query_as(
-        "SELECT t.id, t.name, t.color,
+    let rows: Vec<(Uuid, String, Option<String>, bool, i64)> = sqlx::query_as(
+        "SELECT t.id, t.name, t.color, t.technical,
                 (SELECT count(*) FROM document_tags dt JOIN documents d ON d.id = dt.document_id
                  WHERE dt.tag_id = t.id AND d.deleted_at IS NULL)
          FROM tags t ORDER BY lower(t.name)",
@@ -868,11 +874,12 @@ pub async fn list_tags(pool: &PgPool) -> Result<Vec<Tag>> {
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, name, color, document_count)| Tag {
+        .map(|(id, name, color, technical, document_count)| Tag {
             family: tag_family(&name),
             id,
             name,
             color,
+            technical,
             document_count,
         })
         .collect())
@@ -889,10 +896,11 @@ pub async fn get_tag(pool: &PgPool, id: Uuid) -> Result<Tag> {
 pub async fn create_tag(pool: &PgPool, input: TagInput) -> Result<Tag> {
     let (name, color) = clean_tag(&input)?;
     let id = Uuid::now_v7();
-    sqlx::query("INSERT INTO tags (id, name, color) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO tags (id, name, color, technical) VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(&name)
         .bind(color)
+        .bind(input.technical.unwrap_or(false))
         .execute(pool)
         .await
         .map_err(|e| unique_violation(e, "l'étiquette", &name))?;
@@ -901,14 +909,18 @@ pub async fn create_tag(pool: &PgPool, input: TagInput) -> Result<Tag> {
 
 pub async fn update_tag(pool: &PgPool, id: Uuid, input: TagInput) -> Result<Tag> {
     let (name, color) = clean_tag(&input)?;
-    let n = sqlx::query("UPDATE tags SET name = $2, color = $3 WHERE id = $1")
-        .bind(id)
-        .bind(&name)
-        .bind(color)
-        .execute(pool)
-        .await
-        .map_err(|e| unique_violation(e, "l'étiquette", &name))?
-        .rows_affected();
+    let n = sqlx::query(
+        "UPDATE tags SET name = $2, color = $3, technical = coalesce($4, technical)
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&name)
+    .bind(color)
+    .bind(input.technical)
+    .execute(pool)
+    .await
+    .map_err(|e| unique_violation(e, "l'étiquette", &name))?
+    .rows_affected();
     if n == 0 {
         return Err(Error::NotFound);
     }
@@ -1065,6 +1077,7 @@ mod tests {
         assert_eq!(tag_family("Impôts:2025").as_deref(), Some("Impôts"));
         assert_eq!(tag_family("Vacances"), None);
         let (n, _) = clean_tag(&TagInput {
+            technical: None,
             name: " Impôts : 2025 ".into(),
             color: None,
         })
@@ -1072,6 +1085,7 @@ mod tests {
         assert_eq!(n, "Impôts:2025");
         assert!(
             clean_tag(&TagInput {
+                technical: None,
                 name: "x".into(),
                 color: Some("red".into())
             })

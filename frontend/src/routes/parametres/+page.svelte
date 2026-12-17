@@ -305,7 +305,13 @@
 	}
 
 	// --- Étiquettes ---
-	let tagEdit = $state<{ id: string | null; name: string; color: string; useColor: boolean } | null>(null);
+	let tagEdit = $state<{
+		id: string | null;
+		name: string;
+		color: string;
+		useColor: boolean;
+		technical: boolean;
+	} | null>(null);
 	let tagMerge = $state('');
 	let tagFilter = $state('');
 	let tagGroups = $derived.by(() => {
@@ -321,13 +327,17 @@
 	function editTag(t?: Tag) {
 		tagMerge = '';
 		tagEdit = t
-			? { id: t.id, name: t.name, color: t.color ?? '#2f5d8a', useColor: !!t.color }
-			: { id: null, name: '', color: '#2f5d8a', useColor: false };
+			? { id: t.id, name: t.name, color: t.color ?? '#2f5d8a', useColor: !!t.color, technical: t.technical }
+			: { id: null, name: '', color: '#2f5d8a', useColor: false, technical: false };
 	}
 	async function saveTag(e: SubmitEvent) {
 		e.preventDefault();
 		if (!tagEdit) return;
-		const body = { name: tagEdit.name, color: tagEdit.useColor ? tagEdit.color : null };
+		const body = {
+			name: tagEdit.name,
+			color: tagEdit.useColor ? tagEdit.color : null,
+			technical: tagEdit.technical
+		};
 		const ok = await run(
 			tagEdit.id ? api.put(`/tags/${tagEdit.id}`, body) : api.post('/tags', body),
 			'Étiquette enregistrée.'
@@ -736,6 +746,10 @@
 					{#if tagEdit.useColor}<input type="color" bind:value={tagEdit.color} />{/if}
 				</div>
 			</div>
+			<label class="inline"
+				><input type="checkbox" bind:checked={tagEdit.technical} />Étiquette technique (provenance d’un import, par
+				exemple) : ignorée par le garde-fou de l’auto-confirmation</label
+			>
 			<div class="row">
 				<button>Enregistrer</button>
 				<button type="button" class="secondary" onclick={() => (tagEdit = null)}>Annuler</button>
@@ -768,6 +782,7 @@
 					<span class="tag" style:--tag={t.color}>
 						<a href="/documents?tag_id={t.id}">{t.name}</a>
 						<span class="muted">{t.document_count}</span>
+						{#if t.technical}<span class="muted" title="Étiquette technique : ignorée par le garde-fou">⚙</span>{/if}
 						<button aria-label="Modifier {t.name}" onclick={() => editTag(t)}>✎</button>
 						<button
 							aria-label="Supprimer {t.name}"

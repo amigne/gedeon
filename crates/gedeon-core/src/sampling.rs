@@ -4,8 +4,10 @@
 //! passer certains `à contrôler` (paliers repris à chaque activation : tous les
 //! premiers, puis une part, puis une part plus faible). À leur validation, chaque
 //! valeur que l'auto-confirmation aurait retenue est comparée à la valeur confirmée :
-//! sans changement, succès ; corrigée, erreur. Trop d'erreurs sur les derniers
-//! contrôles suspend l'auto-confirmation, jusqu'à sa reprise par un administrateur.
+//! sans changement, succès ; corrigée, erreur ; laissée vide puis remplie, manquante
+//! (comptée à part). Trop d'erreurs sur un champ décisif (catégorie, correspondant,
+//! date) parmi les contrôles depuis la dernière relance suspend l'auto-confirmation,
+//! jusqu'à sa reprise par un administrateur (issue #95).
 
 use std::collections::BTreeMap;
 
@@ -22,6 +24,13 @@ use crate::candidates::{Candidate, Evaluation, Key, Settings, Source, Val};
 
 /// Nombre de contrôles sur lesquels porte le garde-fou.
 pub const GUARD_WINDOW: i64 = 100;
+
+/// Contrôles d'un champ nécessaires avant que le garde-fou puisse suspendre.
+pub const GUARD_MIN: i64 = 20;
+
+/// Champs dont les erreurs peuvent suspendre l'auto-confirmation. Les étiquettes et les
+/// champs personnalisés sont mesurés et affichés, sans suspendre.
+pub const DECISIVE: [&str; 3] = ["category", "correspondent", "date"];
 
 /// Part (de 0 à 1) des documents tirés au sort après `drawn` contrôles depuis
 /// l'activation.
@@ -227,23 +236,39 @@ pub async fn checked(pool: &PgPool, id: Uuid, finals: &Finals, actor: &Actor) ->
     .bind(control)
     .fetch_all(pool)
     .await?;
-    let mut tags = finals.tags.clone();
-    tags.sort();
+    // Étiquettes mesurées : ni technique (provenance d'un import), ni supprimée du
+    // catalogue depuis le tirage.
+    let measured_tags: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM tags WHERE NOT technical")
+        .fetch_all(pool)
+        .await?;
+    let tag_set = |v: &[Uuid]| {
+        let mut t: Vec<Uuid> = v
+            .iter()
+            .copied()
+            .filter(|id| measured_tags.contains(id))
+            .collect();
+        t.sort();
+        t.dedup();
+        t
+    };
     let mut error = false;
     let mut tx = pool.begin().await?;
     for (field, field_id, auto) in rows {
-        let fin = match (field.as_str(), field_id) {
-            ("category", _) => json!(finals.category),
-            ("correspondent", _) => json!(finals.correspondent),
-            ("date", _) => json!(finals.date),
-            ("tags", _) => json!(tags),
-            ("custom", Some(f)) => finals.fields.get(&f).cloned().unwrap_or(Value::Null),
+        let (auto, fin) = match (field.as_str(), field_id) {
+            ("category", _) => (auto, json!(finals.category)),
+            ("correspondent", _) => (auto, json!(finals.correspondent)),
+            ("date", _) => (auto, json!(finals.date)),
+            ("tags", _) => {
+                let before: Vec<Uuid> = serde_json::from_value(auto).unwrap_or_default();
+                (json!(tag_set(&before)), json!(tag_set(&finals.tags)))
+            }
+            ("custom", Some(f)) => (auto, finals.fields.get(&f).cloned().unwrap_or(Value::Null)),
             _ => continue,
         };
-        let ok = fin == auto;
-        error |= !ok;
+        let (ok, missing) = compare(&auto, &fin);
+        error |= !ok && !missing && DECISIVE.contains(&field.as_str());
         sqlx::query(
-            "UPDATE sample_fields SET final_value = $3, ok = $4
+            "UPDATE sample_fields SET final_value = $3, ok = $4, missing = $6
              WHERE control_id = $1 AND field = $2 AND field_id IS NOT DISTINCT FROM $5",
         )
         .bind(control)
@@ -251,6 +276,7 @@ pub async fn checked(pool: &PgPool, id: Uuid, finals: &Finals, actor: &Actor) ->
         .bind(&fin)
         .bind(ok)
         .bind(field_id)
+        .bind(missing)
         .execute(&mut *tx)
         .await?;
     }
@@ -266,31 +292,75 @@ pub async fn checked(pool: &PgPool, id: Uuid, finals: &Finals, actor: &Actor) ->
     guard(pool).await
 }
 
-/// Garde-fou : plus de `guard_errors` % d'erreurs sur les 100 derniers contrôles
-/// suspend l'auto-confirmation (tout redescend à l'humain).
+/// Compare la valeur retenue automatiquement à la valeur confirmée :
+/// `(inchangée, manquante)`. Manquante : laissée vide (ou, pour les étiquettes, sans
+/// aucune retirée) puis complétée par l'humain ; ni succès ni erreur.
+fn compare(auto: &Value, fin: &Value) -> (bool, bool) {
+    if auto == fin {
+        return (true, false);
+    }
+    let missing = match (auto, fin) {
+        (Value::Null, _) => true,
+        (Value::Array(a), Value::Array(f)) => a.iter().all(|x| f.contains(x)),
+        _ => false,
+    };
+    (false, missing)
+}
+
+/// Contrôles et erreurs d'un champ dans la fenêtre du garde-fou.
+#[derive(Debug, Clone, FromRow)]
+struct FieldCount {
+    field: String,
+    checks: i64,
+    errors: i64,
+}
+
+/// Fenêtre du garde-fou : les 100 derniers contrôles validés depuis la dernière relance
+/// (activation ou reprise, `sampling_since`) ; les plus anciens restent dans
+/// l'historique sans compter (issue #87).
+const WINDOW: &str = "SELECT id, error FROM sample_controls
+     WHERE checked_at IS NOT NULL AND checked_at >= $1
+     ORDER BY checked_at DESC LIMIT $2";
+
+/// Garde-fou : sur un champ décisif, plus de `guard_errors` % d'erreurs parmi au moins
+/// 20 contrôles de la fenêtre suspend l'auto-confirmation. Suspension douce : les
+/// documents auto-confirmés non vérifiés redescendent à `non confirmé`, ceux à
+/// contrôler restent en place (ils servent à mesurer).
 pub async fn guard(pool: &PgPool) -> Result<()> {
     let s = crate::candidates::settings(pool).await?;
     if s.suspended_at.is_some() || !s.auto_confirm {
         return Ok(());
     }
-    let errors: i64 = sqlx::query_scalar(
-        "SELECT count(*) FILTER (WHERE error) FROM (
-             SELECT error FROM sample_controls WHERE checked_at IS NOT NULL
-             ORDER BY checked_at DESC LIMIT $1) t",
-    )
+    let counts: Vec<FieldCount> = sqlx::query_as(&format!(
+        "SELECT f.field, count(*) AS checks,
+                count(*) FILTER (WHERE NOT f.ok AND NOT f.missing) AS errors
+         FROM sample_fields f JOIN ({WINDOW}) w ON w.id = f.control_id
+         WHERE f.field = ANY($3) AND f.ok IS NOT NULL
+         GROUP BY f.field ORDER BY f.field"
+    ))
+    .bind(s.sampling_since)
     .bind(GUARD_WINDOW)
-    .fetch_one(pool)
+    .bind(&DECISIVE[..])
+    .fetch_all(pool)
     .await?;
-    if errors * 100 <= i64::from(s.guard_errors) * GUARD_WINDOW {
+    let Some(over) = counts
+        .iter()
+        .filter(|c| c.checks >= GUARD_MIN && c.errors * 100 > i64::from(s.guard_errors) * c.checks)
+        .max_by(|a, b| (a.errors * b.checks).cmp(&(b.errors * a.checks)))
+    else {
         return Ok(());
-    }
-    sqlx::query("UPDATE classification_settings SET suspended_at = now()")
+    };
+    let reason = json!({
+        "field": over.field,
+        "checks": over.checks,
+        "errors": over.errors,
+        "threshold": s.guard_errors,
+    });
+    sqlx::query("UPDATE classification_settings SET suspended_at = now(), suspended_reason = $1")
+        .bind(&reason)
         .execute(pool)
         .await?;
-    sqlx::query("UPDATE documents SET status = 'unconfirmed' WHERE status IN ('auto', 'sample')")
-        .execute(pool)
-        .await?;
-    sqlx::query("DELETE FROM sample_controls WHERE checked_at IS NULL")
+    sqlx::query("UPDATE documents SET status = 'unconfirmed' WHERE status = 'auto'")
         .execute(pool)
         .await?;
     audit::record(
@@ -298,17 +368,20 @@ pub async fn guard(pool: &PgPool) -> Result<()> {
         &Actor::default(),
         "classification.auto_confirm_suspended",
         None,
-        json!({ "errors": errors, "window": GUARD_WINDOW, "threshold": s.guard_errors }),
+        reason,
     )
     .await?;
     tracing::warn!(
-        erreurs = errors,
+        champ = %over.field,
+        controles = over.checks,
+        erreurs = over.errors,
         "auto-confirmation suspendue par le garde-fou (trop d'erreurs à l'échantillon)"
     );
     Ok(())
 }
 
-/// Reprise manuelle après une suspension : les paliers repartent du début.
+/// Reprise manuelle après une suspension : les paliers et la fenêtre du garde-fou
+/// repartent du début.
 pub async fn resume(pool: &PgPool, actor: &Actor) -> Result<()> {
     let n = sqlx::query(
         "UPDATE classification_settings SET suspended_at = NULL, sampling_since = now()
@@ -340,6 +413,8 @@ pub struct Rate {
     pub field_id: Option<Uuid>,
     pub checks: i64,
     pub errors: i64,
+    /// Valeurs laissées vides puis remplies (hors erreurs).
+    pub missing: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -351,15 +426,23 @@ pub struct Stats {
     /// Contrôles validés (depuis toujours).
     pub checks: i64,
     pub errors: i64,
-    /// Garde-fou : contrôles et erreurs parmi les 100 derniers.
+    /// Garde-fou : contrôles et erreurs parmi les 100 derniers depuis la dernière
+    /// relance.
     pub recent_checks: i64,
     pub recent_errors: i64,
+    /// Fenêtre du garde-fou, par champ.
+    pub recent_by_field: Vec<Rate>,
+    /// Champs décisifs et nombre minimal de contrôles avant suspension.
+    pub decisive: [&'static str; 3],
+    pub guard_min: i64,
     pub by_field: Vec<Rate>,
     pub by_level: Vec<Rate>,
     /// Documents à contrôler en attente de validation.
     pub pending: i64,
     pub sampling_since: DateTime<Utc>,
     pub suspended_at: Option<DateTime<Utc>>,
+    /// Champ et taux en cause dans la dernière suspension.
+    pub suspended_reason: Option<Value>,
 }
 
 pub async fn stats(pool: &PgPool) -> Result<Stats> {
@@ -372,17 +455,29 @@ pub async fn stats(pool: &PgPool) -> Result<Stats> {
     )
     .fetch_one(&mut *conn)
     .await?;
-    let (recent_checks, recent_errors): (i64, i64) = sqlx::query_as(
-        "SELECT count(*), count(*) FILTER (WHERE error) FROM (
-             SELECT error FROM sample_controls WHERE checked_at IS NOT NULL
-             ORDER BY checked_at DESC LIMIT $1) t",
-    )
+    let (recent_checks, recent_errors): (i64, i64) = sqlx::query_as(&format!(
+        "SELECT count(*), count(*) FILTER (WHERE error) FROM ({WINDOW}) t"
+    ))
+    .bind(s.sampling_since)
     .bind(GUARD_WINDOW)
     .fetch_one(&mut *conn)
     .await?;
+    let recent_by_field: Vec<Rate> = sqlx::query_as(&format!(
+        "SELECT f.field AS key, f.field_id, count(*) AS checks,
+                count(*) FILTER (WHERE NOT f.ok AND NOT f.missing) AS errors,
+                count(*) FILTER (WHERE f.missing) AS missing
+         FROM sample_fields f JOIN ({WINDOW}) w ON w.id = f.control_id
+         WHERE f.ok IS NOT NULL
+         GROUP BY f.field, f.field_id ORDER BY f.field, f.field_id"
+    ))
+    .bind(s.sampling_since)
+    .bind(GUARD_WINDOW)
+    .fetch_all(&mut *conn)
+    .await?;
     let by_field: Vec<Rate> = sqlx::query_as(
         "SELECT f.field AS key, f.field_id, count(*) AS checks,
-                count(*) FILTER (WHERE NOT f.ok) AS errors
+                count(*) FILTER (WHERE NOT f.ok AND NOT f.missing) AS errors,
+                count(*) FILTER (WHERE f.missing) AS missing
          FROM sample_fields f JOIN sample_controls c ON c.id = f.control_id
          WHERE c.checked_at IS NOT NULL
          GROUP BY f.field, f.field_id ORDER BY f.field, f.field_id",
@@ -391,7 +486,8 @@ pub async fn stats(pool: &PgPool) -> Result<Stats> {
     .await?;
     let by_level: Vec<Rate> = sqlx::query_as(
         "SELECT f.ai_level AS key, NULL::uuid AS field_id, count(*) AS checks,
-                count(*) FILTER (WHERE NOT f.ok) AS errors
+                count(*) FILTER (WHERE NOT f.ok AND NOT f.missing) AS errors,
+                count(*) FILTER (WHERE f.missing) AS missing
          FROM sample_fields f JOIN sample_controls c ON c.id = f.control_id
          WHERE c.checked_at IS NOT NULL AND f.ai_level IS NOT NULL
          GROUP BY f.ai_level ORDER BY f.ai_level",
@@ -403,6 +499,14 @@ pub async fn stats(pool: &PgPool) -> Result<Stats> {
     )
     .fetch_one(&mut *conn)
     .await?;
+    let suspended_reason: Option<Value> = if s.suspended_at.is_some() {
+        sqlx::query_scalar("SELECT suspended_reason FROM classification_settings")
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten()
+    } else {
+        None
+    };
     Ok(Stats {
         rate: rate(&s, drawn),
         drawn,
@@ -410,10 +514,14 @@ pub async fn stats(pool: &PgPool) -> Result<Stats> {
         errors,
         recent_checks,
         recent_errors,
+        recent_by_field,
+        decisive: DECISIVE,
+        guard_min: GUARD_MIN,
         by_field,
         by_level,
         pending,
         sampling_since: s.sampling_since,
         suspended_at: s.suspended_at,
+        suspended_reason,
     })
 }

@@ -86,6 +86,8 @@ export interface Tag {
 	id: string;
 	name: string;
 	color: string | null;
+	/** Étiquette technique (provenance d'un import) : ignorée par le garde-fou. */
+	technical: boolean;
 	family: string | null;
 	document_count: number;
 }

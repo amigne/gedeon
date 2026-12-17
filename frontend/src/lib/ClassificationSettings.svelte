@@ -29,6 +29,8 @@
 		field_id: string | null;
 		checks: number;
 		errors: number;
+		/** Valeurs laissées vides puis remplies (hors erreurs). */
+		missing: number;
 	}
 	interface Stats {
 		drawn: number;
@@ -37,11 +39,15 @@
 		errors: number;
 		recent_checks: number;
 		recent_errors: number;
+		recent_by_field: Rate[];
+		decisive: string[];
+		guard_min: number;
 		by_field: Rate[];
 		by_level: Rate[];
 		pending: number;
 		sampling_since: string;
 		suspended_at: string | null;
+		suspended_reason: { field: string; checks: number; errors: number; threshold: number } | null;
 	}
 
 	/** Titre automatique d'après un modèle (issue #91). */
@@ -151,7 +157,7 @@
 		const ok = await ask({
 			title: 'Reprendre l’auto-confirmation ?',
 			message:
-				'Les documents qui remplissent les conditions redeviennent auto-confirmés. Les paliers de l’échantillon repartent du début : les prochains documents sont tous contrôlés. L’action est inscrite au journal.',
+				'Les documents qui remplissent les conditions redeviennent auto-confirmés. Les paliers de l’échantillon et le décompte du garde-fou repartent de zéro : les prochains documents sont tous contrôlés, et les erreurs passées ne comptent plus (elles restent dans les mesures « depuis toujours »). L’action est inscrite au journal.',
 			confirmLabel: 'Reprendre'
 		});
 		if (!ok) return;
@@ -196,8 +202,17 @@
 {#if data?.suspended_at}
 	<div class="card warning">
 		<p>
-			<strong>Auto-confirmation suspendue</strong> depuis le {formatDate(data.suspended_at)} : trop d’erreurs parmi les
-			derniers contrôles. Tous les documents attendent une validation humaine.
+			<strong>Auto-confirmation suspendue</strong> depuis le {formatDate(data.suspended_at)} :
+			{#if stats?.suspended_reason}
+				{@const r = stats.suspended_reason}
+				{r.errors} erreurs sur {r.checks} contrôles pour le champ « {FIELDS[r.field] ?? r.field} » ({pct(
+					r.errors,
+					r.checks
+				)}, seuil {r.threshold} %).
+			{:else}
+				trop d’erreurs parmi les derniers contrôles.
+			{/if}
+			Les documents auto-confirmés attendent une validation humaine ; ceux à contrôler le restent.
 		</p>
 		<button type="button" onclick={resume}>Reprendre l’auto-confirmation</button>
 	</div>
@@ -271,8 +286,11 @@
 			</label>
 		</div>
 		<p class="muted small">
-			Les paliers repartent du début à chaque activation de l’auto-confirmation et à chaque reprise. Au-delà des erreurs
-			tolérées sur les 100 derniers contrôles, l’auto-confirmation est suspendue et les administrateurs sont prévenus.
+			Les paliers et le décompte du garde-fou repartent de zéro à chaque activation de l’auto-confirmation et à chaque
+			reprise. Le garde-fou porte sur la catégorie, le correspondant et la date, champ par champ, parmi les 100 derniers
+			contrôles : au-delà des erreurs tolérées, et à partir de 20 contrôles, l’auto-confirmation est suspendue et les
+			administrateurs sont prévenus. Les étiquettes et les champs de la catégorie sont mesurés sans suspendre ; une valeur
+			laissée vide puis remplie est comptée à part, et une étiquette technique ou supprimée n’est pas mesurée.
 		</p>
 		<button disabled={busy}>Enregistrer</button>
 	</form>
@@ -324,18 +342,56 @@
 			Palier en cours : {tier}. Contrôles validés : {stats.checks}, dont {stats.errors} avec au moins une correction ({pct(
 				stats.errors,
 				stats.checks
-			)}). Sur les {stats.recent_checks} derniers : {pct(stats.recent_errors, stats.recent_checks)}. À contrôler : {stats.pending}
+			)}). Depuis la dernière relance ({formatDate(stats.sampling_since)}), sur les {stats.recent_checks} derniers : {pct(
+				stats.recent_errors,
+				stats.recent_checks
+			)} avec une erreur sur un champ décisif. À contrôler : {stats.pending}
 			{stats.pending > 1 ? 'documents' : 'document'}.
 		</p>
-		{#if stats.by_field.length}
+		{#if stats.recent_by_field.length}
+			<h3>Garde-fou (depuis la dernière relance)</h3>
 			<table>
-				<thead><tr><th>Champ</th><th class="num">Contrôles</th><th class="num">Erreurs</th><th class="num">Taux</th></tr></thead>
+				<thead
+					><tr
+						><th>Champ</th><th class="num">Contrôles</th><th class="num">Erreurs</th><th class="num">Manquantes</th><th
+							class="num">Taux</th
+						></tr
+					></thead
+				>
+				<tbody>
+					{#each stats.recent_by_field as r (r.key + (r.field_id ?? ''))}
+						<tr>
+							<td
+								>{fieldLabel(r)}{#if stats.decisive.includes(r.key)}
+									<span class="muted small">(décisif{r.checks < stats.guard_min ? `, ${r.checks} sur ${stats.guard_min} contrôles minimum` : ''})</span
+									>{/if}</td
+							>
+							<td class="num">{r.checks}</td>
+							<td class="num">{r.errors}</td>
+							<td class="num">{r.missing}</td>
+							<td class="num">{pct(r.errors, r.checks)}</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+		{/if}
+		{#if stats.by_field.length}
+			<h3>Depuis toujours</h3>
+			<table>
+				<thead
+					><tr
+						><th>Champ</th><th class="num">Contrôles</th><th class="num">Erreurs</th><th class="num">Manquantes</th><th
+							class="num">Taux</th
+						></tr
+					></thead
+				>
 				<tbody>
 					{#each stats.by_field as r (r.key + (r.field_id ?? ''))}
 						<tr>
 							<td>{fieldLabel(r)}</td>
 							<td class="num">{r.checks}</td>
 							<td class="num">{r.errors}</td>
+							<td class="num">{r.missing}</td>
 							<td class="num">{pct(r.errors, r.checks)}</td>
 						</tr>
 					{/each}

@@ -120,6 +120,12 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   ne règle pas de modèle. Les `metadata.json` existants ne reçoivent `title_source`
   qu'à leur prochaine réécriture ; `gedeon rebuild` déduit l'origine des anciens
   fichiers avec la même prudence.
+- **Garde-fou de l'auto-confirmation** (issues #87, #88, #95) : migration instantanée
+  (trois colonnes). L'étiquette `from:mayan` existante est marquée **technique** ; si
+  vous aviez choisi un autre nom d'étiquette de provenance, cochez « Étiquette
+  technique » dans **Paramètres › Étiquettes**. Les contrôles déjà validés gardent leur
+  mesure d'origine (toute correction comptait comme une erreur) ; le garde-fou ne compte
+  que ceux validés depuis la dernière activation ou reprise.
 
 ### Ajouté
 
@@ -227,11 +233,26 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   d'ajout (#92). Liste des documents : la colonne « Date » suit le titre, et « Ajouté le »
   passe en retrait, sans l'heure (visible en infobulle). Dans la corbeille, « Supprimé le »
   reste en évidence.
+- **Garde-fou de l'auto-confirmation** (issue #95) : il mesure l'erreur champ par champ
+  et ne suspend que sur la catégorie, le correspondant ou la date, au-delà du seuil en
+  pourcentage et à partir de 20 contrôles (et non plus sur un nombre d'erreurs fixe
+  ramené à 100 contrôles). Les étiquettes et les champs de la catégorie restent mesurés
+  et affichés, sans suspendre. Une valeur laissée vide puis remplie à la validation est
+  comptée à part (« manquante »), pas comme une erreur. Une étiquette **technique**
+  (nouvelle case du catalogue ; `gedeon-migrate-mayan` y range son étiquette de
+  provenance, issue #88) ou supprimée du catalogue depuis le tirage n'est pas mesurée.
+  Suspension douce : seuls les documents auto-confirmés redescendent à « non confirmé »,
+  ceux « à contrôler » le restent ; l'écran et l'alerte disent quel champ, à quel taux,
+  a déclenché la suspension. **Paramètres › Classement automatique** affiche la fenêtre
+  du garde-fou par champ, à côté des mesures depuis toujours.
 - `scripts/test-upgrade-db.sh` exige l'image à tester (`GEDEON_IMAGE`) ; `scripts/e2e.sh`
   construit par défaut l'image `gedeon:e2e`, et non plus `gedeon:local`.
 
 ### Corrigé
 
+- Garde-fou de l'auto-confirmation : après une reprise ou une réactivation, les erreurs
+  d'avant ne comptent plus (issue #87) ; elles la faisaient suspendre de nouveau à la
+  première validation. Les mesures « depuis toujours » les conservent.
 - Relecture des pages par l'IA : chaque page est rendue plus finement, recadrée sur son
   contenu et, si l'impression est pâle, son contraste est renforcé avant la réduction à
   1568 pixels. Un petit ticket scanné sur une page entière n'est plus illisible pour le

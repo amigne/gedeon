@@ -814,6 +814,7 @@ mod tests {
             id: Uuid::from_u128(30),
             name: "logement".into(),
             color: None,
+            technical: false,
             family: None,
             document_count: 0,
         }];
