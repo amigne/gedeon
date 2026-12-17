@@ -221,10 +221,8 @@ Ouvrez `https://ged.maison.example`, connectez-vous, puis :
 
      Si un expéditeur légitime est refusé comme « non authentifié » (il n'a ni
      signature DKIM ni SPF à son nom), demandez-lui de corriger sa configuration, ou
-     désactivez l'exigence pour toute l'installation : réglage `GEDEON_SOURCES__REQUIRE_AUTHENTICATED_SENDER:
-     "false"` dans l'`environment` du service `worker` de `compose.override.yaml`
-     (`require_authenticated_sender = false`, section `[sources]`, dans un `gedeon.toml`),
-     puis `docker compose up -d`. Seuls les échecs explicites
+     décochez **Exiger un expéditeur authentifié** dans les réglages de la boîte
+     (**Paramètres › Sources**, administrateurs ; changement inscrit au journal). Seuls les échecs explicites
      (`dmarc=fail`, `spf=fail` sans DKIM) sont alors refusés, et la liste des
      expéditeurs autorisés redevient la seule protection contre un `From` falsifié.
 

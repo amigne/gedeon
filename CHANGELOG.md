@@ -47,8 +47,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   authentifie l'expéditeur sont importés (`dmarc=pass` pour le domaine du `From`, ou
   SPF/DKIM alignés sur ce domaine) ; un message sans verdict, ou à plusieurs `From`, est
   ignoré avec son motif dans le rapport de la source. Si un expéditeur légitime est
-  refusé, réglez `GEDEON_SOURCES__REQUIRE_AUTHENTICATED_SENDER: "false"` pour le worker
-  ([docs/installation.md](docs/installation.md)). Modifier le serveur, le port ou
+  refusé, décochez **Exiger un expéditeur authentifié** dans les réglages de la boîte
+  (**Paramètres › Sources** ; réglage par boîte, activé par défaut, y compris pour les
+  boîtes existantes ; [docs/installation.md](docs/installation.md)). Modifier le serveur, le port ou
   l'identifiant d'une boîte IMAP demande désormais de ressaisir son mot de passe.
 - **Limites de mémoire** : récupérez le nouveau `compose.yaml`. Il plafonne la mémoire
   du serveur web à 1 Go et celle du worker à 4 Go (`mem_limit`), et le nombre de
@@ -247,8 +248,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   message n'est importé que si le serveur de réception l'authentifie pour le domaine de
   son `From` (`dmarc=pass` avec `header.from` égal à ce domaine, `spf=pass` avec
   `smtp.mailfrom` aligné, ou `dkim=pass` avec `header.d` aligné) ; un `From` falsifié
-  envoyé depuis un domaine au SPF valide n'est plus accepté. Réglage
-  `sources.require_authenticated_sender`. Dans tous les cas, un message à plusieurs
+  envoyé depuis un domaine au SPF valide n'est plus accepté. Réglage par boîte,
+  modifiable par un administrateur dans l'interface (« Exiger un expéditeur
+  authentifié », activé par défaut) et journalisé. Dans tous les cas, un message à plusieurs
   `From` ou plusieurs adresses, un `dmarc=pass` pour un autre domaine, et un en-tête du
   serveur de confiance illisible (au lieu de passer à un en-tête plus bas) sont refusés.
 - Boîtes IMAP (issue #66) : le mot de passe enregistré ne suit plus un changement de

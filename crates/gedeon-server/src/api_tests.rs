@@ -2274,6 +2274,25 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
         .send("PUT", &format!("/sources/{mid}"), Some(imap("")), true)
         .await;
     assert!(u.body["trusted_authserv_id"].is_null(), "{}", u.body);
+    // Expéditeur authentifié exigé (issue #61) : activé par défaut, désactivable par
+    // l'administrateur, inscrit au journal.
+    assert_eq!(u.body["require_authenticated_sender"], true, "{}", u.body);
+    let mut lenient = imap("");
+    lenient["require_authenticated_sender"] = json!(false);
+    let u = c
+        .send("PUT", &format!("/sources/{mid}"), Some(lenient), true)
+        .await;
+    assert_eq!(u.status, StatusCode::OK, "{}", u.body);
+    assert_eq!(u.body["require_authenticated_sender"], false, "{}", u.body);
+    let logged: bool = sqlx::query_scalar(
+        "SELECT (details->>'require_authenticated_sender')::boolean FROM audit_log
+         WHERE action = 'source.updated' AND target = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(mid.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!logged);
 
     // Relève du dossier : fichier complet importé et retiré, doublon et type refusé mis de côté.
     let scan = inbox.path().join("scan");
@@ -4204,6 +4223,7 @@ async fn courriel_recu_corps_joint_au_document(pool: PgPool) {
             tag_ids: vec![],
             interval_secs: None,
             trusted_authserv_id: None,
+            require_authenticated_sender: true,
         },
     )
     .await
@@ -4365,7 +4385,7 @@ async fn courriel_recu_corps_joint_au_document(pool: PgPool) {
     );
 
     // Expéditeur autorisé mais non authentifié par le serveur de réception (#61) :
-    // ignoré par défaut, accepté si `sources.require_authenticated_sender = false`.
+    // ignoré par défaut, accepté si la source ne l'exige pas (réglage de l'administrateur).
     let unauthenticated = String::from_utf8(mail("Non authentifié", "z", &[]))
         .unwrap()
         .replace(
@@ -4384,20 +4404,12 @@ async fn courriel_recu_corps_joint_au_document(pool: PgPool) {
         "{:?}",
         report.events
     );
-    let lenient = sources::Runner::new(
-        pool.clone(),
-        gedeon_core::storage::Storage::new(dir.path()),
-        secrets.clone(),
-        gedeon_core::config::SourcesConfig {
-            require_authenticated_sender: false,
-            ..Default::default()
-        },
-        1024 * 1024,
-    );
+    let mut lenient = src.clone();
+    lenient.require_authenticated_sender = false;
     let mut report = Report::default();
     assert!(
-        lenient
-            .import_message(&src, &settings, unauthenticated.as_bytes(), &mut report)
+        runner
+            .import_message(&lenient, &settings, unauthenticated.as_bytes(), &mut report)
             .await
             .unwrap(),
         "{:?}",

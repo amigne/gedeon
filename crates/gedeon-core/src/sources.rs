@@ -106,6 +106,12 @@ pub struct Source {
     /// Boîte IMAP : identifiant du serveur de réception de confiance (authserv-id,
     /// RFC 8601) dont l'en-tête `Authentication-Results` fait foi.
     pub trusted_authserv_id: Option<String>,
+    /// Boîte IMAP : n'importer que les messages dont le serveur de réception authentifie
+    /// l'expéditeur (`dmarc=pass` pour le domaine du `From`, ou `spf=pass` / `dkim=pass`
+    /// alignés sur ce domaine). `false` : seuls les échecs explicites sont refusés, la
+    /// liste des expéditeurs autorisés reste alors la seule barrière contre un `From`
+    /// falsifié (issue #61). Réglé par un administrateur, activé par défaut.
+    pub require_authenticated_sender: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -124,6 +130,9 @@ pub struct SourceInput {
     /// Boîte IMAP : serveur de confiance (authserv-id) ; absent ou vide = aucun.
     #[serde(default)]
     pub trusted_authserv_id: Option<String>,
+    /// Boîte IMAP : exiger un expéditeur authentifié ; absent = oui.
+    #[serde(default = "yes")]
+    pub require_authenticated_sender: bool,
 }
 
 // Écrit à la main : le mot de passe n'apparaît jamais dans une trace.
@@ -294,7 +303,7 @@ async fn check_tags(pool: &PgPool, tags: &[Uuid]) -> Result<()> {
 
 const SELECT: &str = "SELECT id, kind, name, enabled, settings, secret, tag_ids, interval_secs,
     run_requested, last_run_at, last_ok_at, last_error, last_report, created_at,
-    trusted_authserv_id FROM sources";
+    trusted_authserv_id, require_authenticated_sender FROM sources";
 
 fn finish(mut s: Source) -> Source {
     s.has_password = s.secret.is_some();
@@ -396,7 +405,8 @@ pub async fn create(pool: &PgPool, secrets: &SecretBox, input: &SourceInput) -> 
     };
     sqlx::query(
         "INSERT INTO sources (id, kind, name, enabled, settings, secret, tag_ids, interval_secs,
-         trusted_authserv_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+         trusted_authserv_id, require_authenticated_sender)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(id)
     .bind(input.kind)
@@ -407,6 +417,7 @@ pub async fn create(pool: &PgPool, secrets: &SecretBox, input: &SourceInput) -> 
     .bind(&input.tag_ids)
     .bind(interval)
     .bind(&trusted)
+    .bind(input.require_authenticated_sender)
     .execute(pool)
     .await
     .map_err(|e| conflict(e, &name))?;
@@ -450,7 +461,8 @@ pub async fn update(
     };
     sqlx::query(
         "UPDATE sources SET name = $2, enabled = $3, settings = $4, secret = $5, tag_ids = $6,
-         interval_secs = $7, trusted_authserv_id = $8 WHERE id = $1",
+         interval_secs = $7, trusted_authserv_id = $8, require_authenticated_sender = $9
+         WHERE id = $1",
     )
     .bind(id)
     .bind(&name)
@@ -460,6 +472,7 @@ pub async fn update(
     .bind(&input.tag_ids)
     .bind(interval)
     .bind(&trusted)
+    .bind(input.require_authenticated_sender)
     .execute(pool)
     .await
     .map_err(|e| conflict(e, &name))?;
@@ -925,7 +938,7 @@ impl Runner {
         let mail = parse_mail(
             raw,
             src.trusted_authserv_id.as_deref(),
-            self.config.require_authenticated_sender,
+            src.require_authenticated_sender,
         );
         let sender = mail.from.clone().unwrap_or_default();
         if let Some(why) = &mail.spoofed {
@@ -1549,7 +1562,7 @@ fn aligned(signer: &str, from: &str) -> bool {
 ///   `From` que celui retenu ici (en-têtes multiples) : refus (issue #62).
 /// - `spf=fail`/`softfail` sans signature DKIM valide alignée sur le domaine du
 ///   `From` : refus.
-/// - `require` (`sources.require_authenticated_sender`, issue #61) : sans `dmarc=pass`
+/// - `require` (réglage `require_authenticated_sender` de la source, issue #61) : sans `dmarc=pass`
 ///   pour le domaine du `From`, ni `spf=pass` dont `smtp.mailfrom` est aligné, ni
 ///   `dkim=pass` dont `header.d` est aligné, refus ; de même sans en-tête du serveur
 ///   de réception. Sinon, ces messages sont acceptés et la liste des expéditeurs

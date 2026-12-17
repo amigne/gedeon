@@ -95,7 +95,8 @@ Il ne protège pas contre :
   rencontré avant celui du serveur de confiance fait refuser le message (on ne passe pas
   à un en-tête plus bas). Un message à plusieurs en-têtes `From`, ou à plusieurs
   adresses dans son `From`, est refusé.
-- Par défaut (`sources.require_authenticated_sender = true`), un message n'est importé
+- Par défaut (réglage « Exiger un expéditeur authentifié » de chaque boîte, activé à la
+  création et modifiable par un administrateur, changement journalisé), un message n'est importé
   que si cet en-tête l'authentifie pour le domaine de son `From` : `dmarc=pass` dont
   `header.from` est ce domaine, ou `spf=pass` dont `smtp.mailfrom` est aligné, ou
   `dkim=pass` dont `header.d` est aligné (même domaine ou sous-domaine l'un de l'autre).
@@ -103,7 +104,7 @@ Il ne protège pas contre :
   de même qu'un message sans verdict du serveur de réception. Dans tous les cas, un
   message est refusé si l'en-tête indique `dmarc=fail`, `dmarc=pass` pour un autre
   domaine que celui du `From`, ou `spf=fail`/`softfail` sans signature DKIM alignée.
-- Limites : avec `require_authenticated_sender = false` (expéditeurs légitimes sans
+- Limites : réglage désactivé (expéditeurs légitimes sans
   signature DKIM ni SPF aligné), un message sans verdict, ou authentifié pour un autre
   domaine sans politique DMARC, est accepté : la liste des expéditeurs autorisés reste
   alors la seule protection contre un `From` falsifié. Sans serveur de confiance réglé,

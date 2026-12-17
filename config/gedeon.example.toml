@@ -65,11 +65,6 @@ watch_root = "/inbox"
 # Autorité de certification supplémentaire (PEM) pour un serveur IMAP à certificat
 # interne. Les autorités publiques sont toujours reconnues ; TLS est obligatoire.
 # imap_ca_file = "/etc/gedeon/ca.pem"
-# Boîtes IMAP : n'importer que les messages dont le serveur de réception authentifie
-# l'expéditeur (dmarc=pass pour le domaine du From, ou SPF/DKIM alignés). « false » :
-# seuls les échecs explicites sont refusés, et la liste des expéditeurs autorisés reste
-# la seule protection contre un From falsifié.
-# require_authenticated_sender = true
 
 [smtp]
 # Envoi d'e-mails : serveur, expéditeur et identifiants se règlent dans l'interface

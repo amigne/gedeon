@@ -301,12 +301,6 @@ pub struct SourcesConfig {
     /// Autorité de certification supplémentaire (PEM) pour les serveurs IMAP
     /// à certificat interne. Les autorités publiques sont toujours reconnues.
     pub imap_ca_file: Option<PathBuf>,
-    /// Boîtes IMAP : n'importer que les messages dont l'expéditeur est authentifié par
-    /// le serveur de réception (`dmarc=pass` pour le domaine du `From`, ou `spf=pass` /
-    /// `dkim=pass` alignés sur ce domaine). `false` : seuls les échecs explicites sont
-    /// refusés, la liste des expéditeurs autorisés reste alors la seule barrière contre
-    /// un `From` falsifié (issue #61).
-    pub require_authenticated_sender: bool,
 }
 
 impl Default for SourcesConfig {
@@ -314,7 +308,6 @@ impl Default for SourcesConfig {
         Self {
             watch_root: PathBuf::from("/inbox"),
             imap_ca_file: None,
-            require_authenticated_sender: true,
         }
     }
 }
