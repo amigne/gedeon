@@ -83,20 +83,39 @@ pub async fn current(pool: &PgPool, backup_enabled: bool) -> Result<Vec<Incident
             ),
         });
     }
-    // Auto-confirmation suspendue par le garde-fou de l'échantillon (F-64).
-    let suspended: Option<DateTime<Utc>> =
-        sqlx::query_scalar("SELECT suspended_at FROM classification_settings")
-            .fetch_optional(pool)
-            .await?
-            .flatten();
-    if let Some(at) = suspended {
+    // Auto-confirmation suspendue par le garde-fou de l'échantillon (F-64, issue #95).
+    let suspended: Option<(DateTime<Utc>, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT suspended_at, suspended_reason FROM classification_settings
+         WHERE suspended_at IS NOT NULL",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if let Some((at, reason)) = suspended {
+        let cause = reason
+            .as_ref()
+            .and_then(|r| {
+                let field = match r["field"].as_str()? {
+                    "category" => "la catégorie",
+                    "correspondent" => "le correspondant",
+                    "date" => "la date",
+                    other => other,
+                };
+                Some(format!(
+                    "{} erreurs sur {} contrôles pour {field} (seuil : {} %)",
+                    r["errors"].as_i64()?,
+                    r["checks"].as_i64()?,
+                    r["threshold"].as_i64()?
+                ))
+            })
+            .unwrap_or_else(|| "trop d'erreurs parmi les derniers contrôles".into());
         out.push(Incident {
             key: format!("classification:suspended:{}", at.timestamp()),
             subject: "Auto-confirmation suspendue".into(),
             detail: format!(
-                "Trop d'erreurs parmi les {} derniers documents contrôlés :                  l'auto-confirmation est suspendue depuis le {} et tous les documents                  attendent une validation humaine.
-Un administrateur peut la reprendre                  dans Paramètres, Classement automatique, après examen des mesures.",
-                crate::sampling::GUARD_WINDOW,
+                "L'auto-confirmation est suspendue depuis le {} : {cause}. Les documents \
+                 auto-confirmés attendent une validation humaine ; ceux à contrôler restent \
+                 à contrôler.\nUn administrateur peut la reprendre dans Paramètres, \
+                 Classement automatique, après examen des mesures.",
                 at.format("%Y-%m-%d %H:%M UTC")
             ),
         });

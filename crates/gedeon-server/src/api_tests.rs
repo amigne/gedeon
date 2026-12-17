@@ -8529,6 +8529,13 @@ async fn f64_echantillon_et_garde_fou(pool: PgPool) {
         .unwrap();
     assert_eq!((&date["checks"], &date["errors"]), (&json!(1), &json!(0)));
 
+    // Le garde-fou attend 20 contrôles : 18 contrôles justes de plus.
+    controles(
+        &pool,
+        18,
+        &[("category", true), ("correspondent", true), ("date", true)],
+    )
+    .await;
     // Date corrigée pendant la revue : erreur, l'auto-confirmation est suspendue.
     let r = a
         .send(
@@ -8547,19 +8554,20 @@ async fn f64_echantillon_et_garde_fou(pool: PgPool) {
     )
     .await;
     let s = a.get("/settings/classification/stats").await.body;
-    assert_eq!((&s["checks"], &s["errors"]), (&json!(2), &json!(1)));
+    assert_eq!((&s["checks"], &s["errors"]), (&json!(20), &json!(1)));
     assert_eq!(
         (&s["recent_checks"], &s["recent_errors"]),
-        (&json!(2), &json!(1))
+        (&json!(20), &json!(1))
     );
     assert!(!s["suspended_at"].is_null());
+    assert_eq!(s["suspended_reason"]["field"], "date");
     let date = s["by_field"]
         .as_array()
         .unwrap()
         .iter()
         .find(|f| f["key"] == "date")
         .unwrap();
-    assert_eq!((&date["checks"], &date["errors"]), (&json!(2), &json!(1)));
+    assert_eq!((&date["checks"], &date["errors"]), (&json!(20), &json!(1)));
     let cat = s["by_field"]
         .as_array()
         .unwrap()
@@ -8625,6 +8633,266 @@ async fn f64_echantillon_et_garde_fou(pool: PgPool) {
             "classification.auto_confirm_resumed"
         ]
     );
+}
+
+/// Contrôles validés fictifs (sans document) pour remplir la fenêtre du garde-fou :
+/// `n` contrôles, chacun avec les champs donnés (`true` : inchangé).
+async fn controles(pool: &PgPool, n: usize, fields: &[(&str, bool)]) {
+    let decisive = ["category", "correspondent", "date"];
+    for _ in 0..n {
+        let c = uuid::Uuid::now_v7();
+        let error = fields.iter().any(|(f, ok)| !ok && decisive.contains(f));
+        sqlx::query("INSERT INTO sample_controls (id, checked_at, error) VALUES ($1, now(), $2)")
+            .bind(c)
+            .bind(error)
+            .execute(pool)
+            .await
+            .unwrap();
+        for (field, ok) in fields {
+            sqlx::query(
+                "INSERT INTO sample_fields (control_id, field, auto_value, final_value, ok)
+                 VALUES ($1, $2, '1', $3, $4)",
+            )
+            .bind(c)
+            .bind(field)
+            .bind(if *ok { json!(1) } else { json!(2) })
+            .bind(ok)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+}
+
+/// Issue #95 (et #87) : garde-fou par champ décisif, minimum de contrôles, suspension
+/// douce, décompte remis à zéro à la reprise.
+#[sqlx::test(migrations = "../../migrations")]
+async fn i95_garde_fou_par_champ(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut a = Client::with_storage(&pool, dir.path());
+    a.login("admin", PASSWORD, None).await;
+    let r = a
+        .send(
+            "PUT",
+            "/settings/classification",
+            Some(json!({ "auto_confirm": true, "threshold": 85, "gap": 30, "guard_errors": 10 })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let suspended = |pool: PgPool| async move {
+        gedeon_core::sampling::guard(&pool).await.unwrap();
+        gedeon_core::candidates::settings(&pool)
+            .await
+            .unwrap()
+            .suspended_at
+            .is_some()
+    };
+
+    // Erreurs sur les étiquettes seules : suivies, sans suspendre.
+    controles(&pool, 30, &[("tags", false)]).await;
+    assert!(!suspended(pool.clone()).await);
+    // Moins de 20 contrôles sur la catégorie : pas de décision.
+    controles(&pool, 10, &[("category", false)]).await;
+    assert!(!suspended(pool.clone()).await);
+
+    // Un document à contrôler et un auto-confirmé avant la suspension.
+    let mut ids = Vec::new();
+    for i in 0..2 {
+        let text = format!("Texte {i}");
+        let up = a
+            .upload(
+                "/documents",
+                &[(&format!("d{i}.txt"), text.as_bytes())],
+                &[],
+            )
+            .await;
+        ids.push(
+            up.body["documents"][0]["id"]
+                .as_str()
+                .unwrap()
+                .parse::<uuid::Uuid>()
+                .unwrap(),
+        );
+    }
+    sqlx::query("UPDATE documents SET status = 'sample' WHERE id = $1")
+        .bind(ids[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sample_controls (id, document_id) VALUES (uuidv7(), $1)")
+        .bind(ids[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE documents SET status = 'auto' WHERE id = $1")
+        .bind(ids[1])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 10 erreurs sur 20 contrôles de la catégorie : suspension.
+    controles(&pool, 10, &[("category", true)]).await;
+    assert!(suspended(pool.clone()).await);
+    let s = a.get("/settings/classification/stats").await.body;
+    assert_eq!(
+        s["suspended_reason"],
+        json!({ "field": "category", "checks": 20, "errors": 10, "threshold": 10 })
+    );
+    // Suspension douce : le document à contrôler le reste, l'auto-confirmé redescend.
+    let status = |v: Value| v["status"].as_str().unwrap().to_owned();
+    assert_eq!(
+        status(a.get(&format!("/documents/{}", ids[0])).await.body),
+        "sample"
+    );
+    assert_eq!(
+        status(a.get(&format!("/documents/{}", ids[1])).await.body),
+        "unconfirmed"
+    );
+    let open: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sample_controls WHERE checked_at IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(open, 1);
+    let alerts = gedeon_core::alerts::current(&pool, false).await.unwrap();
+    assert!(
+        alerts
+            .iter()
+            .any(|i| i.detail.contains("10 erreurs sur 20"))
+    );
+
+    // Reprise : la fenêtre repart de zéro, l'historique reste.
+    let r = a
+        .send("POST", "/settings/classification/resume", None, true)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let s = a.get("/settings/classification/stats").await.body;
+    assert_eq!((&s["recent_checks"], &s["checks"]), (&json!(0), &json!(50)));
+    assert!(s["suspended_reason"].is_null());
+    // Une erreur et 19 contrôles justes : 5 %, sous le seuil ; les anciennes erreurs ne
+    // comptent plus.
+    controles(&pool, 1, &[("category", false)]).await;
+    controles(&pool, 19, &[("category", true)]).await;
+    assert!(!suspended(pool.clone()).await);
+}
+
+/// Issues #88 et #95 : étiquette technique et étiquette supprimée ignorées, valeur
+/// manquante comptée à part, étiquettes mesurées sans mettre le contrôle en erreur.
+#[sqlx::test(migrations = "../../migrations")]
+async fn i95_mesure_des_etiquettes_et_valeurs_manquantes(pool: PgPool) {
+    const FACTURE: &str = "00000000-0000-7000-8000-000000000101";
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut a = Client::with_storage(&pool, dir.path());
+    a.login("admin", PASSWORD, None).await;
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    let r = a
+        .send(
+            "PUT",
+            "/settings/classification",
+            Some(json!({ "auto_confirm": true, "threshold": 85, "gap": 30, "guard_errors": 0 })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let mut tags = Vec::new();
+    for (name, technical) in [("from:mayan", true), ("Divers", false), ("Utile", false)] {
+        let body = json!({ "name": name, "technical": technical });
+        let r = a.send("POST", "/tags", Some(body), true).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+        assert_eq!(r.body["technical"], technical);
+        tags.push(r.body["id"].as_str().unwrap().to_owned());
+    }
+    // Renommer sans préciser : la marque reste.
+    let r = a
+        .send(
+            "PUT",
+            &format!("/tags/{}", tags[0]),
+            Some(json!({ "name": "from:mayan" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.body["technical"], true, "{}", r.body);
+
+    let k = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO correspondents (id, name) VALUES ($1, 'Garage')")
+        .bind(k)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let up = a.upload("/documents", &[("d.txt", b"Texte")], &[]).await;
+    let id = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    run_worker_once(&pool, dir.path()).await;
+    sqlx::query(
+        "INSERT INTO document_candidates
+             (id, document_id, field, category_id, correspondent_id, date_value, tag_id, source, method, confidence)
+         VALUES (uuidv7(), $1::uuid, 'category', $2::uuid, NULL, NULL, NULL, 'import', 'test', 0.9),
+                (uuidv7(), $1::uuid, 'correspondent', NULL, $3, NULL, NULL, 'import', 'test', 0.9),
+                (uuidv7(), $1::uuid, 'date', NULL, NULL, NULL, NULL, 'import', 'test', 0.9),
+                (uuidv7(), $1::uuid, 'tag', NULL, NULL, NULL, $4::uuid, 'import', 'test', 0.9),
+                (uuidv7(), $1::uuid, 'tag', NULL, NULL, NULL, $5::uuid, 'import', 'test', 0.9),
+                (uuidv7(), $1::uuid, 'tag', NULL, NULL, NULL, $6::uuid, 'import', 'test', 0.9)",
+    )
+    .bind(&id)
+    .bind(FACTURE)
+    .bind(k)
+    .bind(&tags[0])
+    .bind(&tags[1])
+    .bind(&tags[2])
+    .execute(&pool)
+    .await
+    .unwrap();
+    gedeon_core::candidates::recompute(&pool, &storage, id.parse().unwrap())
+        .await
+        .unwrap();
+    let d = a.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(d["status"], "sample", "{}", d["candidates"]);
+
+    // Étiquette supprimée du catalogue depuis le tirage, étiquette technique et
+    // étiquette utile retirées, date laissée vide puis remplie.
+    let r = a
+        .send("DELETE", &format!("/tags/{}", tags[1]), None, true)
+        .await;
+    assert!(r.status.is_success(), "{}", r.body);
+    let r = a
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({ "document_date": "2026-11-03", "tag_ids": [] })),
+            true,
+        )
+        .await;
+    assert_eq!(r.body["status"], "sample", "{}", r.body);
+    let r = a
+        .send("POST", &format!("/documents/{id}/confirm"), None, true)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    let s = a.get("/settings/classification/stats").await.body;
+    assert_eq!((&s["checks"], &s["errors"]), (&json!(1), &json!(0)));
+    assert!(s["suspended_at"].is_null());
+    let field = |key: &str| {
+        s["by_field"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"] == key)
+            .unwrap()
+            .clone()
+    };
+    let date = field("date");
+    assert_eq!((&date["errors"], &date["missing"]), (&json!(0), &json!(1)));
+    // Seule l'étiquette « Utile » compte : son retrait est une erreur d'étiquettes.
+    let t = field("tags");
+    assert_eq!((&t["errors"], &t["missing"]), (&json!(1), &json!(0)));
+    let auto: Value =
+        sqlx::query_scalar("SELECT final_value FROM sample_fields WHERE field = 'tags'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(auto, json!([]));
 }
 
 /// F-64 : confiances des sources réglables, appliquées aux documents non confirmés.

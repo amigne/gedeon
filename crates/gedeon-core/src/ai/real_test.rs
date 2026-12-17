@@ -100,6 +100,7 @@ fn catalog() -> Catalog {
         id: id(n),
         name: name.into(),
         color: None,
+        technical: false,
         family: None,
         document_count: 0,
     };

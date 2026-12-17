@@ -958,11 +958,15 @@ pub async fn recompute(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()>
     let (required, all_fields) = category_fields(&mut tx, e.category()).await?;
     write_values(&mut tx, id, &e, &all_fields).await?;
     // État calculé après la réponse de l'IA (ou son échec définitif).
-    let auto = s.auto_active() && !returned && !ai_pending && e.blocking(&required).is_empty();
+    let eligible = !returned && !ai_pending && e.blocking(&required).is_empty();
+    let auto = s.auto_active() && eligible;
     // Un document qui serait auto-confirmé peut être tiré au sort pour contrôle.
     // Rien à mesurer (toutes les valeurs fixées par un humain) : pas de tirage.
     let snap = crate::sampling::measure(&cands, &s, &all_fields);
+    // Suspension par le garde-fou : un document à contrôler le reste (issue #95).
+    let keep_sample = s.auto_confirm && s.suspended_at.is_some() && eligible;
     let new_status = match (auto, status) {
+        (false, Status::Sample) if keep_sample => Status::Sample,
         (false, _) => Status::Unconfirmed,
         (true, Status::Auto | Status::Sample) => status,
         (true, _) if snap.measurable() && crate::sampling::draw(&mut tx, &s).await? => {
