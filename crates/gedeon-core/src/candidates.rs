@@ -1023,7 +1023,7 @@ pub async fn enqueue_recompute(pool: &PgPool, filter: &str) -> Result<u64> {
          ON CONFLICT (kind, document_id) WHERE status = 'queued' DO NOTHING"
     ))
     .bind(jobs::RECOMPUTE)
-    .bind(jobs::PRIORITY_BACKGROUND)
+    .bind(jobs::PRIORITY_FOLLOW_UP)
     .execute(pool)
     .await?
     .rows_affected())
