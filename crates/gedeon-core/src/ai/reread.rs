@@ -37,6 +37,9 @@ use crate::{Error, Result, catalog, documents, jobs, quality};
 pub const MAX_PAGES: usize = 20;
 /// Grand côté des images envoyées, en pixels.
 pub const IMAGE_SIZE: u32 = 1568;
+/// Grand côté du rendu avant recadrage (environ 400 dpi pour une page A4) : un petit
+/// ticket recadré garde des caractères lisibles.
+const RENDER_SIZE: u32 = IMAGE_SIZE * 3;
 const IMAGE_QUALITY: u8 = 85;
 /// Tokens de réponse par page relue (texte d'une page dense), plus la proposition.
 const TOKENS_PER_PAGE: u32 = 2500;
@@ -139,7 +142,12 @@ async fn file_pages(pool: &PgPool, id: Uuid) -> Result<Vec<FilePages>> {
         .into_iter()
         .map(|(id, mime, stored, ocr, count, text, reread)| FilePages {
             id,
-            pdf: ocr.or_else(|| (mime == "application/pdf").then_some(stored)),
+            // Rendu d'un fichier texte : rien à relire, le texte est exact.
+            pdf: if mime == "text/plain" {
+                None
+            } else {
+                ocr.or_else(|| (mime == "application/pdf").then_some(stored))
+            },
             count: count
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(1)
@@ -222,6 +230,16 @@ pub struct Preview {
     pub estimated_cost_micros: i64,
     pub provider: &'static str,
     pub model: String,
+    /// Préparation de chaque page (recadrage, contraste) et risques d'échec.
+    pub notes: Vec<PageNotes>,
+}
+
+/// Préparation d'une page, montrée avant l'envoi.
+#[derive(Debug, Clone, Serialize)]
+pub struct PageNotes {
+    pub number: u32,
+    pub notes: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 /// Réglages utiles à une relecture : activée, clé présente, fournisseur disponible.
@@ -309,29 +327,47 @@ fn image_tokens(jpeg: &[u8]) -> u64 {
     u64::from(w.div_ceil(28)) * u64::from(h.div_ceil(28))
 }
 
+/// Rend les pages finement, puis les recadre sur leur contenu et les réduit à
+/// `IMAGE_SIZE` (voir `crop`).
 async fn render(
     storage: &Storage,
     tools: &impl PageRenderer,
     rel: &str,
     pages: &[(PageRef, u32, String)],
-) -> Result<Vec<PageImage>> {
+) -> Result<(Vec<PageImage>, Vec<PageNotes>)> {
     let work = storage.work_dir().await?;
     let mut images = Vec::with_capacity(pages.len());
+    let mut notes = Vec::new();
     let mut result = Ok(());
     for (r, number, pdf) in pages {
         let made = async {
             let path = storage.file_path(rel, pdf)?;
             let jpg = tools
-                .render_jpeg(&work, &path, r.page as usize, IMAGE_SIZE, IMAGE_QUALITY)
+                .render_jpeg(&work, &path, r.page as usize, RENDER_SIZE, 95)
                 .await?;
-            Ok::<_, Error>(tokio::fs::read(&jpg).await?)
+            let rendered = tokio::fs::read(&jpg).await?;
+            let _ = tokio::fs::remove_file(&jpg).await;
+            tokio::task::spawn_blocking(move || {
+                super::crop::prepare(&rendered, IMAGE_SIZE, IMAGE_SIZE / 2, IMAGE_QUALITY)
+            })
+            .await
+            .map_err(|e| Error::Processing(format!("préparation de la page : {e}")))?
         }
         .await;
         match made {
-            Ok(jpeg) => images.push(PageImage {
-                label: format!("Page {number} :"),
-                jpeg,
-            }),
+            Ok(p) => {
+                if !p.notes.is_empty() || !p.warnings.is_empty() {
+                    notes.push(PageNotes {
+                        number: *number,
+                        notes: p.notes,
+                        warnings: p.warnings,
+                    });
+                }
+                images.push(PageImage {
+                    label: format!("Page {number} :"),
+                    jpeg: p.jpeg,
+                });
+            }
             Err(e) => {
                 result = Err(e);
                 break;
@@ -339,7 +375,7 @@ async fn render(
         }
     }
     storage.remove_work_dir(&work).await;
-    result.map(|()| images)
+    result.map(|()| (images, notes))
 }
 
 pub(super) fn max_tokens(pages: usize) -> u32 {
@@ -397,30 +433,48 @@ fn clean_text(t: &str) -> String {
         .to_owned()
 }
 
+/// Réponse de relecture inexploitable.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Unusable {
+    /// Réponse conforme, mais sans texte pour aucune des pages demandées : l'IA n'a
+    /// rien pu lire (image trop petite, trop pâle…).
+    Empty,
+    /// Réponse mal formée.
+    Malformed(String),
+}
+
+/// Message montré quand l'IA n'a pu lire aucune page.
+const NOTHING_READ: &str = "l'IA n'a pu lire aucun texte sur ces pages (image trop petite ou \
+     trop pâle ?)";
+
 /// Sépare le texte des pages (numéros demandés seulement) de la proposition.
 pub(super) fn split_answer(
     answer: &str,
     wanted: &BTreeSet<u32>,
-) -> std::result::Result<(BTreeMap<u32, String>, String), String> {
-    let mut v: Value =
-        serde_json::from_str(answer.trim()).map_err(|e| format!("réponse non conforme : {e}"))?;
+) -> std::result::Result<(BTreeMap<u32, String>, String), Unusable> {
+    let bad = |m: String| Unusable::Malformed(m);
+    let mut v: Value = serde_json::from_str(answer.trim())
+        .map_err(|e| bad(format!("réponse non conforme : {e}")))?;
     let pages = v
         .as_object_mut()
         .and_then(|o| o.remove("pages"))
-        .ok_or("réponse sans texte de pages")?;
+        .ok_or_else(|| bad("réponse sans texte de pages".into()))?;
     let mut texts = BTreeMap::new();
-    for p in pages.as_array().ok_or("pages : liste attendue")? {
+    for p in pages
+        .as_array()
+        .ok_or_else(|| bad("pages : liste attendue".into()))?
+    {
         let (Some(n), Some(t)) = (p["page"].as_u64(), p["text"].as_str()) else {
-            return Err("pages : entrée non conforme".into());
+            return Err(bad("pages : entrée non conforme".into()));
         };
         let Ok(n) = u32::try_from(n) else { continue };
         let t = clean_text(t);
-        if wanted.contains(&n) && !t.is_empty() {
+        if wanted.contains(&n) && !t.is_empty() && t != "[illisible]" {
             texts.insert(n, t);
         }
     }
     if texts.is_empty() {
-        return Err("aucune page relue dans la réponse".into());
+        return Err(Unusable::Empty);
     }
     Ok((texts, v.to_string()))
 }
@@ -438,8 +492,9 @@ impl super::Ai {
         let s = usable(pool).await?;
         let m = model(&s.model).ok_or_else(|| Error::Validation("modèle inconnu".into()))?;
         let doc = documents::get(pool, id).await?;
+        not_in_trash(&doc)?;
         let sel = select(pool, id, chosen).await?;
-        let images = render(storage, tools, &doc.storage_path, &sel).await?;
+        let (images, notes) = render(storage, tools, &doc.storage_path, &sel).await?;
         let prompt_chars = prompt_chars(&s, &doc).await?;
         let (max, likely) = costs(m, &images, prompt_chars);
         Ok(Preview {
@@ -449,6 +504,7 @@ impl super::Ai {
             estimated_cost_micros: likely,
             provider: Provider::parse(&s.provider).label(),
             model: s.model.clone(),
+            notes,
         })
     }
 
@@ -461,12 +517,7 @@ impl super::Ai {
         actor: &Actor,
     ) -> Result<Uuid> {
         usable(pool).await?;
-        let doc = documents::get(pool, id).await?;
-        if doc.summary.deleted_at.is_some() {
-            return Err(Error::Validation(
-                "le document est dans la corbeille".into(),
-            ));
-        }
+        not_in_trash(&documents::get(pool, id).await?)?;
         // Relecture restée en file plus d'une heure (worker arrêté, tâche abandonnée) :
         // close, une nouvelle demande peut la remplacer.
         sqlx::query(
@@ -605,7 +656,7 @@ impl super::Ai {
             })
             .collect();
         let sel = select(pool, id, &chosen).await.map_err(permanent)?;
-        let images = render(storage, tools, &doc.storage_path, &sel)
+        let (images, _) = render(storage, tools, &doc.storage_path, &sel)
             .await
             .map_err(permanent)?;
 
@@ -673,7 +724,9 @@ impl super::Ai {
                 outcome: Outcome::Answer(a),
                 ..
             }) => Some(split_answer(a, &wanted).and_then(|(texts, rest)| {
-                prompt::parse(&catalog, &rest, split_pages, today).map(|p| (texts, p))
+                prompt::parse(&catalog, &rest, split_pages, today)
+                    .map(|p| (texts, p))
+                    .map_err(Unusable::Malformed)
             })),
             _ => None,
         };
@@ -681,6 +734,9 @@ impl super::Ai {
             Ok(r) => (
                 Some(r.usage),
                 match &r.outcome {
+                    Outcome::Answer(_) if matches!(parsed, Some(Err(Unusable::Empty))) => {
+                        "nothing_read"
+                    }
                     Outcome::Answer(_) if matches!(parsed, Some(Err(_))) => "malformed",
                     Outcome::Answer(_) => "answer",
                     Outcome::Refusal(_) => "refusal",
@@ -704,7 +760,8 @@ impl super::Ai {
             reservation,
             usage.as_ref(),
             cost,
-            outcome != "answer",
+            // Rien de lisible : une réponse conforme, pas une erreur de format.
+            !matches!(outcome, "answer" | "nothing_read"),
         )
         .await
         .map_err(|e| (e, true))?;
@@ -738,7 +795,11 @@ impl super::Ai {
 
         let (texts, proposal) = match (result, parsed) {
             (Ok(_), Some(Ok(v))) => v,
-            (Ok(_), Some(Err(msg))) => {
+            (Ok(_), Some(Err(Unusable::Empty))) => {
+                tracing::info!(document = %id, pages = ?wanted, "relecture : aucun texte lu");
+                return Err(permanent(Error::Ai(NOTHING_READ.into())));
+            }
+            (Ok(_), Some(Err(Unusable::Malformed(msg)))) => {
                 tracing::warn!(document = %id, erreur = %msg, "relecture non conforme");
                 return Err(permanent(Error::Ai(
                     "réponse non conforme au format attendu".into(),
@@ -765,26 +826,44 @@ impl super::Ai {
             (Err(f), _) => return Err(permanent(Error::Ai(f.message().to_owned()))),
         };
 
-        // Texte de Tesseract en regard, pour l'aperçu avant validation.
+        // Texte de Tesseract en regard, pour l'aperçu avant validation. Une page
+        // demandée mais absente de la réponse (ou vide) reste dans le résultat, sans
+        // texte : signalée sur la fiche, jamais appliquée.
         let files = file_pages(pool, id).await.map_err(|e| (e, true))?;
         let result: Vec<RereadPage> = sel
             .iter()
-            .filter_map(|(r, n, _)| {
-                let text = texts.get(n)?;
+            .map(|(r, n, _)| {
                 let previous = files
                     .iter()
                     .find(|f| f.id == r.file_id)
                     .and_then(|f| f.text.split('\u{c}').nth(r.page as usize - 1))
                     .map(|t| t.trim().to_owned());
-                Some(RereadPage {
+                RereadPage {
                     number: *n,
                     file_id: r.file_id,
                     page: r.page,
-                    text: Some(text.clone()),
+                    text: texts.get(n).cloned(),
                     previous,
-                })
+                }
             })
             .collect();
+        let missing: Vec<u32> = result
+            .iter()
+            .filter(|p| p.text.is_none())
+            .map(|p| p.number)
+            .collect();
+        if !missing.is_empty() {
+            tracing::warn!(document = %id, pages = ?missing, "pages absentes de la relecture");
+            audit::record(
+                pool,
+                actor,
+                "ai.reread_incomplete",
+                Some(&id.to_string()),
+                json!({ "missing": missing }),
+            )
+            .await
+            .map_err(|e| (e, true))?;
+        }
         sqlx::query(
             "UPDATE ai_rereads SET status = 'ready', result = $2, error = NULL, finished_at = now()
              WHERE id = $1",
@@ -794,17 +873,8 @@ impl super::Ai {
         .execute(pool)
         .await
         .map_err(|e| (e.into(), true))?;
-        // Proposition de classement : comme une proposition manuelle, par la revue.
-        sqlx::query(
-            "UPDATE documents SET ai_suggestions = $2, ai_suggested_at = now(), ai_error = NULL
-             WHERE id = $1",
-        )
-        .bind(id)
-        .bind(serde_json::to_value(&proposal).unwrap_or_default())
-        .execute(pool)
-        .await
-        .map_err(|e| (e.into(), true))?;
-        super::apply_to_suggestions(pool, id)
+        // Proposition de classement : candidats de l'IA, état recalculé (F-64).
+        super::store_proposal(pool, id, &proposal)
             .await
             .map_err(|e| (e, true))?;
         Ok(())
@@ -845,11 +915,7 @@ pub async fn apply(
             "cette relecture n'est pas à valider".into(),
         ));
     }
-    if documents::get(pool, id).await?.summary.deleted_at.is_some() {
-        return Err(Error::Validation(
-            "le document est dans la corbeille".into(),
-        ));
-    }
+    not_in_trash(&documents::get(pool, id).await?)?;
     let mut applied = Vec::new();
     let mut tx = pool.begin().await?;
     for p in r.result.unwrap_or_default() {
@@ -915,8 +981,18 @@ pub async fn discard(pool: &PgPool, id: Uuid, rid: Uuid) -> Result<()> {
     Ok(())
 }
 
+fn not_in_trash(doc: &documents::Detail) -> Result<()> {
+    if doc.summary.deleted_at.is_some() {
+        return Err(Error::Validation(
+            "le document est dans la corbeille".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Revient au texte de Tesseract pour toutes les pages relues du document.
 pub async fn revert(pool: &PgPool, storage: &Storage, id: Uuid, actor: &Actor) -> Result<u64> {
+    not_in_trash(&documents::get(pool, id).await?)?;
     let n = sqlx::query(
         "UPDATE document_files SET reread = '{}'::jsonb WHERE document_id = $1 AND reread <> '{}'::jsonb",
     )
@@ -980,8 +1056,23 @@ mod tests {
         assert_eq!(texts[&2], "Article Tuyau d'arrosage");
         let rest: Value = serde_json::from_str(&rest).unwrap();
         assert!(rest.get("pages").is_none() && rest.get("split_after_pages").is_some());
-        assert!(split_answer(r#"{"category":""}"#, &wanted).is_err());
-        assert!(split_answer(r#"{"pages":[]}"#, &wanted).is_err());
+        assert!(matches!(
+            split_answer(r#"{"category":""}"#, &wanted),
+            Err(Unusable::Malformed(_))
+        ));
+        // Réponse conforme sans texte : rien n'a pu être lu (issue #5).
+        assert_eq!(
+            split_answer(r#"{"pages":[]}"#, &wanted).unwrap_err(),
+            Unusable::Empty
+        );
+        assert_eq!(
+            split_answer(
+                r#"{"pages":[{"page":2,"text":" "},{"page":3,"text":"[illisible]"}]}"#,
+                &wanted
+            )
+            .unwrap_err(),
+            Unusable::Empty
+        );
         let sch = schema();
         assert!(
             sch["required"]

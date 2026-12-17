@@ -61,7 +61,7 @@
 	async function resetPassword(u: User) {
 		const pwd = await askText({
 			title: `Nouveau mot de passe pour ${u.display_name}`,
-			message: 'Ses autres sessions seront fermées. Communiquez-lui ce mot de passe par un canal sûr.',
+			message: 'Ses sessions seront fermées. Communiquez-lui ce mot de passe par un canal sûr.',
 			input: {
 				label: 'Mot de passe (12 caractères minimum)',
 				type: 'password',
@@ -150,13 +150,17 @@
 					</td>
 					<td>
 						<div class="row">
-							<button class="small secondary" onclick={() => resetPassword(u)}>Mot de passe</button>
+							{#if u.id !== session.user?.id}
+								<button class="small secondary" onclick={() => resetPassword(u)}>Mot de passe</button>
+							{:else}
+								<a class="small" href="/compte">Mon compte</a>
+							{/if}
 							{#if u.locked}
 								<button class="small secondary" onclick={() => act(api.post(`/users/${u.id}/unlock`), 'Compte déverrouillé.')}
 									>Déverrouiller</button
 								>
 							{/if}
-							{#if u.totp_enabled}
+							{#if u.totp_enabled && u.id !== session.user?.id}
 								<button class="small secondary" onclick={() => resetTotp(u)}>Retirer la 2FA</button>
 							{/if}
 							{#if u.id !== session.user?.id}

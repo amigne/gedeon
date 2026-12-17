@@ -2,12 +2,14 @@
 
 GED (gestion électronique des documents) **personnelle**, pensée pour un foyer : déposer, classer et retrouver factures, contrats, courriers et autres papiers, sans la complexité des outils d'entreprise.
 
-> Version 0.0.2 : première version de la V2 (e-mails, échéances, recherche par le sens, classification par l'IA). Voir le [journal des modifications](CHANGELOG.md), le [cahier des charges](docs/perimetre.md) et les plans de développement ([V1](docs/plan-v1.md), [V2](docs/plan-v2.md)).
+> Version 0.0.3 : valeurs candidates et auto-confirmation contrôlée par échantillon, titre automatique, envois, recherche en deux temps. Voir le [journal des modifications](CHANGELOG.md), le [cahier des charges](docs/perimetre.md) et les plans de développement ([V1](docs/plan-v1.md), [V2](docs/plan-v2.md)).
 
 ## Points clés
 
 - Arrivée des documents par glisser-déposer, dossier surveillé (scanner) et boîte e-mail.
 - OCR automatique et recherche plein texte performante.
+- Formats : PDF, images (JPEG, PNG, TIFF, WebP, HEIC), texte brut, DOCX et ODT (détails
+  dans [exploitation](docs/exploitation.md#formats-acceptés)).
 - Classement simple : catégories, correspondants, étiquettes, dossiers, champs personnalisés.
 - Fichiers lisibles sur disque, sauvegardes chiffrées.
 - Auto-hébergé, léger (2 vCPU / 3 Go de RAM), sécurité au premier plan.
@@ -19,7 +21,8 @@ HTTPS par Caddy. En bref :
 
 ```sh
 ./scripts/init-secrets.sh                 # mot de passe de la base, clé maîtresse
-docker compose up -d --build              # écoute sur 127.0.0.1:8080
+cp .env.example .env                      # facultatif : dossiers, fuseau, sauvegardes…
+docker compose up -d                      # image publiée (ghcr.io), écoute sur 127.0.0.1:8080
 docker compose run --rm app user create --role admin <identifiant>
 ```
 
@@ -39,12 +42,14 @@ Documentation :
 
 ## Développement
 
-Prérequis : Rust (stable), Node.js 22 et pnpm, Docker.
+Prérequis : Rust (stable), Node.js 22 et pnpm, Docker. La version de pnpm (et son
+empreinte) est fixée par le champ `packageManager` de `frontend/package.json` ;
+`corepack enable pnpm` l'installe et la vérifie.
 
 ```sh
 # Base de données de développement (écoute uniquement en local)
 docker run -d --name gedeon-dev-db -p 127.0.0.1:55432:5432 \
-  -e POSTGRES_DB=gedeon -e POSTGRES_USER=gedeon -e POSTGRES_PASSWORD=dev pgvector/pgvector:pg18-trixie
+  -e POSTGRES_DB=gedeon -e POSTGRES_USER=gedeon -e POSTGRES_PASSWORD=dev pgvector/pgvector:1.0.0-pg18-trixie
 
 # Variables de développement
 export GEDEON_DATABASE__URL=postgres://gedeon:dev@localhost:55432/gedeon
@@ -62,10 +67,13 @@ cd frontend && pnpm install && pnpm dev
 DATABASE_URL=postgres://gedeon:dev@localhost:55432/gedeon cargo test
 
 # Tests de bout en bout : pile éphémère sur 127.0.0.1:8099, détruite à la fin
+# (image construite sous le nom gedeon:e2e)
 ./scripts/e2e.sh
 
-# Mise à jour d'une base 0.0.1 (postgres:18-alpine) vers l'image pgvector
-GEDEON_IMAGE=gedeon:local ./scripts/test-upgrade-db.sh
+# Mise à jour d'une base 0.0.1 (postgres:18-alpine) vers l'image pgvector, puis d'une
+# version de pgvector à l'autre
+docker build -t gedeon:e2e -f docker/Dockerfile .
+GEDEON_IMAGE=gedeon:e2e ./scripts/test-upgrade-db.sh
 ```
 
 ## Licence

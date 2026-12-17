@@ -6,7 +6,7 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -15,8 +15,10 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use crate::config::SourcesConfig;
-use crate::crypto::SecretBox;
+use crate::crypto::{Redacted, SecretBox, Slot};
 use crate::documents::{self, Incoming, IngestOptions};
+use crate::inbox::{self, WatchDir};
+use crate::shipments;
 use crate::storage::Storage;
 use crate::{Error, Result};
 
@@ -101,9 +103,18 @@ pub struct Source {
     pub last_error: Option<String>,
     pub last_report: Value,
     pub created_at: DateTime<Utc>,
+    /// Boîte IMAP : identifiant du serveur de réception de confiance (authserv-id,
+    /// RFC 8601) dont l'en-tête `Authentication-Results` fait foi.
+    pub trusted_authserv_id: Option<String>,
+    /// Boîte IMAP : n'importer que les messages dont le serveur de réception authentifie
+    /// l'expéditeur (`dmarc=pass` pour le domaine du `From`, ou `spf=pass` / `dkim=pass`
+    /// alignés sur ce domaine). `false` : seuls les échecs explicites sont refusés, la
+    /// liste des expéditeurs autorisés reste alors la seule barrière contre un `From`
+    /// falsifié (issue #61). Réglé par un administrateur, activé par défaut.
+    pub require_authenticated_sender: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct SourceInput {
     pub kind: SourceKind,
     pub name: String,
@@ -116,6 +127,27 @@ pub struct SourceInput {
     #[serde(default)]
     pub tag_ids: Vec<Uuid>,
     pub interval_secs: Option<i32>,
+    /// Boîte IMAP : serveur de confiance (authserv-id) ; absent ou vide = aucun.
+    #[serde(default)]
+    pub trusted_authserv_id: Option<String>,
+    /// Boîte IMAP : exiger un expéditeur authentifié ; absent = oui.
+    #[serde(default = "yes")]
+    pub require_authenticated_sender: bool,
+}
+
+// Écrit à la main : le mot de passe n'apparaît jamais dans une trace.
+impl std::fmt::Debug for SourceInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceInput")
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("settings", &self.settings)
+            .field("password", &Redacted(&self.password))
+            .field("tag_ids", &self.tag_ids)
+            .field("interval_secs", &self.interval_secs)
+            .finish()
+    }
 }
 
 fn yes() -> bool {
@@ -142,7 +174,7 @@ impl Report {
 
     fn record(&mut self, outcome: Outcome) {
         match outcome {
-            Outcome::Imported => self.imported += 1,
+            Outcome::Imported(_) => self.imported += 1,
             Outcome::Duplicate(why) => {
                 self.duplicates += 1;
                 self.event(why);
@@ -270,7 +302,8 @@ async fn check_tags(pool: &PgPool, tags: &[Uuid]) -> Result<()> {
 // --- CRUD ----------------------------------------------------------------------------
 
 const SELECT: &str = "SELECT id, kind, name, enabled, settings, secret, tag_ids, interval_secs,
-    run_requested, last_run_at, last_ok_at, last_error, last_report, created_at FROM sources";
+    run_requested, last_run_at, last_ok_at, last_error, last_report, created_at,
+    trusted_authserv_id, require_authenticated_sender FROM sources";
 
 fn finish(mut s: Source) -> Source {
     s.has_password = s.secret.is_some();
@@ -302,7 +335,31 @@ fn conflict(e: sqlx::Error, name: &str) -> Error {
     }
 }
 
-fn prepare(input: &SourceInput) -> Result<(String, Value, i32)> {
+/// Identifiant du serveur de confiance (authserv-id) : nom de serveur, sans espace ni
+/// caractère réservé de l'en-tête. Vide = aucun ; ignoré pour un dossier surveillé.
+fn valid_authserv_id(kind: SourceKind, id: Option<&str>) -> Result<Option<String>> {
+    let id = id.map(str::trim).unwrap_or_default().to_lowercase();
+    if kind != SourceKind::Imap || id.is_empty() {
+        return Ok(None);
+    }
+    let ok = id.chars().count() <= 253
+        && !id
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || ";()\"\\".contains(c));
+    if !ok {
+        return Err(Error::Validation(
+            "serveur de confiance invalide : identifiant écrit au début de l'en-tête \
+             Authentication-Results, par ex. mx.example.ch"
+                .into(),
+        ));
+    }
+    Ok(Some(id))
+}
+
+/// Paramètres vérifiés d'une source : nom, réglages, intervalle, serveur de confiance.
+type Prepared = (String, Value, i32, Option<String>);
+
+fn prepare(input: &SourceInput) -> Result<Prepared> {
     let name = input.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 100 {
         return Err(Error::Validation(
@@ -324,30 +381,32 @@ fn prepare(input: &SourceInput) -> Result<(String, Value, i32)> {
     if input.tag_ids.len() > 20 {
         return Err(Error::Validation("20 étiquettes au plus".into()));
     }
-    Ok((name, settings, interval))
+    let trusted = valid_authserv_id(input.kind, input.trusted_authserv_id.as_deref())?;
+    Ok((name, settings, interval, trusted))
 }
 
-fn seal_password(secrets: &SecretBox, password: &str) -> Result<Vec<u8>> {
+fn seal_password(secrets: &SecretBox, id: Uuid, password: &str) -> Result<Vec<u8>> {
     if password.is_empty() || password.len() > 1000 {
         return Err(Error::Validation("mot de passe IMAP invalide".into()));
     }
-    secrets.seal(password.as_bytes())
+    secrets.seal(password.as_bytes(), Slot::SourcePassword(id))
 }
 
 pub async fn create(pool: &PgPool, secrets: &SecretBox, input: &SourceInput) -> Result<Source> {
-    let (name, settings, interval) = prepare(input)?;
+    let (name, settings, interval, trusted) = prepare(input)?;
     check_tags(pool, &input.tag_ids).await?;
+    let id = Uuid::now_v7();
     let secret = match (input.kind, input.password.as_deref()) {
-        (SourceKind::Imap, Some(p)) => Some(seal_password(secrets, p)?),
+        (SourceKind::Imap, Some(p)) => Some(seal_password(secrets, id, p)?),
         (SourceKind::Imap, None) => {
             return Err(Error::Validation("mot de passe IMAP requis".into()));
         }
         (SourceKind::Folder, _) => None,
     };
-    let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO sources (id, kind, name, enabled, settings, secret, tag_ids, interval_secs)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO sources (id, kind, name, enabled, settings, secret, tag_ids, interval_secs,
+         trusted_authserv_id, require_authenticated_sender)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(id)
     .bind(input.kind)
@@ -357,6 +416,8 @@ pub async fn create(pool: &PgPool, secrets: &SecretBox, input: &SourceInput) -> 
     .bind(secret)
     .bind(&input.tag_ids)
     .bind(interval)
+    .bind(&trusted)
+    .bind(input.require_authenticated_sender)
     .execute(pool)
     .await
     .map_err(|e| conflict(e, &name))?;
@@ -375,15 +436,33 @@ pub async fn update(
             "le type d'une source ne peut pas changer".into(),
         ));
     }
-    let (name, settings, interval) = prepare(input)?;
+    let (name, settings, interval, trusted) = prepare(input)?;
     check_tags(pool, &input.tag_ids).await?;
     let secret = match (input.kind, input.password.as_deref()) {
-        (SourceKind::Imap, Some(p)) => Some(seal_password(secrets, p)?),
+        (SourceKind::Imap, Some(p)) => Some(seal_password(secrets, id, p)?),
+        // Le mot de passe enregistré ne suit pas un changement de serveur, de port ou
+        // d'identifiant : sinon, il partirait vers un serveur qu'il ne vise pas (issue
+        // #66, même règle que pour SMTP).
+        (SourceKind::Imap, None) => {
+            let server = |v: &serde_json::Value| {
+                serde_json::from_value::<ImapSettings>(v.clone())
+                    .ok()
+                    .map(|s| (s.host.to_lowercase(), s.port, s.username))
+            };
+            if current.secret.is_some() && server(&current.settings) != server(&settings) {
+                return Err(Error::Validation(
+                    "serveur, port ou identifiant modifié : ressaisissez le mot de passe IMAP"
+                        .into(),
+                ));
+            }
+            current.secret
+        }
         _ => current.secret,
     };
     sqlx::query(
         "UPDATE sources SET name = $2, enabled = $3, settings = $4, secret = $5, tag_ids = $6,
-         interval_secs = $7 WHERE id = $1",
+         interval_secs = $7, trusted_authserv_id = $8, require_authenticated_sender = $9
+         WHERE id = $1",
     )
     .bind(id)
     .bind(&name)
@@ -392,6 +471,8 @@ pub async fn update(
     .bind(secret)
     .bind(&input.tag_ids)
     .bind(interval)
+    .bind(&trusted)
+    .bind(input.require_authenticated_sender)
     .execute(pool)
     .await
     .map_err(|e| conflict(e, &name))?;
@@ -439,7 +520,7 @@ pub async fn forget_tag(pool: &PgPool, tag: Uuid, replacement: Option<Uuid>) -> 
 
 /// Résultat de l'intégration d'un fichier reçu.
 enum Outcome {
-    Imported,
+    Imported(Uuid),
     Duplicate(String),
     Rejected(String),
 }
@@ -534,8 +615,8 @@ impl Runner {
             SourceKind::Folder => {
                 let s: FolderSettings =
                     serde_json::from_value(src.settings.clone()).map_err(json)?;
-                let dir = self.config.watch_root.join(valid_subdir(&s.path)?);
-                self.run_folder(src, &dir).await
+                let sub = valid_subdir(&s.path)?;
+                self.run_folder(src, &sub).await
             }
             SourceKind::Imap => {
                 let s: ImapSettings = serde_json::from_value(src.settings.clone()).map_err(json)?;
@@ -543,8 +624,9 @@ impl Runner {
                     .secret
                     .as_deref()
                     .ok_or_else(|| Error::Processing("mot de passe IMAP manquant".into()))?;
-                let password = String::from_utf8(self.secrets.open(secret)?)
-                    .map_err(|_| Error::Processing("mot de passe IMAP illisible".into()))?;
+                let password =
+                    String::from_utf8(self.secrets.open(secret, Slot::SourcePassword(src.id))?)
+                        .map_err(|_| Error::Processing("mot de passe IMAP illisible".into()))?;
                 self.run_imap(src, &s, &password).await
             }
         }
@@ -571,6 +653,7 @@ impl Runner {
                 created_by: None,
                 allow_duplicates: false,
                 priority: PRIORITY_SOURCE,
+                title_source: None,
             },
         )
         .await?;
@@ -585,6 +668,27 @@ impl Runner {
                 .bind(&src.tag_ids)
                 .execute(&self.pool)
                 .await?;
+                // Étiquettes fixées par la source d'arrivée : candidats (F-06, F-64),
+                // à la confiance réglée.
+                let arrival = crate::candidates::pct(
+                    crate::candidates::settings(&self.pool).await?.conf_arrival,
+                );
+                let new: Vec<_> = src
+                    .tag_ids
+                    .iter()
+                    .map(|t| {
+                        crate::candidates::New::new(
+                            crate::candidates::Key::Tag(*t),
+                            crate::candidates::Val::Tag(true),
+                            crate::candidates::Source::Import,
+                            "arrival",
+                            arrival,
+                        )
+                        .because(format!("source « {} »", src.name))
+                    })
+                    .collect();
+                let mut conn = self.pool.acquire().await?;
+                crate::candidates::add(&mut conn, id, &new).await?;
             }
             if !notes.is_empty() {
                 sqlx::query("UPDATE documents SET notes = $2 WHERE id = $1")
@@ -594,7 +698,7 @@ impl Runner {
                     .await?;
             }
             documents::sync_metadata(&self.pool, &self.storage, id).await?;
-            return Ok(Outcome::Imported);
+            return Ok(Outcome::Imported(id));
         }
         if let Some(d) = ingested.duplicates.first() {
             return Ok(Outcome::Duplicate(format!(
@@ -612,57 +716,56 @@ impl Runner {
 
     // --- Dossier surveillé ---
 
-    async fn run_folder(&self, src: &Source, dir: &Path) -> Result<Report> {
+    /// Relève un sous-dossier de `watch_root`. Aucun lien symbolique n'est suivi : ni
+    /// le dossier, ni les fichiers, ni `erreurs/` et `doublons/` (voir [`crate::inbox`]).
+    async fn run_folder(&self, src: &Source, sub: &Path) -> Result<Report> {
         let mut report = Report::default();
-        if !tokio::fs::try_exists(dir).await.unwrap_or(false) {
-            return Err(Error::Processing(format!(
-                "dossier introuvable : {}",
-                dir.display()
-            )));
-        }
         // 1. Fichiers candidats, avec taille et date de modification.
-        let mut candidates = Vec::new();
-        let mut entries = tokio::fs::read_dir(dir).await?;
-        while let Some(e) = entries.next_entry().await? {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if ignored_name(&name) {
-                continue;
-            }
-            // Pas de lien symbolique : il pourrait désigner un fichier hors du dossier.
-            let meta = tokio::fs::symlink_metadata(e.path()).await?;
-            if !meta.is_file() {
-                continue;
-            }
-            candidates.push((e.path(), name, meta.len(), meta.modified().ok()));
-            if candidates.len() >= MAX_PER_RUN {
-                break;
-            }
-        }
+        let (root, sub) = (self.config.watch_root.clone(), sub.to_path_buf());
+        let (dir, candidates) = blocking(move || -> Result<_> {
+            let dir = WatchDir::open(&root, &sub)?;
+            let list = dir.list(MAX_PER_RUN, ignored_name)?;
+            Ok((Arc::new(dir), list))
+        })
+        .await??;
         if candidates.is_empty() {
             return Ok(report);
         }
         // 2. Fichier complet : taille et date inchangées après quelques secondes.
         tokio::time::sleep(Duration::from_secs(3)).await;
-        for (path, name, len, mtime) in candidates {
-            let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+        for entry in candidates {
+            let name = entry.display.clone();
+            let before = entry.snapshot;
+            let d = dir.clone();
+            let n = entry.name.clone();
+            let Some(now) = blocking(move || d.snapshot(&n)).await? else {
                 continue;
             };
-            let recent = meta
-                .modified()
-                .ok()
-                .and_then(|m| SystemTime::now().duration_since(m).ok())
-                .is_none_or(|age| age < Duration::from_secs(5));
-            if meta.len() != len || meta.modified().ok() != mtime || recent || len == 0 {
+            if now != before || now.age_secs() < 5 || now.len == 0 {
                 continue; // encore en cours d'écriture : prochaine relève
             }
-            if len > self.max_file_bytes {
+            if now.len > self.max_file_bytes {
                 report.rejected += 1;
                 let why = format!("{name} : fichier trop volumineux");
-                set_aside(dir, &path, &name, "erreurs", &why).await;
+                self.set_aside(&dir, &entry, "erreurs", &why, &mut report)
+                    .await?;
                 report.event(why);
                 continue;
             }
-            let staged = self.storage.stage_copy(&path).await?;
+            // Ouverture sans suivre de lien, puis contrôle sur le descripteur ouvert :
+            // un fichier remplacé depuis le contrôle n'est pas lu.
+            let d = dir.clone();
+            let n = entry.name.clone();
+            let Some(file) = blocking(move || d.open_file(&n, now)).await? else {
+                continue;
+            };
+            let staged = match self.storage.stage_file(file, self.max_file_bytes).await {
+                Ok(staged) => staged,
+                Err(e) => {
+                    report.event(format!("{name} : lecture impossible ({e})"));
+                    continue;
+                }
+            };
             let outcome = self
                 .integrate(
                     src,
@@ -676,25 +779,49 @@ impl Runner {
                 )
                 .await?;
             match outcome {
-                Outcome::Imported => {
+                Outcome::Imported(_) => {
                     report.imported += 1;
-                    if let Err(e) = tokio::fs::remove_file(&path).await {
+                    let d = dir.clone();
+                    let n = entry.name.clone();
+                    if let Err(e) = blocking(move || d.remove(&n)).await? {
                         report.event(format!("{name} : importé mais non retiré du dossier ({e})"));
                     }
                 }
                 Outcome::Duplicate(why) => {
                     report.duplicates += 1;
-                    set_aside(dir, &path, &name, "doublons", &why).await;
+                    self.set_aside(&dir, &entry, "doublons", &why, &mut report)
+                        .await?;
                     report.event(why);
                 }
                 Outcome::Rejected(why) => {
                     report.rejected += 1;
-                    set_aside(dir, &path, &name, "erreurs", &why).await;
+                    self.set_aside(&dir, &entry, "erreurs", &why, &mut report)
+                        .await?;
                     report.event(why);
                 }
             }
         }
         Ok(report)
+    }
+
+    /// Met un fichier de côté (`erreurs/`, `doublons/`) ; un échec est consigné.
+    async fn set_aside(
+        &self,
+        dir: &Arc<WatchDir>,
+        entry: &inbox::Entry,
+        sub: &'static str,
+        why: &str,
+        report: &mut Report,
+    ) -> Result<()> {
+        let (d, e, w) = (dir.clone(), entry.clone(), why.to_owned());
+        if let Err(err) = blocking(move || d.set_aside(&e.name, &e.display, sub, &w)).await? {
+            tracing::warn!(source = %entry.display, "mise de côté impossible : {err}");
+            report.event(format!(
+                "{} : mise de côté impossible ({err})",
+                entry.display
+            ));
+        }
+        Ok(())
     }
 
     // --- Boîte IMAP ---
@@ -809,7 +936,11 @@ impl Runner {
         raw: &[u8],
         report: &mut Report,
     ) -> Result<bool> {
-        let mail = parse_mail(raw);
+        let mail = parse_mail(
+            raw,
+            src.trusted_authserv_id.as_deref(),
+            src.require_authenticated_sender,
+        );
         let sender = mail.from.clone().unwrap_or_default();
         if let Some(why) = &mail.spoofed {
             // L'adresse « From » se falsifie : le verdict du serveur de réception prime.
@@ -863,6 +994,8 @@ impl Runner {
             ));
         }
         let attached_count = items.iter().filter(|i| !i.2).count();
+        // Documents créés depuis ce courriel : un envoi s'il y en a plusieurs.
+        let mut created = Vec::new();
         for (index, (name, data, is_body)) in items.into_iter().enumerate() {
             if data.len() as u64 > self.max_file_bytes {
                 report.rejected += 1;
@@ -895,6 +1028,9 @@ impl Runner {
                 )
                 .await?;
             let rejected = matches!(outcome, Outcome::Rejected(_));
+            if let Outcome::Imported(id) = outcome {
+                created.push(id);
+            }
             report.record(outcome);
             // Pièce jointe refusée (type non pris en charge…) : le texte du message
             // est conservé seul plutôt que perdu.
@@ -916,9 +1052,13 @@ impl Runner {
                         &notes,
                     )
                     .await?;
+                if let Outcome::Imported(id) = outcome {
+                    created.push(id);
+                }
                 report.record(outcome);
             }
         }
+        shipments::group(&self.pool, &self.storage, &created).await?;
         Ok(true)
     }
 
@@ -1069,21 +1209,11 @@ fn ignored_name(name: &str) -> bool {
         .any(|s| lower.ends_with(s))
 }
 
-/// Met un fichier de côté (sous-dossier), avec un fichier texte expliquant pourquoi.
-async fn set_aside(dir: &Path, path: &Path, name: &str, sub: &str, why: &str) {
-    let target_dir = dir.join(sub);
-    if tokio::fs::create_dir_all(&target_dir).await.is_err() {
-        return;
-    }
-    let mut target = target_dir.join(name);
-    if tokio::fs::try_exists(&target).await.unwrap_or(false) {
-        target = target_dir.join(format!("{}-{name}", Utc::now().format("%Y%m%d-%H%M%S")));
-    }
-    if tokio::fs::rename(path, &target).await.is_ok() {
-        let mut note = target.clone().into_os_string();
-        note.push(".erreur.txt");
-        let _ = tokio::fs::write(note, format!("{why}\n")).await;
-    }
+/// Exécute un appel système bloquant hors du runtime asynchrone.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Processing(format!("tâche interrompue : {e}")))
 }
 
 fn sender_allowed(sender: &str, allowed: &[String]) -> bool {
@@ -1136,8 +1266,11 @@ struct Mail {
     attachments: Vec<(String, Vec<u8>)>,
 }
 
-fn parse_mail(raw: &[u8]) -> Mail {
-    use mail_parser::{MessageParser, MimeHeaders};
+/// Analyse un message. `trusted` : identifiant du serveur de réception de confiance
+/// (authserv-id), dont l'en-tête `Authentication-Results` fait foi ; `require` :
+/// expéditeur authentifié exigé (voir [`authentication_failure`]).
+fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
+    use mail_parser::{HeaderForm, HeaderName, MessageParser, MimeHeaders};
 
     let Some(msg) = MessageParser::default().parse(raw) else {
         return Mail {
@@ -1154,11 +1287,26 @@ fn parse_mail(raw: &[u8]) -> Mail {
         .and_then(|a| a.first())
         .and_then(|a| a.address())
         .map(str::to_lowercase);
+    // Plusieurs en-têtes `From`, ou plusieurs adresses : le serveur de réception a pu
+    // évaluer DMARC sur une autre adresse que celle retenue ici (issue #62).
+    let from_headers = msg.header_values(HeaderName::From).count();
+    let from_addresses = msg.from().map_or(0, |a| a.iter().count());
+    // En-têtes bruts, dans l'ordre du message : le plus haut d'abord. Un en-tête
+    // illisible garde sa place (valeur vide), pour ne pas laisser passer au suivant.
     let results: Vec<String> = msg
-        .header_values("Authentication-Results")
-        .filter_map(|v| v.as_text().map(str::to_lowercase))
+        .header_as(HeaderName::AuthenticationResults, HeaderForm::Raw)
+        .into_iter()
+        .map(|v| v.as_text().unwrap_or_default().to_owned())
         .collect();
-    let spoofed = authentication_failure(&results);
+    let spoofed = if from_headers > 1 || from_addresses > 1 {
+        Some("plusieurs expéditeurs dans l'en-tête « From »".into())
+    } else {
+        authentication_failure(
+            &trusted_results(&results, trusted),
+            from.as_deref(),
+            require,
+        )
+    };
     let subject: String = msg
         .subject()
         .unwrap_or("(sans objet)")
@@ -1208,16 +1356,273 @@ fn parse_mail(raw: &[u8]) -> Mail {
     }
 }
 
-/// Verdict des en-têtes `Authentication-Results` (RFC 8601) ajoutés par le serveur
-/// de réception. Un expéditeur peut en insérer de faux, mais pas effacer ceux du
-/// serveur : seul un échec est donc pris en compte. Sans en-tête, pas de verdict.
-fn authentication_failure(results: &[String]) -> Option<String> {
-    let has = |needle: &str| results.iter().any(|r| r.contains(needle));
-    if has("dmarc=fail") {
+// --- Authentication-Results (RFC 8601) ------------------------------------------------
+
+/// Résultat d'une méthode d'authentification (`dkim=pass header.d=example.ch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MethodResult {
+    /// Méthode, en minuscules et sans version (`dkim`, `spf`, `dmarc`…).
+    method: String,
+    /// Résultat, en minuscules (`pass`, `fail`, `softfail`…).
+    result: String,
+    /// Propriétés `type.propriété=valeur` (clé en minuscules : `header.d`).
+    props: Vec<(String, String)>,
+}
+
+impl MethodResult {
+    fn prop(&self, key: &str) -> Option<&str> {
+        self.props
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// En-tête `Authentication-Results` analysé.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthResults {
+    /// Identifiant du serveur qui a écrit l'en-tête (authserv-id), en minuscules.
+    authserv_id: String,
+    results: Vec<MethodResult>,
+}
+
+/// Élément lexical d'un en-tête RFC 8601, commentaires retirés.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    Word(String),
+    Quoted(String),
+    Semi,
+    Equal,
+}
+
+/// Découpe un en-tête : commentaires `( … )` (imbriqués, avec `\` d'échappement)
+/// retirés, chaînes entre guillemets gardées entières, `;` et `=` isolés. Le `.` et le
+/// `/` restent dans les mots (`header.d`, `dkim/1`, valeurs base64).
+fn tokenize(header: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut word = String::new();
+    let mut chars = header.chars();
+    let flush = |word: &mut String, tokens: &mut Vec<Token>| {
+        if !word.is_empty() {
+            tokens.push(Token::Word(std::mem::take(word)));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '(' => {
+                flush(&mut word, &mut tokens);
+                let mut depth = 1;
+                while depth > 0 {
+                    match chars.next() {
+                        Some('\\') => {
+                            chars.next();
+                        }
+                        Some('(') => depth += 1,
+                        Some(')') => depth -= 1,
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+            }
+            '"' => {
+                flush(&mut word, &mut tokens);
+                let mut quoted = String::new();
+                loop {
+                    match chars.next() {
+                        Some('\\') => {
+                            if let Some(c) = chars.next() {
+                                quoted.push(c);
+                            }
+                        }
+                        Some('"') | None => break,
+                        Some(c) => quoted.push(c),
+                    }
+                }
+                tokens.push(Token::Quoted(quoted));
+            }
+            ';' => {
+                flush(&mut word, &mut tokens);
+                tokens.push(Token::Semi);
+            }
+            '=' => {
+                flush(&mut word, &mut tokens);
+                tokens.push(Token::Equal);
+            }
+            c if c.is_whitespace() => flush(&mut word, &mut tokens),
+            c => word.push(c),
+        }
+    }
+    flush(&mut word, &mut tokens);
+    tokens
+}
+
+/// Analyse un en-tête `Authentication-Results` (valeur seule, éventuellement repliée) :
+/// `authserv-id [version] ; méthode=résultat [reason=…] [ptype.propriété=valeur…] ; …`.
+/// Les résultats mal formés sont ignorés ; `None` sans authserv-id.
+fn parse_auth_results(header: &str) -> Option<AuthResults> {
+    let tokens = tokenize(header);
+    let mut parts = tokens.split(|t| *t == Token::Semi);
+    let authserv_id = match parts.next()?.first()? {
+        Token::Word(w) | Token::Quoted(w) if !w.is_empty() => w.to_lowercase(),
+        _ => return None,
+    };
+    let mut results = Vec::new();
+    for part in parts {
+        // méthode[/version] = résultat
+        let [
+            Token::Word(method),
+            Token::Equal,
+            Token::Word(result),
+            rest @ ..,
+        ] = part
+        else {
+            continue; // « none » ou résultat mal formé
+        };
+        let method = method.split('/').next().unwrap_or_default().to_lowercase();
+        let mut props = Vec::new();
+        let mut i = 0;
+        while i < rest.len() {
+            if let (Token::Word(key), Some(Token::Equal), Some(Token::Word(v) | Token::Quoted(v))) =
+                (&rest[i], rest.get(i + 1), rest.get(i + 2))
+            {
+                props.push((key.to_lowercase(), v.clone()));
+                i += 3;
+            } else {
+                i += 1; // reste d'une valeur non citée (« = » de base64…) : ignoré
+            }
+        }
+        results.push(MethodResult {
+            method,
+            result: result.to_lowercase(),
+            props,
+        });
+    }
+    Some(AuthResults {
+        authserv_id,
+        results,
+    })
+}
+
+/// En-tête `Authentication-Results` qui fait foi.
+#[derive(Debug)]
+enum Trusted {
+    Found(AuthResults),
+    /// Aucun en-tête du serveur de réception (ou du serveur de confiance).
+    Missing,
+    /// L'en-tête qui ferait foi ne s'analyse pas (valeur illisible) : on ne passe pas à
+    /// un en-tête plus bas, que l'expéditeur a pu écrire (issue #62).
+    Unreadable,
+}
+
+/// En-tête qui fait foi, parmi ceux du message (le plus haut d'abord) : celui du
+/// serveur de confiance s'il est indiqué (le premier dont l'authserv-id correspond),
+/// sinon le plus haut, ajouté par le serveur de réception. Les autres, que
+/// l'expéditeur peut avoir écrits lui-même, sont ignorés. Un en-tête illisible
+/// rencontré avant celui du serveur de confiance pourrait être le sien : le message
+/// est alors refusé.
+fn trusted_results(headers: &[String], trusted: Option<&str>) -> Trusted {
+    match trusted {
+        Some(id) => {
+            for h in headers {
+                match parse_auth_results(h) {
+                    Some(r) if r.authserv_id.eq_ignore_ascii_case(id) => return Trusted::Found(r),
+                    Some(_) => {}
+                    None => return Trusted::Unreadable,
+                }
+            }
+            Trusted::Missing
+        }
+        None => match headers.first() {
+            None => Trusted::Missing,
+            Some(h) => parse_auth_results(h).map_or(Trusted::Unreadable, Trusted::Found),
+        },
+    }
+}
+
+/// Domaine d'une adresse ou d'une valeur `header.d` / `smtp.mailfrom`, en minuscules.
+fn domain_of(value: &str) -> &str {
+    let d = value.rsplit('@').next().unwrap_or_default();
+    d.trim_matches(|c: char| c == '.' || c == '<' || c == '>')
+}
+
+/// Alignement relâché (DMARC) : même domaine, ou sous-domaine l'un de l'autre. Sans
+/// liste des suffixes publics : un domaine sans point (`ch`) n'est jamais aligné.
+fn aligned(signer: &str, from: &str) -> bool {
+    let (s, f) = (signer.to_lowercase(), from.to_lowercase());
+    if s.is_empty() || f.is_empty() || !s.contains('.') || !f.contains('.') {
+        return false;
+    }
+    s == f || s.ends_with(&format!(".{f}")) || f.ends_with(&format!(".{s}"))
+}
+
+/// Verdict de l'en-tête qui fait foi pour l'expéditeur `from` (adresse du `From`) ;
+/// `Some(motif)` : message refusé.
+///
+/// - `dmarc=fail` : refus. `dmarc=pass` n'est retenu que s'il porte sur le domaine du
+///   `From` (`header.from`) ; sur un autre domaine, le serveur a évalué un autre
+///   `From` que celui retenu ici (en-têtes multiples) : refus (issue #62).
+/// - `spf=fail`/`softfail` sans signature DKIM valide alignée sur le domaine du
+///   `From` : refus.
+/// - `require` (réglage `require_authenticated_sender` de la source, issue #61) : sans `dmarc=pass`
+///   pour le domaine du `From`, ni `spf=pass` dont `smtp.mailfrom` est aligné, ni
+///   `dkim=pass` dont `header.d` est aligné, refus ; de même sans en-tête du serveur
+///   de réception. Sinon, ces messages sont acceptés et la liste des expéditeurs
+///   autorisés reste seule juge.
+fn authentication_failure(t: &Trusted, from: Option<&str>, require: bool) -> Option<String> {
+    let r = match t {
+        Trusted::Unreadable => {
+            return Some("en-tête Authentication-Results du serveur de réception illisible".into());
+        }
+        Trusted::Missing if require => {
+            return Some("aucun verdict d'authentification du serveur de réception".into());
+        }
+        Trusted::Missing => return None,
+        Trusted::Found(r) => r,
+    };
+    let from = from.map(domain_of).unwrap_or_default();
+    let passes = |method: &str, prop: &str, ok: &dyn Fn(&str) -> bool| {
+        r.results
+            .iter()
+            .any(|m| m.method == method && m.result == "pass" && m.prop(prop).is_some_and(ok))
+    };
+    if r.results
+        .iter()
+        .any(|m| m.method == "dmarc" && m.result == "fail")
+    {
         return Some("DMARC".into());
     }
-    if (has("spf=fail") || has("spf=softfail")) && !has("dkim=pass") {
-        return Some("SPF, sans signature DKIM valide".into());
+    let dmarc_pass = passes("dmarc", "header.from", &|d| {
+        !from.is_empty() && domain_of(d).eq_ignore_ascii_case(from)
+    });
+    if dmarc_pass {
+        return None;
+    }
+    // `dmarc=pass` pour un autre domaine : refus. Sans `header.from`, le verdict ne dit
+    // pas sur quel domaine il porte : il n'est pas retenu.
+    let dmarc_elsewhere = r.results.iter().any(|m| {
+        m.method == "dmarc"
+            && m.result == "pass"
+            && m.prop("header.from")
+                .is_some_and(|d| !domain_of(d).eq_ignore_ascii_case(from))
+    });
+    if dmarc_elsewhere {
+        return Some("DMARC évalué pour un autre domaine que celui de l'expéditeur".into());
+    }
+    let dkim_aligned = passes("dkim", "header.d", &|d| aligned(domain_of(d), from));
+    let spf_aligned = passes("spf", "smtp.mailfrom", &|d| aligned(domain_of(d), from));
+    let spf_failed = r
+        .results
+        .iter()
+        .any(|m| m.method == "spf" && matches!(m.result.as_str(), "fail" | "softfail"));
+    if spf_failed && !dkim_aligned {
+        return Some("SPF, sans signature DKIM valide du domaine de l'expéditeur".into());
+    }
+    if require && !dkim_aligned && !spf_aligned {
+        return Some(
+            "expéditeur non authentifié (ni DMARC, ni SPF ou DKIM alignés sur le domaine \
+             de l'adresse « From »)"
+                .into(),
+        );
     }
     None
 }
@@ -1226,33 +1631,330 @@ fn authentication_failure(results: &[String]) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Verdict d'une suite d'en-têtes (le plus haut d'abord) pour l'expéditeur `from`.
+    fn verdict(headers: &[&str], trusted: Option<&str>, from: &str) -> Option<String> {
+        verdict_with(headers, trusted, from, false)
+    }
+
+    /// Verdict, expéditeur authentifié exigé ou non.
+    fn verdict_with(
+        headers: &[&str],
+        trusted: Option<&str>,
+        from: &str,
+        require: bool,
+    ) -> Option<String> {
+        let h: Vec<String> = headers.iter().map(|s| (*s).to_owned()).collect();
+        authentication_failure(&trusted_results(&h, trusted), Some(from), require)
+    }
+
+    #[test]
+    fn analyse_rfc_8601() {
+        let r = parse_auth_results(
+            "MX.Example.ch 1 (commentaire; dkim=pass) ;\r\n\tdkim=pass (signature \"vérifiée\" (ok))\r\n \
+             header.d=Banque.example.com header.b=\"Ab/c+d==\" ; spf=softfail smtp.mailfrom=x@y.example;\
+             dmarc=none header.from=banque.example.com; dkim/1=fail reason=\"clé; absente\" header.d=autre.example",
+        )
+        .unwrap();
+        assert_eq!(r.authserv_id, "mx.example.ch");
+        let m: Vec<_> = r
+            .results
+            .iter()
+            .map(|m| (m.method.as_str(), m.result.as_str()))
+            .collect();
+        assert_eq!(
+            m,
+            [
+                ("dkim", "pass"),
+                ("spf", "softfail"),
+                ("dmarc", "none"),
+                ("dkim", "fail")
+            ]
+        );
+        // Le commentaire ne compte pas, la chaîne entre guillemets reste entière.
+        assert_eq!(r.results[0].prop("header.d"), Some("Banque.example.com"));
+        assert_eq!(r.results[0].prop("header.b"), Some("Ab/c+d=="));
+        assert_eq!(r.results[1].prop("smtp.mailfrom"), Some("x@y.example"));
+        assert_eq!(r.results[3].prop("reason"), Some("clé; absente"));
+        assert_eq!(r.results[3].prop("header.d"), Some("autre.example"));
+        // Valeur non citée avec des « = » (base64) : la suite est quand même lue.
+        let r = parse_auth_results("mx; dkim=pass header.b=abc== header.d=example.ch").unwrap();
+        assert_eq!(r.results[0].prop("header.d"), Some("example.ch"));
+        // Authserv-id entre guillemets, « none », en-têtes vides ou mal formés.
+        let r = parse_auth_results("\"mx.example.ch\"; none").unwrap();
+        assert_eq!(r.authserv_id, "mx.example.ch");
+        assert!(r.results.is_empty());
+        assert_eq!(parse_auth_results(""), None);
+        assert_eq!(parse_auth_results("; spf=fail"), None);
+        assert!(
+            parse_auth_results("mx; spf; =fail")
+                .unwrap()
+                .results
+                .is_empty()
+        );
+        // Un « dkim=pass » caché dans un commentaire n'est pas un résultat.
+        let r = parse_auth_results("mx (dkim=pass); spf=fail (dkim=pass)").unwrap();
+        assert_eq!(r.results.len(), 1);
+    }
+
+    #[test]
+    fn alignement_des_domaines() {
+        assert!(aligned("banque.example.com", "banque.example.com"));
+        assert!(aligned("Mail.Banque.example.com", "banque.example.com"));
+        assert!(aligned("banque.example.com", "releves.banque.example.com"));
+        assert!(!aligned("attaquant.example", "banque.example.com"));
+        assert!(!aligned("fausse-banque.example.com", "banque.example.com"));
+        assert!(!aligned("com", "banque.example.com"));
+        assert!(!aligned("", "banque.example.com"));
+        assert_eq!(domain_of("Releve@Banque.example.com"), "Banque.example.com");
+        assert_eq!(domain_of("banque.example.com"), "banque.example.com");
+    }
+
     #[test]
     fn authentification_de_l_expediteur() {
-        let r = |v: &[&str]| v.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>();
-        assert_eq!(authentication_failure(&[]), None);
+        let from = "releve@banque.example.com";
         assert_eq!(
-            authentication_failure(&r(&[
-                "mx.example.org; dkim=pass header.d=banque.ch; spf=pass; dmarc=pass"
-            ])),
+            verdict(&[], None, from),
+            None,
+            "sans en-tête : pas de verdict"
+        );
+        assert_eq!(
+            verdict(
+                &["mx.example.ch; dkim=pass header.d=banque.example.com; spf=pass; dmarc=pass"],
+                None,
+                from
+            ),
             None
         );
-        assert!(authentication_failure(&r(&["mx.example.org; spf=fail; dmarc=fail"])).is_some());
-        // Faux en-tête « pass » ajouté par l'expéditeur : l'échec du serveur l'emporte.
+        assert_eq!(
+            verdict(&["mx.example.ch; spf=fail; dmarc=fail"], None, from).as_deref(),
+            Some("DMARC")
+        );
+        assert_eq!(
+            verdict(
+                &["mx.example.ch; spf=fail; dmarc=pass header.from=Banque.Example.com"],
+                None,
+                from
+            ),
+            None
+        );
+        // « dmarc=pass » sans header.from : on ne sait pas sur quel domaine il porte,
+        // il n'est pas retenu (issue #62).
+        assert!(verdict(&["mx.example.ch; spf=fail; dmarc=pass"], None, from).is_some());
+        // En-tête « pass » injecté plus bas par l'expéditeur : ignoré.
         assert!(
-            authentication_failure(&r(&["mx.example.org; spf=softfail", "faux; dmarc=pass"]))
-                .is_some()
+            verdict(
+                &[
+                    "mx.example.ch; spf=softfail",
+                    "x; dkim=pass header.d=banque.example.com; dmarc=pass"
+                ],
+                None,
+                from
+            )
+            .is_some()
         );
-        // SPF en échec (transfert) mais signature DKIM valide : accepté.
+        // En-tête « fail » plus bas : ignoré lui aussi, seul le plus haut compte.
         assert_eq!(
-            authentication_failure(&r(&["mx.example.org; spf=fail; dkim=pass"])),
+            verdict(&["mx.example.ch; spf=pass", "x; dmarc=fail"], None, from),
             None
         );
+        // Signature DKIM valide, mais d'un autre domaine que celui du From : ignorée.
+        assert!(
+            verdict(
+                &["mx.example.ch; spf=fail; dkim=pass header.d=attaquant.example"],
+                None,
+                from
+            )
+            .is_some()
+        );
+        // « dkim=pass » sans domaine signataire : pas d'alignement possible.
+        assert!(verdict(&["mx.example.ch; spf=fail; dkim=pass"], None, from).is_some());
+        // SPF en échec (transfert) mais signature DKIM valide et alignée : accepté.
+        assert_eq!(
+            verdict(
+                &["mx.example.ch; spf=fail; dkim=pass header.d=Mail.Banque.Example.com"],
+                None,
+                from
+            ),
+            None
+        );
+        // Plusieurs signatures : une seule alignée suffit ; un échec DKIM n'en est pas une.
+        assert_eq!(
+            verdict(
+                &[
+                    "mx.example.ch; spf=softfail; dkim=pass header.d=liste.example; \
+                   dkim=pass header.d=banque.example.com"
+                ],
+                None,
+                from
+            ),
+            None
+        );
+        assert!(
+            verdict(
+                &["mx.example.ch; spf=softfail; dkim=fail header.d=banque.example.com"],
+                None,
+                from
+            )
+            .is_some()
+        );
+        // Commentaire trompeur : ignoré.
+        assert!(
+            verdict(
+                &["mx.example.ch; spf=fail (dkim=pass header.d=banque.example.com)"],
+                None,
+                from
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn expediteur_authentifie_exige() {
+        // Issue #61 : SPF valide pour le domaine de l'attaquant, pas de DMARC.
+        let from = "factures@fournisseur.example";
+        let spoof = ["mx.example.ch; spf=pass smtp.mailfrom=x@attaquant.example; dmarc=none"];
+        assert_eq!(
+            verdict_with(&spoof, None, from, false),
+            None,
+            "réglage désactivé"
+        );
+        assert!(verdict_with(&spoof, None, from, true).is_some());
+        // Sans en-tête du serveur de réception : refusé si exigé.
+        assert!(verdict_with(&[], None, from, true).is_some());
+        assert!(
+            verdict_with(
+                &["autre.example; dmarc=pass"],
+                Some("mx.example.ch"),
+                from,
+                true
+            )
+            .is_some()
+        );
+        // Authentifications acceptées : DMARC pour le domaine du From, SPF ou DKIM alignés.
+        for ok in [
+            "mx.example.ch; dmarc=pass header.from=fournisseur.example",
+            "mx.example.ch; spf=pass smtp.mailfrom=bounce@mail.fournisseur.example",
+            "mx.example.ch; spf=neutral; dkim=pass header.d=fournisseur.example",
+        ] {
+            assert_eq!(verdict_with(&[ok], None, from, true), None, "{ok}");
+        }
+        // Signature DKIM d'un autre domaine : pas une authentification.
+        assert!(
+            verdict_with(
+                &["mx.example.ch; dkim=pass header.d=attaquant.example"],
+                None,
+                from,
+                true
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn from_multiples_et_dmarc_d_un_autre_domaine() {
+        // Issue #62 : DMARC évalué sur un autre From que celui retenu.
+        let from = "factures@fournisseur.example";
+        let other = ["mx.example.ch; dkim=pass header.d=attaquant.example; \
+                      dmarc=pass header.from=attaquant.example"];
+        assert!(verdict(&other, None, from).is_some());
+        // Deux en-têtes From, ou deux adresses : refusé.
+        for from_lines in [
+            "From: x@attaquant.example\r\nFrom: factures@fournisseur.example\r\n",
+            "From: x@attaquant.example, factures@fournisseur.example\r\n",
+        ] {
+            let raw = format!(
+                "Authentication-Results: mx.example.ch; dmarc=pass header.from=attaquant.example\r\n\
+                 {from_lines}Subject: Facture\r\n\r\nCorps\r\n"
+            );
+            assert_eq!(
+                parse_mail(raw.as_bytes(), None, false).spoofed.as_deref(),
+                Some("plusieurs expéditeurs dans l'en-tête « From »"),
+                "{from_lines}"
+            );
+        }
+        // En-tête de confiance illisible : on ne passe pas au suivant.
+        assert_eq!(
+            verdict(
+                &[
+                    "",
+                    "mx.example.ch; dmarc=pass header.from=fournisseur.example"
+                ],
+                Some("mx.example.ch"),
+                from
+            )
+            .as_deref(),
+            Some("en-tête Authentication-Results du serveur de réception illisible")
+        );
+        // Un en-tête d'un autre serveur, lisible, au-dessus : sauté comme avant.
+        assert_eq!(
+            verdict(
+                &[
+                    "relais; spf=fail",
+                    "mx.example.ch; dmarc=pass header.from=fournisseur.example"
+                ],
+                Some("mx.example.ch"),
+                from
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn serveur_de_confiance() {
+        let from = "releve@banque.example.com";
+        let trusted = Some("MX.example.ch");
+        // L'en-tête du serveur de confiance fait foi, même s'il n'est pas le plus haut
+        // (un relais interne en a ajouté un autre au-dessus).
+        let headers = [
+            "relais.interne; dkim=pass header.d=banque.example.com",
+            "mx.example.ch; spf=fail smtp.mailfrom=banque.example.com",
+            "mx.example.ch; dmarc=pass",
+        ];
+        assert!(verdict(&headers, trusted, from).is_some());
+        assert_eq!(
+            verdict(&headers, None, from),
+            None,
+            "sans réglage : le plus haut"
+        );
+        // Sans en-tête du serveur de confiance : pas de verdict, accepté.
+        assert_eq!(verdict(&["autre.example; spf=fail"], trusted, from), None);
+        // Authserv-id entre guillemets et avec version.
+        assert!(verdict(&["\"mx.example.ch\" 1; dmarc=fail"], trusted, from).is_some());
+        // Courriel complet : l'en-tête injecté plus bas ne sauve pas l'échec SPF.
         let raw = concat!(
-            "Authentication-Results: mx.example.org; spf=fail smtp.mailfrom=banque.ch; dmarc=fail\r\n",
-            "From: Banque <releve@banque.ch>\r\n",
+            "Authentication-Results: mx.example.ch;\r\n",
+            "\tspf=softfail smtp.mailfrom=banque.example.com;\r\n",
+            "\tdkim=pass header.d=attaquant.example\r\n",
+            "Authentication-Results: mx.example.ch; dkim=pass header.d=banque.example.com\r\n",
+            "From: Banque <releve@banque.example.com>\r\n",
             "Subject: Relevé\r\n\r\nCorps\r\n"
         );
-        assert_eq!(parse_mail(raw.as_bytes()).spoofed.as_deref(), Some("DMARC"));
+        for t in [None, trusted] {
+            assert_eq!(
+                parse_mail(raw.as_bytes(), t, false).spoofed.as_deref(),
+                Some("SPF, sans signature DKIM valide du domaine de l'expéditeur")
+            );
+        }
+        let raw = concat!(
+            "Authentication-Results: mx.example.ch; spf=fail smtp.mailfrom=banque.example.com; dmarc=fail\r\n",
+            "From: Banque <releve@banque.example.com>\r\n",
+            "Subject: Relevé\r\n\r\nCorps\r\n"
+        );
+        assert_eq!(
+            parse_mail(raw.as_bytes(), None, false).spoofed.as_deref(),
+            Some("DMARC")
+        );
+        // Réglage validé et normalisé.
+        assert_eq!(
+            valid_authserv_id(SourceKind::Imap, Some(" MX.Example.ch ")).unwrap(),
+            Some("mx.example.ch".into())
+        );
+        assert_eq!(valid_authserv_id(SourceKind::Imap, Some("")).unwrap(), None);
+        assert_eq!(
+            valid_authserv_id(SourceKind::Folder, Some("mx")).unwrap(),
+            None
+        );
+        assert!(valid_authserv_id(SourceKind::Imap, Some("mx; dkim=pass")).is_err());
     }
 
     #[test]
@@ -1309,7 +2011,7 @@ mod tests {
             "Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n",
             "--b--\r\n"
         );
-        let m = parse_mail(raw.as_bytes());
+        let m = parse_mail(raw.as_bytes(), None, false);
         assert_eq!(m.from.as_deref(), Some("scan@example.org"));
         assert_eq!(m.subject, "Facture électricité");
         assert_eq!(m.date.as_deref(), Some("2025-03-14"));

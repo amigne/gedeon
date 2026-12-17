@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
+	import { tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
+	import type { Snapshot } from './$types';
 	import {
 		api,
 		ask,
@@ -10,24 +12,31 @@
 		Dropzone,
 		errorMessage,
 		formatDate,
+		formatDateOnly,
 		formatDay,
 		highlight,
 		listQuery,
+		matches,
+		narrows,
 		query,
 		saved,
 		queue,
 		session,
 		statusLabels,
+		texts,
 		Thumb,
 		type BulkResult,
 		type DocumentDetail,
 		type DocumentPage,
+		type DocumentSummary,
 		type Folder,
+		type ListFilters,
 		EmailDialog
 	} from '#lib';
 
 	const PAGE_SIZE = 50;
 	let canWrite = $derived(session.user?.role !== 'reader');
+	let isAdmin = $derived(session.user?.role === 'admin');
 
 	// Filtres lus depuis l'URL (partageables, conservés au retour arrière).
 	let params = $derived(page.url.searchParams);
@@ -45,18 +54,18 @@
 		added_to: params.get('added_to') ?? '',
 		deadline_before: params.get('deadline_before') ?? '',
 		doubtful: params.get('doubtful') === 'true',
-		ai_gap: params.get('ai_gap') === 'true',
+		ai_failed: params.get('ai_failed') === 'true',
+		missing_required: params.get('missing_required') === 'true',
 		field_id: params.get('field_id') ?? '',
 		field_op: params.get('field_op') ?? '',
 		field_value: params.get('field_value') ?? '',
 		q: params.get('q') ?? '',
 		sort: params.get('sort') ?? '',
-		semantic: params.get('semantic') ?? '',
-		offset: Number(params.get('offset') ?? 0)
+		semantic: params.get('semantic') ?? ''
 	});
 	let selectedTags = $derived(filters.tags ? filters.tags.split(',').filter(Boolean) : []);
 	let advancedCount = $derived(
-		[filters.folder_id, filters.date_from, filters.date_to, filters.added_from, filters.added_to, filters.deadline_before, filters.field_id, filters.doubtful, filters.ai_gap].filter(
+		[filters.folder_id, filters.date_from, filters.date_to, filters.added_from, filters.added_to, filters.deadline_before, filters.field_id, filters.doubtful, filters.ai_failed, filters.missing_required].filter(
 			Boolean
 		).length + (selectedTags.length > 1 ? 1 : 0)
 	);
@@ -67,13 +76,28 @@
 	let currentQuery = $derived(listQuery(params));
 	let hasFilters = $derived(currentQuery.replace(/(^|&)sort=[^&]*/g, '') !== '');
 
-	let result = $state<DocumentPage>({ total: 0, items: [] });
+	// Liste sans fin (issue #101) : documents du plein texte (ou de la liste simple),
+	// puis, une fois ceux-ci épuisés, ceux trouvés par le sens seulement.
+	let textItems = $state<DocumentSummary[]>([]);
+	let textTotal = $state(0);
+	let meaningItems = $state<DocumentSummary[]>([]);
+	/** Second temps : `null` hors recherche par le sens ou en attente. */
+	let meaningTotal = $state<number | null>(null);
+	/** Position côté serveur du second temps (documents déjà demandés). */
+	let meaningOffset = $state(0);
+	let meaningPending = $state(false);
+	/** Recherche par le sens disponible (modèle chargé). */
+	let semanticAvail = $state(false);
+	let textDone = $derived(textItems.length >= textTotal);
+	let items = $derived(textDone ? [...textItems, ...meaningItems] : textItems);
+	let more = $derived(!textDone || (meaningTotal !== null && meaningOffset < meaningTotal));
 	let done = $derived(params.get('done'));
 	let loading = $state(true);
 	let error = $state('');
+	let notice = $state('');
 
 	function setFilter(changes: Record<string, string | boolean | number>) {
-		const next: Record<string, string | boolean | number | null> = { ...filters, offset: 0, ...changes };
+		const next: Record<string, string | boolean | number | null> = { ...filters, ...changes };
 		for (const k of Object.keys(next)) if (next[k] === '' || next[k] === false || next[k] === 0) next[k] = null;
 		goto(`/documents${query(next)}`, { reset: false });
 	}
@@ -123,32 +147,256 @@
 		if (ok) await saved.remove(s).catch((e) => (error = errorMessage(e)));
 	}
 
-	async function load() {
-		loading = true;
+	async function emptyTrash() {
+		const ok = await ask({
+			title: 'Vider la corbeille ?',
+			message: `Les ${textTotal} document(s) de la corbeille et leurs fichiers seront supprimés définitivement. Cette action est irréversible.`,
+			confirmLabel: 'Vider la corbeille',
+			danger: true
+		});
+		if (!ok) return;
 		try {
-			result = await api.get<DocumentPage>(
-				`/documents${query({ ...filters, limit: PAGE_SIZE })}`
-			);
-			error = '';
+			const r = await api.post<{ purged: number }>('/documents/trash/empty', {});
+			notice = `${r.purged} document(s) supprimé(s) définitivement.`;
+			await load();
 		} catch (e) {
 			error = errorMessage(e);
-		} finally {
-			loading = false;
 		}
 	}
+
+	// Documents tirés au sort pour contrôle : mis en avant hors de leur onglet.
+	let toCheck = $state(0);
+	// Jeton de la liste en cours : une réponse arrivée après un changement de recherche
+	// ou de filtre est ignorée.
+	let gen = 0;
+	let busy = false;
+	/** Filtres de la liste affichée. */
+	let shown: ListFilters | null = null;
+
+	/** Premier temps d'une recherche (plein texte seul, affiché aussitôt) ou liste simple. */
+	function request(extra: Record<string, string | number | boolean>) {
+		return api.get<DocumentPage>(
+			`/documents${query({ ...filters, semantic: filters.q ? 'false' : '', limit: PAGE_SIZE, ...extra })}`
+		);
+	}
+
+	function withoutDuplicates(list: DocumentSummary[], add: DocumentSummary[]) {
+		const known = new Set(list.map((d) => d.id));
+		return [...list, ...add.filter((d) => !known.has(d.id))];
+	}
+
+	/** Second temps : documents trouvés par le sens seulement, à partir de `offset`. */
+	async function loadMeaning(g: number, offset: number) {
+		meaningPending = true;
+		try {
+			const r = await api.get<DocumentPage>(
+				`/documents${query({ ...filters, semantic: '', meaning: true, limit: PAGE_SIZE, offset })}`
+			);
+			if (g !== gen) return;
+			const known = new Set(textItems.map((d) => d.id));
+			meaningItems = withoutDuplicates(
+				meaningItems,
+				r.items.filter((d) => !known.has(d.id))
+			);
+			meaningOffset = offset + r.items.length;
+			meaningTotal = r.items.length ? r.total : meaningOffset;
+		} catch {
+			if (g === gen) meaningTotal = meaningTotal ?? 0;
+		} finally {
+			if (g === gen) meaningPending = false;
+		}
+	}
+
+	/** Nouvelle liste depuis le serveur. */
+	async function load() {
+		const g = ++gen;
+		shown = { ...filters };
+		loading = true;
+		busy = false;
+		textItems = [];
+		textTotal = 0;
+		meaningItems = [];
+		meaningTotal = null;
+		meaningOffset = 0;
+		meaningPending = false;
+		// Second temps en parallèle ; ses documents s'affichent à la suite du plein texte.
+		if (filters.q && filters.semantic !== 'false') loadMeaning(g, 0);
+		try {
+			const [r, s] = await Promise.all([
+				request({}),
+				api.get<DocumentPage>('/documents?status=sample&limit=1').catch(() => null)
+			]);
+			if (g !== gen) return;
+			textItems = r.items;
+			textTotal = r.total;
+			semanticAvail = r.semantic !== undefined;
+			toCheck = s?.total ?? 0;
+			error = '';
+		} catch (e) {
+			if (g === gen) error = errorMessage(e);
+		} finally {
+			if (g === gen) loading = false;
+		}
+		if (g === gen) {
+			await tick();
+			checkSentinel();
+		}
+	}
+
+	/** Suite de la liste, au défilement. */
+	async function loadMore() {
+		if (busy || loading || !more) return;
+		const g = gen;
+		busy = true;
+		try {
+			if (!textDone) {
+				const r = await request({ offset: textItems.length });
+				if (g !== gen) return;
+				textItems = withoutDuplicates(textItems, r.items);
+				textTotal = r.items.length ? r.total : textItems.length;
+			} else if (!meaningPending) {
+				await loadMeaning(g, meaningOffset);
+			}
+		} catch (e) {
+			if (g === gen) error = errorMessage(e);
+		} finally {
+			if (g === gen) busy = false;
+		}
+		if (g === gen) {
+			await tick();
+			checkSentinel();
+		}
+	}
+
+	/**
+	 * Filtre qui restreint la liste : appliqué tout de suite aux documents déjà chargés,
+	 * qui sont le début exact de la nouvelle liste ; la suite (et le nombre réel de
+	 * résultats) est ensuite demandée au serveur avec ce filtre.
+	 */
+	async function narrow() {
+		const g = ++gen;
+		shown = { ...filters };
+		busy = true;
+		textItems = textItems.filter((d) => matches(d, filters));
+		meaningItems = meaningItems.filter((d) => matches(d, filters));
+		meaningOffset = meaningItems.length;
+		// Second temps actif (ou en cours) : repris avec le filtre.
+		const meaning = meaningTotal !== null || meaningPending;
+		meaningPending = false;
+		try {
+			const r = await request({ offset: textItems.length });
+			if (g !== gen) return;
+			textItems = withoutDuplicates(textItems, r.items);
+			textTotal = Math.max(r.total, textItems.length);
+			if (meaning) await loadMeaning(g, meaningOffset);
+		} catch (e) {
+			if (g === gen) error = errorMessage(e);
+		} finally {
+			if (g === gen) busy = false;
+		}
+		if (g === gen) {
+			await tick();
+			checkSentinel();
+		}
+	}
+
+	// Sentinelle en bas du tableau : la suite se charge à son approche.
+	let sentinel = $state<HTMLElement | null>(null);
+	function checkSentinel() {
+		if (sentinel && sentinel.getBoundingClientRect().top < window.innerHeight + 400) loadMore();
+	}
+	$effect(() => {
+		if (!sentinel) return;
+		const o = new IntersectionObserver((e) => e.some((x) => x.isIntersecting) && loadMore(), {
+			rootMargin: '400px'
+		});
+		o.observe(sentinel);
+		return () => o.disconnect();
+	});
+
+	// Retour arrière depuis une fiche : liste chargée et position de défilement retrouvées.
+	let restoredKey: string | null = null;
+	interface Saved {
+		key: string;
+		textItems: DocumentSummary[];
+		textTotal: number;
+		meaningItems: DocumentSummary[];
+		meaningTotal: number | null;
+		meaningOffset: number;
+		semanticAvail: boolean;
+		toCheck: number;
+		y: number;
+	}
+	export const snapshot: Snapshot<Saved> = {
+		capture: () => ({
+			key: currentQuery,
+			textItems: $state.snapshot(textItems),
+			textTotal,
+			meaningItems: $state.snapshot(meaningItems),
+			meaningTotal,
+			meaningOffset,
+			semanticAvail,
+			toCheck,
+			y: window.scrollY
+		}),
+		restore: (v) => {
+			if (v.key !== currentQuery) return;
+			gen++;
+			restoredKey = v.key;
+			shown = { ...filters };
+			textItems = v.textItems;
+			textTotal = v.textTotal;
+			meaningItems = v.meaningItems;
+			meaningTotal = v.meaningTotal;
+			meaningOffset = v.meaningOffset;
+			semanticAvail = v.semanticAvail;
+			toCheck = v.toCheck;
+			loading = false;
+			meaningPending = false;
+			busy = false;
+			// Position retrouvée, puis documents remis à jour en silence (modifiés depuis
+			// la fiche, ou page rechargée).
+			tick().then(() => {
+				window.scrollTo(0, v.y);
+				refresh();
+			});
+		}
+	};
 
 	$effect(() => {
 		catalog.load().catch((e) => (error = errorMessage(e)));
 	});
 	$effect(() => {
-		void filters;
-		load();
+		const f = filters;
+		untrack(() => {
+			// Liste retrouvée au retour arrière : rien à recharger.
+			if (restoredKey !== null && restoredKey === currentQuery) {
+				restoredKey = null;
+				shown = { ...f };
+				return;
+			}
+			restoredKey = null;
+			if (shown && !loading && narrows(shown, f)) narrow();
+			else load();
+		});
 	});
 
-	// Tant que des documents sont en traitement, la liste se met à jour toute seule.
+	// Tant que des documents sont en traitement, la liste déjà chargée se met à jour
+	// toute seule, sans revenir en haut.
+	async function refresh() {
+		const g = gen;
+		try {
+			const r = await request({ limit: Math.min(Math.max(textItems.length, PAGE_SIZE), 500) });
+			if (g !== gen) return;
+			textItems = r.items;
+			textTotal = r.total;
+		} catch {
+			/* nouvel essai au prochain passage */
+		}
+	}
 	$effect(() => {
-		if (!result.items.some((d) => d.processing_pending)) return;
-		const t = setTimeout(load, 4000);
+		if (!items.some((d) => d.processing_pending)) return;
+		const t = setTimeout(refresh, 4000);
 		return () => clearTimeout(t);
 	});
 
@@ -162,7 +410,7 @@
 	}
 
 	// --- Classement enchaîné ---
-	async function startQueue(mode: 'inbox' | 'review') {
+	async function startQueue(mode: queue.QueueMode) {
 		queue.resetQueue(mode);
 		const r = await queue.next(mode);
 		if (r.id) goto(queue.queueUrl(mode, r.id));
@@ -177,10 +425,10 @@
 	const MAX_EMAIL = 50;
 	let emailIds = $state<string[] | null>(null);
 	let zipUrl = $derived(`/api/v1/documents/archive?ids=${[...selected].join(',')}`);
-	let allSelected = $derived(result.items.length > 0 && result.items.every((d) => selected.has(d.id)));
+	let allSelected = $derived(items.length > 0 && items.every((d) => selected.has(d.id)));
 	function toggleAll() {
-		if (allSelected) for (const d of result.items) selected.delete(d.id);
-		else for (const d of result.items) selected.add(d.id);
+		if (allSelected) for (const d of items) selected.delete(d.id);
+		else for (const d of items) selected.add(d.id);
 	}
 	$effect(() => {
 		void filters;
@@ -200,12 +448,20 @@
 		if (bulk.correspondent) body.correspondent_id = bulk.correspondent === NONE ? null : bulk.correspondent;
 		if (bulk.addTag) body.add_tag_ids = [bulk.addTag];
 		if (bulk.removeTag) body.remove_tag_ids = [bulk.removeTag];
-		if (bulk.status) body.status = bulk.status;
 		if (bulk.folder) body.folder_id = bulk.folder;
+		const validate = bulk.status === 'confirm';
 		bulkBusy = true;
 		error = '';
 		try {
-			bulkReport = await api.post<BulkResult>('/documents/bulk', body);
+			if (Object.keys(body).length > 1) bulkReport = await api.post<BulkResult>('/documents/bulk', body);
+			else bulkReport = { updated: 0, errors: [] };
+			// Valider : après les modifications, les valeurs retenues deviennent finales.
+			if (validate) {
+				const failed = new Set(bulkReport.errors.map((e) => e.id));
+				const ids = [...selected].filter((i) => !failed.has(i));
+				const r = await api.post<{ confirmed: number; errors: BulkResult['errors'] }>('/documents/confirm', { ids });
+				bulkReport = { updated: Math.max(bulkReport.updated, r.confirmed), errors: [...bulkReport.errors, ...r.errors] };
+			}
 			bulk = { category: NO_CHANGE, correspondent: NO_CHANGE, addTag: '', removeTag: '', status: '', folder: '' };
 			selected.clear();
 			for (const e of bulkReport.errors) selected.add(e.id);
@@ -218,7 +474,7 @@
 	}
 
 	async function mergeSelected() {
-		const docs = result.items.filter((d) => selected.has(d.id));
+		const docs = items.filter((d) => selected.has(d.id));
 		if (docs.length < 2) return;
 		const [target, ...sources] = docs;
 		const ok = await ask({
@@ -243,9 +499,10 @@
 
 	const tabs = [
 		{ label: 'Tous', status: '', trash: false },
-		{ label: statusLabels.inbox, status: 'inbox', trash: false },
-		{ label: statusLabels.review, status: 'review', trash: false },
-		{ label: statusLabels.filed, status: 'filed', trash: false },
+		{ label: statusLabels.unconfirmed, status: 'unconfirmed', trash: false },
+		{ label: statusLabels.auto, status: 'auto', trash: false },
+		{ label: statusLabels.sample, status: 'sample', trash: false },
+		{ label: statusLabels.confirmed, status: 'confirmed', trash: false },
 		{ label: 'Corbeille', status: '', trash: true }
 	];
 </script>
@@ -271,10 +528,17 @@
 	<Dropzone onuploaded={() => load()} />
 {/if}
 
-{#if done === 'inbox' || done === 'review'}
+{#if toCheck && filters.status !== 'sample' && !filters.trash && canWrite}
+	<p class="card to-check row">
+		<span>{texts.list.toCheck(toCheck)}</span>
+		<button class="small" onclick={() => startQueue('sample')}>{texts.list.startCheck}</button>
+	</p>
+{/if}
+
+{#if done === 'unconfirmed' || done === 'sample'}
 	<p class="success">
-		{done === 'inbox' ? 'Plus aucun document à classer' : 'Plus aucun document à vérifier'}{result.total
-			? ` (hors documents passés : ${result.total} restant${result.total > 1 ? 's' : ''})`
+		{done === 'unconfirmed' ? 'Plus aucun document non confirmé' : 'Plus aucun document à contrôler'}{textTotal
+			? ` (hors documents passés : ${textTotal} restant${textTotal > 1 ? 's' : ''})`
 			: ''}.
 	</p>
 {/if}
@@ -315,9 +579,12 @@
 </div>
 
 <div class="row filters">
-	{#if canWrite && (filters.status === 'inbox' || filters.status === 'review') && !filters.trash && result.total}
-		<button onclick={() => startQueue(filters.status as 'inbox' | 'review')}
-			>{filters.status === 'inbox' ? 'Classer un par un' : 'Revoir un par un'}</button
+	{#if isAdmin && filters.trash && textTotal}
+		<button class="danger" onclick={emptyTrash}>Vider la corbeille</button>
+	{/if}
+	{#if canWrite && queue.isQueueMode(filters.status) && !filters.trash && textTotal}
+		<button onclick={() => startQueue(filters.status as queue.QueueMode)}
+			>{filters.status === 'unconfirmed' ? 'Classer un par un' : 'Contrôler un par un'}</button
 		>
 	{/if}
 	<select
@@ -365,7 +632,7 @@
 		<option value="title">Titre</option>
 		<option value="added_asc">Ajout ancien</option>
 	</select>
-	{#if filters.q && result.semantic !== undefined}
+	{#if filters.q && semanticAvail}
 		<label
 			class="inline semantic"
 			title="Trouve aussi les documents proches par le sens, sans les mots cherchés. Décochée : plein texte seul."
@@ -445,6 +712,13 @@
 				<label class="row nowrap"
 					><input
 						type="checkbox"
+						checked={filters.missing_required}
+						onchange={(e) => setFilter({ missing_required: e.currentTarget.checked })}
+					/> {texts.list.missingRequired}</label
+				>
+				<label class="row nowrap"
+					><input
+						type="checkbox"
 						checked={filters.doubtful}
 						onchange={(e) => setFilter({ doubtful: e.currentTarget.checked })}
 					/> Lecture douteuse</label
@@ -452,9 +726,9 @@
 				<label class="row nowrap"
 					><input
 						type="checkbox"
-						checked={filters.ai_gap}
-						onchange={(e) => setFilter({ ai_gap: e.currentTarget.checked })}
-					/> Écart avec l’IA</label
+						checked={filters.ai_failed}
+						onchange={(e) => setFilter({ ai_failed: e.currentTarget.checked })}
+					/> Échec de l’IA</label
 				>
 			</fieldset>
 		</div>
@@ -562,7 +836,7 @@
 			</select>
 			<select aria-label="État" bind:value={bulk.status}>
 				<option value="">État : inchangé</option>
-				{#each Object.entries(statusLabels) as [value, label] (value)}<option {value}>{label}</option>{/each}
+				<option value="confirm">Valider</option>
 			</select>
 			{#if folders.length}
 				<select aria-label="Dossier" bind:value={bulk.folder}>
@@ -577,12 +851,19 @@
 {/if}
 
 {#if error}<p class="error">{error}</p>{/if}
+{#if notice}<p class="success">{notice}</p>{/if}
 
 <div class="card table-wrap">
 	<p class="muted count">
-		{loading ? 'Chargement…' : `${result.total} document${result.total > 1 ? 's' : ''}`}
+		{#if loading}
+			Chargement…
+		{:else}
+			{textTotal} document{textTotal > 1 ? 's' : ''}{#if meaningTotal}
+				+ {meaningTotal} par le sens{#if !textDone}, à la suite{/if}{/if}{#if meaningPending}
+				· recherche par le sens…{/if}
+		{/if}
 	</p>
-	{#if result.items.length}
+	{#if items.length}
 		<table>
 			<thead>
 				<tr>
@@ -593,15 +874,15 @@
 					{/if}
 					<th class="thumb-col"></th>
 					<th>Titre</th>
+					<th>Date</th>
 					<th>Catégorie</th>
 					<th>Correspondant</th>
-					<th>Date</th>
 					<th>Étiquettes</th>
-					<th>{filters.trash ? 'Supprimé le' : 'Ajouté le'}</th>
+					<th class:muted={!filters.trash}>{filters.trash ? 'Supprimé le' : 'Ajouté le'}</th>
 				</tr>
 			</thead>
 			<tbody>
-				{#each result.items as d (d.id)}
+				{#each items as d (d.id)}
 					<tr class:selected={selected.has(d.id)}>
 						{#if selectable}
 							<td class="check-col"
@@ -619,7 +900,9 @@
 						<td>
 							<a href="/documents/{d.id}">{d.title}</a>
 							{#if d.processing_pending}<span class="badge">Traitement…</span>{/if}
-							{#if d.status !== 'filed'}<span class="badge">{statusLabels[d.status]}</span>{/if}
+							{#if d.status !== 'confirmed'}<span class="badge" class:sample={d.status === 'sample'}
+									>{statusLabels[d.status]}</span
+								>{/if}
 							{#if d.file_count > 1}<span class="muted"> · {d.file_count} fichiers</span>{/if}
 							{#if d.snippet?.trim()}
 								<p class="snippet">
@@ -627,9 +910,9 @@
 								</p>
 							{/if}
 						</td>
+						<td class="nowrap">{formatDay(d.document_date)}</td>
 						<td>{catalog.category(d.category_id)?.name ?? ''}</td>
 						<td>{catalog.correspondent(d.correspondent_id)?.name ?? ''}</td>
-						<td class="nowrap">{formatDay(d.document_date)}</td>
 						<td>
 							<div class="row tags">
 								{#each d.tag_ids as id (id)}
@@ -638,29 +921,18 @@
 								{/each}
 							</div>
 						</td>
-						<td class="muted nowrap">{formatDate(d.deleted_at ?? d.created_at)}</td>
+						{#if d.deleted_at}
+							<td class="nowrap">{formatDate(d.deleted_at)}</td>
+						{:else}
+							<td class="muted nowrap" title={formatDate(d.created_at)}>{formatDateOnly(d.created_at)}</td>
+						{/if}
 					</tr>
 				{/each}
 			</tbody>
 		</table>
 	{/if}
-	{#if result.total > PAGE_SIZE}
-		<div class="row pager">
-			<button
-				class="secondary small"
-				disabled={filters.offset === 0}
-				onclick={() => setFilter({ offset: Math.max(0, filters.offset - PAGE_SIZE) })}
-				>Précédents</button
-			>
-			<span class="muted"
-				>{filters.offset + 1}–{Math.min(filters.offset + PAGE_SIZE, result.total)} sur {result.total}</span
-			>
-			<button
-				class="secondary small"
-				disabled={filters.offset + PAGE_SIZE >= result.total}
-				onclick={() => setFilter({ offset: filters.offset + PAGE_SIZE })}>Suivants</button
-			>
-		</div>
+	{#if more}
+		<p class="muted more" bind:this={sentinel}>Chargement de la suite…</p>
 	{/if}
 </div>
 
@@ -785,8 +1057,16 @@
 	.bulk .row + .row {
 		margin-top: 0.5rem;
 	}
-	.pager {
-		justify-content: center;
-		margin-top: 0.75rem;
+	.more {
+		text-align: center;
+		margin: 0.75rem 0 0;
+	}
+	.to-check {
+		justify-content: space-between;
+		border-left: 4px solid var(--warning, #c80);
+	}
+	.badge.sample {
+		border-color: var(--warning, #c80);
+		font-weight: 600;
 	}
 </style>

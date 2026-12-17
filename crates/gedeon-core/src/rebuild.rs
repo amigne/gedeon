@@ -3,12 +3,12 @@
 //! sauvegarde exploitable.
 //!
 //! Sont reconstruits : documents, fichiers, catégories, correspondants, étiquettes,
-//! champs et leurs valeurs, dossiers (titre seulement), liens, identifiants d'origine. Sont perdus : comptes
+//! champs et leurs valeurs, dossiers (titre seulement), envois, liens, identifiants d'origine. Sont perdus : comptes
 //! (à recréer), alias, règles, sources, couleurs d'étiquettes, champs requis par
 //! catégorie, dates et notes des dossiers, journal. Le texte est réextrait en tâche
 //! de fond.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -18,7 +18,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::storage::Storage;
-use crate::{Error, Result, jobs};
+use crate::{Error, Result, candidates, jobs};
 
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
@@ -51,6 +51,9 @@ struct Meta {
     notes: String,
     #[serde(default)]
     folders: Vec<MetaFolder>,
+    /// Envoi (issue #4) ; absent des fichiers écrits avant.
+    #[serde(default)]
+    shipment: Option<Uuid>,
     #[serde(default)]
     links: Vec<MetaLink>,
     files: Vec<MetaFile>,
@@ -58,9 +61,55 @@ struct Meta {
     source: Option<String>,
     #[serde(default)]
     external_refs: Vec<crate::documents::ExternalRef>,
+    /// Origine du titre (issue #91) ; absente des fichiers écrits avant.
+    #[serde(default)]
+    title_source: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     deleted_at: Option<DateTime<Utc>>,
+    /// Confirmation humaine (F-64) ; absente des fichiers écrits avant.
+    #[serde(default)]
+    confirmed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    confirmed_by: Option<String>,
+    /// Origine et score de chaque valeur retenue.
+    #[serde(default)]
+    values: MetaValues,
+}
+
+#[derive(Deserialize, Default)]
+struct MetaValues {
+    category: Option<Provenance>,
+    correspondent: Option<Provenance>,
+    document_date: Option<Provenance>,
+    #[serde(default)]
+    tags: HashMap<String, Provenance>,
+    #[serde(default)]
+    fields: HashMap<String, Provenance>,
+}
+
+#[derive(Deserialize, Clone)]
+struct Provenance {
+    origin: String,
+    score: f64,
+}
+
+/// Candidat reconstitué d'une valeur retenue : son origine et son score, sinon
+/// `fallback` (fichier écrit avant F-64).
+fn candidate(
+    key: candidates::Key,
+    value: candidates::Val,
+    p: Option<&Provenance>,
+    fallback: (candidates::Source, f32),
+) -> candidates::New {
+    let (source, confidence) = p
+        .and_then(|p| {
+            #[allow(clippy::cast_possible_truncation)]
+            let c = (p.score / 100.0).clamp(0.0, 1.0) as f32;
+            candidates::Source::from_origin(&p.origin).map(|s| (s, c))
+        })
+        .unwrap_or(fallback);
+    candidates::New::new(key, value, source, "rebuild", confidence)
 }
 
 #[derive(Deserialize)]
@@ -93,9 +142,41 @@ struct MetaFile {
     mime_type: String,
     size: i64,
     sha256: String,
+    /// Texte relu par l'IA et validé, par numéro de page du fichier.
+    #[serde(default)]
+    reread: BTreeMap<String, Value>,
 }
 
-const STATUSES: &[&str] = &["inbox", "filed", "review"];
+/// Texte relu restauré : numéros de page valides et textes seulement (au plus la
+/// taille d'une page relue raisonnable), le reste est ignoré.
+fn reread_of(f: &MetaFile) -> (Value, usize) {
+    let mut out = serde_json::Map::new();
+    let mut dropped = 0;
+    for (page, text) in &f.reread {
+        let valid_page = page.parse::<u32>().is_ok_and(|n| {
+            n >= 1
+                && f.page_count.is_none_or(|c| i64::from(n) <= i64::from(c))
+                && *page == n.to_string()
+        });
+        match text.as_str() {
+            Some(t) if valid_page && t.len() <= 200_000 => {
+                out.insert(page.clone(), Value::String(t.to_owned()));
+            }
+            _ => dropped += 1,
+        }
+    }
+    (Value::Object(out), dropped)
+}
+
+/// États reconnus, et anciens états (avant F-64) convertis.
+fn status_of(s: &str) -> &'static str {
+    match s {
+        "confirmed" | "filed" => "confirmed",
+        "auto" => "auto",
+        "sample" => "sample",
+        _ => "unconfirmed",
+    }
+}
 const FIELD_KINDS: &[&str] = &["text", "number", "monetary", "date", "select", "boolean"];
 
 /// Catalogue reconstruit au fil des documents (noms insensibles à la casse).
@@ -107,6 +188,7 @@ struct Catalog {
     fields: HashMap<String, (Uuid, String)>,
     choices: HashMap<Uuid, Vec<String>>,
     folders: HashMap<Uuid, ()>,
+    shipments: std::collections::HashSet<Uuid>,
 }
 
 async fn named(
@@ -175,6 +257,8 @@ fn document_dirs(root: &Path) -> Result<Vec<(String, Uuid)>> {
 /// Reconstruit la base depuis l'arborescence. La base ne doit contenir ni document
 /// ni dossier (un compte administrateur et le catalogue initial peuvent exister).
 pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Result<Report> {
+    // Valeurs importées sans origine connue : confiance réglée de l'import.
+    let import_conf = candidates::pct(candidates::settings(pool).await?.conf_import);
     for t in ["documents", "folders"] {
         let used: bool = sqlx::query_scalar(&format!("SELECT EXISTS (SELECT 1 FROM {t})"))
             .fetch_one(pool)
@@ -247,11 +331,15 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
                 .push(format!("{rel} : métadonnées incohérentes, dossier ignoré"));
             continue;
         }
-        let status = if STATUSES.contains(&meta.status.as_str()) {
-            meta.status.as_str()
+        let status = status_of(&meta.status);
+        // Valeurs sans origine connue (fichier antérieur à F-64) : humaines si le
+        // document est confirmé ou n'a pas été importé, importées sinon.
+        let fallback = if status != "confirmed" && !meta.external_refs.is_empty() {
+            (candidates::Source::Import, import_conf)
         } else {
-            "inbox"
+            (candidates::Source::Human, 1.0)
         };
+        let mut found: Vec<candidates::New> = Vec::new();
         let title: String = meta.title.trim().chars().take(300).collect();
         let title = if title.is_empty() {
             "Document".to_owned()
@@ -320,6 +408,21 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
                     .push(format!("{rel}/{} : fichier manquant", f.name));
                 continue;
             }
+            // Type redétecté d'après le contenu : celui de metadata.json n'est pas cru
+            // sur parole (fichier modifié, archive forgée).
+            let Some((mime, charset)) = sniff(&dir.join(&f.name), &f.original_name).await else {
+                report.warnings.push(format!(
+                    "{rel}/{} : type de fichier non reconnu, fichier ignoré",
+                    f.name
+                ));
+                continue;
+            };
+            if mime != f.mime_type {
+                report.warnings.push(format!(
+                    "{rel}/{} : type « {} » corrigé en « {mime} » d'après le contenu",
+                    f.name, f.mime_type
+                ));
+            }
             let ocr = match &f.ocr_name {
                 Some(o)
                     if ok_name(o) && tokio::fs::try_exists(dir.join(o)).await.unwrap_or(false) =>
@@ -328,7 +431,7 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
                 }
                 _ => None,
             };
-            files.push((f, sha, ocr));
+            files.push((f, sha, ocr, mime, charset));
         }
         if files.is_empty() {
             report
@@ -337,10 +440,22 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
             continue;
         }
 
+        // Origine du titre : celle du fichier, sinon déduite avec prudence.
+        let title_source = meta
+            .title_source
+            .as_deref()
+            .and_then(crate::titles::Source::parse)
+            .unwrap_or_else(|| {
+                crate::titles::infer(
+                    &title,
+                    meta.files.first().map(|f| f.original_name.as_str()),
+                    meta.source.as_deref() == Some("mayan") || !meta.external_refs.is_empty(),
+                )
+            });
         sqlx::query(
             "INSERT INTO documents (id, title, category_id, correspondent_id, document_date, notes,
-                status, storage_path, source, created_at, updated_at, deleted_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7::document_status, $8, $9, $10, $11, $12)",
+                status, storage_path, source, created_at, updated_at, deleted_at, title_source)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::document_status, $8, $9, $10, $11, $12, $13)",
         )
         .bind(meta.id)
         .bind(&title)
@@ -354,9 +469,59 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
         .bind(meta.created_at)
         .bind(meta.updated_at)
         .bind(meta.deleted_at)
+        .bind(title_source.as_str())
         .execute(&mut *tx)
         .await?;
         report.documents += 1;
+        if status == "confirmed" {
+            sqlx::query(
+                "UPDATE documents SET confirmed_at = coalesce($2, updated_at), confirmed_by_name = $3,
+                     confirmed_by = (SELECT id FROM users WHERE lower(username) = lower($3))
+                 WHERE id = $1",
+            )
+            .bind(meta.id)
+            .bind(meta.confirmed_at)
+            .bind(meta.confirmed_by.as_deref())
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(c) = category {
+            found.push(candidate(
+                candidates::Key::Category,
+                candidates::Val::Id(c),
+                meta.values.category.as_ref(),
+                fallback,
+            ));
+        }
+        if let Some(c) = correspondent {
+            found.push(candidate(
+                candidates::Key::Correspondent,
+                candidates::Val::Id(c),
+                meta.values.correspondent.as_ref(),
+                fallback,
+            ));
+        }
+        if let Some(d) = meta.document_date {
+            found.push(candidate(
+                candidates::Key::Date,
+                candidates::Val::Date(d),
+                meta.values.document_date.as_ref(),
+                fallback,
+            ));
+        }
+        if let Some(sh) = meta.shipment {
+            if cat.shipments.insert(sh) {
+                sqlx::query("INSERT INTO shipments (id) VALUES ($1)")
+                    .bind(sh)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query("UPDATE documents SET shipment_id = $2 WHERE id = $1")
+                .bind(meta.id)
+                .bind(sh)
+                .execute(&mut *tx)
+                .await?;
+        }
         for r in &meta.external_refs {
             sqlx::query(
                 "INSERT INTO document_external_refs (system, external_id, document_id, imported_at)
@@ -370,28 +535,38 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
             .await?;
         }
 
-        for (pos, (f, sha, ocr)) in files.into_iter().enumerate() {
+        for (pos, (f, sha, ocr, mime, charset)) in files.into_iter().enumerate() {
             let id = f.id.unwrap_or_else(Uuid::now_v7);
             let thumb = tokio::fs::try_exists(storage.thumbnail_path(id))
                 .await
                 .unwrap_or(false);
+            let (reread, dropped) = reread_of(f);
+            if dropped > 0 {
+                report.warnings.push(format!(
+                    "{rel}/{} : {dropped} page(s) relue(s) illisible(s), ignorée(s)",
+                    f.name
+                ));
+            }
             sqlx::query(
                 "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
-                    mime_type, size, sha256, created_at, ocr_name, page_count, has_thumbnail)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                    mime_type, size, sha256, created_at, ocr_name, page_count, has_thumbnail, reread,
+                    charset)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
             )
             .bind(id)
             .bind(meta.id)
             .bind(i32::try_from(pos).unwrap_or(i32::MAX))
             .bind(&f.original_name)
             .bind(&f.name)
-            .bind(&f.mime_type)
+            .bind(mime)
             .bind(f.size)
             .bind(sha)
             .bind(meta.created_at)
             .bind(ocr)
             .bind(f.page_count)
             .bind(thumb)
+            .bind(reread)
+            .bind(charset)
             .execute(&mut *tx)
             .await?;
             report.files += 1;
@@ -404,6 +579,12 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
+            found.push(candidate(
+                candidates::Key::Tag(id),
+                candidates::Val::Tag(true),
+                meta.values.tags.get(t),
+                fallback,
+            ));
         }
 
         for f in &meta.fields {
@@ -453,7 +634,15 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
                 .bind(&f.value)
                 .execute(&mut *tx)
                 .await?;
+            found.push(candidate(
+                candidates::Key::Custom(field_id),
+                candidates::Val::Json(f.value.clone()),
+                meta.values.fields.get(name),
+                fallback,
+            ));
         }
+        // Valeurs retenues : seuls candidats conservés dans metadata.json (F-64).
+        candidates::add(&mut tx, meta.id, &found).await?;
 
         for (pos, folder) in meta.folders.iter().enumerate() {
             if let std::collections::hash_map::Entry::Vacant(e) = cat.folders.entry(folder.id) {
@@ -512,7 +701,7 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
         .rows_affected();
         report.links += n;
     }
-    // Texte, suggestions et index : réextraits en tâche de fond.
+    // Texte, candidats de Gedeon, état et index : recalculés en tâche de fond.
     sqlx::query("INSERT INTO jobs (kind, document_id, priority) SELECT $1, id, $2 FROM documents")
         .bind(jobs::PROCESS_DOCUMENT)
         .bind(jobs::PRIORITY_BACKGROUND)
@@ -523,4 +712,34 @@ pub async fn rebuild(pool: &PgPool, storage: &Storage, data_dir: &Path) -> Resul
         .await?;
     tx.commit().await?;
     Ok(report)
+}
+
+/// Type MIME d'un fichier stocké, d'après ses premiers octets (types acceptés au dépôt).
+async fn sniff(
+    path: &std::path::Path,
+    original_name: &str,
+) -> Option<(&'static str, Option<&'static str>)> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await.ok()?;
+    // Le fichier entier (5 Mo au plus) départage un texte d'un fichier binaire ; le
+    // début suffit pour les autres types.
+    let mut bytes = Vec::new();
+    file.take(crate::plaintext::MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    let text = if bytes.len() > crate::plaintext::MAX_BYTES {
+        None
+    } else {
+        crate::plaintext::charset(&bytes)
+    };
+    let head = &bytes[..bytes.len().min(8192)];
+    let (mime, _) = crate::storage::detect_mime(head, text, original_name)?;
+    Some((
+        mime,
+        (mime == "text/plain")
+            .then_some(text)
+            .flatten()
+            .map(crate::plaintext::Charset::name),
+    ))
 }

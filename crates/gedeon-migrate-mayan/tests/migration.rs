@@ -152,6 +152,9 @@ url = "URL"
 token_file = "TOKEN_FILE"
 concurrency = 3
 
+[import]
+date_fallback = "created"
+
 [document_types]
 "Invoices" = { category = "Facture" }
 "Contracts" = { category = "Contrat" }
@@ -199,6 +202,11 @@ struct Env {
 }
 
 async fn setup() -> Env {
+    setup_with("").await
+}
+
+/// Environnement dont le fichier de correspondances est complété par `extra`.
+async fn setup_with(extra: &str) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let storage = Storage::new(dir.path().join("data"));
     storage.init().await.unwrap();
@@ -279,7 +287,7 @@ async fn setup() -> Env {
 
     let token = dir.path().join("token");
     std::fs::write(&token, format!("{TOKEN}\n")).unwrap();
-    let raw = MAPPING
+    let raw = format!("{MAPPING}{extra}")
         .replace("URL", &format!("http://{addr}"))
         .replace("TOKEN_FILE", &token.to_string_lossy());
     let mapping: MappingConfig = toml::from_str(&raw).unwrap();
@@ -304,6 +312,7 @@ async fn go(env: &Env, pool: &PgPool, dry_run: bool) -> Report {
             dry_run,
             limit: None,
             with_text: true,
+            wait: false,
             stop: Arc::new(AtomicBool::new(false)),
             progress: false,
         },
@@ -379,6 +388,13 @@ async fn migration_complete(pool: PgPool) {
     assert_eq!(count(&pool, "document_external_refs").await, 0);
     let unrecognized = &r.unrecognized["cabinets"];
     assert_eq!(unrecognized["Maison/Travaux"], 1);
+    // Estimation du coût de l'IA (désactivée ici : aucun appel prévu).
+    let ai = r.ai.as_ref().unwrap();
+    assert_eq!(ai.documents, 4);
+    assert!(!ai.enabled);
+    assert!(ai.max_micros >= ai.likely_micros && ai.likely_micros > 0);
+    assert!(r.summary().contains("aucun appel"), "{}", r.summary());
+    assert!(r.states.is_empty());
 
     // 2. Import.
     let r = go(&env, &pool, false).await;
@@ -388,6 +404,13 @@ async fn migration_complete(pool: PgPool) {
     assert!(r.errors[0].message.contains("empreinte"));
     assert_eq!(count(&pool, "documents").await, 3);
     assert_eq!(count(&pool, "document_external_refs").await, 4);
+    // Rapport final : états calculés après la lecture par Gedeon (ici, pas encore lus).
+    assert_eq!(
+        r.states.get("en cours de lecture"),
+        Some(&3),
+        "{:?}",
+        r.states
+    );
 
     // Document fusionné (Mayan 1 + 2).
     let d1 = doc_by_ref(&pool, 1).await;
@@ -407,7 +430,23 @@ async fn migration_complete(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(title, "Facture électricité février");
-    assert_eq!(status, "filed");
+    // Plus de statut décidé par l'outil : non confirmé, l'état est calculé par Gedeon
+    // après la lecture du document (F-64).
+    assert_eq!(status, "unconfirmed");
+    let cands: Vec<(String, String, String, f32)> = sqlx::query_as(
+        "SELECT field, source::text, method, confidence FROM document_candidates
+         WHERE document_id = $1 AND field IN ('category', 'correspondent', 'date')
+         ORDER BY field",
+    )
+    .bind(d1)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cands.len(), 3, "{cands:?}");
+    for (_, source, method, confidence) in &cands {
+        assert_eq!((source.as_str(), method.as_str()), ("import", "migration"));
+        assert!((confidence - 0.75).abs() < 1e-6);
+    }
     assert_eq!(source, "mayan");
     assert_eq!(date, chrono::NaiveDate::from_ymd_opt(2024, 2, 1));
     assert_eq!(
@@ -419,6 +458,13 @@ async fn migration_complete(pool: PgPool) {
         tags_of(&pool, d1).await,
         vec!["Alice", "from:mayan", "Impôts:2024"]
     );
+    // Étiquette de provenance : technique, ignorée par le garde-fou (issue #88).
+    let technical: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM tags WHERE technical ORDER BY name")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(technical, ["from:mayan"]);
     let (cat, corr): (String, String) = sqlx::query_as(
         "SELECT c.name, k.name FROM documents d JOIN categories c ON c.id = d.category_id
          JOIN correspondents k ON k.id = d.correspondent_id WHERE d.id = $1",
@@ -466,14 +512,26 @@ async fn migration_complete(pool: PgPool) {
     .unwrap();
     assert_eq!(meta["external_refs"].as_array().unwrap().len(), 2);
 
-    // Non classé dans Mayan → à classer ; tag d'événement et cabinet → dossiers.
+    // Non classé dans Mayan → non confirmé ; tag d'événement et cabinet → dossiers.
     let d3 = doc_by_ref(&pool, 3).await;
     let status: String = sqlx::query_scalar("SELECT status::text FROM documents WHERE id = $1")
         .bind(d3)
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(status, "inbox");
+    assert_eq!(status, "unconfirmed");
+    // Sans date trouvée : la date de création Mayan, à confiance réduite (50 %).
+    let (date, confidence): (chrono::NaiveDate, f32) = sqlx::query_as(
+        "SELECT d.document_date, c.confidence FROM documents d
+         JOIN document_candidates c ON c.document_id = d.id AND c.field = 'date'
+         WHERE d.id = $1",
+    )
+    .bind(d3)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(date, chrono::NaiveDate::from_ymd_opt(2019, 3, 4).unwrap());
+    assert!((confidence - 0.5).abs() < 1e-6, "{confidence}");
     let folders: Vec<(String, Option<chrono::NaiveDate>)> = sqlx::query_as(
         "SELECT f.title, f.folder_date FROM folders f JOIN folder_documents fd ON fd.folder_id = f.id
          WHERE fd.document_id = $1 ORDER BY f.title",
@@ -493,17 +551,16 @@ async fn migration_complete(pool: PgPool) {
         ]
     );
 
-    // Date aberrante → à vérifier, avec l'écart pour l'écran de revue.
+    // Date aberrante → non confirmé, la remarque reste dans les notes.
     let d4 = doc_by_ref(&pool, 4).await;
-    let (status, review): (String, Value) =
-        sqlx::query_as("SELECT status::text, review_notes FROM documents WHERE id = $1")
+    let (status, notes): (String, String) =
+        sqlx::query_as("SELECT status::text, notes FROM documents WHERE id = $1")
             .bind(d4)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(status, "review");
-    assert_eq!(review[0]["field"], "migration");
-    assert!(review[0]["message"].as_str().unwrap().contains("aberrante"));
+    assert_eq!(status, "unconfirmed");
+    assert!(notes.contains("aberrante"), "{notes}");
 
     // 3. Nouvelle exécution : rien de nouveau (idempotence).
     let r = go(&env, &pool, false).await;
@@ -535,4 +592,131 @@ async fn migration_complete(pool: PgPool) {
     assert_eq!(r.created, 0);
     assert_eq!(r.deleted_in_gedeon, 1);
     assert_eq!(count(&pool, "documents").await, 2);
+}
+
+async fn description(pool: &PgPool, name: &str) -> Option<Option<String>> {
+    sqlx::query_scalar("SELECT description FROM categories WHERE lower(name) = lower($1)")
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn section_categories(pool: PgPool) {
+    // Section facultative [categories] : catégories créées même sans document, et
+    // description écrite seulement là où Gedeon n'en a pas encore.
+    let env = setup_with(
+        r#"
+[categories]
+"Information" = { description = "Communication collective non nominative, par exemple une circulaire d'école." }
+"facture" = { description = "Demande de paiement   d'un fournisseur." }
+"Courrier" = { description = "Ne remplace pas la description saisie dans Gedeon." }
+"Quittance" = {}
+"#,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE categories SET description = 'Lettre personnelle.' WHERE name = 'Courrier'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Simulation : comptée, rien d'écrit.
+    let r = go(&env, &pool, true).await;
+    assert_eq!(r.catalog.categories, 2, "{}", r.summary());
+    assert_eq!(r.catalog.descriptions, 2, "{}", r.summary());
+    assert!(
+        r.summary()
+            .contains("Descriptions de catégorie à écrire : 2")
+    );
+    assert_eq!(description(&pool, "Information").await, None);
+    assert_eq!(description(&pool, "Facture").await, Some(None));
+
+    // Import : Information et Quittance créées ; Facture complétée (casse ignorée,
+    // espaces réduits) ; Courrier inchangée.
+    let r = go(&env, &pool, false).await;
+    assert_eq!(r.catalog.categories, 2, "{}", r.summary());
+    assert_eq!(r.catalog.descriptions, 2, "{}", r.summary());
+    assert_eq!(
+        description(&pool, "Information").await,
+        Some(Some(
+            "Communication collective non nominative, par exemple une circulaire d'école.".into()
+        ))
+    );
+    assert_eq!(
+        description(&pool, "Facture").await,
+        Some(Some("Demande de paiement d'un fournisseur.".into()))
+    );
+    assert_eq!(
+        description(&pool, "Courrier").await,
+        Some(Some("Lettre personnelle.".into()))
+    );
+    assert_eq!(description(&pool, "Quittance").await, Some(None));
+
+    // Nouvelle exécution : rien à créer ni à compléter.
+    let r = go(&env, &pool, false).await;
+    assert_eq!(r.catalog.categories, 0, "{}", r.summary());
+    assert_eq!(r.catalog.descriptions, 0, "{}", r.summary());
+}
+
+/// Corps de courriel enregistré par Mayan en texte brut Latin-1 (issue #2) : importé
+/// comme fichier texte. Un document en échec ne laisse aucune trace : la relance le
+/// reprend.
+#[sqlx::test(migrations = "../../migrations")]
+async fn corps_de_courriel_en_latin1_repris_a_la_relance(pool: PgPool) {
+    let env = setup().await;
+    let body = b"Bonjour,\r\nVeuillez trouver le re\xE7u d'ao\xFBt : 12 \x80.\r\n".to_vec();
+    let checksum = sha256_hex(&env.storage, &body).await;
+    {
+        let mut docs = env.docs.lock().unwrap();
+        docs.retain(|d| d.id == 4);
+        docs.push(Doc {
+            id: 7,
+            label: "Message du 3 août",
+            doc_type: "Unsorted",
+            filename: "email_message.txt",
+            checksum,
+            data: body.clone(),
+            metadata: vec![],
+            tags: vec![],
+            cabinets: vec![],
+            pages: vec![],
+        });
+    }
+    let options = |max_file_size| Options {
+        mapping: &env.mapping,
+        pool: &pool,
+        storage: &env.storage,
+        max_file_size,
+        dry_run: false,
+        limit: None,
+        with_text: false,
+        wait: false,
+        stop: Arc::new(AtomicBool::new(false)),
+        progress: false,
+    };
+
+    // 1. Échec (ici, fichier plus grand que la limite) : rien n'est créé.
+    let r = run(&env.client, options(40)).await.unwrap();
+    assert_eq!(r.created, 1, "{}", r.summary());
+    assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+    assert_eq!(r.errors[0].mayan_ids, vec![7]);
+    assert_eq!(count(&pool, "documents").await, 1);
+
+    // 2. Relance : le document en échec est importé, l'autre n'est pas dupliqué.
+    let r = run(&env.client, options(10 << 20)).await.unwrap();
+    assert_eq!(r.created, 1, "{}", r.summary());
+    assert_eq!(r.already_imported, 1);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    let id = doc_by_ref(&pool, 7).await;
+    let (mime, size): (String, i64) =
+        sqlx::query_as("SELECT mime_type, size FROM document_files WHERE document_id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(mime, "text/plain");
+    assert_eq!(size, i64::try_from(body.len()).unwrap());
 }

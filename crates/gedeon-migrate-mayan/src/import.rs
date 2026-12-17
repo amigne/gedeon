@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, anyhow, bail};
 use chrono::Utc;
+use gedeon_core::candidates::{self, Key, New, Source, Val};
 use gedeon_core::catalog::{self, Field, FieldKind};
 use gedeon_core::storage::{self, StagedFile, Storage};
 use gedeon_core::text::fold;
@@ -13,7 +14,8 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::mapping::Folder;
+use crate::config::CategoryRule;
+use crate::mapping::{Folder, Origin};
 use crate::plan::{Note, NoteField, Planned};
 
 /// Système d'origine enregistré dans `document_external_refs`.
@@ -24,6 +26,8 @@ pub const SOURCE: &str = "mayan";
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct CatalogCounts {
     pub categories: usize,
+    /// Descriptions de catégorie écrites (section `[categories]`).
+    pub descriptions: usize,
     pub correspondents: usize,
     pub aliases: usize,
     pub tags: usize,
@@ -39,6 +43,8 @@ pub struct Catalog {
     pub tags: HashMap<String, Uuid>,
     pub fields: HashMap<String, Field>,
     pub folders: HashMap<String, Uuid>,
+    /// Catégories ayant déjà une description.
+    pub described: std::collections::HashSet<Uuid>,
 }
 
 impl Catalog {
@@ -62,11 +68,25 @@ impl Catalog {
         for f in catalog::list_fields(pool).await? {
             c.fields.entry(fold(&f.name)).or_insert(f);
         }
+        c.described = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM categories WHERE description IS NOT NULL",
+        )
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
         Ok(c)
     }
 
-    /// Éléments du catalogue nécessaires aux documents planifiés et absents de Gedeon.
-    pub fn missing(&self, plans: &[&Planned], aliases: &BTreeMap<String, Vec<String>>) -> Missing {
+    /// Éléments du catalogue nécessaires aux documents planifiés et absents de Gedeon,
+    /// catégories déclarées dans `[categories]` comprises (avec leur description, si
+    /// la catégorie n'en a pas encore).
+    pub fn missing(
+        &self,
+        plans: &[&Planned],
+        aliases: &BTreeMap<String, Vec<String>>,
+        categories: &BTreeMap<String, CategoryRule>,
+    ) -> Missing {
         let mut m = Missing::default();
         let push = |list: &mut Vec<String>, map: &HashMap<String, Uuid>, name: &str| {
             if !map.contains_key(&fold(name)) && !list.iter().any(|x| fold(x) == fold(name)) {
@@ -108,6 +128,23 @@ impl Catalog {
                 {
                     push(&mut m.correspondents, &self.correspondents, c);
                 }
+            }
+        }
+        for (name, rule) in categories {
+            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            push(&mut m.categories, &self.categories, &name);
+            // Description déjà validée au chargement du fichier.
+            let description = catalog::clean_category_description(rule.description.as_deref())
+                .ok()
+                .flatten();
+            let described = self
+                .categories
+                .get(&fold(&name))
+                .is_some_and(|id| self.described.contains(id));
+            if let Some(d) = description
+                && !described
+            {
+                m.descriptions.push((name, d));
             }
         }
         for (canonical, variants) in aliases {
@@ -163,6 +200,25 @@ impl Catalog {
                 map.insert(fold(name), id);
             }
         }
+        // Description écrite seulement là où il n'y en a pas encore : celle saisie dans
+        // Gedeon l'emporte, et une nouvelle exécution ne change rien.
+        for (name, description) in &m.descriptions {
+            let Some(id) = self.categories.get(&fold(name)).copied() else {
+                continue;
+            };
+            let n = sqlx::query(
+                "UPDATE categories SET description = $2 WHERE id = $1 AND description IS NULL",
+            )
+            .bind(id)
+            .bind(description)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if n == 1 {
+                self.described.insert(id);
+                counts.descriptions += 1;
+            }
+        }
         for f in &m.folders {
             let id = Uuid::now_v7();
             sqlx::query("INSERT INTO folders (id, title, folder_date) VALUES ($1, $2, $3)")
@@ -201,15 +257,31 @@ impl Catalog {
             );
             counts.fields += 1;
         }
+        // Noms et alias existants, par clé de comparaison (sans accents, casse ni
+        // espaces) : un alias qui désigne déjà un correspondant est ignoré, comme dans
+        // le catalogue (issue #71).
+        let existing: Vec<(String, Uuid)> = sqlx::query_as(
+            "SELECT name, id FROM correspondents
+             UNION ALL SELECT alias, correspondent_id FROM correspondent_aliases",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut taken: HashMap<String, Uuid> = existing
+            .into_iter()
+            .map(|(n, id)| (catalog::name_key(&n), id))
+            .collect();
         for (canonical, alias) in &m.aliases {
             let Some(cid) = self.correspondents.get(&fold(canonical)).copied() else {
                 continue;
             };
+            let key = catalog::name_key(alias);
+            if key.is_empty() || taken.contains_key(&key) {
+                continue;
+            }
+            taken.insert(key, cid);
             let n = sqlx::query(
                 "INSERT INTO correspondent_aliases (id, correspondent_id, alias)
-                 SELECT $1, $2, $3
-                 WHERE NOT EXISTS (SELECT 1 FROM correspondents WHERE lower(name) = lower($3))
-                 ON CONFLICT DO NOTHING",
+                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
             )
             .bind(Uuid::now_v7())
             .bind(cid)
@@ -233,12 +305,16 @@ pub struct Missing {
     pub fields: Vec<(String, FieldKind)>,
     #[serde(skip)]
     pub aliases: Vec<(String, String)>,
+    /// Catégorie → description à écrire.
+    #[serde(skip)]
+    pub descriptions: Vec<(String, String)>,
 }
 
 impl Missing {
     pub fn counts(&self) -> CatalogCounts {
         CatalogCounts {
             categories: self.categories.len(),
+            descriptions: self.descriptions.len(),
             correspondents: self.correspondents.len(),
             aliases: self.aliases.len(),
             tags: self.tags.len(),
@@ -379,12 +455,80 @@ pub async fn complete(
     let mut tx = pool.begin().await?;
     add_refs(&mut tx, document_id, &p.mayan_ids).await?;
     add_tags_and_folders(&mut tx, cat, document_id, p).await?;
+    let status: documents::Status =
+        sqlx::query_scalar("SELECT status FROM documents WHERE id = $1")
+            .bind(document_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if status != documents::Status::Confirmed {
+        let confidence = import_confidence(pool).await?;
+        candidates::add(
+            &mut tx,
+            document_id,
+            &tag_candidates(cat, p, Source::Import, confidence),
+        )
+        .await?;
+    }
     tx.commit().await?;
     documents::sync_metadata(pool, storage, document_id).await?;
     Ok(())
 }
 
-/// Écart au format de l'écran de revue (identifiants plutôt que noms).
+/// Confiance des valeurs de Mayan : celle de l'import, réglée dans Gedeon (75 % par
+/// défaut, F-64).
+async fn import_confidence(pool: &PgPool) -> anyhow::Result<f32> {
+    Ok(candidates::pct(
+        candidates::settings(pool).await?.conf_import,
+    ))
+}
+
+/// Confiance de la date de création Mayan (`date_fallback = "created"`), plus faible
+/// que celle des autres valeurs importées : elle concorde souvent avec la date du
+/// document, mais pas toujours (imports en masse). Elle confirme une date lue dans le
+/// texte sans la bloquer (F-64).
+const CREATED_DATE_CONFIDENCE: f32 = 0.5;
+
+/// Confiance d'une date importée selon sa provenance ; jamais au-dessus de l'import.
+fn date_confidence(origin: Option<Origin>, import: f32) -> f32 {
+    match origin {
+        Some(Origin::Created) => import.min(CREATED_DATE_CONFIDENCE),
+        _ => import,
+    }
+}
+
+fn tag_candidates(cat: &Catalog, p: &Planned, source: Source, confidence: f32) -> Vec<New> {
+    p.tags
+        .iter()
+        .filter_map(|t| cat.tags.get(&fold(t)))
+        .map(|tag| {
+            New::new(
+                Key::Tag(*tag),
+                Val::Tag(true),
+                source,
+                "migration",
+                confidence,
+            )
+        })
+        .collect()
+}
+
+/// Valeur proposée d'un écart : candidat importé.
+fn review_candidate(note: &Value, confidence: f32) -> Option<New> {
+    let proposed = note.get("proposed")?;
+    let message = note.get("message").and_then(Value::as_str).unwrap_or("");
+    let (key, value) = match note.get("field")?.as_str()? {
+        "category_id" => (Key::Category, Val::Id(proposed.as_str()?.parse().ok()?)),
+        "correspondent_id" => (
+            Key::Correspondent,
+            Val::Id(proposed.as_str()?.parse().ok()?),
+        ),
+        "document_date" => (Key::Date, Val::Date(proposed.as_str()?.parse().ok()?)),
+        _ => return None,
+    };
+    Some(New::new(key, value, Source::Import, "migration", confidence).because(message))
+}
+
+/// Conflit au format des candidats (identifiants plutôt que noms).
 fn review_json(cat: &Catalog, n: &Note) -> Value {
     let id_of = |map: &HashMap<String, Uuid>, v: &Option<String>| {
         v.as_ref()
@@ -438,10 +582,14 @@ pub async fn create(
     } else {
         file.filename.clone()
     };
-    let Some((mime, ext)) = storage::detect_mime(&staged.head, &name) else {
+    let Some((mime, ext)) = storage::detect_mime(&staged.head, staged.text, &name) else {
         staged.discard().await;
         bail!("type de fichier non pris en charge ({})", file.mimetype);
     };
+    if let Err(reason) = storage::check_type_size(mime, staged.size) {
+        staged.discard().await;
+        bail!("{reason}");
+    }
 
     // Champs : valeurs validées avant toute écriture (les refus deviennent des écarts).
     let mut values = Vec::new();
@@ -460,8 +608,25 @@ pub async fn create(
             }),
         }
     }
-    p.status = crate::plan::status(p);
+    let confidence = import_confidence(pool).await?;
     let review: Vec<Value> = p.review.iter().map(|n| review_json(cat, n)).collect();
+    // Remarques sans valeur proposée (date aberrante, valeur refusée…) : gardées dans
+    // les notes du document (plus d'écran des écarts, F-64).
+    let info: Vec<&str> = p
+        .review
+        .iter()
+        .filter(|n| n.field == NoteField::Info)
+        .map(|n| n.message.as_str())
+        .collect();
+    let notes = if info.is_empty() {
+        p.notes.clone()
+    } else {
+        [p.notes.trim(), &format!("Migration : {}", info.join(" ; "))]
+            .into_iter()
+            .filter(|n| !n.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
 
     let id = Uuid::now_v7();
     let created = p.primary.created;
@@ -469,6 +634,10 @@ pub async fn create(
     let stored = storage::stored_name(0, &name, ext);
     let size = i64::try_from(staged.size).unwrap_or(i64::MAX);
     let sha = staged.sha256;
+    let charset = (mime == "text/plain")
+        .then_some(staged.text)
+        .flatten()
+        .map(gedeon_core::plaintext::Charset::name);
     let category = p
         .category
         .as_ref()
@@ -483,28 +652,27 @@ pub async fn create(
         let mut tx = pool.begin().await?;
         sqlx::query(
             "INSERT INTO documents (id, title, category_id, correspondent_id, document_date, notes,
-                status, content, storage_path, source, created_at, updated_at, review_notes)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                status, content, storage_path, source, created_at, updated_at, title_source)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'import')",
         )
         .bind(id)
         .bind(&p.title)
         .bind(category)
         .bind(correspondent)
         .bind(p.date)
-        .bind(&p.notes)
-        .bind(p.status)
+        .bind(&notes)
+        .bind(documents::Status::Unconfirmed)
         .bind(text)
         .bind(&rel)
         .bind(SOURCE)
         .bind(created)
         .bind(Utc::now())
-        .bind(Value::Array(review))
         .execute(&mut *tx)
         .await?;
         sqlx::query(
             "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
-                mime_type, size, sha256, text_content, created_at)
-             VALUES ($1, $2, 0, $3, $4, $5, $6, $7, $8, $9)",
+                mime_type, size, sha256, text_content, created_at, charset)
+             VALUES ($1, $2, 0, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(Uuid::now_v7())
         .bind(id)
@@ -515,6 +683,7 @@ pub async fn create(
         .bind(sha.as_slice())
         .bind(text)
         .bind(created)
+        .bind(charset)
         .execute(&mut *tx)
         .await?;
         for (field_id, value) in &values {
@@ -527,6 +696,33 @@ pub async fn create(
         }
         add_tags_and_folders(&mut tx, cat, id, p).await?;
         add_refs(&mut tx, id, &p.mayan_ids).await?;
+        // Valeurs de Mayan : candidats importés (F-64), valeurs en conflit comprises.
+        // L'état du document est calculé après sa lecture par Gedeon (OCR, règles,
+        // IA par l'appel direct, comme toute arrivée).
+        let source = Source::Import;
+        let mut found = Vec::new();
+        if let Some(c) = category {
+            found.push(New::new(Key::Category, Val::Id(*c), source, "migration", confidence));
+        }
+        if let Some(c) = correspondent {
+            found.push(New::new(Key::Correspondent, Val::Id(*c), source, "migration", confidence));
+        }
+        if let Some(d) = p.date {
+            let conf = date_confidence(p.date_origin, confidence);
+            found.push(New::new(Key::Date, Val::Date(d), source, "migration", conf));
+        }
+        for (field_id, value) in &values {
+            found.push(New::new(
+                Key::Custom(*field_id),
+                Val::Json(value.clone()),
+                source,
+                "migration",
+                confidence,
+            ));
+        }
+        found.extend(tag_candidates(cat, p, source, confidence));
+        found.extend(review.iter().filter_map(|n| review_candidate(n, confidence)));
+        candidates::add(&mut tx, id, &found).await?;
         // Ré-OCR en tâche de fond : le texte de Gedeon remplacera celui de Mayan.
         jobs::enqueue(&mut *tx, jobs::PROCESS_DOCUMENT, id, jobs::PRIORITY_BACKGROUND).await?;
         tx.commit().await?;
@@ -539,4 +735,19 @@ pub async fn create(
     }
     documents::sync_metadata(pool, storage, id).await?;
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn date_de_creation_a_confiance_reduite() {
+        assert_eq!(date_confidence(Some(Origin::Created), 0.75), 0.5);
+        assert_eq!(date_confidence(Some(Origin::Title), 0.75), 0.75);
+        assert_eq!(date_confidence(Some(Origin::Metadata), 0.75), 0.75);
+        assert_eq!(date_confidence(None, 0.75), 0.75);
+        // Jamais au-dessus de la confiance de l'import.
+        assert_eq!(date_confidence(Some(Origin::Created), 0.4), 0.4);
+    }
 }

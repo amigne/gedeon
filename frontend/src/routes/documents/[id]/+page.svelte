@@ -16,15 +16,15 @@
 		session,
 		SplitTool,
 		statusLabels,
+		texts,
 		type AiStatus,
+		type Candidate,
 		type DocumentDetail,
 		type DocumentPage,
 		type Field,
 		type Folder,
 		type FolderDetail,
-		type ReviewNote,
 		type SplitResult,
-		type Status,
 		type Tag,
 		type UploadResult,
 		EmailDialog,
@@ -36,7 +36,7 @@
 	let canWrite = $derived(session.user?.role !== 'reader');
 	let isAdmin = $derived(session.user?.role === 'admin');
 
-	// Mode « classement enchaîné » (?file=inbox) ou « revue » (?file=review).
+	// Mode « classement enchaîné » (?file=unconfirmed) ou « contrôle » (?file=sample).
 	let mode = $derived.by(() => {
 		const m = page.url.searchParams.get('file');
 		return queue.isQueueMode(m) ? m : null;
@@ -58,7 +58,7 @@
 	}
 
 	async function fileAndNext() {
-		if (await save('filed')) await goNext(false);
+		if (await save(true)) await goNext(false);
 	}
 
 	function queueKey(e: KeyboardEvent) {
@@ -82,80 +82,104 @@
 		correspondent_id: '',
 		document_date: '',
 		notes: '',
-		status: 'inbox' as Status,
 		tag_ids: [] as string[],
 		fields: {} as Record<string, unknown>
 	});
 
 	function fill(d: DocumentDetail) {
 		doc = d;
+		// Valeur absente du catalogue chargé (correspondant créé automatiquement…) :
+		// catalogue rechargé pour l'afficher.
+		if (
+			(d.correspondent_id && !catalog.correspondent(d.correspondent_id)) ||
+			(d.category_id && !catalog.category(d.category_id)) ||
+			d.tag_ids.some((t) => !catalog.tag(t))
+		)
+			catalog.load(true);
 		form = {
 			title: d.title,
 			category_id: d.category_id ?? '',
 			correspondent_id: d.correspondent_id ?? '',
 			document_date: d.document_date ?? '',
 			notes: d.notes,
-			status: d.status,
 			tag_ids: [...d.tag_ids],
 			fields: Object.fromEntries(d.fields.map((f) => [f.field_id, f.value]))
 		};
 		if (!d.files.some((f) => f.id === selectedFile)) selectedFile = d.files[0]?.id ?? null;
-		applySuggestions();
 		baseline = JSON.stringify(form);
 	}
 
-	// --- Suggestions (pré-remplissage des champs vides, jamais enregistré sans validation) ---
-	let suggested = $state<Record<string, string>>({});
+	// --- Valeurs candidates (F-64) : la valeur retenue est déjà celle du document ;
+	// les autres candidats se choisissent d'un clic, l'enregistrement les rend finals. ---
 	let baseline = '';
 	let dirty = $derived(doc !== null && JSON.stringify(form) !== baseline);
-
-	function applySuggestions() {
-		suggested = {};
-		const d = doc;
-		if (!d || !canWrite || d.deleted_at || d.status === 'filed') return;
-		const s = d.suggestions ?? {};
-		const why = (k: string) => s.reasons?.[k] ?? 'suggestion';
-		if (!form.category_id && s.category_id && catalog.category(s.category_id)) {
-			form.category_id = s.category_id;
-			suggested.category_id = why('category_id');
-		}
-		if (!form.correspondent_id && s.correspondent_id && catalog.correspondent(s.correspondent_id)) {
-			form.correspondent_id = s.correspondent_id;
-			suggested.correspondent_id = why('correspondent_id');
-		}
-		if (!form.document_date && s.document_date) {
-			form.document_date = s.document_date;
-			suggested.document_date = why('document_date');
-		}
-		const newTags = (s.tag_ids ?? []).filter((t) => catalog.tag(t) && !form.tag_ids.includes(t));
-		if (newTags.length) {
-			form.tag_ids = [...form.tag_ids, ...newTags];
-			suggested.tag_ids = why('tag_ids');
-		}
-		// Montant de la QR-facture : premier champ « montant » vide de la catégorie.
-		if (s.amount) {
-			const cat = catalog.category(form.category_id || null);
-			const target = cat?.fields
-				.map((cf) => catalog.field(cf.field_id))
-				.find((f) => f?.kind === 'monetary' && (form.fields[f.id] ?? '') === '');
-			if (target) {
-				form.fields[target.id] = s.amount;
-				suggested[`field:${target.id}`] = why('amount');
-			}
-		}
-		// Champs proposés par l'IA : seulement ceux de la catégorie retenue.
-		const catFields = catalog.category(form.category_id || null)?.fields.map((cf) => cf.field_id) ?? [];
-		for (const [fid, v] of Object.entries(s.fields ?? {})) {
-			if (catFields.includes(fid) && (form.fields[fid] ?? '') === '' && v !== null) {
-				form.fields[fid] = v;
-				suggested[`field:${fid}`] = why(`field:${fid}`);
-			}
-		}
+	type FieldView = DocumentDetail['candidates']['fields'][number];
+	type Option = FieldView['options'][number];
+	function viewOf(field: Candidate['field'], fid?: string): FieldView | undefined {
+		return doc?.candidates.fields.find((f) => f.field === field && (f.field_id ?? null) === (fid ?? null));
 	}
-
-	/** Valeur suggérée d'un champ (IA, sinon montant de la QR-facture). */
-	function suggestedField(fid: string): unknown {
-		return doc?.suggestions.fields?.[fid] ?? doc?.suggestions.amount;
+	function optionLabel(field: Candidate['field'], fid: string | undefined, o: Option): string {
+		if (o.new_correspondent) return texts.candidates.newCorrespondent(o.new_correspondent.name);
+		const v = o.value;
+		if (v === null || v === undefined || v === '') return texts.candidates.none;
+		if (field === 'category') return catalog.category(String(v))?.name ?? '?';
+		if (field === 'correspondent') return catalog.correspondent(String(v))?.name ?? '?';
+		if (field === 'date') return formatDay(String(v));
+		if (field === 'tag') return (fid && catalog.tag(fid)?.name) || '?';
+		if (typeof v === 'boolean') return v ? 'Oui' : 'Non';
+		return String(v);
+	}
+	const percent = (score: number) => `${Math.round(score * 100)} %`;
+	const sourcesOf = (o: Option) => o.sources.map((x) => texts.sources[x] ?? x).join(' + ');
+	/** Le candidat est la valeur actuelle du formulaire. */
+	function isCurrent(field: Candidate['field'], fid: string | undefined, o: Option): boolean {
+		if (o.new_correspondent) return false;
+		const v = o.value ?? null;
+		if (field === 'category') return (form.category_id || null) === v;
+		if (field === 'correspondent') return (form.correspondent_id || null) === v;
+		if (field === 'date') return (form.document_date || null) === v;
+		if (field === 'custom' && fid) return JSON.stringify(form.fields[fid] ?? null) === JSON.stringify(v);
+		return false;
+	}
+	async function choose(field: Candidate['field'], fid: string | undefined, o: Option) {
+		if (o.new_correspondent) {
+			await createCorrespondent(o.new_correspondent);
+			return;
+		}
+		const v = o.value ?? null;
+		if (field === 'category') form.category_id = (v as string) ?? '';
+		else if (field === 'correspondent') form.correspondent_id = (v as string) ?? '';
+		else if (field === 'date') form.document_date = (v as string) ?? '';
+		else if (field === 'custom' && fid) form.fields = { ...form.fields, [fid]: v };
+	}
+	/** Étiquettes proposées sous 50 % (ou retirées du formulaire), à ajouter d'un clic. */
+	let proposedTags = $derived.by(() =>
+		(doc?.candidates.fields ?? [])
+			.filter((f) => f.field === 'tag' && f.field_id && !form.tag_ids.includes(f.field_id) && catalog.tag(f.field_id))
+			.map((f) => ({ id: f.field_id!, option: f.options.find((o) => o.value === true) }))
+			.filter((t): t is { id: string; option: Option } => !!t.option)
+	);
+	/** Champs du minimum qui empêchent l'auto-confirmation. */
+	let blocking = $derived(
+		(doc?.candidates.blocking ?? []).map((b) =>
+			b.field === 'custom' && b.field_id
+				? (catalog.field(b.field_id)?.name ?? texts.fields.custom)
+				: (texts.fields[b.field] ?? b.field)
+		)
+	);
+	/** Propositions remplacées (candidats caducs), de la plus récente à la plus ancienne. */
+	let history = $derived(
+		(doc?.candidates.candidates ?? [])
+			.filter((c) => c.stale_at)
+			.sort((a, b) => (b.stale_at ?? '').localeCompare(a.stale_at ?? ''))
+	);
+	function candidateLabel(c: Candidate): string {
+		return optionLabel(c.field, c.field_id, {
+			value: c.value,
+			new_correspondent: c.new_correspondent,
+			score: c.confidence,
+			sources: [c.source]
+		});
 	}
 
 	async function load() {
@@ -182,7 +206,6 @@
 					notice = 'Traitement terminé : de nouvelles suggestions sont disponibles.';
 				} else {
 					fill(d);
-					if (Object.keys(suggested).length) notice = 'Traitement terminé : champs pré-remplis.';
 				}
 			} catch {
 				/* nouvel essai au prochain passage */
@@ -207,8 +230,9 @@
 
 	let file = $derived(doc?.files.find((f) => f.id === selectedFile) ?? null);
 	let fileUrl = $derived(file ? `/api/v1/documents/${id}/files/${file.id}/content` : '');
-	// Aperçu : la version OCR (texte sélectionnable, TIFF multipage, HEIC) si elle
-	// existe ; à défaut, la miniature pour les formats que le navigateur n'affiche pas.
+	// Aperçu : la version OCR (texte sélectionnable, TIFF multipage, HEIC) ou le rendu
+	// PDF d'un fichier texte si elle existe ; à défaut, la miniature pour les formats que
+	// le navigateur n'affiche pas.
 	let preview = $derived.by(() => {
 		if (!file) return null;
 		const m = file.mime_type;
@@ -239,7 +263,8 @@
 		return list;
 	});
 
-	async function save(status?: Status): Promise<boolean> {
+	/** Enregistre ; avec `confirm`, valide ensuite le document (valeurs finales, « confirmé »). */
+	async function save(confirm = false): Promise<boolean> {
 		saving = true;
 		error = '';
 		notice = '';
@@ -256,12 +281,12 @@
 					correspondent_id: form.correspondent_id || null,
 					document_date: form.document_date || null,
 					notes: form.notes,
-					status: status ?? form.status,
 					tag_ids: form.tag_ids,
 					fields
 				})
 			);
-			notice = 'Modifications enregistrées.';
+			if (confirm) fill(await api.post<DocumentDetail>(`/documents/${id}/confirm`));
+			notice = confirm ? 'Document validé.' : 'Modifications enregistrées.';
 			catalog.load(true);
 			return true;
 		} catch (e) {
@@ -272,127 +297,22 @@
 		}
 	}
 
+	/** Renvoyer à classer : le document repasse « non confirmé », ses valeurs restent. */
+	async function unconfirm() {
+		await act(api.post(`/documents/${id}/unconfirm`), 'Document renvoyé à classer.');
+	}
+
 	function submit(e: SubmitEvent) {
 		e.preventDefault();
 		save();
 	}
 
-	// --- Revue des écarts (F-26) ---
-	const applicable = ['title', 'category_id', 'correspondent_id', 'document_date', 'tag_ids'];
-	const reviewLabels: Record<string, string> = {
-		title: 'Titre',
-		category_id: 'Catégorie',
-		correspondent_id: 'Correspondant',
-		document_date: 'Date',
-		tag_ids: 'Étiquettes',
-		migration: 'Migration'
-	};
+	// --- Origine (références externes) ---
 	function originGroups(refs: { system: string; external_id: string }[] | undefined): [string, string[]][] {
 		const m = new Map<string, string[]>();
 		for (const r of refs ?? []) m.set(r.system, [...(m.get(r.system) ?? []), r.external_id]);
 		return [...m];
 	}
-	function reviewValue(field: string, v: unknown): string {
-		if (v === null || v === undefined || v === '') return '—';
-		if (field === 'category_id') return catalog.category(String(v))?.name ?? String(v);
-		if (field === 'correspondent_id') return catalog.correspondent(String(v))?.name ?? String(v);
-		if (field === 'document_date') return formatDay(String(v));
-		if (field === 'tag_ids' && Array.isArray(v))
-			return v.map((t) => catalog.tag(String(t))?.name ?? String(t)).join(', ') || '—';
-		return typeof v === 'string' ? v : JSON.stringify(v);
-	}
-	function isApplied(n: ReviewNote): boolean {
-		if (!applicable.includes(n.field)) return false;
-		const cur = (form as Record<string, unknown>)[n.field];
-		if (n.field === 'tag_ids')
-			return Array.isArray(n.proposed) && n.proposed.every((t) => form.tag_ids.includes(String(t)));
-		return (cur ?? '') === (n.proposed ?? '');
-	}
-	function applyNote(n: ReviewNote) {
-		const v = n.proposed;
-		if (n.field === 'title' && typeof v === 'string') form.title = v;
-		else if (n.field === 'category_id') form.category_id = v ? String(v) : '';
-		else if (n.field === 'correspondent_id') form.correspondent_id = v ? String(v) : '';
-		else if (n.field === 'document_date') form.document_date = v ? String(v) : '';
-		else if (n.field === 'tag_ids' && Array.isArray(v))
-			form.tag_ids = [...new Set([...form.tag_ids, ...v.map(String)])];
-	}
-
-	// --- Écart avec la proposition de la reprise par l'IA (F-62) ---
-	interface Gap {
-		key: string;
-		label: string;
-		field: string;
-		current: unknown;
-		proposed: unknown;
-		apply: () => void;
-		applied: () => boolean;
-	}
-	let gaps = $derived.by((): Gap[] => {
-		const d = doc;
-		const p = d?.ai_proposal;
-		if (!d || !p || !d.ai_gap) return [];
-		const out: Gap[] = [];
-		if (p.category_id && p.category_id !== d.category_id)
-			out.push({
-				key: 'category_id',
-				label: 'Catégorie',
-				field: 'category_id',
-				current: d.category_id,
-				proposed: p.category_id,
-				apply: () => (form.category_id = p.category_id!),
-				applied: () => form.category_id === p.category_id
-			});
-		if (p.correspondent_id && p.correspondent_id !== d.correspondent_id)
-			out.push({
-				key: 'correspondent_id',
-				label: 'Correspondant',
-				field: 'correspondent_id',
-				current: d.correspondent_id,
-				proposed: p.correspondent_id,
-				apply: () => (form.correspondent_id = p.correspondent_id!),
-				applied: () => form.correspondent_id === p.correspondent_id
-			});
-		if (p.document_date && p.document_date !== d.document_date)
-			out.push({
-				key: 'document_date',
-				label: 'Date',
-				field: 'document_date',
-				current: d.document_date,
-				proposed: p.document_date,
-				apply: () => (form.document_date = p.document_date!),
-				applied: () => form.document_date === p.document_date
-			});
-		const missing = (p.tag_ids ?? []).filter((t) => !d.tag_ids.includes(t) && catalog.tag(t));
-		if (missing.length)
-			out.push({
-				key: 'tag_ids',
-				label: 'Étiquettes',
-				field: 'tag_ids',
-				current: d.tag_ids,
-				proposed: missing,
-				apply: () => (form.tag_ids = [...new Set([...form.tag_ids, ...missing])]),
-				applied: () => missing.every((t) => form.tag_ids.includes(t))
-			});
-		const saved = Object.fromEntries(d.fields.map((f) => [f.field_id, f.value]));
-		for (const [fid, v] of Object.entries(p.fields ?? {})) {
-			if (JSON.stringify(saved[fid]) === JSON.stringify(v)) continue;
-			out.push({
-				key: `field:${fid}`,
-				label: catalog.field(fid)?.name ?? 'Champ',
-				field: 'field',
-				current: saved[fid],
-				proposed: v,
-				apply: () => (form.fields = { ...form.fields, [fid]: v }),
-				applied: () => JSON.stringify(form.fields[fid]) === JSON.stringify(v)
-			});
-		}
-		return out;
-	});
-	async function gapReviewed() {
-		await act(api.delete(`/documents/${id}/ai-gap`), 'Écart examiné.');
-	}
-
 	// --- Classification par l'IA (F-60) ---
 	let ai = $state<AiStatus | null>(null);
 	let aiBusy = $state(false);
@@ -423,9 +343,7 @@
 			aiBusy = false;
 		}
 	}
-	async function createSuggestedCorrespondent() {
-		const n = doc?.suggestions.new_correspondent;
-		if (!n) return;
+	async function createCorrespondent(n: { name: string; aliases: string[] }) {
 		try {
 			const c = await api.post<{ id: string }>('/correspondents', { name: n.name, aliases: n.aliases });
 			await catalog.load(true);
@@ -443,8 +361,7 @@
 	);
 	function splitDone(r: SplitResult) {
 		splitting = false;
-		if (r.folder_id) goto(`/dossiers/${r.folder_id}`);
-		else if (r.documents[0]) goto(mode ? queue.queueUrl(mode, r.documents[0]) : `/documents/${r.documents[0]}`);
+		if (r.documents[0]) goto(mode ? queue.queueUrl(mode, r.documents[0]) : `/documents/${r.documents[0]}`);
 	}
 
 	async function detach(fid: string, name: string) {
@@ -574,12 +491,17 @@
 	async function removeFile(fid: string, name: string) {
 		const ok = await ask({
 			title: 'Retirer le fichier ?',
-			message: `« ${name} » sera retiré de ce document et supprimé du disque.`,
+			message: `« ${name} » sera retiré de ce document et placé dans la corbeille, comme un document à part.`,
 			confirmLabel: 'Retirer',
 			danger: true
 		});
 		if (!ok) return;
-		await act(api.delete(`/documents/${id}/files/${fid}`), 'Fichier retiré.');
+		await act(api.delete(`/documents/${id}/files/${fid}`), 'Fichier retiré et placé dans la corbeille.');
+	}
+
+	/** Titre d'après le modèle, même si le titre en place a été saisi (issue #91). */
+	function generateTitle() {
+		act(api.post(`/documents/${id}/title/generate`, {}), 'Titre calculé d’après le modèle.');
 	}
 
 	async function act(p: Promise<unknown>, text: string) {
@@ -682,9 +604,9 @@
 
 {#if mode}
 	<div class="card queue-bar row">
-		<strong>{mode === 'inbox' ? 'Classement' : 'Revue'}</strong>
+		<strong>{mode === 'unconfirmed' ? 'Classement' : 'Contrôle'}</strong>
 		<span class="muted"
-			>{remaining === null ? '' : `${remaining} document${remaining > 1 ? 's' : ''} ${mode === 'inbox' ? 'à classer' : 'à vérifier'}`}</span
+			>{remaining === null ? '' : `${remaining} document${remaining > 1 ? 's' : ''} ${mode === 'unconfirmed' ? 'non confirmé' + (remaining > 1 ? 's' : '') : 'à contrôler'}`}</span
 		>
 		<span class="spacer"></span>
 		<button class="secondary small" onclick={() => goNext(true)}>Passer</button>
@@ -755,7 +677,9 @@
 					{/if}
 					<a href="{fileUrl}?download=true">Télécharger l’original</a>
 					{#if file.ocr_name}
-						<a href="{fileUrl}?version=ocr&download=true">Télécharger la version OCR (PDF)</a>
+						<a href="{fileUrl}?version=ocr&download=true"
+							>{file.mime_type === 'text/plain' ? 'Télécharger la version PDF' : 'Télécharger la version OCR (PDF)'}</a
+						>
 					{/if}
 					{#if doc.files.length > 1}
 						<a href={zipUrl} download>Tous les fichiers (ZIP)</a>
@@ -786,120 +710,87 @@
 					{#if canWrite}<button class="secondary small" onclick={reprocess}>Relancer le traitement</button>{/if}
 				</div>
 			{/if}
-			{#if !readonly && canSplit && doc.status !== 'filed' && doc.suggestions.split_after?.length}
+			{#if !readonly && canSplit && doc.status !== 'confirmed' && doc.split_after.length}
 				<div class="card info row">
 					<span
 						>Ce fichier semble réunir plusieurs documents : découpage proposé après la page
-						{doc.suggestions.split_after.join(', ')} ({doc.suggestions.reasons?.split_after ?? 'suggestion'}).</span
+						{doc.split_after.join(', ')} (proposition de l’IA).</span
 					>
 					<button
 						class="secondary small"
 						onclick={() => {
-							splitCuts = doc?.suggestions.split_after ?? [];
+							splitCuts = doc?.split_after ?? [];
 							splitting = true;
 						}}>Voir le découpage…</button
 					>
 				</div>
 			{/if}
-			{#if doc.ai_error && doc.status !== 'filed' && canWrite}
-				<p class="muted small">Dernière proposition de l’IA sans résultat : {doc.ai_error}.</p>
+			{#if doc.ai_pending && doc.processing !== 'pending'}
+				<div class="card info">
+					En attente de l’IA : l’état du document sera calculé après sa proposition. Si le plafond mensuel est
+					atteint, le document est repris dès qu’il se libère.
+				</div>
 			{/if}
-			{#if Object.keys(suggested).length}
-				<p class="sugg-note">
-					<span class="sugg">suggéré</span> Champs pré-remplis automatiquement : vérifiez-les avant d’enregistrer.
-				</p>
-			{/if}
-			{#if doc.ai_gap && doc.ai_proposal}
-				<div class="card warn review">
-					<h2>Écart avec la proposition de l’IA</h2>
-					{#if gaps.length}
-						<table>
-							<thead><tr><th>Champ</th><th>Actuel</th><th>Proposé par l’IA</th><th></th></tr></thead>
-							<tbody>
-								{#each gaps as g (g.key)}
-									<tr>
-										<td>{g.label}</td>
-										<td>{reviewValue(g.field, g.current)}</td>
-										<td>{reviewValue(g.field, g.proposed)}</td>
-										<td>
-											{#if !readonly}
-												{#if g.applied()}<span class="muted small">appliqué</span>{:else}<button
-														type="button"
-														class="secondary small"
-														onclick={g.apply}>Appliquer</button
-													>{/if}
-											{/if}
-										</td>
-									</tr>
-								{/each}
-							</tbody>
-						</table>
-					{/if}
-					{#if doc.ai_proposal.new_correspondent && !doc.correspondent_id}
-						<p class="small">Correspondant proposé, absent de la liste : « {doc.ai_proposal.new_correspondent.name} ».</p>
-					{/if}
-					<p class="muted small">
-						Proposition faite lors de la reprise du fonds migré ; rien n’a été modifié. Appliquez ce qui convient puis
-						enregistrez, et marquez l’écart comme examiné.
+			{#if doc.ai_error && canWrite}
+				<div class="card warn">
+					<p>
+						<strong>Proposition de l’IA impossible</strong> : {doc.ai_error}. À classer à la main.
 					</p>
-					{#if !readonly}
-						<button type="button" class="secondary small" onclick={gapReviewed}>Marquer comme examiné</button>
+					{#if doc.status === 'confirmed'}
+						<p class="small">
+							Vérifiez le classement puis enregistrez : l’échec est alors considéré comme traité. Pour redemander une
+							proposition, renvoyez d’abord le document à classer.
+						</p>
+					{:else if ai?.enabled && !readonly}
+						<button
+							type="button"
+							class="secondary small"
+							onclick={aiSuggest}
+							disabled={aiBusy || doc.processing === 'pending'}
+							>{aiBusy ? 'Proposition en cours…' : 'Proposer un classement par l’IA'}</button
+						>
 					{/if}
 				</div>
 			{/if}
-			{#if doc.review_notes?.length}
-				<div class="card warn review">
-					<h2>Écarts à vérifier</h2>
-					<table>
-						<thead><tr><th>Champ</th><th>Actuel</th><th>Proposé</th><th></th></tr></thead>
-						<tbody>
-							{#each doc.review_notes as n, i (i)}
-								<tr>
-									<td>{reviewLabels[n.field] ?? n.field}</td>
-									<td>{reviewValue(n.field, n.current)}</td>
-									<td>
-										{reviewValue(n.field, n.proposed)}
-										{#if n.message}<br /><span class="muted small">{n.message}</span>{/if}
-									</td>
-									<td>
-										{#if !readonly && applicable.includes(n.field)}
-											{#if isApplied(n)}
-												<span class="muted small">appliqué</span>
-											{:else}
-												<button type="button" class="secondary small" onclick={() => applyNote(n)}>Appliquer</button>
-											{/if}
-										{/if}
-									</td>
-								</tr>
-							{/each}
-						</tbody>
-					</table>
-					<p class="muted small">
-						Appliquez les propositions retenues, corrigez au besoin, puis validez : le document passe à « classé » et
-						les écarts disparaissent.
-					</p>
-				</div>
-			{/if}
+			<div class="state row">
+				<span class="badge state-{doc.status}">{statusLabels[doc.status]}</span>
+				{#if doc.ai_pending}<span class="badge" title={texts.aiPendingHelp}>{texts.aiPending}</span>{/if}
+				{#if doc.status === 'unconfirmed' && blocking.length && !doc.deleted_at}
+					<span class="muted small">{texts.candidates.blocking} {blocking.join(', ')}</span>
+				{/if}
+			</div>
 			<form class="card" onsubmit={submit}>
 				<label
 					>Titre
 					<input bind:value={form.title} required maxlength="300" disabled={readonly} />
 				</label>
+				{#if doc.title_proposal && !doc.deleted_at}
+					<p class="muted small title-hint">
+						Titre selon le modèle : « {doc.title_proposal} »{#if doc.status === 'unconfirmed' && ['file', 'generated'].includes(doc.title_source)}&nbsp;(appliqué à la confirmation){/if}
+						{#if canWrite}
+							<button type="button" class="secondary small" onclick={generateTitle}>Appliquer ce titre</button>
+						{/if}
+					</p>
+				{:else if doc.title_source === 'generated'}
+					<p class="muted small title-hint">Titre calculé d’après le modèle.</p>
+				{/if}
 				<div class="grid2">
 					<label
-						>Catégorie {@render badge('category_id', form.category_id === doc.suggestions.category_id)}
+						>Catégorie
 						<select bind:value={form.category_id} disabled={readonly}>
 							<option value="">—</option>
 							{#each catalog.categories as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
 						</select>
+						{@render cands('category')}
 					</label>
 					<label
-						>Date du document {@render badge('document_date', form.document_date === doc.suggestions.document_date)}
+						>Date du document
 						<input type="date" bind:value={form.document_date} disabled={readonly} />
+						{@render cands('date')}
 					</label>
 				</div>
 				<label
-					>Correspondant {@render badge('correspondent_id', form.correspondent_id === doc.suggestions.correspondent_id)}
+					>Correspondant
 					<div class="row nowrap">
 						<select bind:value={form.correspondent_id} disabled={readonly}>
 							<option value="">—</option>
@@ -909,16 +800,7 @@
 							<button type="button" class="secondary small" onclick={newCorrespondent}>Nouveau</button>
 						{/if}
 					</div>
-					{#if !readonly && !form.correspondent_id && doc.suggestions.new_correspondent}
-						<span class="new-corr">
-							<span class="sugg">suggéré · {doc.suggestions.reasons?.new_correspondent ?? 'suggestion'}</span>
-							« {doc.suggestions.new_correspondent.name} », absent de la liste
-							{#if doc.suggestions.new_correspondent.aliases.length}(alias : {doc.suggestions.new_correspondent.aliases.join(
-									', '
-								)}){/if}
-							<button type="button" class="secondary small" onclick={createSuggestedCorrespondent}>Créer et choisir</button>
-						</span>
-					{/if}
+					{@render cands('correspondent')}
 				</label>
 
 				{#if shownFields.length}
@@ -926,7 +808,6 @@
 						{#each shownFields as { field, required } (field.id)}
 							<label>
 								{field.name}{required ? ' *' : ''}
-								{@render badge(`field:${field.id}`, form.fields[field.id] === suggestedField(field.id))}
 								{#if field.kind === 'select'}
 									<select bind:value={form.fields[field.id]} disabled={readonly}>
 										<option value={null}>—</option>
@@ -952,13 +833,14 @@
 								{:else}
 									<input bind:value={form.fields[field.id]} maxlength="1000" disabled={readonly} />
 								{/if}
+								{@render cands('custom', field.id)}
 							</label>
 						{/each}
 					</div>
 				{/if}
 
 				<div class="field-block">
-					<span class="label">Étiquettes {@render badge('tag_ids', true)}</span>
+					<span class="label">Étiquettes</span>
 					<div class="row tags">
 						{#each form.tag_ids as tid (tid)}
 							{@const t = catalog.tag(tid)}
@@ -976,6 +858,20 @@
 							{/if}
 						{/each}
 					</div>
+					{#if !readonly && proposedTags.length}
+						<div class="cands">
+							<span class="muted small">{texts.candidates.proposedTags}</span>
+							{#each proposedTags as t (t.id)}
+								<button
+									type="button"
+									class="cand"
+									title={texts.candidates.addTagHint}
+									onclick={() => (form.tag_ids = [...form.tag_ids, t.id])}
+									>+ {catalog.tag(t.id)?.name} · {sourcesOf(t.option)} · {percent(t.option.score)}</button
+								>
+							{/each}
+						</div>
+					{/if}
 					{#if !readonly}
 						<div class="suggest">
 							<input
@@ -1001,32 +897,56 @@
 
 				{#if !readonly}
 					<div class="row">
-						<label class="inline"
-							>État
-							<select bind:value={form.status}>
-								{#each Object.entries(statusLabels) as [value, label] (value)}
-									<option {value}>{label}</option>
-								{/each}
-							</select>
-						</label>
 						{#if mode}
 							<button type="button" disabled={saving} onclick={fileAndNext} title="Ctrl+Entrée"
-								>{mode === 'inbox' ? 'Classer et suivant' : 'Valider et suivant'}</button
+								>{texts.actions.validateNext}</button
 							>
-							<button class="secondary" disabled={saving}>Enregistrer</button>
+							<button class="secondary" disabled={saving}>{texts.actions.save}</button>
 						{:else}
-							<button disabled={saving}>Enregistrer</button>
-							{#if form.status !== 'filed'}
-								<button type="button" class="secondary" disabled={saving} onclick={() => save('filed')}
-									>Enregistrer et classer</button
+							{#if doc.status !== 'confirmed'}
+								<button type="button" disabled={saving} onclick={() => save(true)}>{texts.actions.validate}</button>
+							{/if}
+							<button class={doc.status === 'confirmed' ? '' : 'secondary'} disabled={saving}
+								>{texts.actions.save}</button
+							>
+							{#if doc.status !== 'unconfirmed'}
+								<button type="button" class="secondary" disabled={saving} onclick={unconfirm}
+									>{texts.actions.returnToFile}</button
 								>
 							{/if}
 						{/if}
 					</div>
-				{:else}
-					<p class="muted">État : {statusLabels[doc.status]}</p>
 				{/if}
 			</form>
+
+			{#if history.length}
+				<details class="card history">
+					<summary>{texts.candidates.history(history.length)}</summary>
+					<div class="table-wrap">
+						<table>
+							<thead><tr>{#each texts.candidates.historyHead as h (h)}<th>{h}</th>{/each}</tr></thead>
+							<tbody>
+								{#each history as c (c.id)}
+									<tr>
+										<td
+											>{c.field === 'custom' && c.field_id
+												? (catalog.field(c.field_id)?.name ?? texts.fields.custom)
+												: texts.fields[c.field]}</td
+										>
+										<td>{candidateLabel(c)}</td>
+										<td title={c.reason}
+											>{texts.sources[c.source] ?? c.source}{c.method ? ` · ${texts.methods[c.method] ?? c.method}` : ''}</td
+										>
+										<td class="num">{percent(c.confidence)}</td>
+										<td>{formatDate(c.created_at)}</td>
+										<td>{formatDate(c.stale_at!)}</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					</div>
+				</details>
+			{/if}
 
 			{#if !doc.deleted_at}
 				<DocumentDeadlines documentId={doc.id} {canWrite} version={doc.updated_at} />
@@ -1067,7 +987,7 @@
 						<li class="row">
 							<span>{i + 1}. {f.original_name}</span>
 							<span class="muted">{formatSize(f.size)}</span>
-							{#if f.ocr_name}<span class="badge">OCR</span>{/if}
+							{#if f.ocr_name}<span class="badge">{f.mime_type === 'text/plain' ? 'PDF' : 'OCR'}</span>{/if}
 							{#if f.process_error}<span class="badge err" title={f.process_error}>erreur</span>{/if}
 							{#if !readonly && doc.files.length > 1}
 								<button class="secondary small" onclick={() => detach(f.id, f.original_name)}>Détacher</button>
@@ -1081,7 +1001,7 @@
 					<button class="secondary small" onclick={reprocess} disabled={doc.processing === 'pending'}
 						>Relancer le traitement</button
 					>
-					{#if ai?.enabled && doc.status !== 'filed'}
+					{#if ai?.enabled && doc.status !== 'confirmed'}
 						<button
 							class="secondary small"
 							onclick={aiSuggest}
@@ -1180,6 +1100,29 @@
 				{/if}
 			</div>
 
+			{#if doc.shipment.length}
+				<div class="card">
+					<h2>Même envoi</h2>
+					<p class="muted small">Documents reçus ou expédiés avec celui-ci, quels que soient leurs dossiers.</p>
+					<ul class="plain">
+						{#each doc.shipment as m (m.id)}
+							<li>
+								<a href={mode ? queue.queueUrl(mode, m.id) : `/documents/${m.id}`}>{m.title}</a>
+								{#if m.document_date}<span class="muted small"> · {formatDay(m.document_date)}</span>{/if}
+							</li>
+						{/each}
+					</ul>
+					{#if !readonly}
+						<button
+							type="button"
+							class="secondary small"
+							onclick={() => act(api.delete(`/documents/${id}/shipment`), 'Retiré de l’envoi.')}
+							>Retirer ce document de l’envoi</button
+						>
+					{/if}
+				</div>
+			{/if}
+
 			<div class="card">
 				<h2>Documents liés</h2>
 				{#if doc.links.length}
@@ -1231,9 +1174,26 @@
 	<p class="muted">Chargement…</p>
 {/if}
 
-{#snippet badge(key: string, still: boolean)}
-	{#if suggested[key] && still}
-		<span class="sugg" title={suggested[key]}>suggéré · {suggested[key]}</span>
+{#snippet cands(field: Candidate['field'], fid?: string)}
+	{@const v = viewOf(field, fid)}
+	{#if v && v.options.length && !(v.human && v.options.length === 1)}
+		<span class="cands">
+			{#each v.options as o, i (i)}
+				{@const text = `${optionLabel(field, fid, o)} · ${sourcesOf(o)} · ${percent(o.score)}`}
+				{#if isCurrent(field, fid, o)}
+					<span class="cand current" title={texts.candidates.retainedHint}>{text}</span>
+				{:else if readonly}
+					<span class="cand">{text}</span>
+				{:else}
+					<button
+						type="button"
+						class="cand"
+						title={o.new_correspondent ? texts.candidates.createAndChoose : texts.candidates.chooseHint}
+						onclick={() => choose(field, fid, o)}>{text}</button
+					>
+				{/if}
+			{/each}
+		</span>
 	{/if}
 {/snippet}
 
@@ -1251,15 +1211,12 @@
 	.queue-bar .spacer {
 		flex: 1;
 	}
-	.review table {
-		width: 100%;
-	}
-	.review h2 {
-		margin-top: 0;
-	}
 	.folder summary {
 		cursor: pointer;
 		align-items: center;
+	}
+	.title-hint {
+		margin: -0.5rem 0 0.75rem;
 	}
 	.folder-title {
 		font-weight: 600;
@@ -1318,31 +1275,49 @@
 	.info {
 		border-color: var(--accent);
 	}
-	.sugg {
-		display: inline-block;
-		margin-left: 0.3rem;
-		padding: 0 0.4rem;
-		border-radius: 4px;
-		font-size: 0.75rem;
-		font-weight: normal;
-		background: color-mix(in srgb, var(--accent) 15%, transparent);
-		color: var(--accent);
-	}
-	.new-corr {
+	.cands {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
-		gap: 0.4rem;
+		gap: 0.3rem;
 		margin-top: 0.3rem;
 		font-weight: normal;
-		font-size: 0.9rem;
 	}
-	.sugg-note {
-		font-size: 0.85rem;
-		color: var(--muted);
+	.cand {
+		padding: 0.05rem 0.45rem;
+		border: 1px solid var(--border);
+		border-radius: 4px;
+		background: transparent;
+		color: inherit;
+		font-size: 0.78rem;
+		font-weight: normal;
 	}
-	.sugg-note .sugg {
-		margin: 0 0.3rem 0 0;
+	button.cand {
+		cursor: pointer;
+		color: var(--accent);
+	}
+	button.cand:hover {
+		background: color-mix(in srgb, var(--accent) 12%, transparent);
+	}
+	.cand.current {
+		border-color: var(--accent);
+		background: color-mix(in srgb, var(--accent) 15%, transparent);
+	}
+	.state {
+		margin-bottom: 0.5rem;
+		gap: 0.4rem;
+	}
+	.state-sample {
+		border-color: var(--warning, #c80);
+	}
+	.state-confirmed {
+		border-color: var(--success, #2a7);
+	}
+	.history summary {
+		cursor: pointer;
+	}
+	.num {
+		text-align: right;
 	}
 	.badge.err {
 		border-color: var(--danger);
@@ -1413,16 +1388,6 @@
 	}
 	.suggest li button:hover {
 		background: var(--bg);
-	}
-	.inline {
-		display: flex;
-		align-items: center;
-		gap: 0.4rem;
-		margin: 0;
-	}
-	.inline select {
-		margin: 0;
-		width: auto;
 	}
 	.plain {
 		list-style: none;

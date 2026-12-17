@@ -13,6 +13,8 @@
 		enabled: boolean;
 		settings: Record<string, unknown>;
 		has_password: boolean;
+		trusted_authserv_id: string | null;
+		require_authenticated_sender: boolean;
 		tag_ids: string[];
 		interval_secs: number;
 		run_requested: boolean;
@@ -57,6 +59,8 @@
 		after: After;
 		move_to: string;
 		keep_body: boolean;
+		trusted_authserv_id: string;
+		require_authenticated_sender: boolean;
 	};
 	let edit = $state<Form | null>(null);
 
@@ -79,7 +83,9 @@
 			senders: ((st.allowed_senders as string[] | undefined) ?? []).join('\n'),
 			after: st.after ?? 'move',
 			move_to: st.move_to ?? 'Gedeon',
-			keep_body: st.keep_body ?? false
+			keep_body: st.keep_body ?? false,
+			trusted_authserv_id: s?.trusted_authserv_id ?? '',
+			require_authenticated_sender: s?.require_authenticated_sender ?? true
 		};
 	}
 
@@ -109,6 +115,10 @@
 			interval_secs: Math.round(Number(f.interval_min) * 60)
 		};
 		if (f.kind === 'imap' && f.password) body.password = f.password;
+		if (f.kind === 'imap') {
+			body.trusted_authserv_id = f.trusted_authserv_id.trim() || null;
+			body.require_authenticated_sender = f.require_authenticated_sender;
+		}
 		error = '';
 		try {
 			if (f.id) await api.put(`/sources/${f.id}`, body);
@@ -232,6 +242,31 @@
 					<label>Dossier de destination <input bind:value={edit.move_to} required maxlength="200" /></label>
 				{/if}
 			</div>
+			<label
+				>Serveur de confiance (facultatif)
+				<input
+					bind:value={edit.trusted_authserv_id}
+					maxlength="253"
+					autocomplete="off"
+					spellcheck="false"
+					placeholder="ex. mx.exemple.ch"
+				/>
+			</label>
+			<p class="muted small">
+				Identifiant écrit par votre serveur de messagerie au début de l’en-tête <code>Authentication-Results</code>,
+				par ex. <code>mx.exemple.ch</code>. Recommandé : seul le verdict de ce serveur (SPF, DKIM, DMARC) est alors
+				pris en compte. Vide : le premier en-tête du message fait foi.
+			</p>
+			<label class="inline">
+				<input type="checkbox" bind:checked={edit.require_authenticated_sender} /> Exiger un expéditeur authentifié
+				par le serveur de réception
+			</label>
+			<p class="muted small">
+				Recommandé. Seuls les messages authentifiés pour le domaine de leur expéditeur (DMARC, ou SPF ou DKIM
+				alignés) sont importés. Décochez si un expéditeur légitime est refusé comme « non authentifié » : seuls les
+				échecs explicites sont alors refusés, et la liste des expéditeurs autorisés reste la seule protection contre
+				une adresse falsifiée.
+			</p>
 			<label class="inline">
 				<input type="checkbox" bind:checked={edit.keep_body} /> Conserver aussi le texte du message (fichier texte joint au document)
 			</label>

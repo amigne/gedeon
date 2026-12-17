@@ -1,23 +1,31 @@
 #!/bin/sh
-# Test de mise à jour de la base depuis la 0.0.1 : volume créé par postgres:18-alpine et
-# l'image Gedeon 0.0.1, puis relu par pgvector/pgvector:pg18-trixie et migré par l'image
-# testée. Vérifie que les données sont intactes, que l'extension vector est installée et
-# que tous les index B-tree sont cohérents (amcheck) avec la collation glibc.
+# Tests de mise à jour de la base :
+# 1. depuis la 0.0.1 : volume créé par postgres:18-alpine et l'image Gedeon 0.0.1, puis
+#    relu par l'image pgvector de compose.yaml et migré par l'image testée. Vérifie que
+#    les données sont intactes, que l'extension vector est installée et que tous les
+#    index B-tree sont cohérents (amcheck) avec la collation glibc ;
+# 2. changement de version de pgvector : volume créé par une image pgvector plus
+#    ancienne, puis relu par celle de compose.yaml : l'extension est mise à jour
+#    (ALTER EXTENSION vector UPDATE) au démarrage de Gedeon.
 #
 # Aucun port n'est publié : tout passe par un réseau Docker interne.
 #
 # Variables facultatives :
-#   GEDEON_IMAGE      image à tester (par défaut : gedeon:local)
+#   GEDEON_IMAGE      image à tester (obligatoire, par ex. gedeon:e2e construite par
+#                     `docker build -t gedeon:e2e -f docker/Dockerfile .`)
 #   GEDEON_OLD_IMAGE  image de départ (par défaut : ghcr.io/amigne/gedeon:0.0.1)
 #   OLD_DB_IMAGE      base de départ (par défaut : postgres:18-alpine)
 #   NEW_DB_IMAGE      base d'arrivée (par défaut : celle de compose.yaml)
+#   OLD_VECTOR_IMAGE  pgvector plus ancien (par défaut : pgvector/pgvector:0.8.1-pg18-trixie)
 set -eu
 
 cd "$(dirname "$0")/.."
-new_image=${GEDEON_IMAGE:-gedeon:local}
+# Pas d'image par défaut : gedeon:local peut désigner une instance de l'utilisateur.
+new_image=${GEDEON_IMAGE:?"GEDEON_IMAGE requis (image à tester, par ex. gedeon:e2e)"}
 old_image=${GEDEON_OLD_IMAGE:-ghcr.io/amigne/gedeon:0.0.1}
 old_db=${OLD_DB_IMAGE:-postgres:18-alpine}
 new_db=${NEW_DB_IMAGE:-$(sed -n 's/^ *image: *\(pgvector\/[^ ]*\).*/\1/p' compose.yaml | head -1)}
+old_vector=${OLD_VECTOR_IMAGE:-pgvector/pgvector:0.8.1-pg18-trixie}
 id=gedeon-upgrade-$$
 net=$id
 vol=$id
@@ -134,3 +142,28 @@ if psql -c "INSERT INTO categories (id, name) VALUES (gen_random_uuid(), 'ÉLECT
     exit 1
 fi
 echo "OK : mise à jour depuis la 0.0.1 vérifiée."
+
+echo "== 4. Base créée avec $old_vector, puis image $new_db"
+docker rm -f "$id-db" >/dev/null
+docker volume rm "$vol" >/dev/null
+docker volume create "$vol" >/dev/null
+start_db "$old_vector"
+gedeon "$new_image" migrate >/dev/null
+psql -c "INSERT INTO categories (id, name) VALUES (gen_random_uuid(), 'Avant pgvector')" >/dev/null
+old_version=$(psql -c "SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+docker rm -f "$id-db" >/dev/null
+start_db "$new_db"
+stale=$(psql -c "SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+gedeon "$new_image" migrate >/dev/null
+vector=$(psql -c "SELECT e.extversion || ' ' || a.default_version FROM pg_extension e
+                  JOIN pg_available_extensions a ON a.name = e.extname WHERE e.extname = 'vector'")
+distance=$(psql -c "SELECT round(('[1,0]'::halfvec <=> '[0,1]'::halfvec)::numeric, 3)")
+echo "   vector $old_version, inchangé par la nouvelle image ($stale), puis $vector ; distance $distance"
+[ "$old_version" = "$stale" ] || { echo "ÉCHEC : version inattendue" >&2; exit 1; }
+set -- $vector
+[ "$1" = "$2" ] || { echo "ÉCHEC : extension vector non mise à jour ($1, attendu $2)" >&2; exit 1; }
+[ "$old_version" != "$1" ] || echo "   (même version de pgvector des deux côtés : rien à mettre à jour)"
+[ "$distance" = "1.000" ] || { echo "ÉCHEC : opérateur de distance" >&2; exit 1; }
+[ "$(psql -c "SELECT count(*) FROM categories WHERE name = 'Avant pgvector'")" = 1 ] ||
+    { echo "ÉCHEC : données modifiées" >&2; exit 1; }
+echo "OK : mise à jour de l'extension vector vérifiée."

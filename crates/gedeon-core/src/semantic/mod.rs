@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 pub use engine::{DIM, Engine, Kind, Options};
 
+use crate::candidates;
 use crate::config::SemanticConfig;
-use crate::suggest::Suggestions;
 use crate::{Result, jobs};
 
 /// Vecteur au format texte de pgvector (`[0.1,0.2,…]`), à convertir en `halfvec`.
@@ -394,7 +394,7 @@ where
         .await?;
         tx.commit().await?;
     }
-    apply_neighbor_suggestions(pool, t.id).await?;
+    neighbors_changed(pool, t.id).await?;
     Ok(Step::Done(t.id))
 }
 
@@ -445,9 +445,10 @@ fn vote(values: impl Iterator<Item = Uuid>, voters: usize) -> Option<(Uuid, usiz
         .filter(|(_, n)| *n >= VOTES_MIN && n * 10 >= voters * 6)
 }
 
-/// Complète les suggestions d'après les documents classés les plus semblables (début
-/// du document). Ne remplace jamais une suggestion existante.
-pub async fn neighbor_suggestions(pool: &PgPool, id: Uuid, s: &mut Suggestions) -> Result<bool> {
+/// Candidats « documents semblables » (méthode `similar`) : valeurs de la majorité des
+/// documents confirmés les plus proches (début du document), jamais des auto-confirmés.
+pub async fn neighbor_candidates(pool: &PgPool, id: Uuid) -> Result<Vec<candidates::New>> {
+    use candidates::{Key, New, Source, Val};
     let neighbors: Vec<Neighbor> = sqlx::query_as(
         "SELECT d.category_id, d.correspondent_id,
                 ARRAY(SELECT dt.tag_id FROM document_tags dt WHERE dt.document_id = d.id) AS tag_ids
@@ -458,7 +459,7 @@ pub async fn neighbor_suggestions(pool: &PgPool, id: Uuid, s: &mut Suggestions) 
              ORDER BY c.embedding <=> h.embedding LIMIT 40) n
          JOIN documents d ON d.id = n.document_id
          WHERE h.document_id = $1 AND h.chunk = 0 AND n.sim >= $2
-           AND d.status = 'filed' AND d.deleted_at IS NULL
+           AND d.status = 'confirmed' AND d.deleted_at IS NULL
          ORDER BY n.sim DESC LIMIT $3",
     )
     .bind(id)
@@ -467,39 +468,31 @@ pub async fn neighbor_suggestions(pool: &PgPool, id: Uuid, s: &mut Suggestions) 
     .fetch_all(pool)
     .await?;
     let n = neighbors.len();
+    let mut out = Vec::new();
     if n < VOTES_MIN {
-        return Ok(false);
+        return Ok(out);
     }
-    let why = |k: usize| format!("{k} documents semblables sur {n}");
-    let mut changed = false;
-    if s.category_id.is_none()
-        && let Some((c, k)) = vote(neighbors.iter().filter_map(|x| x.category_id), n)
-    {
-        s.category_id = Some(c);
-        s.reasons.insert("category_id".into(), why(k));
-        changed = true;
+    let p = crate::candidates::pct(crate::candidates::settings(pool).await?.conf_text);
+    let new = |key, value, k: usize| {
+        New::new(key, value, Source::Gedeon, "similar", p)
+            .because(format!("{k} documents semblables sur {n}"))
+    };
+    if let Some((c, k)) = vote(neighbors.iter().filter_map(|x| x.category_id), n) {
+        out.push(new(Key::Category, Val::Id(c), k));
     }
-    if s.correspondent_id.is_none()
-        && let Some((c, k)) = vote(neighbors.iter().filter_map(|x| x.correspondent_id), n)
-    {
-        s.correspondent_id = Some(c);
-        s.reasons.insert("correspondent_id".into(), why(k));
-        changed = true;
+    if let Some((c, k)) = vote(neighbors.iter().filter_map(|x| x.correspondent_id), n) {
+        out.push(new(Key::Correspondent, Val::Id(c), k));
     }
-    if s.tag_ids.is_empty() {
-        let mut all: Vec<Uuid> = neighbors.iter().flat_map(|x| x.tag_ids.clone()).collect();
-        all.sort();
-        all.dedup();
-        for t in all {
-            let k = neighbors.iter().filter(|x| x.tag_ids.contains(&t)).count();
-            if k >= VOTES_MIN && k * 10 >= n * 6 {
-                s.tag_ids.push(t);
-                s.reasons.entry("tag_ids".into()).or_insert_with(|| why(k));
-                changed = true;
-            }
+    let mut all: Vec<Uuid> = neighbors.iter().flat_map(|x| x.tag_ids.clone()).collect();
+    all.sort();
+    all.dedup();
+    for t in all {
+        let k = neighbors.iter().filter(|x| x.tag_ids.contains(&t)).count();
+        if k >= VOTES_MIN && k * 10 >= n * 6 {
+            out.push(new(Key::Tag(t), Val::Tag(true), k));
         }
     }
-    Ok(changed)
+    Ok(out)
 }
 
 /// Rattrapage : documents non classés vectorisés avant leurs voisins (reprise du
@@ -507,51 +500,62 @@ pub async fn neighbor_suggestions(pool: &PgPool, id: Uuid, s: &mut Suggestions) 
 async fn refresh_neighbors(pool: &PgPool) -> Result<()> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT e.document_id FROM embedding_state e JOIN documents d ON d.id = e.document_id
-         WHERE d.status <> 'filed' AND d.deleted_at IS NULL AND e.model = $1
+         WHERE d.status NOT IN ('confirmed') AND d.deleted_at IS NULL AND e.model = $1
            AND e.done = e.total AND e.total > 0
            AND (e.neighbors_at IS NULL OR e.neighbors_at < (
                 SELECT max(f.updated_at) FROM embedding_state f
-                JOIN documents fd ON fd.id = f.document_id WHERE fd.status = 'filed'))
+                JOIN documents fd ON fd.id = f.document_id WHERE fd.status = 'confirmed'))
          LIMIT 50",
     )
     .bind(model::MODEL_ID)
     .fetch_all(pool)
     .await?;
     for id in ids {
-        apply_neighbor_suggestions(pool, id).await?;
+        neighbors_changed(pool, id).await?;
     }
     Ok(())
 }
 
-/// Applique [`neighbor_suggestions`] aux suggestions enregistrées d'un document non
-/// classé (sans effet s'il n'a pas encore de vecteurs).
-pub async fn apply_neighbor_suggestions(pool: &PgPool, id: Uuid) -> Result<()> {
+/// Candidats « documents semblables » d'un document non confirmé (sans effet s'il
+/// n'a pas encore de vecteurs). Retourne `true` s'ils ont changé : l'état est alors
+/// à recalculer.
+pub async fn apply_neighbor_suggestions(pool: &PgPool, id: Uuid) -> Result<bool> {
     sqlx::query("UPDATE embedding_state SET neighbors_at = now() WHERE document_id = $1")
         .bind(id)
         .execute(pool)
         .await?;
-    // Lecture puis écriture conditionnelle : si les suggestions ont changé entre-temps
-    // (proposition de l'IA, retraitement), on recommence sur la nouvelle valeur au
-    // lieu de l'écraser.
-    for _ in 0..5 {
-        let row: Option<(serde_json::Value,)> = sqlx::query_as(
-            "SELECT coalesce(suggestions, '{}'::jsonb) FROM documents
-             WHERE id = $1 AND status <> 'filed' AND deleted_at IS NULL",
+    let open: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM documents WHERE id = $1 AND status <> 'confirmed'
+                        AND deleted_at IS NULL)",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    if !open {
+        return Ok(false);
+    }
+    let new = neighbor_candidates(pool, id).await?;
+    let mut conn = pool.acquire().await?;
+    crate::candidates::replace(
+        &mut conn,
+        id,
+        crate::candidates::Source::Gedeon,
+        crate::candidates::Scope::Only(&["similar"]),
+        &new,
+    )
+    .await
+}
+
+/// Recalcul différé (par le worker) d'un document dont les voisins ont changé.
+async fn neighbors_changed(pool: &PgPool, id: Uuid) -> Result<()> {
+    if apply_neighbor_suggestions(pool, id).await? {
+        crate::jobs::enqueue(
+            pool,
+            crate::jobs::RECOMPUTE,
+            id,
+            crate::jobs::PRIORITY_BACKGROUND,
         )
-        .bind(id)
-        .fetch_optional(pool)
         .await?;
-        let Some((json,)) = row else {
-            return Ok(());
-        };
-        let mut s: Suggestions = serde_json::from_value(json.clone()).unwrap_or_default();
-        if !neighbor_suggestions(pool, id, &mut s).await? {
-            return Ok(());
-        }
-        let done = crate::documents::replace_suggestions(pool, id, &json, &s).await?;
-        if done {
-            return Ok(());
-        }
     }
     Ok(())
 }

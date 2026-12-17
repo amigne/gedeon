@@ -60,6 +60,7 @@ fn catalog() -> Catalog {
     let cat = |n, name: &str, f: &[u128]| Category {
         id: id(n),
         name: name.into(),
+        description: None,
         fields: cf(f),
         document_count: 0,
     };
@@ -81,6 +82,7 @@ fn catalog() -> Catalog {
         notes: String::new(),
         aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
         document_count: 0,
+        auto_created: false,
     };
     let correspondents = vec![
         corr(301, "Électricité du Lac", &["EDL SA"]),
@@ -98,6 +100,7 @@ fn catalog() -> Catalog {
         id: id(n),
         name: name.into(),
         color: None,
+        technical: false,
         family: None,
         document_count: 0,
     };

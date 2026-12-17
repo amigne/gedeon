@@ -13,7 +13,7 @@ use crate::extract::Tools;
 use crate::jobs::{self, Job};
 use crate::qrbill::{self, QrBill};
 use crate::storage::Storage;
-use crate::{Error, Result, dates, quality, semantic, suggest};
+use crate::{Error, Result, candidates, dates, quality, semantic, suggest};
 
 /// Résolution du rendu des pages pour la lecture des QR-codes.
 const QR_DPI: u32 = 250;
@@ -26,7 +26,8 @@ pub struct Processor {
     ai: Option<Ai>,
 }
 
-/// Nom de la version OCR : `01-facture.pdf` → `01-facture.ocr.pdf`.
+/// Nom de la version OCR (ou du rendu PDF d'un fichier texte) :
+/// `01-facture.pdf` → `01-facture.ocr.pdf`.
 pub fn ocr_name(stored_name: &str) -> String {
     let stem = stored_name.rsplit_once('.').map_or(stored_name, |(s, _)| s);
     format!("{stem}.ocr.pdf")
@@ -49,23 +50,62 @@ impl Processor {
 
     pub async fn run(&self, job: &Job) -> Result<()> {
         match (job.kind.as_str(), job.document_id) {
-            (jobs::PROCESS_DOCUMENT, Some(id)) => self.process_document(id).await,
+            (jobs::PROCESS_DOCUMENT, Some(id)) => self.process_document(id, job.priority).await,
             (jobs::AI_CLASSIFY, Some(id)) => match &self.ai {
-                Some(ai) => ai.run_job(&self.pool, id).await,
+                Some(ai) => {
+                    if let Err(e) = ai.run_job(&self.pool, id).await {
+                        // Dernier essai échoué : échec définitif, l'état se calcule
+                        // sans l'IA.
+                        if job.attempts >= job.max_attempts {
+                            sqlx::query("UPDATE documents SET ai_pending = false WHERE id = $1")
+                                .bind(id)
+                                .execute(&self.pool)
+                                .await?;
+                            candidates::recompute(&self.pool, &self.storage, id).await?;
+                        }
+                        return Err(e);
+                    }
+                    candidates::recompute(&self.pool, &self.storage, id).await
+                }
                 None => Ok(()),
             },
             (jobs::AI_REREAD, Some(id)) => match &self.ai {
                 Some(ai) => {
                     ai.run_reread(&self.pool, &self.storage, &self.tools, id)
-                        .await
+                        .await?;
+                    candidates::recompute(&self.pool, &self.storage, id).await
                 }
                 None => Ok(()),
             },
+            (jobs::REAPPLY_RULES, Some(id)) => {
+                if suggest::refresh(&self.pool, id).await? {
+                    candidates::recompute(&self.pool, &self.storage, id).await?;
+                }
+                Ok(())
+            }
+            (jobs::RECOMPUTE, Some(id)) => {
+                candidates::recompute(&self.pool, &self.storage, id).await
+            }
+            (jobs::GENERATE_TITLE, Some(id)) => {
+                if crate::titles::refresh(&self.pool, id, &crate::audit::Actor::default(), false)
+                    .await?
+                {
+                    documents::sync_metadata(&self.pool, &self.storage, id).await?;
+                }
+                Ok(())
+            }
+            (jobs::SYNC_METADATA, Some(id)) => {
+                match documents::sync_metadata(&self.pool, &self.storage, id).await {
+                    Err(Error::NotFound) => Ok(()),
+                    r => r,
+                }
+            }
             (kind, _) => Err(Error::Processing(format!("type de tâche inconnu : {kind}"))),
         }
     }
 
-    pub async fn process_document(&self, id: Uuid) -> Result<()> {
+    /// `priority` : celle de la tâche, transmise à la proposition de l'IA qui suit.
+    pub async fn process_document(&self, id: Uuid, priority: i16) -> Result<()> {
         let doc = match documents::get(&self.pool, id).await {
             Ok(d) => d,
             // Document purgé entre-temps : rien à faire.
@@ -105,6 +145,8 @@ impl Processor {
         let mut qr: Option<QrBill> = None;
         for (text, mime, stored, ocr) in &files {
             let pdf = match (ocr, mime.as_str()) {
+                // Rendu d'un fichier texte : aucune image où lire un QR-code.
+                (_, "text/plain") => continue,
                 (Some(o), _) => o,
                 (None, "application/pdf") => stored,
                 _ => continue,
@@ -117,28 +159,28 @@ impl Processor {
 
         let today = Utc::now().date_naive();
         let found_dates = dates::find_dates(&content, today);
-        let date = dates::document_date(&content, today);
-        let suggestions = suggest::compute(&self.pool, &content, qr.as_ref(), date).await?;
         let extracted = json!({
             "qr_bill": qr,
             "dates": found_dates.iter().take(5).map(|f| f.date).collect::<Vec<_>>(),
         });
         sqlx::query(
-            "UPDATE documents SET content = $2, extracted = $3, suggestions = $4,
-                    read_quality = $5 WHERE id = $1",
+            "UPDATE documents SET content = $2, extracted = $3, read_quality = $4 WHERE id = $1",
         )
         .bind(id)
         .bind(&content)
         .bind(extracted)
-        .bind(serde_json::to_value(&suggestions).unwrap_or_default())
         .bind(quality::score(&content))
         .execute(&self.pool)
         .await?;
-        // Documents semblables (vecteurs déjà calculés, texte inchangé).
-        semantic::apply_neighbor_suggestions(&self.pool, id).await?;
-        // Proposition de l'IA : fusion d'une proposition existante, ou mise en file.
-        ai::after_processing(&self.pool, id).await?;
-        documents::sync_metadata(&self.pool, &self.storage, id).await?;
+        // Candidats de Gedeon (F-64) ; un document confirmé n'en reçoit plus.
+        if suggest::refresh(&self.pool, id).await? {
+            // Documents semblables (vecteurs déjà calculés, texte inchangé).
+            semantic::apply_neighbor_suggestions(&self.pool, id).await?;
+        }
+        // Proposition de l'IA : mise en file si besoin.
+        ai::after_processing(&self.pool, id, priority).await?;
+        // Valeur retenue et état (metadata.json compris).
+        candidates::recompute(&self.pool, &self.storage, id).await?;
 
         if errors.is_empty() {
             Ok(())
@@ -164,7 +206,8 @@ impl Processor {
         let source = self.storage.file_path(rel, &f.stored_name)?;
         let ex = self.tools.extract(work, &source, &f.mime_type).await?;
 
-        // Version OCR rangée à côté de l'original (l'original n'est jamais modifié).
+        // Version OCR (ou rendu PDF d'un texte) rangée à côté de l'original (l'original
+        // n'est jamais modifié).
         let mut render = ex.render_pdf.clone();
         let new_ocr = match &ex.ocr_pdf {
             Some(tmp) => {

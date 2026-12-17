@@ -18,12 +18,15 @@ use crate::{Error, Result};
 #[sqlx(type_name = "document_status", rename_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
-    /// À classer.
-    Inbox,
-    /// Classé.
-    Filed,
-    /// À vérifier (écart détecté, migration…).
-    Review,
+    /// Non confirmé : valeurs retenues incertaines, à examiner par un humain.
+    Unconfirmed,
+    /// Auto-confirmé : toutes les sources concordent (F-64).
+    Auto,
+    /// À contrôler : aurait été auto-confirmé, tiré au sort pour mesurer le taux
+    /// d'erreur de l'auto-confirmation.
+    Sample,
+    /// Confirmé par un humain.
+    Confirmed,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -45,6 +48,9 @@ pub struct DocumentFile {
     pub has_thumbnail: bool,
     pub processed_at: Option<DateTime<Utc>>,
     pub process_error: Option<String>,
+    /// Encodage d'un fichier texte (`utf-8`, `windows-1252`), trouvé au dépôt.
+    #[serde(skip)]
+    pub charset: Option<String>,
 }
 
 fn hex<S: serde::Serializer>(bytes: &[u8], s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -113,6 +119,10 @@ pub struct ExternalRef {
 pub struct Detail {
     #[serde(flatten)]
     pub summary: Summary,
+    /// Origine du titre : `file`, `generated`, `user` ou `import` (issue #91).
+    pub title_source: String,
+    /// Titre que donnerait le modèle, s'il en est réglé un et qu'il diffère du titre.
+    pub title_proposal: Option<String>,
     pub notes: String,
     pub source: String,
     pub created_by: Option<Uuid>,
@@ -126,22 +136,31 @@ pub struct Detail {
     pub content: String,
     /// Données lues dans le document (QR-facture, dates).
     pub extracted: Value,
-    /// Propositions de classement et leurs motifs.
-    pub suggestions: Value,
+    /// Valeurs candidates de chaque champ et valeur retenue (F-64).
+    pub candidates: crate::candidates::View,
+    /// Confirmation humaine : date et auteur.
+    pub confirmed_at: Option<DateTime<Utc>>,
+    pub confirmed_by: Option<String>,
+    /// Renvoyé à classer : reste non confirmé jusqu'à la prochaine validation.
+    pub returned: bool,
+    /// Découpage proposé par l'IA (pages après lesquelles couper).
+    pub split_after: Vec<i32>,
+    /// Proposition de l'IA attendue : l'état est calculé après sa réponse (plafond
+    /// atteint : « en attente de l'IA »).
+    pub ai_pending: bool,
     pub processing: jobs::Processing,
-    /// Écarts à vérifier (statut « à vérifier »).
-    pub review_notes: Value,
     /// Identifiants d'origine (document importé d'un autre logiciel).
     pub external_refs: Vec<ExternalRef>,
     /// Dernière proposition de l'IA (F-60) et son éventuel échec.
     pub ai_suggested_at: Option<chrono::DateTime<chrono::Utc>>,
     pub ai_error: Option<String>,
-    /// Proposition de l'IA (références résolues), pour l'affichage des écarts.
+    /// Proposition de l'IA (candidats actifs de l'IA).
     pub ai_proposal: Option<Value>,
-    /// La reprise du fonds migré (F-62) a trouvé un écart avec le classement.
-    pub ai_gap: bool,
     /// Qualité de lecture estimée (F-63), de 0 à 1.
     pub read_quality: Option<f32>,
+    /// Envoi dont fait partie le document (issue #4) et ses autres documents.
+    pub shipment_id: Option<Uuid>,
+    pub shipment: Vec<crate::shipments::Member>,
 }
 
 macro_rules! summary_columns {
@@ -165,36 +184,50 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
         .await?
         .ok_or(Error::NotFound)?;
     #[allow(clippy::type_complexity)]
-    let (notes, source, created_by, storage_path, content, extracted, suggestions, review_notes): (
+    let (notes, source, created_by, storage_path, content, extracted): (
         String,
         String,
         Option<Uuid>,
         String,
         String,
         Value,
-        Value,
-        Value,
     ) = sqlx::query_as(
-        "SELECT notes, source, created_by, storage_path, content, extracted, suggestions, review_notes
+        "SELECT notes, source, created_by, storage_path, content, extracted
          FROM documents WHERE id = $1",
     )
     .bind(id)
     .fetch_one(pool)
     .await?;
     #[allow(clippy::type_complexity)]
-    let (ai_suggested_at, ai_error, ai_proposal, ai_gap, read_quality): (
+    let (ai_suggested_at, ai_error, read_quality, shipment_id): (
         Option<chrono::DateTime<chrono::Utc>>,
         Option<String>,
-        Option<Value>,
-        bool,
         Option<f32>,
+        Option<Uuid>,
     ) = sqlx::query_as(
-        "SELECT ai_suggested_at, ai_error, ai_suggestions, ai_gap, read_quality
+        "SELECT ai_suggested_at, ai_error, read_quality, shipment_id
          FROM documents WHERE id = $1",
     )
     .bind(id)
     .fetch_one(pool)
     .await?;
+    #[allow(clippy::type_complexity)]
+    let (confirmed_at, confirmed_by, returned, split_after, ai_pending, title_source): (
+        Option<DateTime<Utc>>,
+        Option<String>,
+        bool,
+        Vec<i32>,
+        bool,
+        String,
+    ) = sqlx::query_as(
+        "SELECT confirmed_at, confirmed_by_name, returned, ai_split_after, ai_pending, title_source
+         FROM documents WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    let (candidates, _) = crate::candidates::view(pool, id, summary.category_id).await?;
+    let ai_proposal = ai_proposal(&candidates);
     let processing = jobs::document_state(pool, id).await?;
     let files = sqlx::query_as::<_, DocumentFile>(
         "SELECT * FROM document_files WHERE document_id = $1 ORDER BY position",
@@ -233,8 +266,11 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
     .bind(id)
     .fetch_all(pool)
     .await?;
+    let title_proposal = crate::titles::proposal(pool, id).await?;
     Ok(Detail {
         summary,
+        title_source,
+        title_proposal,
         notes,
         source,
         created_by,
@@ -245,16 +281,71 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Detail> {
         links,
         content,
         extracted,
-        suggestions,
+        candidates,
+        confirmed_at,
+        confirmed_by,
+        returned,
+        split_after,
+        ai_pending,
         processing,
-        review_notes,
         external_refs,
         ai_suggested_at,
         ai_error,
         ai_proposal,
-        ai_gap,
         read_quality,
+        shipment_id,
+        shipment: match shipment_id {
+            Some(_) => crate::shipments::members(pool, id).await?,
+            None => Vec::new(),
+        },
     })
+}
+
+/// Dernière proposition de l'IA reconstituée à partir de ses candidats (forme de
+/// `ai::Proposal`), pour l'affichage des écarts de la reprise (F-62).
+fn ai_proposal(v: &crate::candidates::View) -> Option<Value> {
+    use crate::candidates::Source;
+    let latest = v
+        .candidates
+        .iter()
+        .filter(|c| c.source == Source::Ai)
+        .map(|c| c.created_at)
+        .max()?;
+    let mut p = serde_json::Map::new();
+    let mut tags = Vec::new();
+    let mut fields = serde_json::Map::new();
+    for c in v
+        .candidates
+        .iter()
+        .filter(|c| c.source == Source::Ai && c.created_at == latest)
+    {
+        match (c.field, &c.field_id) {
+            ("category", _) if !c.value.is_null() => {
+                p.insert("category_id".into(), c.value.clone());
+            }
+            ("correspondent", _) if !c.value.is_null() => {
+                p.insert("correspondent_id".into(), c.value.clone());
+            }
+            ("correspondent", _) if c.new_correspondent.is_some() => {
+                p.insert("new_correspondent".into(), json!(c.new_correspondent));
+            }
+            ("date", _) if !c.value.is_null() => {
+                p.insert("document_date".into(), c.value.clone());
+            }
+            ("tag", Some(t)) if c.value == Value::Bool(true) => tags.push(json!(t)),
+            ("custom", Some(f)) if !c.value.is_null() => {
+                fields.insert(f.to_string(), c.value.clone());
+            }
+            _ => {}
+        }
+    }
+    if !tags.is_empty() {
+        p.insert("tag_ids".into(), Value::Array(tags));
+    }
+    if !fields.is_empty() {
+        p.insert("fields".into(), Value::Object(fields));
+    }
+    (!p.is_empty()).then_some(Value::Object(p))
 }
 
 // --- Liste -----------------------------------------------------------------------
@@ -297,14 +388,23 @@ pub struct ListFilter {
     /// Lecture douteuse (F-63) : qualité de lecture estimée sous le seuil.
     #[serde(default)]
     pub doubtful: bool,
-    /// Écart entre la proposition de la reprise par l'IA et le classement (F-62).
+    /// Champs obligatoires de la catégorie sans valeur (documents confirmés avant
+    /// l'ajout d'un champ obligatoire, F-64).
     #[serde(default)]
-    pub ai_gap: bool,
+    pub missing_required: bool,
+    /// Dernière proposition de l'IA en échec (refus, réponse interrompue…), reprise
+    /// du fonds comme classification automatique ou manuelle.
+    #[serde(default)]
+    pub ai_failed: bool,
     /// Corbeille au lieu des documents actifs.
     #[serde(default)]
     pub trash: bool,
     /// Recherche par le sens (F-34) : `false` revient au plein texte seul.
     pub semantic: Option<bool>,
+    /// Second temps de la recherche (issue #101) : seulement les documents trouvés par
+    /// le sens et pas par le plein texte.
+    #[serde(default)]
+    pub meaning: bool,
     /// Par défaut : pertinence s'il y a une recherche, sinon ajout récent.
     pub sort: Option<Sort>,
     pub limit: Option<i64>,
@@ -536,8 +636,15 @@ fn push_filters(
         qb.push(" AND d.read_quality < ")
             .push_bind(crate::quality::DOUBTFUL_BELOW);
     }
-    if f.ai_gap {
-        qb.push(" AND d.ai_gap");
+    if f.missing_required {
+        qb.push(
+            " AND EXISTS (SELECT 1 FROM category_fields cf WHERE cf.category_id = d.category_id
+               AND cf.required AND NOT EXISTS (SELECT 1 FROM document_field_values x
+                   WHERE x.document_id = d.id AND x.field_id = cf.field_id))",
+        );
+    }
+    if f.ai_failed {
+        qb.push(" AND d.ai_error IS NOT NULL");
     }
     if let Some(v) = f.deadline_before {
         qb.push(
@@ -696,6 +803,70 @@ pub async fn list_with(
     })
 }
 
+/// Second temps de la recherche (issue #101) : documents proches par le sens que le
+/// plein texte ne trouve pas, filtres appliqués, les plus proches d'abord (ou selon le
+/// tri demandé). Ils s'ajoutent à la suite des résultats du plein texte.
+pub async fn list_meaning(pool: &PgPool, f: &ListFilter, v: &QueryVector) -> Result<Page> {
+    let Some(s) = Search::from(f.q.as_deref()) else {
+        return Ok(Page {
+            total: 0,
+            items: Vec::new(),
+            semantic: None,
+        });
+    };
+    let mut tx = pool.begin().await?;
+    if s.fuzzy {
+        sqlx::query("SET LOCAL pg_trgm.word_similarity_threshold = 0.5")
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("SET LOCAL hnsw.ef_search = 200")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL hnsw.iterative_scan = relaxed_order")
+        .execute(&mut *tx)
+        .await?;
+    // Documents trouvés par le sens seulement : filtres de la liste, sans la condition
+    // de recherche (ajoutée à la main : proche, et pas trouvé par le plein texte).
+    let from = |qb: &mut QueryBuilder<'_, Postgres>| {
+        qb.push(" FROM documents d CROSS JOIN s JOIN v ON v.document_id = d.id");
+        push_filters(qb, f, None, None);
+        qb.push(" AND v.sim >= ")
+            .push_bind(v.min_similarity)
+            .push(" AND NOT ");
+        push_text_match(qb, &s);
+    };
+    let mut count = QueryBuilder::<Postgres>::new("");
+    push_search_cte(&mut count, &s, Some((v, f)));
+    count.push("SELECT count(*)");
+    from(&mut count);
+    let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
+
+    let order = match f.sort.unwrap_or(Sort::Relevance) {
+        Sort::Relevance => " ORDER BY v.sim DESC, d.id",
+        Sort::Added => " ORDER BY d.created_at DESC, d.id DESC",
+        Sort::AddedAsc => " ORDER BY d.created_at, d.id",
+        Sort::Date => " ORDER BY d.document_date DESC NULLS LAST, d.created_at DESC",
+        Sort::Title => " ORDER BY lower(d.title), d.id",
+    };
+    let mut qb = QueryBuilder::<Postgres>::new("");
+    push_search_cte(&mut qb, &s, Some((v, f)));
+    qb.push(summary_columns!()).push(", v.sim AS rank");
+    from(&mut qb);
+    qb.push(order)
+        .push(" LIMIT ")
+        .push_bind(f.limit.unwrap_or(50).clamp(1, 500))
+        .push(" OFFSET ")
+        .push_bind(f.offset.unwrap_or(0).max(0));
+    let items = qb.build_query_as::<Summary>().fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Page {
+        total,
+        items,
+        semantic: Some(true),
+    })
+}
+
 // --- Dépôt -----------------------------------------------------------------------
 
 /// Fichier reçu, en attente d'intégration.
@@ -733,6 +904,9 @@ pub struct IngestOptions<'a> {
     pub allow_duplicates: bool,
     /// Priorité du traitement (OCR…) dans la file de tâches.
     pub priority: i16,
+    /// Origine du titre donné ; `None` : `user` si un titre est donné, sinon `file`
+    /// (titre tiré du nom du premier fichier).
+    pub title_source: Option<crate::titles::Source>,
 }
 
 struct Accepted {
@@ -740,6 +914,16 @@ struct Accepted {
     staged: StagedFile,
     mime: &'static str,
     ext: &'static str,
+}
+
+impl Accepted {
+    /// Encodage à enregistrer : fichiers texte seulement.
+    fn charset(&self) -> Option<&'static str> {
+        (self.mime == "text/plain")
+            .then_some(self.staged.text)
+            .flatten()
+            .map(crate::plaintext::Charset::name)
+    }
 }
 
 /// Contrôle type et doublons ; retourne les fichiers acceptés.
@@ -752,7 +936,9 @@ async fn screen(
     let mut accepted = Vec::new();
     let mut seen: Vec<[u8; 32]> = Vec::new();
     for f in files {
-        let Some((mime, ext)) = storage::detect_mime(&f.staged.head, &f.original_name) else {
+        let Some((mime, ext)) =
+            storage::detect_mime(&f.staged.head, f.staged.text, &f.original_name)
+        else {
             out.rejected.push(Rejected {
                 name: f.original_name,
                 reason: "type de fichier non pris en charge (PDF, images, texte, DOCX, ODT)".into(),
@@ -764,6 +950,14 @@ async fn screen(
             out.rejected.push(Rejected {
                 name: f.original_name,
                 reason: "fichier vide".into(),
+            });
+            f.staged.discard().await;
+            continue;
+        }
+        if let Err(reason) = storage::check_type_size(mime, f.staged.size) {
+            out.rejected.push(Rejected {
+                name: f.original_name,
+                reason,
             });
             f.staged.discard().await;
             continue;
@@ -807,20 +1001,6 @@ async fn screen(
     Ok(accepted)
 }
 
-fn default_title(original_name: &str) -> String {
-    let stem = std::path::Path::new(original_name)
-        .file_stem()
-        .map(|s| s.to_string_lossy().replace(['_', '-'], " "))
-        .unwrap_or_default();
-    let t = stem.split_whitespace().collect::<Vec<_>>().join(" ");
-    let t: String = t.chars().take(300).collect();
-    if t.is_empty() {
-        "Document sans titre".into()
-    } else {
-        t
-    }
-}
-
 /// Place les fichiers sur disque puis les enregistre en base.
 async fn attach(
     tx: &mut sqlx::Transaction<'_, Postgres>,
@@ -836,12 +1016,13 @@ async fn attach(
         let stored = storage::stored_name(position, &f.original_name, f.ext);
         let size = i64::try_from(f.staged.size).unwrap_or(i64::MAX);
         let sha = f.staged.sha256;
+        let charset = f.charset();
         storage.commit(f.staged, rel_dir, &stored).await?;
         placed.push(stored.clone());
         sqlx::query(
             "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
-                                         mime_type, size, sha256)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                                         mime_type, size, sha256, charset)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(Uuid::now_v7())
         .bind(document_id)
@@ -851,6 +1032,7 @@ async fn attach(
         .bind(f.mime)
         .bind(size)
         .bind(sha.as_slice())
+        .bind(charset)
         .execute(&mut **tx)
         .await?;
     }
@@ -890,17 +1072,23 @@ pub async fn ingest_with_companions(
     let id = Uuid::now_v7();
     let now = Utc::now();
     let rel_dir = Storage::document_rel_dir(id, now);
-    let title = opts
+    let given: Option<String> = opts
         .title
         .map(str::trim)
         .filter(|t| !t.is_empty())
-        .map(|t| t.chars().take(300).collect())
-        .unwrap_or_else(|| default_title(&accepted[0].original_name));
+        .map(|t| t.chars().take(300).collect());
+    let title_source = opts.title_source.unwrap_or(if given.is_some() {
+        crate::titles::Source::User
+    } else {
+        crate::titles::Source::File
+    });
+    let title = given.unwrap_or_else(|| crate::titles::default_title(&accepted[0].original_name));
 
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "INSERT INTO documents (id, title, storage_path, source, created_by, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $6)",
+        "INSERT INTO documents (id, title, storage_path, source, created_by, created_at, updated_at,
+                                title_source)
+         VALUES ($1, $2, $3, $4, $5, $6, $6, $7)",
     )
     .bind(id)
     .bind(&title)
@@ -908,6 +1096,7 @@ pub async fn ingest_with_companions(
     .bind(opts.source)
     .bind(opts.created_by)
     .bind(now)
+    .bind(title_source.as_str())
     .execute(&mut *tx)
     .await?;
     let mut placed = Vec::new();
@@ -1045,6 +1234,27 @@ pub async fn file(
     id: Uuid,
     file_id: Uuid,
 ) -> Result<(DocumentFile, PathBuf)> {
+    let (f, rel) = file_row(pool, id, file_id).await?;
+    let path = storage.file_path(&rel, &f.stored_name)?;
+    Ok((f, path))
+}
+
+/// Version OCR d'un fichier (PDF cherchable rangé à côté de l'original). Le nom lu
+/// en base est validé par `Storage::file_path`, comme celui de l'original.
+pub async fn ocr_file(
+    pool: &PgPool,
+    storage: &Storage,
+    id: Uuid,
+    file_id: Uuid,
+) -> Result<(DocumentFile, PathBuf)> {
+    let (f, rel) = file_row(pool, id, file_id).await?;
+    let ocr = f.ocr_name.as_deref().ok_or(Error::NotFound)?;
+    let path = storage.file_path(&rel, ocr)?;
+    Ok((f, path))
+}
+
+/// Ligne d'un fichier et dossier de stockage de son document.
+async fn file_row(pool: &PgPool, id: Uuid, file_id: Uuid) -> Result<(DocumentFile, String)> {
     let f = sqlx::query_as::<_, DocumentFile>(
         "SELECT * FROM document_files WHERE id = $1 AND document_id = $2",
     )
@@ -1057,8 +1267,7 @@ pub async fn file(
         .bind(id)
         .fetch_one(pool)
         .await?;
-    let path = storage.file_path(&rel, &f.stored_name)?;
-    Ok((f, path))
+    Ok((f, rel))
 }
 
 // --- Modification ----------------------------------------------------------------
@@ -1072,7 +1281,9 @@ where
 }
 
 /// Modification partielle. Pour les champs facultatifs, `null` efface la valeur
-/// et l'absence la laisse inchangée.
+/// et l'absence la laisse inchangée. Les valeurs de classement saisies ou choisies
+/// deviennent finales (candidats humains à 100 %, F-64) ; seules celles qui diffèrent
+/// de la valeur retenue sont enregistrées.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Update {
     pub title: Option<String>,
@@ -1083,20 +1294,40 @@ pub struct Update {
     #[serde(default, deserialize_with = "deserialize_some")]
     pub document_date: Option<Option<NaiveDate>>,
     pub notes: Option<String>,
-    pub status: Option<Status>,
     /// Valeurs des champs personnalisés ; `null` efface. Les champs absents sont inchangés.
     pub fields: Option<HashMap<Uuid, Value>>,
     /// Remplace l'ensemble des étiquettes.
     pub tag_ids: Option<Vec<Uuid>>,
 }
 
-pub async fn update(pool: &PgPool, storage: &Storage, id: Uuid, upd: Update) -> Result<Detail> {
-    let current = get(pool, id).await?;
-    if current.summary.deleted_at.is_some() {
+fn not_in_trash(d: &Detail) -> Result<()> {
+    if d.summary.deleted_at.is_some() {
         return Err(Error::Validation(
             "le document est dans la corbeille".into(),
         ));
     }
+    Ok(())
+}
+
+fn fk_error(e: Error) -> Error {
+    match e {
+        Error::Database(sqlx::Error::Database(d)) if d.is_foreign_key_violation() => {
+            Error::Validation("catégorie, correspondant ou étiquette inconnu".into())
+        }
+        e => e,
+    }
+}
+
+pub async fn update(
+    pool: &PgPool,
+    storage: &Storage,
+    id: Uuid,
+    upd: Update,
+    actor: &crate::audit::Actor,
+) -> Result<Detail> {
+    use crate::candidates::{self, Key, Val};
+    let current = get(pool, id).await?;
+    not_in_trash(&current)?;
     let title = match &upd.title {
         Some(t) => {
             let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1107,121 +1338,396 @@ pub async fn update(pool: &PgPool, storage: &Storage, id: Uuid, upd: Update) -> 
         }
         None => current.summary.title.clone(),
     };
-    let category_id = upd.category_id.unwrap_or(current.summary.category_id);
-    let correspondent_id = upd
-        .correspondent_id
-        .unwrap_or(current.summary.correspondent_id);
-    let document_date = upd.document_date.unwrap_or(current.summary.document_date);
+    // Titre modifié par un humain : il n'est plus remplacé par le modèle (issue #91).
+    let title_source = if title == current.summary.title {
+        current.title_source.clone()
+    } else {
+        crate::titles::Source::User.as_str().to_owned()
+    };
     let notes = upd.notes.clone().unwrap_or_else(|| current.notes.clone());
-    let status = upd.status.unwrap_or(current.summary.status);
 
-    // Valeurs de champs après modification.
+    // Valeurs modifiées : candidats humains.
+    let mut human: Vec<(Key, Val)> = Vec::new();
+    if let Some(c) = upd.category_id
+        && c != current.summary.category_id
+    {
+        human.push((Key::Category, c.map_or(Val::None, Val::Id)));
+    }
+    if let Some(c) = upd.correspondent_id
+        && c != current.summary.correspondent_id
+    {
+        human.push((Key::Correspondent, c.map_or(Val::None, Val::Id)));
+    }
+    if let Some(d) = upd.document_date
+        && d != current.summary.document_date
+    {
+        human.push((Key::Date, d.map_or(Val::None, Val::Date)));
+    }
+    if let Some(new_values) = &upd.fields {
+        let all_fields: HashMap<Uuid, Field> = catalog::list_fields(pool)
+            .await?
+            .into_iter()
+            .map(|f| (f.id, f))
+            .collect();
+        let values: HashMap<Uuid, &Value> = current
+            .fields
+            .iter()
+            .map(|f| (f.field_id, &f.value))
+            .collect();
+        for (field_id, raw) in new_values {
+            let field = all_fields
+                .get(field_id)
+                .ok_or_else(|| Error::Validation("champ personnalisé inconnu".into()))?;
+            let v = catalog::validate_value(field, raw)?;
+            if values.get(field_id).copied() != Some(&v)
+                && !(v.is_null() && !values.contains_key(field_id))
+            {
+                human.push((
+                    Key::Custom(*field_id),
+                    if v.is_null() { Val::None } else { Val::Json(v) },
+                ));
+            }
+        }
+    }
+    if let Some(tags) = &upd.tag_ids {
+        for t in tags {
+            if !current.summary.tag_ids.contains(t) {
+                human.push((Key::Tag(*t), Val::Tag(true)));
+            }
+        }
+        for t in &current.summary.tag_ids {
+            if !tags.contains(t) {
+                human.push((Key::Tag(*t), Val::Tag(false)));
+            }
+        }
+    }
+
+    let confirmed = current.summary.status == Status::Confirmed;
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE documents SET title = $2, notes = $3, title_source = $4, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&title)
+    .bind(&notes)
+    .bind(&title_source)
+    .execute(&mut *tx)
+    .await?;
+    candidates::add_human(&mut tx, id, &human, actor.user_id, "")
+        .await
+        .map_err(fk_error)?;
+    if confirmed {
+        // Document confirmé : exclu de tout recalcul, les valeurs saisies sont
+        // écrites telles quelles.
+        write_human(&mut tx, id, &human).await.map_err(fk_error)?;
+    }
+    tx.commit().await?;
+    if confirmed {
+        // Valeurs corrigées : titre recalculé s'il vient du modèle ou du fichier.
+        crate::titles::refresh(pool, id, actor, false).await?;
+        sync_metadata(pool, storage, id).await?;
+    } else {
+        candidates::recompute(pool, storage, id).await?;
+    }
+    get(pool, id).await
+}
+
+/// Écrit des valeurs humaines dans les colonnes d'un document confirmé.
+async fn write_human(
+    tx: &mut sqlx::PgConnection,
+    id: Uuid,
+    values: &[(crate::candidates::Key, crate::candidates::Val)],
+) -> Result<()> {
+    use crate::candidates::{Key, Val};
+    for (key, value) in values {
+        let id_of = |v: &Val| match v {
+            Val::Id(u) => Some(*u),
+            _ => None,
+        };
+        match key {
+            Key::Category => {
+                sqlx::query("UPDATE documents SET category_id = $2 WHERE id = $1")
+                    .bind(id)
+                    .bind(id_of(value))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Key::Correspondent => {
+                sqlx::query("UPDATE documents SET correspondent_id = $2 WHERE id = $1")
+                    .bind(id)
+                    .bind(id_of(value))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Key::Date => {
+                let d = match value {
+                    Val::Date(d) => Some(*d),
+                    _ => None,
+                };
+                sqlx::query("UPDATE documents SET document_date = $2 WHERE id = $1")
+                    .bind(id)
+                    .bind(d)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Key::Tag(t) => {
+                if matches!(value, Val::Tag(true)) {
+                    sqlx::query("INSERT INTO document_tags (document_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                        .bind(id)
+                        .bind(t)
+                        .execute(&mut *tx)
+                        .await?;
+                } else {
+                    sqlx::query("DELETE FROM document_tags WHERE document_id = $1 AND tag_id = $2")
+                        .bind(id)
+                        .bind(t)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
+            Key::Custom(f) => match value {
+                Val::Json(v) if !v.is_null() => {
+                    sqlx::query(
+                        "INSERT INTO document_field_values (document_id, field_id, value) VALUES ($1, $2, $3)
+                         ON CONFLICT (document_id, field_id) DO UPDATE SET value = EXCLUDED.value",
+                    )
+                    .bind(id)
+                    .bind(f)
+                    .bind(v)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                _ => {
+                    sqlx::query("DELETE FROM document_field_values WHERE document_id = $1 AND field_id = $2")
+                        .bind(id)
+                        .bind(f)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Champs obligatoires manquants pour confirmer : catégorie, puis champs
+/// obligatoires de la catégorie.
+async fn check_confirmable(pool: &PgPool, d: &Detail) -> Result<()> {
+    let Some(cat_id) = d.summary.category_id else {
+        return Err(Error::Validation(
+            "un document confirmé doit avoir une catégorie".into(),
+        ));
+    };
+    let category = catalog::get_category(pool, cat_id)
+        .await
+        .map_err(|_| Error::Validation("catégorie inconnue".into()))?;
     let all_fields: HashMap<Uuid, Field> = catalog::list_fields(pool)
         .await?
         .into_iter()
         .map(|f| (f.id, f))
         .collect();
-    let mut values: HashMap<Uuid, Value> = current
+    let missing: Vec<&str> = category
         .fields
         .iter()
-        .map(|f| (f.field_id, f.value.clone()))
+        .filter(|cf| cf.required && !d.fields.iter().any(|v| v.field_id == cf.field_id))
+        .filter_map(|cf| all_fields.get(&cf.field_id).map(|f| f.name.as_str()))
         .collect();
-    if let Some(new_values) = &upd.fields {
-        for (field_id, raw) in new_values {
-            let field = all_fields
-                .get(field_id)
-                .ok_or_else(|| Error::Validation("champ personnalisé inconnu".into()))?;
-            match catalog::validate_value(field, raw)? {
-                Value::Null => values.remove(field_id),
-                v => values.insert(*field_id, v),
-            };
-        }
+    if !missing.is_empty() {
+        return Err(Error::Validation(format!(
+            "champs obligatoires manquants : {}",
+            missing.join(", ")
+        )));
     }
+    Ok(())
+}
 
-    // Un document classé doit avoir une catégorie et ses champs obligatoires.
-    if status == Status::Filed {
-        let Some(cat_id) = category_id else {
-            return Err(Error::Validation(
-                "un document classé doit avoir une catégorie".into(),
-            ));
-        };
-        let category = catalog::get_category(pool, cat_id)
-            .await
-            .map_err(|_| Error::Validation("catégorie inconnue".into()))?;
-        let missing: Vec<&str> = category
-            .fields
-            .iter()
-            .filter(|cf| cf.required && !values.contains_key(&cf.field_id))
-            .filter_map(|cf| all_fields.get(&cf.field_id).map(|f| f.name.as_str()))
-            .collect();
-        if !missing.is_empty() {
-            return Err(Error::Validation(format!(
-                "champs obligatoires manquants : {}",
-                missing.join(", ")
-            )));
-        }
+/// Valider (F-20) : toutes les valeurs retenues (étiquettes et champs facultatifs
+/// compris) deviennent finales, le document passe « confirmé ». Les autres candidats
+/// deviennent caducs. Retourne l'état précédent.
+pub async fn confirm(
+    pool: &PgPool,
+    storage: &Storage,
+    id: Uuid,
+    actor: &crate::audit::Actor,
+) -> Result<Status> {
+    use crate::candidates::{self, Key, Val};
+    let d = get(pool, id).await?;
+    not_in_trash(&d)?;
+    if d.summary.status == Status::Confirmed {
+        return Ok(Status::Confirmed);
     }
-
+    check_confirmable(pool, &d).await?;
     let mut tx = pool.begin().await?;
+    let status: Status =
+        sqlx::query_scalar("SELECT status FROM documents WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if status == Status::Confirmed {
+        return Ok(status);
+    }
+    let active = candidates::active(&mut tx, id).await?;
+    let mut finals: Vec<(Key, Val)> = vec![
+        (
+            Key::Category,
+            d.summary.category_id.map_or(Val::None, Val::Id),
+        ),
+        (
+            Key::Correspondent,
+            d.summary.correspondent_id.map_or(Val::None, Val::Id),
+        ),
+        (
+            Key::Date,
+            d.summary.document_date.map_or(Val::None, Val::Date),
+        ),
+    ];
+    finals.extend(
+        d.summary
+            .tag_ids
+            .iter()
+            .map(|t| (Key::Tag(*t), Val::Tag(true))),
+    );
+    finals.extend(
+        d.fields
+            .iter()
+            .map(|f| (Key::Custom(f.field_id), Val::Json(f.value.clone()))),
+    );
+    // Valeur déjà fixée par un humain : gardée telle quelle.
+    finals.retain(|(k, v)| {
+        !active
+            .iter()
+            .any(|c| c.source == candidates::Source::Human && c.key == *k && c.value == *v)
+    });
+    candidates::add_human(&mut tx, id, &finals, actor.user_id, "confirm").await?;
     sqlx::query(
-        "UPDATE documents SET title = $2, category_id = $3, correspondent_id = $4,
-         document_date = $5, notes = $6, status = $7, updated_at = now(),
-         review_notes = CASE WHEN $7 = 'review' THEN review_notes ELSE '[]'::jsonb END
+        "UPDATE document_candidates SET stale_at = now()
+         WHERE document_id = $1 AND stale_at IS NULL AND source <> 'human'",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE documents SET status = 'confirmed', confirmed_at = now(), confirmed_by = $2,
+             confirmed_by_name = $3, returned = false, updated_at = now(),
+             -- Valider vaut traitement à la main d'une proposition en échec.
+             ai_error = NULL
          WHERE id = $1",
     )
     .bind(id)
-    .bind(&title)
-    .bind(category_id)
-    .bind(correspondent_id)
-    .bind(document_date)
-    .bind(&notes)
-    .bind(status)
+    .bind(actor.user_id)
+    .bind(actor.username.as_deref())
     .execute(&mut *tx)
-    .await
-    .map_err(|e| match &e {
-        sqlx::Error::Database(d) if d.is_foreign_key_violation() => {
-            Error::Validation("catégorie ou correspondant inconnu".into())
-        }
-        _ => e.into(),
-    })?;
-    if upd.fields.is_some() {
-        sqlx::query("DELETE FROM document_field_values WHERE document_id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        for (field_id, value) in &values {
-            sqlx::query(
-                "INSERT INTO document_field_values (document_id, field_id, value) VALUES ($1, $2, $3)",
-            )
-            .bind(id)
-            .bind(field_id)
-            .bind(value)
-            .execute(&mut *tx)
-            .await?;
-        }
-    }
-    if let Some(tags) = &upd.tag_ids {
-        sqlx::query("DELETE FROM document_tags WHERE document_id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        for tag in tags {
-            sqlx::query("INSERT INTO document_tags (document_id, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-                .bind(id)
-                .bind(tag)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| match &e {
-                    sqlx::Error::Database(d) if d.is_foreign_key_violation() => {
-                        Error::Validation("étiquette inconnue".into())
-                    }
-                    _ => e.into(),
-                })?;
-        }
-    }
+    .await?;
     tx.commit().await?;
+    crate::audit::record(
+        pool,
+        actor,
+        "document.confirmed",
+        Some(&id.to_string()),
+        json!({ "from": status }),
+    )
+    .await?;
+    // Document à contrôler : valeurs automatiques comparées aux valeurs confirmées.
+    if status == Status::Sample {
+        let finals = crate::sampling::Finals {
+            category: d.summary.category_id,
+            correspondent: d.summary.correspondent_id,
+            date: d.summary.document_date,
+            tags: d.summary.tag_ids.clone(),
+            fields: d
+                .fields
+                .iter()
+                .map(|f| (f.field_id, f.value.clone()))
+                .collect(),
+        };
+        crate::sampling::checked(pool, id, &finals, actor).await?;
+    }
+    // Valeurs arrêtées : titre d'après le modèle (issue #91).
+    crate::titles::refresh(pool, id, actor, false).await?;
     sync_metadata(pool, storage, id).await?;
-    get(pool, id).await
+    Ok(status)
+}
+
+/// Résultat d'une validation en lot.
+#[derive(Debug, Default, Serialize)]
+pub struct ConfirmResult {
+    pub confirmed: usize,
+    pub errors: Vec<ConfirmError>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ConfirmError {
+    pub id: Uuid,
+    pub title: String,
+    pub message: String,
+}
+
+/// Valider en lot : un document refusé (catégorie ou champ obligatoire manquant)
+/// n'empêche pas les autres.
+pub async fn confirm_many(
+    pool: &PgPool,
+    storage: &Storage,
+    ids: &[Uuid],
+    actor: &crate::audit::Actor,
+) -> Result<ConfirmResult> {
+    if ids.is_empty() || ids.len() > 500 {
+        return Err(Error::Validation("sélection : 1 à 500 documents".into()));
+    }
+    let mut out = ConfirmResult::default();
+    for id in ids {
+        match confirm(pool, storage, *id, actor).await {
+            Ok(_) => out.confirmed += 1,
+            Err(Error::NotFound) => {}
+            Err(Error::Validation(message)) => {
+                let title: String = sqlx::query_scalar("SELECT title FROM documents WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await?
+                    .unwrap_or_default();
+                out.errors.push(ConfirmError {
+                    id: *id,
+                    title,
+                    message,
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+/// Renvoyer à classer (F-20) : le document repasse « non confirmé », ses valeurs
+/// restent ; il n'est plus auto-confirmé jusqu'à la prochaine validation.
+pub async fn unconfirm(
+    pool: &PgPool,
+    storage: &Storage,
+    id: Uuid,
+    actor: &crate::audit::Actor,
+) -> Result<()> {
+    let d = get(pool, id).await?;
+    not_in_trash(&d)?;
+    sqlx::query(
+        "UPDATE documents SET status = 'unconfirmed', returned = true, confirmed_at = NULL,
+             confirmed_by = NULL, confirmed_by_name = NULL, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    // Document à contrôler renvoyé : le contrôle n'aura pas lieu.
+    let mut conn = pool.acquire().await?;
+    crate::sampling::drop_open(&mut conn, id).await?;
+    drop(conn);
+    crate::audit::record(
+        pool,
+        actor,
+        "document.returned",
+        Some(&id.to_string()),
+        json!({ "from": d.summary.status }),
+    )
+    .await?;
+    sync_metadata(pool, storage, id).await
 }
 
 // --- Corbeille -------------------------------------------------------------------
@@ -1270,7 +1776,9 @@ pub async fn purge(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
     for f in file_ids {
         storage.remove_thumbnail(f).await;
     }
-    storage.remove_document_dir(&rel).await
+    storage.remove_document_dir(&rel).await?;
+    // Envoi réduit à un seul document : dissous.
+    crate::shipments::cleanup(pool, storage).await
 }
 
 /// Supprime immédiatement un document et ses fichiers (après une fusion, par exemple).
@@ -1280,6 +1788,24 @@ pub async fn delete_now(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()
         .execute(pool)
         .await?;
     purge(pool, storage, id).await
+}
+
+/// Vide la corbeille : purge tous les documents qui s'y trouvent. Un document restauré
+/// entre-temps est épargné. Retourne le nombre de documents supprimés.
+pub async fn empty_trash(pool: &PgPool, storage: &Storage) -> Result<u64> {
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM documents WHERE deleted_at IS NOT NULL")
+            .fetch_all(pool)
+            .await?;
+    let mut purged = 0;
+    for id in ids {
+        match purge(pool, storage, id).await {
+            Ok(()) => purged += 1,
+            Err(Error::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(purged)
 }
 
 /// Purge les documents restés dans la corbeille plus de `days` jours.
@@ -1361,43 +1887,118 @@ pub async fn export_metadata(pool: &PgPool, id: Uuid) -> Result<Value> {
         }
         None => None,
     };
-    let tags: Vec<String> = sqlx::query_scalar(
-        "SELECT t.name FROM tags t JOIN document_tags dt ON dt.tag_id = t.id
+    let tags: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT t.id, t.name FROM tags t JOIN document_tags dt ON dt.tag_id = t.id
          WHERE dt.document_id = $1 ORDER BY lower(t.name)",
     )
     .bind(id)
     .fetch_all(pool)
     .await?;
-    let fields: Vec<(String, String, Value)> = sqlx::query_as(
-        "SELECT f.name, f.kind::text, v.value FROM document_field_values v
+    let fields: Vec<(Uuid, String, String, Value)> = sqlx::query_as(
+        "SELECT f.id, f.name, f.kind::text, v.value FROM document_field_values v
          JOIN custom_fields f ON f.id = v.field_id WHERE v.document_id = $1 ORDER BY lower(f.name)",
     )
     .bind(id)
     .fetch_all(pool)
     .await?;
+    // Origine et score de chaque valeur retenue (pas la liste des candidats).
+    let (_, evaluation) = crate::candidates::view(pool, id, d.summary.category_id).await?;
+    let provenance = |key: crate::candidates::Key| -> Value {
+        match evaluation
+            .fields
+            .get(&key)
+            .and_then(|f| f.retained.as_ref())
+        {
+            Some(r) => json!({
+                "origin": r.origin().origin(),
+                "score": (r.score * 100.0).round() as i64,
+            }),
+            None => Value::Null,
+        }
+    };
+    let mut values = serde_json::Map::new();
+    for (name, key, present) in [
+        (
+            "category",
+            crate::candidates::Key::Category,
+            category.is_some(),
+        ),
+        (
+            "correspondent",
+            crate::candidates::Key::Correspondent,
+            correspondent.is_some(),
+        ),
+        (
+            "document_date",
+            crate::candidates::Key::Date,
+            d.summary.document_date.is_some(),
+        ),
+    ] {
+        let p = provenance(key);
+        if present && !p.is_null() {
+            values.insert(name.into(), p);
+        }
+    }
+    let tag_values: serde_json::Map<String, Value> = tags
+        .iter()
+        .map(|(t, name)| (name.clone(), provenance(crate::candidates::Key::Tag(*t))))
+        .filter(|(_, v)| !v.is_null())
+        .collect();
+    if !tag_values.is_empty() {
+        values.insert("tags".into(), Value::Object(tag_values));
+    }
+    let field_values: serde_json::Map<String, Value> = fields
+        .iter()
+        .map(|(f, name, _, _)| (name.clone(), provenance(crate::candidates::Key::Custom(*f))))
+        .filter(|(_, v)| !v.is_null())
+        .collect();
+    if !field_values.is_empty() {
+        values.insert("fields".into(), Value::Object(field_values));
+    }
+    // Texte relu par l'IA et validé (page → texte) : il n'existe qu'en base, il est
+    // gardé ici pour survivre à une reconstruction depuis les fichiers.
+    let reread: HashMap<Uuid, Value> = sqlx::query_as::<_, (Uuid, Value)>(
+        "SELECT id, reread FROM document_files WHERE document_id = $1 AND reread <> '{}'::jsonb",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
     Ok(json!({
         "format": "gedeon-metadata/1",
         "id": d.summary.id,
         "title": d.summary.title,
+        "title_source": d.title_source,
         "status": d.summary.status,
+        "confirmed_at": d.confirmed_at,
+        "confirmed_by": d.confirmed_by,
+        "values": values,
         "category": category,
         "correspondent": correspondent,
         "document_date": d.summary.document_date,
-        "tags": tags,
-        "fields": fields.into_iter().map(|(name, kind, value)| json!({ "name": name, "kind": kind, "value": value })).collect::<Vec<_>>(),
+        "tags": tags.iter().map(|(_, n)| n).collect::<Vec<_>>(),
+        "fields": fields.into_iter().map(|(_, name, kind, value)| json!({ "name": name, "kind": kind, "value": value })).collect::<Vec<_>>(),
         "notes": d.notes,
         "folders": d.folders.iter().map(|f| json!({ "id": f.id, "title": f.title })).collect::<Vec<_>>(),
+        "shipment": d.shipment_id,
         "links": d.links.iter().map(|l| json!({ "document_id": l.document_id, "title": l.title, "note": l.note })).collect::<Vec<_>>(),
-        "files": d.files.iter().map(|f| json!({
-            "id": f.id,
-            "name": f.stored_name,
-            "ocr_name": f.ocr_name,
-            "page_count": f.page_count,
-            "original_name": f.original_name,
-            "mime_type": f.mime_type,
-            "size": f.size,
-            "sha256": f.sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-        })).collect::<Vec<_>>(),
+        "files": d.files.iter().map(|f| {
+            let mut v = json!({
+                "id": f.id,
+                "name": f.stored_name,
+                "ocr_name": f.ocr_name,
+                "page_count": f.page_count,
+                "original_name": f.original_name,
+                "mime_type": f.mime_type,
+                "size": f.size,
+                "sha256": f.sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            });
+            if let Some(r) = reread.get(&f.id) {
+                v["reread"] = r.clone();
+            }
+            v
+        }).collect::<Vec<_>>(),
         "source": d.source,
         "external_refs": d.external_refs,
         "created_at": d.summary.created_at,
@@ -1488,29 +2089,6 @@ pub async fn sync_metadata_where(pool: &PgPool, storage: &Storage, ids: &[Uuid])
     Ok(())
 }
 
-/// Remplace les suggestions d'un document non classé si elles valent encore
-/// `expected` (lecture puis écriture conditionnelle). Renvoie `false` si elles ont
-/// changé entre-temps ou si le document a été classé : à relire et recommencer.
-pub async fn replace_suggestions(
-    pool: &PgPool,
-    id: Uuid,
-    expected: &Value,
-    new: &crate::suggest::Suggestions,
-) -> Result<bool> {
-    let done = sqlx::query(
-        "UPDATE documents SET suggestions = $2
-         WHERE id = $1 AND status <> 'filed' AND deleted_at IS NULL
-           AND coalesce(suggestions, '{}'::jsonb) = $3",
-    )
-    .bind(id)
-    .bind(serde_json::to_value(new).unwrap_or_default())
-    .bind(expected)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    Ok(done == 1)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1518,11 +2096,14 @@ mod tests {
     #[test]
     fn titres_par_defaut() {
         assert_eq!(
-            default_title("2024-03-15_facture_EDF.pdf"),
+            crate::titles::default_title("2024-03-15_facture_EDF.pdf"),
             "2024 03 15 facture EDF"
         );
-        assert_eq!(default_title(""), "Document sans titre");
-        assert_eq!(default_title("___.pdf"), "Document sans titre");
+        assert_eq!(crate::titles::default_title(""), "Document sans titre");
+        assert_eq!(
+            crate::titles::default_title("___.pdf"),
+            "Document sans titre"
+        );
     }
 
     #[test]

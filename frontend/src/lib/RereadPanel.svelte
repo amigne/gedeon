@@ -43,7 +43,8 @@
 			const s = await api.get<RereadState>(`/documents/${documentId}/reread`);
 			st = s;
 			if (s.latest?.status === 'ready') {
-				for (const p of s.latest.result ?? []) if (keep[p.number] === undefined) keep[p.number] = true;
+				for (const p of s.latest.result ?? [])
+					if (keep[p.number] === undefined) keep[p.number] = p.text !== undefined;
 			}
 		} catch (e) {
 			error = errorMessage(e);
@@ -71,6 +72,9 @@
 	);
 	let anyReread = $derived((st?.pages ?? []).some((p) => p.reread));
 	let latest = $derived(st?.latest ?? null);
+	let missingPages = $derived(
+		latest?.status === 'ready' ? (latest.result ?? []).filter((p) => p.text === undefined).map((p) => p.number) : []
+	);
 
 	function chooseDoubtful() {
 		chosen = {};
@@ -150,11 +154,21 @@
 				Comparez avec le texte lu par Tesseract ; seules les pages cochées remplaceront ce texte (recherche,
 				classification). Le PDF n’est pas modifié. Coût : {dollars(latest.cost_micros)}.
 			</p>
+			{#if missingPages.length > 0}
+				<p class="warning" role="alert">
+					Absente(s) de la réponse de l’IA : page(s) {missingPages.join(', ')}. Non relue(s), le texte de
+					Tesseract y est conservé ; relancez une relecture si besoin.
+				</p>
+			{/if}
 			{#each latest.result ?? [] as p (p.number)}
 				<div class="compare">
-					<label class="inline"
-						><input type="checkbox" bind:checked={keep[p.number]} disabled={!canWrite} /> Page {p.number}</label
-					>
+					{#if p.text === undefined}
+						<span class="muted">Page {p.number} : absente de la réponse, non relue</span>
+					{:else}
+						<label class="inline"
+							><input type="checkbox" bind:checked={keep[p.number]} disabled={!canWrite} /> Page {p.number}</label
+						>
+					{/if}
 					<div class="cols">
 						<div>
 							<span class="muted small">Tesseract</span>
@@ -162,7 +176,7 @@
 						</div>
 						<div>
 							<span class="muted small">Relu par l’IA</span>
-							<pre>{p.text}</pre>
+							<pre>{p.text ?? '(absente de la réponse)'}</pre>
 						</div>
 					</div>
 				</div>
@@ -216,6 +230,16 @@
 							Coût probable : {dollars(preview.estimated_cost_micros)} ; au plus {dollars(preview.max_cost_micros)}
 							(réservé sur le plafond mensuel).
 						</p>
+						{#if preview.notes.length}
+							<ul class="small">
+								{#each preview.notes as n (n.number)}
+									<li>
+										Page {n.number} : {n.notes.join(', ')}{#if n.notes.length && n.warnings.length}&nbsp;; {/if}
+										{#if n.warnings.length}<strong class="low">{n.warnings.join(' ; ')}</strong>{/if}
+									</li>
+								{/each}
+							</ul>
+						{/if}
 						<div class="row">
 							<button disabled={busy} onclick={send}>Envoyer pour relecture</button>
 							<button class="secondary" onclick={() => (preview = null)}>Annuler</button>
@@ -244,6 +268,10 @@
 {/if}
 
 <style>
+	.warning {
+		border-left: 4px solid var(--warning, #c80);
+		padding-left: 0.5rem;
+	}
 	.small {
 		font-size: 0.85rem;
 	}

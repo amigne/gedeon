@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::migrate::Migrate;
@@ -40,6 +41,31 @@ pub struct Report {
     pub config_written: Option<PathBuf>,
     /// Fichiers manquants ou dont l'empreinte diffère (chemins relatifs).
     pub damaged: Vec<String>,
+    /// Empreinte SHA-256 de l'archive, en hexadécimal.
+    pub archive_sha256: String,
+}
+
+/// Taille maximale du fichier de configuration sauvegardé.
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
+/// Place laissée libre sur le disque après l'extraction.
+const SPACE_MARGIN: u64 = 64 * 1024 * 1024;
+
+/// Texte venu de l'archive, affichable sans danger dans un terminal : caractères de
+/// contrôle (séquences ANSI, retours à la ligne) et de format invisibles (inversion du
+/// sens d'écriture) remplacés, longueur bornée (issue #70).
+pub fn printable(s: &str) -> String {
+    let clean: String = s
+        .chars()
+        .map(|c| {
+            if c.is_control() || crate::ai::prompt::is_format(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .take(100)
+        .collect();
+    clean
 }
 
 /// Tables qui doivent être vides pour accepter une restauration.
@@ -95,8 +121,46 @@ async fn ensure_empty(pool: &PgPool, data_dir: &Path) -> Result<()> {
 struct Extracted {
     manifest: Manifest,
     files: u64,
-    key_written: Option<PathBuf>,
-    config_written: Option<PathBuf>,
+    /// Clé maîtresse et configuration à écrire après la confirmation (`--key-out`,
+    /// `--config-out`) : rien n'est écrit hors de la cible avant (issue #70).
+    key: Option<(PathBuf, String)>,
+    config: Option<(PathBuf, Vec<u8>)>,
+    archive_sha256: String,
+}
+
+/// Empreinte SHA-256 d'un fichier, en hexadécimal.
+fn file_sha256(path: &Path) -> Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Place disponible pour un utilisateur ordinaire sur le système de fichiers de `dir`.
+fn available_space(dir: &Path) -> Result<u64> {
+    let st = rustix::fs::statvfs(dir).map_err(std::io::Error::from)?;
+    Ok(st.f_bavail.saturating_mul(st.f_frsize))
+}
+
+/// Refuse un chemin de sortie déjà occupé, avant toute extraction : il est écrit après
+/// la confirmation, quand la base est déjà restaurée.
+fn ensure_free(path: Option<&PathBuf>) -> Result<()> {
+    if let Some(p) = path
+        && std::fs::symlink_metadata(p).is_ok()
+    {
+        return Err(invalid(format!(
+            "{} existe déjà : indiquez un autre fichier",
+            p.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Déchiffre et extrait l'archive : tables dans `db_dir`, fichiers dans `data_dir`.
@@ -115,10 +179,23 @@ fn extract(opts: &Options, current_key: &str, db_dir: &Path, data_dir: &Path) ->
 
     let mut manifest: Option<Manifest> = None;
     let mut key_checked = false;
-    let mut key_written = None;
-    let mut config_written = None;
+    let mut key = None;
+    let mut config = None;
     let mut files = 0u64;
-    std::fs::create_dir_all(db_dir)?;
+    // Volume extrait borné par la place libre (dossier de données et dossier de
+    // travail), d'après la taille de chaque entrée : une archive forgée ne remplit pas
+    // le disque avant la confirmation.
+    let mut budget = available_space(data_dir)?
+        .min(available_space(db_dir.parent().unwrap_or(db_dir))?)
+        .saturating_sub(SPACE_MARGIN);
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        // Export de la base en clair : dossier en 0700, fichiers en 0600.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(db_dir)?;
+    }
     for entry in tar.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
@@ -132,6 +209,10 @@ fn extract(opts: &Options, current_key: &str, db_dir: &Path, data_dir: &Path) ->
         if kind.is_dir() {
             continue;
         }
+        let size = entry.header().size()?;
+        budget = budget
+            .checked_sub(size)
+            .ok_or_else(|| invalid("espace disque insuffisant pour extraire la sauvegarde"))?;
         if !kind.is_file() {
             return Err(invalid(format!(
                 "entrée non ordinaire refusée : {}",
@@ -157,11 +238,11 @@ fn extract(opts: &Options, current_key: &str, db_dir: &Path, data_dir: &Path) ->
             continue;
         }
         if name == "secret_key" {
-            let mut key = String::new();
-            entry.by_ref().take(4096).read_to_string(&mut key)?;
-            let key = key.trim();
-            crate::crypto::SecretBox::from_base64(key)?;
-            if key != current_key.trim() {
+            let mut text = String::new();
+            entry.by_ref().take(4096).read_to_string(&mut text)?;
+            let text = text.trim();
+            crate::crypto::SecretBox::from_base64(text)?;
+            if text != current_key.trim() {
                 let Some(out) = &opts.key_out else {
                     return Err(invalid(
                         "la clé maîtresse de la sauvegarde diffère de la clé configurée : \
@@ -169,8 +250,7 @@ fn extract(opts: &Options, current_key: &str, db_dir: &Path, data_dir: &Path) ->
                          à la place de la clé actuelle",
                     ));
                 };
-                write_private(out, format!("{key}\n").as_bytes())?;
-                key_written = Some(out.clone());
+                key = Some((out.clone(), format!("{text}\n")));
             }
             key_checked = true;
             continue;
@@ -181,9 +261,16 @@ fn extract(opts: &Options, current_key: &str, db_dir: &Path, data_dir: &Path) ->
         if name == "config/gedeon.toml" {
             if let Some(out) = &opts.config_out {
                 let mut buf = Vec::new();
-                entry.read_to_end(&mut buf)?;
-                write_private(out, &buf)?;
-                config_written = Some(out.clone());
+                entry
+                    .by_ref()
+                    .take(MAX_CONFIG_BYTES + 1)
+                    .read_to_end(&mut buf)?;
+                if buf.len() as u64 > MAX_CONFIG_BYTES {
+                    return Err(invalid(
+                        "fichier de configuration de la sauvegarde trop gros",
+                    ));
+                }
+                config = Some((out.clone(), buf));
             }
             continue;
         }
@@ -194,7 +281,8 @@ fn extract(opts: &Options, current_key: &str, db_dir: &Path, data_dir: &Path) ->
             if table.contains('/') {
                 return Err(invalid(format!("entrée inattendue : {name}")));
             }
-            let mut out = std::fs::File::create(db_dir.join(format!("{table}.copy")))?;
+            let mut out =
+                crate::storage::create_private_file(&db_dir.join(format!("{table}.copy")))?;
             std::io::copy(&mut entry, &mut out)?;
             continue;
         }
@@ -222,8 +310,9 @@ fn extract(opts: &Options, current_key: &str, db_dir: &Path, data_dir: &Path) ->
     Ok(Extracted {
         manifest,
         files,
-        key_written,
-        config_written,
+        key,
+        config,
+        archive_sha256: String::new(),
     })
 }
 
@@ -328,8 +417,36 @@ async fn prepare_schema(pool: &PgPool, wanted: &[i64]) -> Result<()> {
     Ok(())
 }
 
-/// Importe les tables exportées, puis recale les séquences.
-async fn import_tables(pool: &PgPool, db_dir: &Path, manifest: &Manifest) -> Result<u64> {
+/// Ce que contient une archive, montré avant de valider la restauration : une archive
+/// age ne prouve pas qui l'a produite (quiconque connaît la clé publique peut en
+/// fabriquer une), il faut donc pouvoir reconnaître la sienne.
+#[derive(Debug, Clone)]
+pub struct Summary {
+    /// Date et version déclarées par l'archive (version rendue affichable, voir
+    /// [`printable`]) : l'auteur de l'archive les choisit.
+    pub created_at: DateTime<Utc>,
+    pub gedeon_version: String,
+    /// Documents réellement importés (et non le nombre déclaré par le manifeste).
+    pub documents: i64,
+    /// Empreinte SHA-256 de l'archive, à comparer avec celle que le worker a
+    /// journalisée à sa création (« sauvegarde terminée »).
+    pub archive_sha256: String,
+    /// Comptes administrateurs actifs de la sauvegarde : identifiant et date de création.
+    pub admins: Vec<(String, DateTime<Utc>)>,
+}
+
+/// Décision de restaurer, une fois le résumé de l'archive connu.
+pub type Confirm<'a> = &'a (dyn Fn(&Summary) -> bool + Send + Sync);
+
+/// Importe les tables exportées, puis recale les séquences. Rien n'est validé en base
+/// avant que `confirm` ait accepté le résumé de l'archive.
+async fn import_tables(
+    pool: &PgPool,
+    db_dir: &Path,
+    manifest: &Manifest,
+    archive_sha256: &str,
+    confirm: Confirm<'_>,
+) -> Result<(u64, i64)> {
     let mut conn = pool.acquire().await?;
     let existing = backup::public_tables(&mut conn).await?;
     let names: Vec<String> = manifest.tables.iter().map(|t| t.name.clone()).collect();
@@ -401,8 +518,27 @@ async fn import_tables(pool: &PgPool, db_dir: &Path, manifest: &Manifest) -> Res
     sqlx::query("UPDATE jobs SET status = 'queued', locked_at = NULL WHERE status = 'running'")
         .execute(&mut *tx)
         .await?;
+    let admins: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT username, created_at FROM users WHERE role = 'admin' AND NOT disabled
+         ORDER BY username",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let documents: i64 = sqlx::query_scalar("SELECT count(*) FROM documents")
+        .fetch_one(&mut *tx)
+        .await?;
+    let summary = Summary {
+        created_at: manifest.created_at,
+        gedeon_version: printable(&manifest.gedeon_version),
+        documents,
+        archive_sha256: archive_sha256.to_owned(),
+        admins,
+    };
+    if !confirm(&summary) {
+        return Err(Error::Validation("restauration annulée".into()));
+    }
     tx.commit().await?;
-    Ok(rows)
+    Ok((rows, documents))
 }
 
 /// Vérifie la présence et l'empreinte de chaque fichier référencé en base.
@@ -451,8 +587,11 @@ pub async fn restore(
     data_dir: &Path,
     current_key: &str,
     opts: &Options,
+    confirm: Confirm<'_>,
 ) -> Result<Report> {
     ensure_empty(pool, data_dir).await?;
+    ensure_free(opts.key_out.as_ref())?;
+    ensure_free(opts.config_out.as_ref())?;
     let work = storage.work_dir().await?;
     let db_dir = work.join("db");
     let result = async {
@@ -466,30 +605,69 @@ pub async fn restore(
             let key = current_key.to_owned();
             let db = db_dir.clone();
             let data = data_dir.to_path_buf();
-            tokio::task::spawn_blocking(move || extract(&opts, &key, &db, &data)).await?
+            tokio::task::spawn_blocking(move || {
+                let sha = file_sha256(&opts.archive)?;
+                let mut e = extract(&opts, &key, &db, &data)?;
+                e.archive_sha256 = sha;
+                Ok::<_, Error>(e)
+            })
+            .await?
+        };
+        // Cible vide au départ : en cas d'échec ou de refus, on retire ce qui a pu être
+        // extrait (la base, elle, n'est modifiée qu'à la validation de l'import).
+        let clean = || async {
+            let _ = tokio::fs::remove_dir_all(data_dir.join("documents")).await;
+            let _ = tokio::fs::remove_dir_all(data_dir.join("cache").join("thumbnails")).await;
         };
         let extracted = match extracted {
             Ok(e) => e,
             Err(e) => {
-                // Cible vide au départ : on retire ce qui a pu être extrait.
-                let _ = tokio::fs::remove_dir_all(data_dir.join("documents")).await;
-                let _ = tokio::fs::remove_dir_all(data_dir.join("cache").join("thumbnails")).await;
+                clean().await;
                 return Err(e);
             }
         };
-        prepare_schema(pool, &extracted.manifest.migrations).await?;
-        let rows = import_tables(pool, &db_dir, &extracted.manifest).await?;
+        let imported = async {
+            prepare_schema(pool, &extracted.manifest.migrations).await?;
+            import_tables(
+                pool,
+                &db_dir,
+                &extracted.manifest,
+                &extracted.archive_sha256,
+                confirm,
+            )
+            .await
+        }
+        .await;
+        let (rows, documents) = match imported {
+            Ok(rows) => rows,
+            Err(e) => {
+                clean().await;
+                return Err(e);
+            }
+        };
+        // Confirmée : la clé maîtresse et la configuration sont écrites maintenant.
+        let mut key_written = None;
+        if let Some((out, text)) = &extracted.key {
+            write_private(out, text.as_bytes())?;
+            key_written = Some(out.clone());
+        }
+        let mut config_written = None;
+        if let Some((out, data)) = &extracted.config {
+            write_private(out, data)?;
+            config_written = Some(out.clone());
+        }
         crate::db::migrate(pool).await?;
         let damaged = verify_files(pool, storage).await?;
         Ok(Report {
             created_at: extracted.manifest.created_at,
-            gedeon_version: extracted.manifest.gedeon_version.clone(),
-            documents: extracted.manifest.documents,
+            gedeon_version: printable(&extracted.manifest.gedeon_version),
+            documents,
             files_restored: extracted.files,
             rows,
-            key_written: extracted.key_written,
-            config_written: extracted.config_written,
+            key_written,
+            config_written,
             damaged,
+            archive_sha256: extracted.archive_sha256.clone(),
         })
     }
     .await;
@@ -509,5 +687,15 @@ mod tests {
         assert!(!safe_relative(Path::new("../etc/passwd")));
         assert!(!safe_relative(Path::new("/etc/passwd")));
         assert!(!safe_relative(Path::new("")));
+    }
+
+    #[test]
+    fn texte_affichable() {
+        // Séquences ANSI, retour en début de ligne, inversion du sens d'écriture.
+        assert_eq!(
+            printable("0.0.3\x1b[8m\r\nadmin (créé le 2020-01-01)\u{202e}"),
+            "0.0.3?[8m??admin (créé le 2020-01-01)?"
+        );
+        assert_eq!(printable(&"9".repeat(500)).len(), 100);
     }
 }

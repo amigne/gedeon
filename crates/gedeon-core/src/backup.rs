@@ -31,8 +31,9 @@ use crate::storage::Storage;
 use crate::{Error, Result};
 
 pub const FORMAT: &str = "gedeon-backup/1";
-/// Tables dont le contenu n'est pas sauvegardé (sessions ouvertes).
-pub const SKIPPED_TABLES: &[&str] = &["sessions"];
+/// Tables dont le contenu n'est pas sauvegardé (sessions ouvertes, appareils connus,
+/// échecs de connexion).
+pub const SKIPPED_TABLES: &[&str] = &["sessions", "known_devices", "login_failures"];
 /// Verrou consultatif : une seule sauvegarde à la fois.
 const LOCK_KEY: i64 = 0x6765_6465_6f6e_0001;
 
@@ -63,6 +64,9 @@ pub struct Report {
     /// Fichiers disparus pendant la sauvegarde (purge simultanée).
     pub files_vanished: u64,
     pub pruned: Vec<String>,
+    /// Empreinte SHA-256 de l'archive chiffrée, en hexadécimal : journalisée, elle se
+    /// compare à celle qu'affiche `gedeon restore` (issue #70).
+    pub sha256: String,
 }
 
 /// Archive présente dans le dossier des sauvegardes.
@@ -90,6 +94,40 @@ pub fn recipients(cfg: &BackupConfig) -> Result<Vec<Box<dyn age::Recipient + Sen
                 })
         })
         .collect()
+}
+
+/// Texte secret (clé privée), effacé de la mémoire à sa libération.
+pub type SecretText = age::secrecy::SecretString;
+
+/// Accès explicite au texte secret.
+pub fn expose(s: &SecretText) -> &str {
+    use age::secrecy::ExposeSecret;
+    s.expose_secret()
+}
+
+/// Nouvelle clé age post-quantique pour les sauvegardes (`gedeon backup keygen`).
+pub struct GeneratedKey {
+    /// Contenu du fichier d'identité, au format de `age-keygen` : commentaires
+    /// (date, clé publique) puis la clé privée `AGE-SECRET-KEY-PQ-1…`.
+    pub identity_file: SecretText,
+    /// Clé publique `age1pq1…`, à placer dans `backup.recipients`.
+    pub public_key: String,
+}
+
+/// Génère une identité age post-quantique (ML-KEM-768 + X25519), comme `age-keygen -pq`.
+pub fn generate_key() -> GeneratedKey {
+    use age::secrecy::ExposeSecret;
+    let identity = age::pq::Identity::generate();
+    let public_key = identity.to_public().to_string();
+    let identity_file = format!(
+        "# created: {}\n# public key: {public_key}\n{}\n",
+        Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+        identity.to_string().expose_secret()
+    );
+    GeneratedKey {
+        identity_file: identity_file.into(),
+        public_key,
+    }
 }
 
 /// Nom d'une archive : `gedeon-AAAAMMJJ-HHMMSS.tar.zst.age` (heure UTC).
@@ -210,8 +248,9 @@ pub async fn public_tables(conn: &mut sqlx::PgConnection) -> Result<Vec<String>>
 }
 
 /// Exporte la base dans `dir` (un fichier par table), dans un instantané cohérent.
+/// Export en clair : dossier en 0700, fichiers en 0600.
 async fn dump_database(pool: &PgPool, dir: &Path, version: &str) -> Result<Manifest> {
-    tokio::fs::create_dir_all(dir).await?;
+    crate::storage::create_private_dir(dir).await?;
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
@@ -232,7 +271,8 @@ async fn dump_database(pool: &PgPool, dir: &Path, version: &str) -> Result<Manif
             continue;
         }
         let path = dir.join(format!("{name}.copy"));
-        let mut out = tokio::io::BufWriter::new(tokio::fs::File::create(&path).await?);
+        let file = tokio::fs::File::from_std(crate::storage::create_private_file(&path)?);
+        let mut out = tokio::io::BufWriter::new(file);
         let mut rows = 0u64;
         {
             let mut stream = tx
@@ -326,7 +366,7 @@ pub async fn create(
             tables: manifest.tables.iter().map(|t| t.name.clone()).collect(),
             data_dir: data_dir.clone(),
         };
-        let (archived, vanished) =
+        let (archived, vanished, sha256) =
             tokio::task::spawn_blocking(move || write_archive(&input)).await??;
         let size = tokio::fs::metadata(&target).await?.len();
         let pruned = prune(&config.backup).await?;
@@ -337,6 +377,7 @@ pub async fn create(
             files_archived: archived,
             files_vanished: vanished,
             pruned,
+            sha256,
         })
     }
     .await;
@@ -357,8 +398,28 @@ fn header(size: u64, mode: u32) -> tar::Header {
     h
 }
 
-/// Écrit l'archive chiffrée dans un fichier temporaire, puis la renomme.
-fn write_archive(input: &ArchiveInput) -> Result<(u64, u64)> {
+/// Fichier dont l'empreinte SHA-256 est calculée au fil de l'écriture.
+struct HashingWriter<W> {
+    inner: W,
+    hasher: sha2::Sha256,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Écrit l'archive chiffrée dans un fichier temporaire, puis la renomme. Retourne les
+/// fichiers archivés et disparus, et l'empreinte SHA-256 de l'archive.
+fn write_archive(input: &ArchiveInput) -> Result<(u64, u64, String)> {
     use std::os::unix::fs::OpenOptionsExt;
     let part = input.target.with_extension("age.part");
     let file = std::fs::OpenOptions::new()
@@ -366,7 +427,7 @@ fn write_archive(input: &ArchiveInput) -> Result<(u64, u64)> {
         .create_new(true)
         .mode(0o600)
         .open(&part)?;
-    let result = (|| -> Result<(u64, u64)> {
+    let result = (|| -> Result<(u64, u64, String)> {
         let encryptor = age::Encryptor::with_recipients(
             input
                 .recipients
@@ -374,7 +435,11 @@ fn write_archive(input: &ArchiveInput) -> Result<(u64, u64)> {
                 .map(|r| r.as_ref() as &dyn age::Recipient),
         )
         .map_err(|e| Error::Crypto(e.to_string()))?;
-        let encrypted = encryptor.wrap_output(BufWriter::with_capacity(1 << 20, file))?;
+        let hashed = HashingWriter {
+            inner: file,
+            hasher: sha2::Digest::new(),
+        };
+        let encrypted = encryptor.wrap_output(BufWriter::with_capacity(1 << 20, hashed))?;
         let compressed = zstd::Encoder::new(encrypted, 3)?;
         let mut tar = tar::Builder::new(compressed);
         tar.follow_symlinks(false);
@@ -421,11 +486,13 @@ fn write_archive(input: &ArchiveInput) -> Result<(u64, u64)> {
         let compressed = tar.into_inner()?;
         let encrypted = compressed.finish()?;
         let buffered = encrypted.finish()?;
-        let file = buffered
+        let hashed = buffered
             .into_inner()
             .map_err(|e| Error::Io(e.into_error()))?;
-        file.sync_all()?;
-        Ok((archived, vanished))
+        hashed.inner.sync_all()?;
+        let digest = sha2::Digest::finalize(hashed.hasher);
+        let sha256 = digest.iter().map(|b| format!("{b:02x}")).collect();
+        Ok((archived, vanished, sha256))
     })();
     match result {
         Ok(counts) => {
@@ -593,6 +660,41 @@ mod tests {
 
     fn at(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn cle_generee_dechiffre_ce_qui_est_chiffre_vers_sa_cle_publique() {
+        use age::secrecy::ExposeSecret;
+        let key = generate_key();
+        assert!(key.public_key.starts_with("age1pq1"));
+        let text = key.identity_file.expose_secret();
+        assert!(text.contains(&format!("# public key: {}\n", key.public_key)));
+        assert!(text.contains("\nAGE-SECRET-KEY-PQ-1"));
+        // La clé publique est acceptée par la configuration des sauvegardes.
+        let cfg = BackupConfig {
+            recipients: vec![key.public_key.clone()],
+            ..BackupConfig::default()
+        };
+        let recipients = recipients(&cfg).unwrap();
+        let mut out = Vec::new();
+        let mut w = age::Encryptor::with_recipients(recipients.iter().map(|r| r.as_ref() as _))
+            .unwrap()
+            .wrap_output(&mut out)
+            .unwrap();
+        w.write_all(b"archive").unwrap();
+        w.finish().unwrap();
+        // Le fichier d'identité se relit comme le fait `gedeon restore`.
+        let identities = age::IdentityFile::from_buffer(text.as_bytes())
+            .unwrap()
+            .into_identities()
+            .unwrap();
+        let mut r = age::Decryptor::new(&out[..])
+            .unwrap()
+            .decrypt(identities.iter().map(|i| i.as_ref() as &dyn age::Identity))
+            .unwrap();
+        let mut plain = Vec::new();
+        std::io::Read::read_to_end(&mut r, &mut plain).unwrap();
+        assert_eq!(plain, b"archive");
     }
 
     #[test]

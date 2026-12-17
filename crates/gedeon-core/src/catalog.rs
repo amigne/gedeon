@@ -1,11 +1,14 @@
 //! Catalogue de classement : catégories, champs personnalisés, correspondants, étiquettes.
 
+use std::collections::HashMap;
+
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::text::fold;
 use crate::{Error, Result};
 
 fn unique_violation(e: sqlx::Error, what: &str, name: &str) -> Error {
@@ -289,6 +292,8 @@ pub struct CategoryField {
 pub struct Category {
     pub id: Uuid,
     pub name: String,
+    /// Ce que recouvre la catégorie (une ligne, transmise à l'IA) ; absente : `None`.
+    pub description: Option<String>,
     /// Champs proposés, dans l'ordre d'affichage.
     pub fields: Vec<CategoryField>,
     pub document_count: i64,
@@ -298,12 +303,36 @@ pub struct Category {
 pub struct CategoryInput {
     pub name: String,
     #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
     pub fields: Vec<CategoryField>,
 }
 
+/// Longueur maximale de la description d'une catégorie, en caractères.
+pub const CATEGORY_DESCRIPTION_MAX: usize = 300;
+
+/// Description d'une catégorie : sur une ligne, espaces réduits, 300 caractères au
+/// plus ; vide ou absente : `None`.
+pub fn clean_category_description(raw: Option<&str>) -> Result<Option<String>> {
+    let d = raw
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if d.is_empty() {
+        return Ok(None);
+    }
+    if d.chars().count() > CATEGORY_DESCRIPTION_MAX {
+        return Err(Error::Validation(format!(
+            "description de la catégorie : {CATEGORY_DESCRIPTION_MAX} caractères au maximum"
+        )));
+    }
+    Ok(Some(d))
+}
+
 pub async fn list_categories(pool: &PgPool) -> Result<Vec<Category>> {
-    let rows: Vec<(Uuid, String, i64)> = sqlx::query_as(
-        "SELECT c.id, c.name,
+    let rows: Vec<(Uuid, String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT c.id, c.name, c.description,
                 (SELECT count(*) FROM documents d WHERE d.category_id = c.id AND d.deleted_at IS NULL)
          FROM categories c ORDER BY lower(c.name)",
     )
@@ -316,7 +345,7 @@ pub async fn list_categories(pool: &PgPool) -> Result<Vec<Category>> {
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, name, document_count)| Category {
+        .map(|(id, name, description, document_count)| Category {
             fields: links
                 .iter()
                 .filter(|(c, _, _, _)| *c == id)
@@ -328,6 +357,7 @@ pub async fn list_categories(pool: &PgPool) -> Result<Vec<Category>> {
                 .collect(),
             id,
             name,
+            description,
             document_count,
         })
         .collect())
@@ -379,11 +409,13 @@ async fn set_category_fields(
 
 pub async fn create_category(pool: &PgPool, input: CategoryInput) -> Result<Category> {
     let name = clean_name(&input.name, 100, "nom de catégorie")?;
+    let description = clean_category_description(input.description.as_deref())?;
     let id = Uuid::now_v7();
     let mut tx = pool.begin().await?;
-    sqlx::query("INSERT INTO categories (id, name) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO categories (id, name, description) VALUES ($1, $2, $3)")
         .bind(id)
         .bind(&name)
+        .bind(&description)
         .execute(&mut *tx)
         .await
         .map_err(|e| unique_violation(e, "la catégorie", &name))?;
@@ -394,10 +426,12 @@ pub async fn create_category(pool: &PgPool, input: CategoryInput) -> Result<Cate
 
 pub async fn update_category(pool: &PgPool, id: Uuid, input: CategoryInput) -> Result<Category> {
     let name = clean_name(&input.name, 100, "nom de catégorie")?;
+    let description = clean_category_description(input.description.as_deref())?;
     let mut tx = pool.begin().await?;
-    let n = sqlx::query("UPDATE categories SET name = $2 WHERE id = $1")
+    let n = sqlx::query("UPDATE categories SET name = $2, description = $3 WHERE id = $1")
         .bind(id)
         .bind(&name)
+        .bind(&description)
         .execute(&mut *tx)
         .await
         .map_err(|e| unique_violation(e, "la catégorie", &name))?
@@ -407,16 +441,33 @@ pub async fn update_category(pool: &PgPool, id: Uuid, input: CategoryInput) -> R
     }
     set_category_fields(&mut tx, id, &input.fields).await?;
     tx.commit().await?;
+    // Champs obligatoires peut-être changés : les documents non confirmés de cette
+    // catégorie sont recalculés ; les documents confirmés restent tels quels (filtre
+    // « champs obligatoires manquants », F-64).
+    crate::candidates::enqueue_recompute(pool, &format!("d.category_id = '{id}'")).await?;
     get_category(pool, id).await
 }
 
 /// Supprime une catégorie ; ses documents deviennent « sans catégorie » et, s'ils
-/// étaient classés, repassent « à classer » (un document classé a une catégorie).
+/// étaient confirmés ou auto-confirmés, repassent « non confirmé » (un document
+/// confirmé a une catégorie) ; les autres sont recalculés.
 pub async fn delete_category(pool: &PgPool, id: Uuid) -> Result<()> {
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "UPDATE documents SET status = 'inbox', updated_at = now()
-         WHERE category_id = $1 AND status = 'filed'",
+        "INSERT INTO jobs (kind, document_id, priority)
+         SELECT $2, d.id, $3 FROM documents d
+         WHERE d.category_id = $1 AND d.deleted_at IS NULL
+         ON CONFLICT (kind, document_id) WHERE status = 'queued' DO NOTHING",
+    )
+    .bind(id)
+    .bind(crate::jobs::RECOMPUTE)
+    .bind(crate::jobs::PRIORITY_BACKGROUND)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE documents SET status = 'unconfirmed', confirmed_at = NULL, confirmed_by = NULL,
+                confirmed_by_name = NULL, updated_at = now()
+         WHERE category_id = $1 AND status <> 'unconfirmed'",
     )
     .bind(id)
     .execute(&mut *tx)
@@ -442,6 +493,8 @@ pub struct Correspondent {
     pub notes: String,
     pub aliases: Vec<String>,
     pub document_count: i64,
+    /// Créé par Gedeon (QR-facture, IA) et pas encore revu par un rédacteur.
+    pub auto_created: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -454,9 +507,10 @@ pub struct CorrespondentInput {
 }
 
 pub async fn list_correspondents(pool: &PgPool) -> Result<Vec<Correspondent>> {
-    let rows: Vec<(Uuid, String, String, i64)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, String, i64, bool)> = sqlx::query_as(
         "SELECT c.id, c.name, c.notes,
-                (SELECT count(*) FROM documents d WHERE d.correspondent_id = c.id AND d.deleted_at IS NULL)
+                (SELECT count(*) FROM documents d WHERE d.correspondent_id = c.id AND d.deleted_at IS NULL),
+                c.auto_created
          FROM correspondents c ORDER BY lower(c.name)",
     )
     .fetch_all(pool)
@@ -468,17 +522,20 @@ pub async fn list_correspondents(pool: &PgPool) -> Result<Vec<Correspondent>> {
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, name, notes, document_count)| Correspondent {
-            aliases: aliases
-                .iter()
-                .filter(|(c, _)| *c == id)
-                .map(|(_, a)| a.clone())
-                .collect(),
-            id,
-            name,
-            notes,
-            document_count,
-        })
+        .map(
+            |(id, name, notes, document_count, auto_created)| Correspondent {
+                aliases: aliases
+                    .iter()
+                    .filter(|(c, _)| *c == id)
+                    .map(|(_, a)| a.clone())
+                    .collect(),
+                id,
+                name,
+                notes,
+                document_count,
+                auto_created,
+            },
+        )
         .collect())
 }
 
@@ -499,8 +556,14 @@ async fn set_aliases(
         .bind(id)
         .execute(&mut **tx)
         .await?;
+    let taken = other_names(tx, id).await?;
     for raw in aliases {
         let alias = clean_name(raw, 200, "alias")?;
+        if let Some(owner) = taken.get(&name_key(&alias)) {
+            return Err(Error::Conflict(format!(
+                "l'alias « {alias} » désigne déjà le correspondant « {owner} »"
+            )));
+        }
         sqlx::query(
             "INSERT INTO correspondent_aliases (id, correspondent_id, alias) VALUES ($1, $2, $3)",
         )
@@ -510,6 +573,42 @@ async fn set_aliases(
         .execute(&mut **tx)
         .await
         .map_err(|e| unique_violation(e, "l'alias", &alias))?;
+    }
+    Ok(())
+}
+
+/// Noms et alias des autres correspondants, par clé de comparaison (sans accents,
+/// casse ni espaces) : un alias ne peut pas désigner un autre correspondant, sinon la
+/// recherche par nom les confondrait (issue #26).
+async fn other_names(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> Result<HashMap<String, String>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.name, c.name FROM correspondents c WHERE c.id <> $1
+         UNION ALL
+         SELECT a.alias, c.name FROM correspondent_aliases a
+           JOIN correspondents c ON c.id = a.correspondent_id
+         WHERE a.correspondent_id <> $1",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(n, owner)| (name_key(&n), owner))
+        .filter(|(k, _)| !k.is_empty())
+        .collect())
+}
+
+/// Refuse un nom de correspondant qui reprend, à l'identique (sans accents, casse ni
+/// espaces), le nom ou un alias d'un autre : « nom trouvé dans le texte » deviendrait
+/// ambigu (issue #71, sens inverse de #26).
+async fn ensure_name_free(tx: &mut Transaction<'_, Postgres>, id: Uuid, name: &str) -> Result<()> {
+    if let Some(owner) = other_names(tx, id).await?.get(&name_key(name)) {
+        return Err(Error::Conflict(format!(
+            "« {name} » désigne déjà le correspondant « {owner} » (nom ou alias)"
+        )));
     }
     Ok(())
 }
@@ -528,9 +627,97 @@ pub async fn create_correspondent(
         .execute(&mut *tx)
         .await
         .map_err(|e| unique_violation(e, "le correspondant", &name))?;
+    ensure_name_free(&mut tx, id, &name).await?;
     set_aliases(&mut tx, id, &input.aliases).await?;
     tx.commit().await?;
     get_correspondent(pool, id).await
+}
+
+/// Clé de comparaison « à l'identique » d'un nom : sans accents, casse ni espaces.
+pub fn name_key(name: &str) -> String {
+    fold(name).chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Correspondant dont le nom ou un alias est identique à `name` (sans accents,
+/// casse ni espaces).
+pub async fn find_correspondent_by_name(pool: &PgPool, name: &str) -> Result<Option<Uuid>> {
+    let key = name_key(name);
+    if key.is_empty() {
+        return Ok(None);
+    }
+    Ok(list_correspondents(pool)
+        .await?
+        .into_iter()
+        .find(|c| {
+            std::iter::once(&c.name)
+                .chain(&c.aliases)
+                .any(|n| name_key(n) == key)
+        })
+        .map(|c| c.id))
+}
+
+/// Retrouve ou crée le correspondant `name` (QR-facture, IA) : un correspondant
+/// créé porte la marque « créé automatiquement » et la création est journalisée.
+pub async fn ensure_correspondent(
+    pool: &PgPool,
+    name: &str,
+    aliases: &[String],
+    origin: &str,
+) -> Result<Uuid> {
+    if let Some(id) = find_correspondent_by_name(pool, name).await? {
+        return Ok(id);
+    }
+    let name = clean_name(name, 200, "nom du correspondant")?;
+    let id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+    let created = sqlx::query(
+        "INSERT INTO correspondents (id, name, auto_created) VALUES ($1, $2, true)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(&name)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if !created {
+        // Créé entre-temps (même nom à la casse près).
+        tx.rollback().await?;
+        return sqlx::query_scalar("SELECT id FROM correspondents WHERE lower(name) = lower($1)")
+            .bind(&name)
+            .fetch_one(pool)
+            .await
+            .map_err(Into::into);
+    }
+    // Alias qui désignent déjà un autre correspondant (nom ou alias) : ignorés.
+    let taken = other_names(&mut tx, id).await?;
+    for raw in aliases {
+        let Ok(alias) = clean_name(raw, 200, "alias") else {
+            continue;
+        };
+        if taken.contains_key(&name_key(&alias)) {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO correspondent_aliases (id, correspondent_id, alias) VALUES ($1, $2, $3)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(Uuid::now_v7())
+        .bind(id)
+        .bind(&alias)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    crate::audit::record(
+        pool,
+        &crate::audit::Actor::default(),
+        "correspondent.auto_created",
+        Some(&id.to_string()),
+        serde_json::json!({ "name": name, "origin": origin }),
+    )
+    .await?;
+    Ok(id)
 }
 
 pub async fn update_correspondent(
@@ -540,17 +727,20 @@ pub async fn update_correspondent(
 ) -> Result<Correspondent> {
     let name = clean_name(&input.name, 200, "nom du correspondant")?;
     let mut tx = pool.begin().await?;
-    let n = sqlx::query("UPDATE correspondents SET name = $2, notes = $3 WHERE id = $1")
-        .bind(id)
-        .bind(&name)
-        .bind(input.notes.trim())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| unique_violation(e, "le correspondant", &name))?
-        .rows_affected();
+    let n = sqlx::query(
+        "UPDATE correspondents SET name = $2, notes = $3, auto_created = false WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&name)
+    .bind(input.notes.trim())
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| unique_violation(e, "le correspondant", &name))?
+    .rows_affected();
     if n == 0 {
         return Err(Error::NotFound);
     }
+    ensure_name_free(&mut tx, id, &name).await?;
     set_aliases(&mut tx, id, &input.aliases).await?;
     tx.commit().await?;
     get_correspondent(pool, id).await
@@ -581,6 +771,12 @@ pub async fn merge_correspondents(
     get_correspondent(pool, target).await?;
     let mut tx = pool.begin().await?;
     sqlx::query("UPDATE documents SET correspondent_id = $2, updated_at = now() WHERE correspondent_id = $1")
+        .bind(source)
+        .bind(target)
+        .execute(&mut *tx)
+        .await?;
+    // Candidats réattribués aussi, sans toucher à l'état des documents (F-64).
+    sqlx::query("UPDATE document_candidates SET correspondent_id = $2 WHERE correspondent_id = $1")
         .bind(source)
         .bind(target)
         .execute(&mut *tx)
@@ -616,6 +812,9 @@ pub struct Tag {
     pub id: Uuid,
     pub name: String,
     pub color: Option<String>,
+    /// Étiquette technique (provenance d'un import…) : le garde-fou de
+    /// l'auto-confirmation ne la mesure pas (issue #88).
+    pub technical: bool,
     /// Famille déduite du nom (partie avant « : »).
     pub family: Option<String>,
     pub document_count: i64,
@@ -626,6 +825,9 @@ pub struct TagInput {
     pub name: String,
     #[serde(default)]
     pub color: Option<String>,
+    /// Absente : inchangée (création : non).
+    #[serde(default)]
+    pub technical: Option<bool>,
 }
 
 pub fn tag_family(name: &str) -> Option<String> {
@@ -662,8 +864,8 @@ fn clean_tag(input: &TagInput) -> Result<(String, Option<String>)> {
 }
 
 pub async fn list_tags(pool: &PgPool) -> Result<Vec<Tag>> {
-    let rows: Vec<(Uuid, String, Option<String>, i64)> = sqlx::query_as(
-        "SELECT t.id, t.name, t.color,
+    let rows: Vec<(Uuid, String, Option<String>, bool, i64)> = sqlx::query_as(
+        "SELECT t.id, t.name, t.color, t.technical,
                 (SELECT count(*) FROM document_tags dt JOIN documents d ON d.id = dt.document_id
                  WHERE dt.tag_id = t.id AND d.deleted_at IS NULL)
          FROM tags t ORDER BY lower(t.name)",
@@ -672,11 +874,12 @@ pub async fn list_tags(pool: &PgPool) -> Result<Vec<Tag>> {
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, name, color, document_count)| Tag {
+        .map(|(id, name, color, technical, document_count)| Tag {
             family: tag_family(&name),
             id,
             name,
             color,
+            technical,
             document_count,
         })
         .collect())
@@ -693,10 +896,11 @@ pub async fn get_tag(pool: &PgPool, id: Uuid) -> Result<Tag> {
 pub async fn create_tag(pool: &PgPool, input: TagInput) -> Result<Tag> {
     let (name, color) = clean_tag(&input)?;
     let id = Uuid::now_v7();
-    sqlx::query("INSERT INTO tags (id, name, color) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO tags (id, name, color, technical) VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(&name)
         .bind(color)
+        .bind(input.technical.unwrap_or(false))
         .execute(pool)
         .await
         .map_err(|e| unique_violation(e, "l'étiquette", &name))?;
@@ -705,14 +909,18 @@ pub async fn create_tag(pool: &PgPool, input: TagInput) -> Result<Tag> {
 
 pub async fn update_tag(pool: &PgPool, id: Uuid, input: TagInput) -> Result<Tag> {
     let (name, color) = clean_tag(&input)?;
-    let n = sqlx::query("UPDATE tags SET name = $2, color = $3 WHERE id = $1")
-        .bind(id)
-        .bind(&name)
-        .bind(color)
-        .execute(pool)
-        .await
-        .map_err(|e| unique_violation(e, "l'étiquette", &name))?
-        .rows_affected();
+    let n = sqlx::query(
+        "UPDATE tags SET name = $2, color = $3, technical = coalesce($4, technical)
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&name)
+    .bind(color)
+    .bind(input.technical)
+    .execute(pool)
+    .await
+    .map_err(|e| unique_violation(e, "l'étiquette", &name))?
+    .rows_affected();
     if n == 0 {
         return Err(Error::NotFound);
     }
@@ -746,6 +954,11 @@ pub async fn merge_tags(pool: &PgPool, source: Uuid, target: Uuid) -> Result<Tag
     .bind(target)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("UPDATE document_candidates SET tag_id = $2 WHERE tag_id = $1")
+        .bind(source)
+        .bind(target)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM tags WHERE id = $1")
         .bind(source)
         .execute(&mut *tx)
@@ -757,6 +970,27 @@ pub async fn merge_tags(pool: &PgPool, source: Uuid, target: Uuid) -> Result<Tag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn description_de_categorie() {
+        assert_eq!(clean_category_description(None).unwrap(), None);
+        assert_eq!(clean_category_description(Some("  \n ")).unwrap(), None);
+        assert_eq!(
+            clean_category_description(Some(" Communication\ncollective,  non nominative "))
+                .unwrap(),
+            Some("Communication collective, non nominative".into())
+        );
+        // 300 caractères (et non octets) au plus, après réduction des espaces.
+        let max = "é".repeat(CATEGORY_DESCRIPTION_MAX);
+        assert_eq!(
+            clean_category_description(Some(&format!(" {max}  "))).unwrap(),
+            Some(max.clone())
+        );
+        assert!(matches!(
+            clean_category_description(Some(&format!("{max}x"))),
+            Err(Error::Validation(_))
+        ));
+    }
 
     fn field(kind: FieldKind, options: Value) -> Field {
         Field {
@@ -843,6 +1077,7 @@ mod tests {
         assert_eq!(tag_family("Impôts:2025").as_deref(), Some("Impôts"));
         assert_eq!(tag_family("Vacances"), None);
         let (n, _) = clean_tag(&TagInput {
+            technical: None,
             name: " Impôts : 2025 ".into(),
             color: None,
         })
@@ -850,6 +1085,7 @@ mod tests {
         assert_eq!(n, "Impôts:2025");
         assert!(
             clean_tag(&TagInput {
+                technical: None,
                 name: "x".into(),
                 color: Some("red".into())
             })

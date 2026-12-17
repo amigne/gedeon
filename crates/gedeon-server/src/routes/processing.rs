@@ -10,13 +10,14 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::auth::{Auth, Writer};
+use crate::auth::{Admin, Auth, Writer};
 use crate::error::ApiResult;
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/rules", get(list_rules).post(create_rule))
         .route("/rules/{id}", put(update_rule).delete(delete_rule))
+        .route("/rules/reapply", get(reapply_preview).post(reapply))
         .route("/jobs/stats", get(stats))
         .route("/jobs/failed", get(failed))
         .route("/jobs/{id}/retry", post(retry))
@@ -61,6 +62,33 @@ async fn delete_rule(
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Aperçu de « réappliquer les règles aux documents non confirmés ».
+async fn reapply_preview(
+    State(s): State<AppState>,
+    _: Admin,
+) -> ApiResult<Json<serde_json::Value>> {
+    Ok(Json(
+        json!({ "documents": suggest::reapply_count(&s.pool).await? }),
+    ))
+}
+
+/// Réapplique les règles aux documents non confirmés, en tâche de fond.
+async fn reapply(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let n = suggest::reapply(&s.pool).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "rules.reapplied",
+        None,
+        json!({ "documents": n }),
+    )
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "documents": n }))))
 }
 
 async fn stats(State(s): State<AppState>, _auth: Auth) -> ApiResult<Json<jobs::Stats>> {

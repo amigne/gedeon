@@ -53,7 +53,10 @@ enum Command {
     /// Génère une clé maîtresse (à placer dans security.secret_key_file).
     GenerateSecretKey,
     /// Crée une sauvegarde chiffrée maintenant (dans backup.dir), puis applique la rétention.
-    Backup,
+    Backup {
+        #[command(subcommand)]
+        command: Option<cli::BackupCommand>,
+    },
     /// Restaure une sauvegarde dans une installation neuve (base et dossier de données vides).
     Restore {
         /// Archive `gedeon-….tar.zst.age`.
@@ -67,6 +70,10 @@ enum Command {
         /// Écrit ici le fichier de configuration contenu dans la sauvegarde.
         #[arg(long)]
         config_out: Option<PathBuf>,
+        /// Restaure sans demander de confirmation (scripts). Le résumé de l'archive est
+        /// tout de même affiché.
+        #[arg(long)]
+        yes: bool,
     },
     /// Reconstruit la base à partir des metadata.json (perte de la base sans sauvegarde).
     Rebuild,
@@ -78,6 +85,10 @@ async fn main() -> anyhow::Result<()> {
     if let Command::GenerateSecretKey = cli.command {
         println!("{}", SecretBox::generate_base64());
         return Ok(());
+    }
+    // Sans configuration ni base : la clé se génère sur n'importe quel poste.
+    if let Command::Backup { command: Some(cmd) } = cli.command {
+        return cli::run_backup(cmd);
     }
 
     let config = Config::load(&cli.config).context("chargement de la configuration")?;
@@ -92,11 +103,30 @@ async fn main() -> anyhow::Result<()> {
         identity,
         key_out,
         config_out,
+        yes,
     } = cli.command
     {
-        return restore(&config, &pool, archive, identity, key_out, config_out).await;
+        return restore(&config, &pool, archive, identity, key_out, config_out, yes).await;
     }
     db::migrate(&pool).await.context("migration de la base")?;
+    // Secrets écrits par une version antérieure (sans donnée associée) : rechiffrés
+    // une fois, avant tout usage.
+    let reseal = db::reseal_secrets(&pool, &config.security.secret_box()?)
+        .await
+        .context("rechiffrement des secrets")?;
+    if reseal.resealed > 0 {
+        tracing::info!(
+            secrets = reseal.resealed,
+            "secrets rechiffrés au nouveau format"
+        );
+    }
+    if reseal.failed > 0 {
+        tracing::warn!(
+            secrets = reseal.failed,
+            "secrets indéchiffrables avec la clé maîtresse configurée : nouvel essai au \
+             prochain démarrage"
+        );
+    }
 
     match cli.command {
         Command::Migrate => {
@@ -106,7 +136,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve => serve(config, pool).await,
         Command::Worker => worker(config, pool, cli.config.clone()).await,
         Command::User(cmd) => cli::run_user(&pool, cmd).await,
-        Command::Backup => {
+        Command::Backup { command: None } => {
             let storage = Storage::new(&config.storage.data_dir);
             storage.init().await?;
             let report = backup::create(&pool, &storage, &config, Some(&cli.config), VERSION)
@@ -156,7 +186,9 @@ async fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
-        Command::GenerateSecretKey | Command::Restore { .. } => unreachable!(),
+        Command::GenerateSecretKey
+        | Command::Restore { .. }
+        | Command::Backup { command: Some(_) } => unreachable!(),
     }
 }
 
@@ -169,6 +201,7 @@ async fn restore(
     identity: PathBuf,
     key_out: Option<PathBuf>,
     config_out: Option<PathBuf>,
+    yes: bool,
 ) -> anyhow::Result<()> {
     let storage = Storage::new(&config.storage.data_dir);
     storage.init().await?;
@@ -184,6 +217,7 @@ async fn restore(
         &config.storage.data_dir,
         &config.security.secret_key_text()?,
         &opts,
+        &move |summary| confirm_restore(summary, yes),
     )
     .await
     .context("restauration")?;
@@ -330,6 +364,7 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
                         octets = r.size,
                         documents = r.documents,
                         supprimees = r.pruned.len(),
+                        sha256 = %r.sha256,
                         "sauvegarde terminée"
                     ),
                     Ok(None) => {}
@@ -339,11 +374,19 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
             }
         })
     };
-    // Reprise du fonds migré par l'IA (F-62) : suivi des lots et envoi du suivant.
+    // Reprise du fonds migré par l'IA (F-62) : suivi des lots et envoi du suivant ;
+    // rattrapage des documents en attente de l'IA quand le plafond se libère (F-64).
     let backfill_task = {
         let pool = pool.clone();
         tokio::spawn(async move {
             loop {
+                match gedeon_core::ai::catch_up(&pool).await {
+                    Ok(n) if n > 0 => {
+                        tracing::info!(documents = n, "rattrapage des propositions de l'IA");
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::error!(erreur = %e, "rattrapage des propositions de l'IA"),
+                }
                 match ai.backfill_tick(&pool).await {
                     Ok(t) if t.submitted + t.collected > 0 => tracing::info!(
                         envoyes = t.submitted,
@@ -513,6 +556,47 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
     Ok(())
 }
 
+/// Affiche le résumé de l'archive et demande confirmation (sauf `--yes`). Une archive
+/// age peut être fabriquée par quiconque connaît la clé publique : vérifiez la date
+/// et les comptes administrateurs avant d'accepter.
+fn confirm_restore(s: &gedeon_core::restore::Summary, yes: bool) -> bool {
+    use std::io::{BufRead, IsTerminal, Write};
+    println!(
+        "Sauvegarde du {} (Gedeon {}, date et version déclarées par l'archive), \
+         {} documents importés.",
+        s.created_at.format("%Y-%m-%d %H:%M UTC"),
+        s.gedeon_version,
+        s.documents
+    );
+    println!(
+        "Empreinte SHA-256 de l'archive : {}\n  à comparer avec celle du journal du worker \
+         (« sauvegarde terminée », champ sha256) ou notée ailleurs à sa création.",
+        s.archive_sha256
+    );
+    println!("Comptes administrateurs actifs :");
+    for (name, created) in &s.admins {
+        println!("  {name} (créé le {})", created.format("%Y-%m-%d"));
+    }
+    if s.admins.is_empty() {
+        println!("  (aucun)");
+    }
+    if yes {
+        return true;
+    }
+    if !std::io::stdin().is_terminal() {
+        eprintln!("Confirmation impossible sans terminal : relancez avec --yes.");
+        return false;
+    }
+    print!("Restaurer cette sauvegarde ? [o/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut answer);
+    matches!(
+        answer.trim().to_lowercase().as_str(),
+        "o" | "oui" | "y" | "yes"
+    )
+}
+
 /// Tâches d'entretien périodiques (toutes les heures).
 async fn maintain(
     config: &Config,
@@ -524,6 +608,9 @@ async fn maintain(
         Ok(0) => {}
         Ok(n) => tracing::info!(sessions = n, "sessions expirées supprimées"),
         Err(e) => tracing::error!(erreur = %e, "purge des sessions"),
+    }
+    if let Err(e) = gedeon_core::accounts::purge_known_devices(pool).await {
+        tracing::error!(erreur = %e, "purge des appareils connus");
     }
     match documents::purge_expired(pool, storage, config.storage.trash_days).await {
         Ok(0) => {}

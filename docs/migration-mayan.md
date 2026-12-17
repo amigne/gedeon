@@ -11,22 +11,21 @@ Tout ce qui est propre à votre installation se trouve dans un **fichier de corr
 - **Doublons** : les documents Mayan identiques (même empreinte SHA-256) deviennent un seul document Gedeon.
   - Les étiquettes, dossiers, notes et champs sont réunis.
   - Le titre retenu est le plus informatif : un nom de fichier de scanner (`scan.pdf`…) cède la place à un vrai titre.
-  - Si les doublons portent des valeurs contradictoires (catégorie, correspondant, date), le document est marqué « à vérifier ».
+  - Si les doublons portent des valeurs contradictoires (catégorie, correspondant, date), chacune devient une valeur candidate : le document ne peut pas être auto-confirmé tant qu'un humain n'a pas tranché.
 - **Correspondances** : type de document → catégorie ; métadonnées → date, correspondant, champ personnalisé, notes ou étiquette ; tags et cabinets → étiquettes, catégories, correspondants ou dossiers. Les règles se font par valeur exacte, préfixe ou expression régulière, avec renommage (`+tax2021` → `Impôts:2021`).
+- **Catégories décrites** : la section facultative `[categories]` crée des catégories, même sans document, ou complète les catégories existantes avec leur description (300 caractères au plus, transmise à l'IA, voir « Classification par l'IA » dans [exploitation.md](exploitation.md)). Les noms sont comparés sans casse ni accents. Une description n'est écrite que si la catégorie n'en a pas encore : celle saisie dans Gedeon n'est jamais remplacée.
 - **Titres et noms de fichiers** : des expressions à groupes nommés (`date`, `code`, `correspondent`, `title`) en extraient la date, la catégorie (table de codes, ex. `FAC` → Facture), le correspondant et un titre propre.
 - **Dates** : plusieurs formats sont reconnus. Les dates illisibles ou aberrantes (avant `dates.min_year`, ou plus d'un an dans le futur) ne sont pas reprises et sont signalées.
-- **Contrôle de cohérence** : les valeurs venues de Mayan sont comparées au texte du document : règles de Gedeon, correspondants reconnus dans le texte, dates présentes. Chaque écart est noté pour l'écran de revue.
-- **Statut** :
-  - *à classer* : Mayan ne fournit ni catégorie ni correspondant ;
-  - *à vérifier* : un écart a été relevé ;
-  - *classé* : sinon.
-- **Étiquette** : chaque document importé reçoit l'étiquette `from:mayan` (configurable).
+- **Valeurs candidates** (voir « Valeurs candidates et auto-confirmation » dans [exploitation.md](exploitation.md)) : les valeurs déduites de Mayan (types, métadonnées, tags, cabinets, analyse des titres) ne sont pas imposées. Elles deviennent des candidats de source `import`, à la confiance de l'import (75 % par défaut, réglable dans **Paramètres › Classement automatique**). Exception : la date de création Mayan reprise faute de mieux (`date_fallback = "created"`) reçoit 50 % (jamais plus que l'import) ; elle confirme une date lue dans le texte sans la bloquer.
+- **Auto-confirmation pendant l'import** : les premiers documents qui seraient auto-confirmés passent « à contrôler ». Les suivants restent « non confirmés » tant que 20 de ces contrôles ne sont pas validés, puis sont réévalués. Contrôlez donc les premiers documents pendant l'import. Vous pouvez aussi désactiver l'auto-confirmation pendant l'import : sa réactivation réévalue tous les documents non confirmés.
+- **État** : chaque document arrive `non confirmé`. Gedeon le lit ensuite comme toute arrivée : OCR, règles, QR-facture, correspondants reconnus, documents semblables, puis l'IA si elle est activée (appel direct, document par document). L'état est calculé après cette lecture : un document est `auto-confirmé` (ou tiré au sort `à contrôler`) quand ses sources concordent, `non confirmé` sinon. Aucun document n'est confirmé par l'outil : seul un humain confirme.
+- **Étiquette** : chaque document importé reçoit l'étiquette `from:mayan` (configurable par `[import] tag` ; `tag = ""` n'en pose aucune). Elle est marquée **technique** dans le catalogue : la retirer en validant un document « à contrôler » ne compte pas comme une erreur pour le garde-fou de l'auto-confirmation.
 - **Texte OCR** :
   - le texte de Mayan est importé : la recherche fonctionne dès la fin de la migration ;
   - Gedeon traite ensuite chaque document en tâche de fond, à basse priorité. Les PDF sans couche texte sont océrisés et le texte de Gedeon remplace celui de Mayan ; les PDF natifs ne sont pas ré-océrisés ;
   - si l'OCR de Gedeon ne trouve aucun texte, celui de Mayan est conservé.
 - **Traçabilité** : l'identifiant Mayan est conservé. Il est affiché en bas de la fiche du document et inscrit dans son `metadata.json`.
-- **Date d'ajout** : chaque document garde sa date de création Mayan.
+- **Date d'ajout** : chaque document garde sa date de création Mayan. Pour l'IA, il compte comme arrivé à la date de l'import : il est proposé si l'IA était activée avant l'import.
 
 ## Reprise et idempotence
 
@@ -83,15 +82,18 @@ migrate plan -r /migration/plan.json
 
 Aucune écriture. Le résumé affiche :
 
-- le nombre de documents à créer, par statut ;
+- le nombre de documents à créer ;
+- l'estimation du coût de l'IA pour ces documents : coût probable (une page de texte par document, ou le texte réel avec `--with-text`) et coût maximal, comparés au plafond mensuel et à la dépense du mois ;
 - les doublons fusionnés ;
-- le catalogue à créer (catégories, correspondants, étiquettes, champs, dossiers) ;
+- le catalogue à créer (catégories, correspondants, étiquettes, champs, dossiers) et les descriptions de catégorie à écrire ;
 - les valeurs Mayan sans règle, triées par fréquence ;
 - les erreurs.
 
-Le rapport JSON détaille chaque document : valeurs retenues, écarts, identifiants Mayan.
+Le rapport JSON détaille chaque document : valeurs retenues, valeurs en conflit, identifiants Mayan.
 
-`--with-text` lit aussi le texte OCR pour faire le contrôle de cohérence, comme lors de l'import. C'est nettement plus lent : une requête par page.
+`--with-text` lit aussi le texte OCR de Mayan pour affiner l'estimation du coût de l'IA. C'est nettement plus lent : une requête par page.
+
+L'ancienne section `[check]` du fichier de correspondances (contrôle de cohérence avec le texte) est encore acceptée mais **ignorée** : Gedeon compare désormais lui-même ses propres valeurs candidates à celles de l'import.
 
 Ajustez les règles et relancez la simulation jusqu'à ce que le résultat vous convienne.
 
@@ -109,9 +111,19 @@ Puis importez le reste. La commande reprend là où elle s'était arrêtée :
 migrate import -r /migration/import.json
 ```
 
-Les documents « à vérifier » se traitent dans l'écran de revue (filtre « à vérifier »), en appliquant ou non les valeurs proposées.
+Avant l'import, l'outil affiche l'estimation du coût de l'IA. Au plafond mensuel, les documents restants attendent « en attente de l'IA » et sont repris dans l'ordre d'arrivée dès que le plafond se libère (mois suivant, plafond relevé ou compteur remis à zéro).
+
+Le rapport final donne l'état des documents créés : en cours de lecture, en attente de l'IA, auto-confirmés, à contrôler, non confirmés. Sans option, la plupart sont encore « en cours de lecture » : la lecture par Gedeon se fait en tâche de fond. `--wait` attend la fin de cette lecture (le worker doit tourner) avant le rapport :
+
+```sh
+migrate import --wait -r /migration/import.json
+```
+
+Les documents non confirmés se traitent depuis la liste (onglet « Non confirmé », « Classer un par un ») ; sur chaque fiche, les valeurs de Mayan apparaissent avec leur source et leur score, à côté de celles de Gedeon et de l'IA.
 
 L'océrisation par Gedeon prend ensuite de l'ordre de quelques heures pour 10 000 pages sur 2 vCPU. Elle passe après les documents déposés entre-temps.
+
+Pour faire reproposer plus tard par l'IA les documents restés non confirmés (par exemple après un changement de catalogue), un administrateur utilise **Reproposer par lots**, à moitié prix (voir [exploitation.md](exploitation.md)).
 
 ### 5. Après la migration
 

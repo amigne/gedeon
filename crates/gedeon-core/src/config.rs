@@ -67,19 +67,30 @@ impl Default for AiConfig {
     }
 }
 
-/// Adresse HTTP vers la machine locale (relais, miroir ou tests), seule exception
-/// à HTTPS.
-fn local_http(u: &str) -> bool {
-    ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
-        .iter()
-        .any(|p| u.starts_with(p))
+/// Adresse acceptée pour un service externe : HTTPS, ou HTTP vers la machine locale
+/// seulement (relais, miroir ou tests). L'adresse est analysée, pas comparée par
+/// préfixe : `http://localhost:@hote.example/` désigne `hote.example`. Aucune partie
+/// « utilisateur:mot de passe » n'est admise (elle finirait dans les journaux).
+fn allowed_url(u: &str) -> bool {
+    if u.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(u) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() || url.host_str().is_none() {
+        return false;
+    }
+    match url.scheme() {
+        "https" => true,
+        "http" => matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
+    }
 }
 
 impl AiConfig {
     pub fn validate(&self) -> Result<()> {
-        let u = self.anthropic_url.as_str();
-        let local = local_http(u);
-        if !(u.starts_with("https://") || local) || u.chars().any(char::is_whitespace) {
+        if !allowed_url(&self.anthropic_url) {
             return Err(Error::Config(
                 "ai.anthropic_url : adresse https:// (http:// seulement vers la machine locale)"
                     .into(),
@@ -153,7 +164,7 @@ impl SemanticConfig {
         if !(-1.0..=1.0).contains(&self.min_similarity) {
             return Err(Error::Config("semantic.min_similarity : de -1 à 1".into()));
         }
-        if !(self.download_url.starts_with("https://") || local_http(&self.download_url)) {
+        if !allowed_url(&self.download_url) {
             return Err(Error::Config(
                 "semantic.download_url : adresse https:// (http:// seulement vers la machine locale)"
                     .into(),
@@ -558,6 +569,31 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adresses_des_services_externes() {
+        for ok in [
+            "https://api.anthropic.com",
+            "https://relais.example/v1",
+            "http://127.0.0.1:8080",
+            "http://localhost:9000/",
+            "http://[::1]:8080",
+        ] {
+            assert!(allowed_url(ok), "{ok}");
+        }
+        for ko in [
+            // Partie « utilisateur » : l'hôte réel est ailleurs.
+            "http://localhost:@relais.example/",
+            "http://127.0.0.1:1@hote.example/",
+            "https://utilisateur:secret@miroir.example/",
+            "http://relais.example/",
+            "ftp://127.0.0.1/",
+            "https://exemple .ch",
+            "pas une adresse",
+        ] {
+            assert!(!allowed_url(ko), "{ko}");
+        }
+    }
 
     const KEY: &str = "[security]\nsecret_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n";
 

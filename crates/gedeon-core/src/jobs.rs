@@ -17,10 +17,30 @@ pub const PROCESS_DOCUMENT: &str = "process_document";
 pub const AI_CLASSIFY: &str = "ai_classify";
 /// Relecture de pages par l'IA (F-63), demandée sur la fiche.
 pub const AI_REREAD: &str = "ai_reread";
+/// Recalcul de la valeur retenue et de l'état d'un document (F-64), après un
+/// changement des réglages ou du catalogue.
+pub const RECOMPUTE: &str = "recompute";
+/// Réapplication des règles de Gedeon à un document non confirmé (F-13), lancée par
+/// un administrateur.
+pub const REAPPLY_RULES: &str = "reapply_rules";
+/// Réécriture du `metadata.json` d'un document (après une migration de la base).
+pub const SYNC_METADATA: &str = "sync_metadata";
+/// Titre d'après le modèle (issue #91), demandé pour les documents existants.
+pub const GENERATE_TITLE: &str = "generate_title";
 
 /// Priorités (plus petit = plus urgent).
 pub const PRIORITY_INTERACTIVE: i16 = 10;
+/// Suite d'un document déjà commencé (proposition de l'IA, réévaluation) : passe avant
+/// le traitement de masse en arrière-plan, pour terminer les documents commencés avant
+/// d'en commencer d'autres (issue #90).
+pub const PRIORITY_FOLLOW_UP: i16 = 50;
 pub const PRIORITY_BACKGROUND: i16 = 100;
+
+/// Priorité de la suite d'une tâche : celle de la tâche, au plus `PRIORITY_FOLLOW_UP`.
+/// Un document interactif reste interactif jusqu'au bout.
+pub fn follow_up(priority: i16) -> i16 {
+    priority.min(PRIORITY_FOLLOW_UP)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize)]
 #[sqlx(type_name = "job_status", rename_all = "lowercase")]
@@ -307,4 +327,15 @@ pub async fn enqueue_unprocessed(pool: &PgPool) -> Result<u64> {
     .execute(pool)
     .await?
     .rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn priorite_des_suites() {
+        assert_eq!(follow_up(PRIORITY_INTERACTIVE), PRIORITY_INTERACTIVE);
+        assert_eq!(follow_up(PRIORITY_BACKGROUND), PRIORITY_FOLLOW_UP);
+    }
 }

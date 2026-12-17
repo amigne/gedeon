@@ -19,7 +19,8 @@
 
 mod anthropic;
 pub mod backfill;
-mod prompt;
+pub mod crop;
+pub(crate) mod prompt;
 #[cfg(test)]
 mod real_test;
 pub mod reread;
@@ -34,11 +35,10 @@ use uuid::Uuid;
 
 use crate::audit::{self, Actor};
 use crate::config::AiConfig;
-use crate::crypto::SecretBox;
-use crate::suggest::Suggestions;
+use crate::crypto::{Redacted, SecretBox, Slot};
 use crate::{Error, Result, catalog, documents, jobs};
 
-pub use prompt::{INSTRUCTIONS, Proposal};
+pub use prompt::{INSTRUCTIONS, Level, Proposal};
 
 /// Niveau d'effort demandé au modèle : une classification n'a pas besoin de longue
 /// réflexion (le défaut de Claude Haiku 5.5 serait `medium`).
@@ -342,7 +342,7 @@ impl From<&Row> for Settings {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsInput {
     pub enabled: bool,
@@ -362,6 +362,24 @@ pub struct SettingsInput {
     pub reread_enabled: bool,
     #[serde(default)]
     pub backfill_enabled: bool,
+}
+
+// Écrit à la main : la clé d'API n'apparaît jamais dans une trace.
+impl std::fmt::Debug for SettingsInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettingsInput")
+            .field("enabled", &self.enabled)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("api_key", &Redacted(&self.api_key))
+            .field("clear_key", &self.clear_key)
+            .field("monthly_budget_cents", &self.monthly_budget_cents)
+            .field("max_chars", &self.max_chars)
+            .field("instructions", &self.instructions)
+            .field("reread_enabled", &self.reread_enabled)
+            .field("backfill_enabled", &self.backfill_enabled)
+            .finish()
+    }
 }
 
 async fn row(pool: &PgPool) -> Result<Row> {
@@ -417,7 +435,7 @@ pub async fn save(pool: &PgPool, secrets: &SecretBox, input: &SettingsInput) -> 
             {
                 return Err(Error::Validation("clé d'API invalide".into()));
             }
-            Some(secrets.seal(k.as_bytes())?)
+            Some(secrets.seal(k.as_bytes(), Slot::AiApiKey)?)
         }
         (false, None) => current.secret,
     };
@@ -452,6 +470,9 @@ pub async fn save(pool: &PgPool, secrets: &SecretBox, input: &SettingsInput) -> 
             .execute(pool)
             .await?;
     }
+    // Documents en attente de l'IA : rattrapés, ou calculés sans elle si elle est
+    // désactivée.
+    catch_up(pool).await?;
     settings(pool).await
 }
 
@@ -473,6 +494,9 @@ pub struct MonthUsage {
     pub cache_read_tokens: i64,
     pub cost_micros: i64,
     pub capped_at: Option<DateTime<Utc>>,
+    /// Dépense déjà comptée lors de la dernière remise à zéro du compteur.
+    pub reset_micros: i64,
+    pub reset_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -488,7 +512,7 @@ pub struct UsageReport {
 pub async fn usage(pool: &PgPool) -> Result<UsageReport> {
     let months = sqlx::query_as::<_, MonthUsage>(
         "SELECT month, calls, failures, input_tokens, output_tokens, cache_write_tokens,
-                cache_read_tokens, cost_micros, capped_at
+                cache_read_tokens, cost_micros, capped_at, reset_micros, reset_at
          FROM ai_usage ORDER BY month DESC LIMIT 12",
     )
     .fetch_all(pool)
@@ -498,10 +522,78 @@ pub async fn usage(pool: &PgPool) -> Result<UsageReport> {
     let s = row(pool).await?;
     Ok(UsageReport {
         budget_micros: i64::from(s.monthly_budget_cents) * 10_000,
-        spent_micros: cur.map_or(0, |m| m.cost_micros),
+        spent_micros: cur.map_or(0, |m| m.cost_micros - m.reset_micros),
         capped: cur.is_some_and(|m| m.capped_at.is_some()),
         month,
         months,
+    })
+}
+
+/// Texte supposé d'un document pas encore lu (une page environ), en caractères :
+/// base du coût probable avant un import.
+pub const TYPICAL_CHARS: u64 = 2_500;
+
+/// Estimation du coût des propositions directes pour de nouveaux documents (F-64 :
+/// avant un import complet).
+#[derive(Debug, Clone, Serialize)]
+pub struct Estimate {
+    /// Propositions automatiques actives (fonction activée, clé enregistrée).
+    pub enabled: bool,
+    pub documents: u64,
+    pub model: String,
+    /// Coût probable (texte d'environ une page, catalogue lu en cache).
+    pub likely_micros: i64,
+    /// Coût maximal (texte au plafond réglé, tout en écriture de cache, réponses au
+    /// plafond).
+    pub max_micros: i64,
+    pub budget_micros: i64,
+    pub spent_micros: i64,
+}
+
+/// Coûts probable et maximal d'une proposition pour un texte de `chars` caractères
+/// (tronqué à `max_chars`).
+pub(crate) fn call_costs(m: &Model, chars: u64, max_chars: u64) -> (i64, i64) {
+    // Consignes et catalogue : écrits en cache une fois, lus ensuite.
+    let prefix = INSTRUCTIONS.chars().count() as u64 + 8_000;
+    let text = chars.min(max_chars) + 300;
+    let likely = m.cost_micros(&Usage {
+        input_tokens: text.div_ceil(4),
+        cache_read_tokens: prefix.div_ceil(4),
+        output_tokens: 400,
+        ..Default::default()
+    });
+    let max = m.cost_micros(&Usage {
+        // Majorant : un token par octet, jusqu'à 4 octets par caractère.
+        cache_write_tokens: (max_chars + 300 + prefix) * 4 + 2_000,
+        output_tokens: u64::from(MAX_TOKENS),
+        ..Default::default()
+    });
+    (likely, max)
+}
+
+/// Estimation pour des documents dont on connaît (ou suppose) la longueur du texte,
+/// en caractères.
+pub async fn estimate(pool: &PgPool, lengths: &[u64]) -> Result<Estimate> {
+    let s = row(pool).await?;
+    let u = usage(pool).await?;
+    let enabled = s.enabled && s.secret.is_some();
+    let max_chars = u64::try_from(s.max_chars).unwrap_or(0);
+    let (mut likely, mut max) = (0i64, 0i64);
+    if let Some(m) = model(&s.model) {
+        for len in lengths {
+            let (l, x) = call_costs(m, *len, max_chars);
+            likely = likely.saturating_add(l);
+            max = max.saturating_add(x);
+        }
+    }
+    Ok(Estimate {
+        enabled,
+        documents: lengths.len() as u64,
+        model: s.model,
+        likely_micros: likely,
+        max_micros: max,
+        budget_micros: u.budget_micros,
+        spent_micros: u.spent_micros,
     })
 }
 
@@ -513,6 +605,80 @@ pub async fn capped(pool: &PgPool) -> Result<bool> {
     .bind(current_month())
     .fetch_one(pool)
     .await?)
+}
+
+/// Remise à zéro manuelle du compteur du mois (administrateur) : la dépense réelle
+/// reste dans l'historique, le plafond repart de zéro et les documents en attente de
+/// l'IA sont rattrapés.
+pub async fn reset_month(pool: &PgPool, actor: &Actor) -> Result<()> {
+    let month = current_month();
+    let spent: Option<i64> = sqlx::query_scalar(
+        "UPDATE ai_usage SET reset_micros = cost_micros, reset_at = now(), capped_at = NULL
+         WHERE month = $1 RETURNING cost_micros",
+    )
+    .bind(&month)
+    .fetch_optional(pool)
+    .await?;
+    audit::record(
+        pool,
+        actor,
+        "ai.budget_reset",
+        None,
+        json!({
+            "month": month,
+            "cost_usd": format!("{:.6}", spent.unwrap_or(0) as f64 / 1e6),
+        }),
+    )
+    .await?;
+    catch_up(pool).await?;
+    Ok(())
+}
+
+/// Rattrapage des documents en attente de l'IA, dans l'ordre d'arrivée, dès que le
+/// plafond le permet (mois suivant, plafond relevé, remise à zéro). L'IA désactivée,
+/// leur état est calculé sans elle. Retourne le nombre de documents mis en file.
+pub async fn catch_up(pool: &PgPool) -> Result<u64> {
+    let enabled: bool =
+        sqlx::query_scalar("SELECT enabled AND secret IS NOT NULL FROM ai_settings")
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or(false);
+    if !enabled {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE documents SET ai_pending = false WHERE ai_pending RETURNING id",
+        )
+        .fetch_all(pool)
+        .await?;
+        for id in &ids {
+            jobs::enqueue(pool, jobs::RECOMPUTE, *id, jobs::PRIORITY_FOLLOW_UP).await?;
+        }
+        return Ok(0);
+    }
+    // Document confirmé ou supprimé entre-temps : plus rien à attendre.
+    sqlx::query(
+        "UPDATE documents SET ai_pending = false
+         WHERE ai_pending AND (status = 'confirmed' OR deleted_at IS NOT NULL)",
+    )
+    .execute(pool)
+    .await?;
+    if capped(pool).await? {
+        return Ok(0);
+    }
+    Ok(sqlx::query(
+        "INSERT INTO jobs (kind, document_id, priority)
+         SELECT $1, d.id, $2 FROM documents d
+         WHERE d.ai_pending AND NOT EXISTS (
+             SELECT 1 FROM jobs j WHERE j.document_id = d.id AND j.kind = $1
+               AND j.status IN ('queued', 'running'))
+         ORDER BY d.created_at, d.id
+         LIMIT 200
+         ON CONFLICT (kind, document_id) WHERE status = 'queued' DO NOTHING",
+    )
+    .bind(jobs::AI_CLASSIFY)
+    .bind(jobs::PRIORITY_FOLLOW_UP)
+    .execute(pool)
+    .await?
+    .rows_affected())
 }
 
 /// Réservations expirées : le processus s'est arrêté pendant l'appel, qui a pu être
@@ -557,7 +723,7 @@ async fn reserve(pool: &PgPool, month: &str, cost: i64, budget: i64) -> Result<O
         .await?;
     settle_expired(&mut tx).await?;
     let (spent, capped): (i64, bool) = sqlx::query_as(
-        "SELECT coalesce(max(cost_micros), 0), bool_or(capped_at IS NOT NULL) IS TRUE
+        "SELECT coalesce(max(cost_micros - reset_micros), 0), bool_or(capped_at IS NOT NULL) IS TRUE
          FROM ai_usage WHERE month = $1",
     )
     .bind(month)
@@ -726,7 +892,7 @@ impl Ai {
             .secret
             .as_deref()
             .ok_or_else(|| Error::Validation("aucune clé d'API enregistrée".into()))?;
-        String::from_utf8(self.secrets.open(sealed)?)
+        String::from_utf8(self.secrets.open(sealed, Slot::AiApiKey)?)
             .map_err(|_| Error::Crypto("clé d'API illisible".into()))
     }
 
@@ -764,6 +930,7 @@ impl Ai {
     /// essai), erreurs passagères renvoyées (nouvel essai différé par la file).
     pub async fn run_job(&self, pool: &PgPool, id: Uuid) -> Result<()> {
         if !wants_auto(pool, id).await? {
+            settle(pool, id).await?;
             return Ok(());
         }
         let actor = Actor {
@@ -779,6 +946,11 @@ impl Ai {
             }) => Err(error),
             Err(Attempt { error, .. }) => {
                 tracing::info!(document = %id, erreur = %error, "pas de proposition de l'IA");
+                // Plafond atteint : le document reste « en attente de l'IA » et sera
+                // rattrapé ; tout autre échec est définitif, l'état se calcule sans l'IA.
+                if !capped(pool).await? {
+                    settle(pool, id).await?;
+                }
                 Ok(())
             }
         }
@@ -992,15 +1164,7 @@ impl Ai {
                 ));
             }
         };
-        sqlx::query(
-            "UPDATE documents SET ai_suggestions = $2, ai_suggested_at = now(), ai_error = NULL
-             WHERE id = $1",
-        )
-        .bind(id)
-        .bind(serde_json::to_value(&proposal).unwrap_or_default())
-        .execute(pool)
-        .await?;
-        apply_to_suggestions(pool, id).await?;
+        store_proposal(pool, id, &proposal).await?;
         Ok(Classified {
             proposal,
             usage: u,
@@ -1036,140 +1200,151 @@ async fn note_failure(pool: &PgPool, id: Uuid, msg: String, done: bool) -> Resul
     Ok(Error::Ai(msg))
 }
 
-const WHY: &str = "proposition de l'IA";
-
-/// Retire des suggestions ce qui venait d'une proposition précédente de l'IA.
-fn strip(s: &mut Suggestions) {
-    let from_ai: Vec<String> = s
-        .reasons
-        .iter()
-        .filter(|(_, v)| v.as_str() == WHY)
-        .map(|(k, _)| k.clone())
-        .collect();
-    for k in from_ai {
-        s.reasons.remove(&k);
-        match k.as_str() {
-            "category_id" => s.category_id = None,
-            "correspondent_id" => s.correspondent_id = None,
-            "new_correspondent" => s.new_correspondent = None,
-            "document_date" => s.document_date = None,
-            "tag_ids" => s.tag_ids.clear(),
-            "split_after" => s.split_after.clear(),
-            f => {
-                if let Some(id) = f.strip_prefix("field:").and_then(|i| i.parse().ok()) {
-                    s.fields.remove(&id);
-                }
-            }
-        }
-    }
-}
-
-/// Complète les suggestions par la proposition de l'IA, sans rien remplacer :
-/// règles, correspondants reconnus et documents semblables priment.
-pub fn merge(s: &mut Suggestions, p: &Proposal) {
-    strip(s);
-    let why = |s: &mut Suggestions, k: &str| {
-        s.reasons.entry(k.to_owned()).or_insert_with(|| WHY.into());
-    };
-    if s.category_id.is_none() && p.category_id.is_some() {
-        s.category_id = p.category_id;
-        why(s, "category_id");
-    }
-    if s.correspondent_id.is_none() {
-        if p.correspondent_id.is_some() {
-            s.correspondent_id = p.correspondent_id;
-            s.new_correspondent = None;
-            why(s, "correspondent_id");
-        } else if s.new_correspondent.is_none() && p.new_correspondent.is_some() {
-            s.new_correspondent.clone_from(&p.new_correspondent);
-            why(s, "new_correspondent");
-        }
-    }
-    if s.document_date.is_none() && p.document_date.is_some() {
-        s.document_date = p.document_date;
-        why(s, "document_date");
-    }
-    for (f, v) in &p.fields {
-        if !s.fields.contains_key(f) {
-            s.fields.insert(*f, v.clone());
-            why(s, &format!("field:{f}"));
-        }
-    }
-    let before = s.tag_ids.len();
-    for t in &p.tag_ids {
-        if !s.tag_ids.contains(t) {
-            s.tag_ids.push(*t);
-        }
-    }
-    if s.tag_ids.len() > before {
-        why(s, "tag_ids");
-    }
-    if s.split_after.is_empty() && !p.split_after.is_empty() {
-        s.split_after.clone_from(&p.split_after);
-        why(s, "split_after");
-    }
-}
-
-/// Fusionne la proposition enregistrée dans les suggestions du document (après la
-/// proposition, ou après un retraitement qui a recalculé les suggestions).
-pub async fn apply_to_suggestions(pool: &PgPool, id: Uuid) -> Result<()> {
-    // Écriture conditionnelle (voir `documents::replace_suggestions`) : une mise à
-    // jour concurrente (voisins de la recherche par le sens) n'est pas écrasée.
-    for _ in 0..5 {
-        let row: Option<(serde_json::Value, serde_json::Value)> = sqlx::query_as(
-            "SELECT coalesce(suggestions, '{}'::jsonb), ai_suggestions FROM documents
-             WHERE id = $1 AND ai_suggestions IS NOT NULL AND status <> 'filed'
-               AND deleted_at IS NULL",
-        )
+/// Plus de proposition attendue pour ce document : son état se calcule sans l'IA.
+async fn settle(pool: &PgPool, id: Uuid) -> Result<()> {
+    sqlx::query("UPDATE documents SET ai_pending = false WHERE id = $1")
         .bind(id)
-        .fetch_optional(pool)
+        .execute(pool)
         .await?;
-        let Some((current, ai)) = row else {
-            return Ok(());
-        };
-        let mut s: Suggestions = serde_json::from_value(current.clone()).unwrap_or_default();
-        let Ok(p) = serde_json::from_value::<Proposal>(ai) else {
-            return Ok(());
-        };
-        merge(&mut s, &p);
-        if documents::replace_suggestions(pool, id, &current, &s).await? {
-            return Ok(());
-        }
-    }
     Ok(())
 }
 
-/// Le document doit-il recevoir une proposition automatique ? Seulement s'il est
-/// arrivé depuis l'activation, à classer, jamais proposé, pas issu de la migration,
-/// si les règles n'ont pas déjà tout trouvé et si le plafond n'est pas atteint.
+/// Candidats tirés d'une proposition de l'IA (F-64) : confiance selon le niveau de
+/// chaque valeur (`élevé`, `moyen`, `faible`), d'après les réglages.
+pub fn to_candidates(p: &Proposal, s: &crate::candidates::Settings) -> Vec<crate::candidates::New> {
+    use crate::candidates::{Key, New, Source, Val};
+    let new = |key: Key, value: Val, k: &str| {
+        let level = p.level(k);
+        New::new(
+            key,
+            value,
+            Source::Ai,
+            level.method(),
+            s.ai_confidence(level),
+        )
+        .because(format!("proposition de l'IA (niveau {})", level.label()))
+    };
+    let mut out = Vec::new();
+    if let Some(c) = p.category_id {
+        out.push(new(Key::Category, Val::Id(c), "category"));
+    }
+    if let Some(c) = p.correspondent_id {
+        out.push(new(Key::Correspondent, Val::Id(c), "correspondent"));
+    } else if let Some(n) = &p.new_correspondent {
+        out.push(new(
+            Key::Correspondent,
+            Val::New(n.clone()),
+            "correspondent",
+        ));
+    } else if p.no_correspondent {
+        out.push(new(Key::Correspondent, Val::None, "correspondent"));
+    }
+    if let Some(d) = p.document_date {
+        out.push(new(Key::Date, Val::Date(d), "document_date"));
+    }
+    for (f, v) in &p.fields {
+        if !v.is_null() {
+            out.push(new(
+                Key::Custom(*f),
+                Val::Json(v.clone()),
+                &format!("field:{f}"),
+            ));
+        }
+    }
+    for t in &p.tag_ids {
+        out.push(new(Key::Tag(*t), Val::Tag(true), &format!("tag:{t}")));
+    }
+    out
+}
+
+/// Enregistre une proposition de l'IA : ses candidats remplacent ceux de la
+/// proposition précédente (sauf pour un document confirmé, exclu de tout recalcul).
+/// L'appelant recalcule ensuite l'état (`candidates::recompute`).
+pub async fn store_proposal(pool: &PgPool, id: Uuid, p: &Proposal) -> Result<()> {
+    let settings = crate::candidates::settings(pool).await?;
+    let new = to_candidates(p, &settings);
+    let mut tx = pool.begin().await?;
+    let confirmed: Option<bool> = sqlx::query_scalar(
+        "UPDATE documents SET ai_suggested_at = now(), ai_error = NULL, ai_pending = false,
+             ai_split_after = CASE WHEN status = 'confirmed' THEN ai_split_after ELSE $2 END
+         WHERE id = $1 RETURNING status = 'confirmed'",
+    )
+    .bind(id)
+    .bind(
+        p.split_after
+            .iter()
+            .filter_map(|n| i32::try_from(*n).ok())
+            .collect::<Vec<_>>(),
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    match confirmed {
+        Some(false) => {
+            crate::candidates::replace(
+                &mut tx,
+                id,
+                crate::candidates::Source::Ai,
+                crate::candidates::Scope::All,
+                &new,
+            )
+            .await?;
+        }
+        // Document confirmé : la proposition est gardée dans l'historique (candidats
+        // caducs d'emblée), sans effet sur ses valeurs.
+        Some(true) => {
+            crate::candidates::add(&mut tx, id, &new).await?;
+            sqlx::query(
+                "UPDATE document_candidates SET stale_at = now()
+                 WHERE document_id = $1 AND source = 'ai' AND stale_at IS NULL",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        None => {}
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Le document doit-il recevoir une proposition automatique ? Tout nouveau document
+/// arrivé depuis l'activation, quelle que soit sa source (migration comprise), non
+/// confirmé, jamais proposé et avec du texte, sauf si tous les champs du minimum
+/// sont déjà à 100 %.
 pub async fn wants_auto(pool: &PgPool, id: Uuid) -> Result<bool> {
-    Ok(sqlx::query_scalar::<_, bool>(
+    let candidate: bool = sqlx::query_scalar(
         "SELECT EXISTS (
             SELECT 1 FROM documents d, ai_settings s
             WHERE d.id = $1 AND s.enabled AND s.secret IS NOT NULL
-              AND s.enabled_at IS NOT NULL AND d.created_at >= s.enabled_at
-              AND d.status = 'inbox' AND d.deleted_at IS NULL
-              AND d.ai_suggested_at IS NULL AND btrim(d.content) <> ''
-              AND NOT EXISTS (SELECT 1 FROM document_tags dt JOIN tags t ON t.id = dt.tag_id
-                              WHERE dt.document_id = d.id AND t.name = 'from:mayan')
-              AND (d.suggestions->>'category_id' IS NULL
-                   OR d.suggestions->>'correspondent_id' IS NULL
-                   OR d.suggestions->>'document_date' IS NULL)
-              AND NOT EXISTS (SELECT 1 FROM ai_usage u
-                              WHERE u.month = $2 AND u.capped_at IS NOT NULL))",
+              -- Arrivée : date d'import pour un document migré (sa date de création
+              -- est celle du logiciel d'origine).
+              AND s.enabled_at IS NOT NULL
+              AND coalesce((SELECT min(r.imported_at) FROM document_external_refs r
+                            WHERE r.document_id = d.id), d.created_at) >= s.enabled_at
+              AND d.status <> 'confirmed' AND d.deleted_at IS NULL
+              AND d.ai_suggested_at IS NULL AND btrim(d.content) <> '')",
     )
     .bind(id)
-    .bind(current_month())
     .fetch_one(pool)
-    .await?)
+    .await?;
+    Ok(candidate && !crate::candidates::minimum_certain(pool, id).await?)
 }
 
-/// Après le traitement d'un document : fusion d'une proposition existante et mise
-/// en file d'une proposition automatique si besoin.
-pub async fn after_processing(pool: &PgPool, id: Uuid) -> Result<()> {
-    apply_to_suggestions(pool, id).await?;
+/// Après le traitement d'un document : proposition automatique attendue si besoin
+/// (l'état n'est calculé qu'après la réponse) ; mise en file avec la priorité du
+/// traitement, au plus celle d'une suite (issue #90), sauf plafond atteint (« en attente
+/// de l'IA », rattrapé plus tard).
+pub async fn after_processing(pool: &PgPool, id: Uuid, priority: i16) -> Result<()> {
     if wants_auto(pool, id).await? {
-        jobs::enqueue(pool, jobs::AI_CLASSIFY, id, jobs::PRIORITY_BACKGROUND).await?;
+        sqlx::query("UPDATE documents SET ai_pending = true WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await?;
+        if !capped(pool).await? {
+            jobs::enqueue(pool, jobs::AI_CLASSIFY, id, jobs::follow_up(priority)).await?;
+        }
+    } else {
+        settle(pool, id).await?;
     }
     Ok(())
 }
@@ -1220,15 +1395,8 @@ mod tests {
     }
 
     #[test]
-    fn fusion_sans_ecraser_les_regles() {
-        let rule_cat = Uuid::from_u128(1);
-        let mut s = Suggestions {
-            category_id: Some(rule_cat),
-            tag_ids: vec![Uuid::from_u128(5)],
-            ..Default::default()
-        };
-        s.reasons.insert("category_id".into(), "règle « X »".into());
-        s.reasons.insert("tag_ids".into(), "règle « X »".into());
+    fn proposition_en_candidats() {
+        use crate::candidates::{Key, Source, Val};
         let p = Proposal {
             category_id: Some(Uuid::from_u128(2)),
             new_correspondent: Some(crate::suggest::NewCorrespondent {
@@ -1238,26 +1406,39 @@ mod tests {
             document_date: chrono::NaiveDate::from_ymd_opt(2026, 1, 2),
             tag_ids: vec![Uuid::from_u128(5), Uuid::from_u128(6)],
             split_after: vec![1],
+            levels: [
+                ("category".to_owned(), Level::High),
+                (format!("tag:{}", Uuid::from_u128(6)), Level::Low),
+            ]
+            .into(),
             ..Default::default()
         };
-        merge(&mut s, &p);
-        assert_eq!(s.category_id, Some(rule_cat));
-        assert_eq!(s.reasons["category_id"], "règle « X »");
-        assert_eq!(s.new_correspondent.as_ref().unwrap().name, "Nouveau");
-        assert_eq!(s.reasons["document_date"], "proposition de l'IA");
-        assert_eq!(s.tag_ids.len(), 2);
-        assert_eq!(s.reasons["tag_ids"], "règle « X »");
-        assert_eq!(s.split_after, vec![1]);
-
-        // Nouvelle proposition : elle remplace la précédente, pas les règles.
-        let p2 = Proposal {
-            correspondent_id: Some(Uuid::from_u128(9)),
-            ..Default::default()
-        };
-        merge(&mut s, &p2);
-        assert_eq!(s.category_id, Some(rule_cat));
-        assert_eq!(s.correspondent_id, Some(Uuid::from_u128(9)));
-        assert!(s.new_correspondent.is_none() && s.document_date.is_none());
-        assert!(s.split_after.is_empty() && !s.reasons.contains_key("split_after"));
+        let c = to_candidates(&p, &crate::candidates::Settings::default());
+        assert_eq!(c.len(), 5);
+        assert!(c.iter().all(|c| c.source == Source::Ai));
+        assert!(
+            c.iter()
+                .any(|c| c.key == Key::Correspondent && matches!(c.value, Val::New(_)))
+        );
+        let get = |k: Key| c.iter().find(|c| c.key == k).unwrap();
+        assert_eq!(get(Key::Category).method, "high");
+        assert!((get(Key::Category).confidence - 0.75).abs() < 1e-6);
+        assert_eq!(
+            get(Key::Category).reason,
+            "proposition de l'IA (niveau élevé)"
+        );
+        // Niveau absent : moyen.
+        assert!((get(Key::Date).confidence - 0.5).abs() < 1e-6);
+        assert!((get(Key::Tag(Uuid::from_u128(6))).confidence - 0.25).abs() < 1e-6);
+        // « Aucun correspondant » affirmé : candidat « aucune valeur ».
+        let none = to_candidates(
+            &Proposal {
+                no_correspondent: true,
+                ..Default::default()
+            },
+            &crate::candidates::Settings::default(),
+        );
+        assert_eq!(none.len(), 1);
+        assert_eq!(none[0].value, Val::None);
     }
 }

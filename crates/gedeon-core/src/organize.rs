@@ -8,11 +8,13 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::documents::{self, Incoming, IngestOptions, Status, Update};
+use crate::documents::{self, Incoming, IngestOptions, Update};
 use crate::extract::Tools;
-use crate::folders::{self, FolderInput};
+use crate::folders;
 use crate::jobs;
+use crate::shipments;
 use crate::storage::Storage;
+use crate::titles;
 use crate::{Error, Result};
 
 fn deserialize_some<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
@@ -33,7 +35,8 @@ async fn new_document_from(
     storage: &Storage,
     path: &std::path::Path,
     original_name: String,
-    title: String,
+    // Titre et son origine (issue #91).
+    (title, title_source): (String, titles::Source),
     source: &str,
     created_by: Option<Uuid>,
 ) -> Result<Uuid> {
@@ -51,6 +54,7 @@ async fn new_document_from(
             created_by,
             allow_duplicates: true,
             priority: jobs::PRIORITY_INTERACTIVE,
+            title_source: Some(title_source),
         },
     )
     .await?;
@@ -67,15 +71,11 @@ async fn new_document_from(
 pub struct SplitRequest {
     /// Le document est coupé après chacune de ces pages (base 1).
     pub after_pages: Vec<usize>,
-    /// Si présent, les morceaux sont regroupés dans un nouveau dossier de ce nom.
-    #[serde(default)]
-    pub folder_title: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct SplitResult {
     pub documents: Vec<Uuid>,
-    pub folder_id: Option<Uuid>,
 }
 
 /// Bornes des morceaux à partir des coupures (`after_pages`) et du nombre de pages.
@@ -136,6 +136,13 @@ pub async fn split(
                 .map_or(0, |n| usize::try_from(n).unwrap_or(0)),
         };
         let ranges = ranges(&req.after_pages, pages)?;
+        // Titre des morceaux : celui de l'original numéroté ; un titre tiré du fichier
+        // ou généré reste remplaçable par le modèle (issue #91).
+        let split_source = match titles::Source::parse(&doc.title_source) {
+            Some(titles::Source::File | titles::Source::Generated) => titles::Source::File,
+            Some(titles::Source::Import) => titles::Source::Import,
+            _ => titles::Source::User,
+        };
         let parts = tools.split_pdf(&work, &source, &ranges).await?;
         let n = parts.len();
         let mut created = Vec::with_capacity(n);
@@ -151,7 +158,16 @@ pub async fn split(
                 .take(300)
                 .collect();
             created.push(
-                new_document_from(pool, storage, part, name, title, "split", created_by).await?,
+                new_document_from(
+                    pool,
+                    storage,
+                    part,
+                    name,
+                    (title, split_source),
+                    "split",
+                    created_by,
+                )
+                .await?,
             );
         }
         Ok::<_, Error>(created)
@@ -160,32 +176,15 @@ pub async fn split(
     storage.remove_work_dir(&work).await;
     let created = result?;
 
-    let folder_id = match req
-        .folder_title
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        Some(title) => {
-            let f = folders::create(
-                pool,
-                FolderInput {
-                    title: title.to_owned(),
-                    folder_date: doc.summary.document_date,
-                    notes: String::new(),
-                },
-            )
-            .await?;
-            folders::add_documents(pool, storage, f.folder.id, &created).await?;
-            Some(f.folder.id)
+    // Les morceaux d'un même scan forment un envoi (celui de l'original s'il en a un).
+    match doc.shipment_id {
+        Some(_) => shipments::join(pool, storage, id, &created).await?,
+        None => {
+            shipments::group(pool, storage, &created).await?;
         }
-        None => None,
-    };
+    }
     documents::trash(pool, storage, id).await?;
-    Ok(SplitResult {
-        documents: created,
-        folder_id,
-    })
+    Ok(SplitResult { documents: created })
 }
 
 // --- Détachement d'un fichier --------------------------------------------------------
@@ -224,12 +223,36 @@ pub async fn detach_file(
         storage,
         &path,
         file.original_name.clone(),
-        title,
+        (title, titles::Source::File),
         "detach",
         created_by,
     )
     .await?;
-    documents::remove_file(pool, storage, id, file_id).await?;
+    if let Err(e) = documents::remove_file(pool, storage, id, file_id).await {
+        // Retrait refusé (retrait simultané d'un autre fichier, dernier fichier) : la
+        // copie ne doit pas rester comme un document de plus.
+        let _ = documents::purge(pool, storage, new_id).await;
+        return Err(e);
+    }
+    // Reçu avec le document d'origine : même envoi.
+    shipments::join(pool, storage, id, &[new_id]).await?;
+    Ok(new_id)
+}
+
+/// Retire un fichier d'un document sans l'effacer (issue #65) : il devient un
+/// document à part, placé aussitôt dans la corbeille. Seule la purge (vidage de la
+/// corbeille, administrateurs) l'efface du disque ; un éditeur ne peut donc pas
+/// effacer définitivement du contenu en fusionnant puis en retirant des fichiers.
+/// Retourne le document créé dans la corbeille.
+pub async fn remove_file_to_trash(
+    pool: &PgPool,
+    storage: &Storage,
+    id: Uuid,
+    file_id: Uuid,
+    removed_by: Option<Uuid>,
+) -> Result<Uuid> {
+    let new_id = detach_file(pool, storage, id, file_id, removed_by).await?;
+    documents::trash(pool, storage, new_id).await?;
     Ok(new_id)
 }
 
@@ -288,8 +311,21 @@ pub async fn merge(
     }
     documents::add_files(pool, storage, target, incoming, true).await?;
 
-    // 2. Étiquettes, dossiers et notes.
+    // 2. Étiquettes, dossiers et notes. Les étiquettes reprises deviennent des
+    //    valeurs finales de la cible (fusion demandée par un humain, F-64).
     let mut tx = pool.begin().await?;
+    let mut merged_tags: Vec<(crate::candidates::Key, crate::candidates::Val)> = Vec::new();
+    for d in &docs {
+        for t in &d.summary.tag_ids {
+            let key = crate::candidates::Key::Tag(*t);
+            if !target_doc.summary.tag_ids.contains(t)
+                && !merged_tags.iter().any(|(k, _)| *k == key)
+            {
+                merged_tags.push((key, crate::candidates::Val::Tag(true)));
+            }
+        }
+    }
+    crate::candidates::add_human(&mut tx, target, &merged_tags, None, "merge").await?;
     sqlx::query(
         "INSERT INTO document_tags (document_id, tag_id)
          SELECT $1, tag_id FROM document_tags WHERE document_id = ANY($2) ON CONFLICT DO NOTHING",
@@ -367,7 +403,6 @@ pub struct BulkUpdate {
     pub add_tag_ids: Vec<Uuid>,
     #[serde(default)]
     pub remove_tag_ids: Vec<Uuid>,
-    pub status: Option<Status>,
     /// Ajoute les documents à ce dossier.
     pub folder_id: Option<Uuid>,
 }
@@ -387,9 +422,15 @@ pub struct BulkResult {
 
 pub const MAX_BULK: usize = 500;
 
-/// Applique les mêmes modifications à chaque document ; un document refusé
-/// (champ obligatoire manquant…) n'empêche pas les autres.
-pub async fn bulk_update(pool: &PgPool, storage: &Storage, req: &BulkUpdate) -> Result<BulkResult> {
+/// Applique les mêmes modifications à chaque document (F-25) : les valeurs appliquées
+/// deviennent finales pour ces champs, sans valider les documents. Un document refusé
+/// n'empêche pas les autres.
+pub async fn bulk_update(
+    pool: &PgPool,
+    storage: &Storage,
+    req: &BulkUpdate,
+    actor: &crate::audit::Actor,
+) -> Result<BulkResult> {
     if req.ids.is_empty() || req.ids.len() > MAX_BULK {
         return Err(Error::Validation(format!(
             "sélection : 1 à {MAX_BULK} documents"
@@ -423,11 +464,10 @@ pub async fn bulk_update(pool: &PgPool, storage: &Storage, req: &BulkUpdate) -> 
         let upd = Update {
             category_id: req.category_id,
             correspondent_id: req.correspondent_id,
-            status: req.status,
             tag_ids,
             ..Default::default()
         };
-        match documents::update(pool, storage, *id, upd).await {
+        match documents::update(pool, storage, *id, upd, actor).await {
             Ok(_) => {
                 out.updated += 1;
                 updated.push(*id);

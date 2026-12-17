@@ -1,4 +1,5 @@
 export * from './api';
+export { texts } from './texts';
 export { session } from './session.svelte';
 export { catalog } from './catalog.svelte';
 export { ask, askText, dialog } from './dialog.svelte';
@@ -16,4 +17,6 @@ export { default as DeadlinesCard } from './DeadlinesCard.svelte';
 export { default as DocumentDeadlines } from './DocumentDeadlines.svelte';
 export { default as SemanticSettings } from './SemanticSettings.svelte';
 export { default as AiSettings } from './AiSettings.svelte';
+export { default as ClassificationSettings } from './ClassificationSettings.svelte';
 export { default as RereadPanel } from './RereadPanel.svelte';
+export { matches, narrows, type ListFilters } from './docList';

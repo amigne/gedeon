@@ -9,13 +9,18 @@ permissions:
   contents: read
 
 # Actions épinglées par empreinte de commit (version en commentaire).
+#
+# Docker Hub : les images (épinglées par empreinte) sont lues sur mirror.gcr.io, le miroir
+# public de Docker Hub tenu par Google. Les jetons anonymes de Docker Hub sont limités par
+# adresse IP, et les machines partagées de GitHub atteignent la limite (429 sur
+# auth.docker.io). Même empreinte, donc mêmes images. Retour à Docker Hub : issue #57.
 jobs:
   rust:
     runs-on: ubuntu-latest
     services:
       postgres:
         # Même image que compose.yaml : PostgreSQL 18 avec l'extension pgvector.
-        image: pgvector/pgvector:pg18-trixie
+        image: mirror.gcr.io/pgvector/pgvector:1.0.0-pg18-trixie@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d
         env:
           POSTGRES_USER: gedeon
           POSTGRES_PASSWORD: ci
@@ -48,7 +53,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-      - run: cargo install cargo-audit --locked
+      - run: cargo install cargo-audit --version 0.23.0 --locked
       # Avis ignorés et justification : .cargo/audit.toml
       - run: cargo audit
 
@@ -63,7 +68,8 @@ jobs:
           persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 12.14.0
+          # Version (et empreinte) : champ packageManager du package.json.
+          package_json_file: frontend/package.json
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -84,7 +90,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Docker Compose (scripts e2e et mise à jour de la base) : Docker Hub via le miroir.
+      - name: Miroir de Docker Hub pour le démon Docker
+        run: |
+          f=/etc/docker/daemon.json
+          sudo sh -c "test -s $f || echo '{}' > $f"
+          sudo jq '. + {"registry-mirrors": ["https://mirror.gcr.io"]}' "$f" | sudo tee "$f.new" >/dev/null
+          sudo mv "$f.new" "$f"
+          sudo systemctl restart docker
+          docker info --format '{{.RegistryConfig.Mirrors}}'
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # Images de base (FROM) lues sur le miroir de Docker Hub : voir l'en-tête.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -95,7 +115,8 @@ jobs:
           cache-to: type=gha,mode=max
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 12.14.0
+          # Version (et empreinte) : champ packageManager du package.json.
+          package_json_file: e2e/package.json
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22

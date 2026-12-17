@@ -20,11 +20,22 @@ use crate::error::ApiResult;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/settings/ai", get(read_settings).put(save_settings))
+        .route(
+            "/settings/classification",
+            get(read_classification).put(save_classification),
+        )
+        .route("/settings/classification/stats", get(classification_stats))
+        .route("/settings/title", get(read_title).put(save_title))
+        .route("/settings/title/apply", post(apply_title))
+        .route(
+            "/settings/classification/resume",
+            post(classification_resume),
+        )
         .route("/settings/ai/test", post(test))
         .route("/settings/ai/usage", get(usage))
+        .route("/settings/ai/usage/reset", post(reset_usage))
         .route("/ai/status", get(status))
         .route("/documents/{id}/ai-suggest", post(suggest))
-        .route("/documents/{id}/ai-gap", axum::routing::delete(clear_gap))
         .route(
             "/documents/{id}/reread",
             get(reread_state).post(reread_request),
@@ -37,6 +48,69 @@ pub fn router() -> Router<AppState> {
         .route("/ai/backfill/preview", post(backfill_preview))
         .route("/ai/backfill/cancel", post(backfill_cancel))
         .route("/ai/backfill/resume", post(backfill_resume))
+}
+
+/// Réglages du classement (F-64) : auto-confirmation, seuil et écart.
+async fn read_classification(
+    State(s): State<AppState>,
+    _: Admin,
+) -> ApiResult<Json<gedeon_core::candidates::Settings>> {
+    Ok(Json(gedeon_core::candidates::settings(&s.pool).await?))
+}
+
+async fn save_classification(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+    Json(input): Json<gedeon_core::candidates::SettingsInput>,
+) -> ApiResult<Json<gedeon_core::candidates::Settings>> {
+    Ok(Json(
+        gedeon_core::candidates::save_settings(&s.pool, &input, &auth.actor()).await?,
+    ))
+}
+
+/// Titre automatique d'après un modèle (issue #91).
+async fn read_title(
+    State(s): State<AppState>,
+    _: Admin,
+) -> ApiResult<Json<gedeon_core::titles::View>> {
+    Ok(Json(gedeon_core::titles::view(&s.pool).await?))
+}
+
+async fn save_title(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+    Json(input): Json<gedeon_core::titles::Settings>,
+) -> ApiResult<Json<gedeon_core::titles::View>> {
+    Ok(Json(
+        gedeon_core::titles::save_settings(&s.pool, &input, &auth.actor()).await?,
+    ))
+}
+
+/// Applique le modèle aux documents existants dont le titre est par défaut ou
+/// généré (en tâche de fond).
+async fn apply_title(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+) -> ApiResult<Json<serde_json::Value>> {
+    let queued = gedeon_core::titles::apply_all(&s.pool, &auth.actor()).await?;
+    Ok(Json(json!({ "queued": queued })))
+}
+
+/// Échantillon « à contrôler » : taux d'erreur, palier, garde-fou.
+async fn classification_stats(
+    State(s): State<AppState>,
+    _: Admin,
+) -> ApiResult<Json<gedeon_core::sampling::Stats>> {
+    Ok(Json(gedeon_core::sampling::stats(&s.pool).await?))
+}
+
+/// Reprise manuelle de l'auto-confirmation suspendue par le garde-fou.
+async fn classification_resume(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+) -> ApiResult<Json<gedeon_core::candidates::Settings>> {
+    gedeon_core::sampling::resume(&s.pool, &auth.actor()).await?;
+    Ok(Json(gedeon_core::candidates::settings(&s.pool).await?))
 }
 
 async fn read_settings(State(s): State<AppState>, _: Admin) -> ApiResult<Json<Settings>> {
@@ -89,6 +163,15 @@ async fn test(State(s): State<AppState>, Admin(auth): Admin) -> ApiResult<Json<T
     Ok(Json(TestResult { ok: true }))
 }
 
+/// Remise à zéro du compteur du mois (la dépense réelle reste dans l'historique).
+async fn reset_usage(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+) -> ApiResult<Json<UsageReport>> {
+    ai::reset_month(&s.pool, &auth.actor()).await?;
+    Ok(Json(ai::usage(&s.pool).await?))
+}
+
 async fn usage(State(s): State<AppState>, _: Admin) -> ApiResult<Json<UsageReport>> {
     Ok(Json(ai::usage(&s.pool).await?))
 }
@@ -118,8 +201,9 @@ async fn status(State(s): State<AppState>, _: Auth) -> ApiResult<Json<Status>> {
 struct Suggested {
     #[serde(flatten)]
     classified: Classified,
-    /// Suggestions du document après fusion (règles d'abord, puis l'IA).
-    suggestions: serde_json::Value,
+    /// Document après la proposition : candidats de l'IA, valeur retenue et état
+    /// recalculés (F-64).
+    document: documents::Detail,
 }
 
 /// « Proposer un classement par l'IA » : même proposition que l'automatique, à la
@@ -135,9 +219,9 @@ async fn suggest(
     // Un document classé ou en cours de traitement ne montrerait pas la proposition :
     // l'appel serait payé pour rien.
     let doc = documents::get(&s.pool, id).await?;
-    if doc.summary.status == documents::Status::Filed {
+    if doc.summary.status == documents::Status::Confirmed {
         return Err(Error::Validation(
-            "le document est classé : rouvrez-le pour demander une proposition".into(),
+            "le document est confirmé : renvoyez-le à classer pour demander une proposition".into(),
         )
         .into());
     }
@@ -157,22 +241,11 @@ async fn suggest(
     let classified =
         s.ai.classify(&s.pool, id, Trigger::Manual, &auth.actor())
             .await?;
-    let doc = documents::get(&s.pool, id).await?;
+    gedeon_core::candidates::recompute(&s.pool, &s.storage, id).await?;
     Ok(Json(Suggested {
         classified,
-        suggestions: doc.suggestions,
+        document: documents::get(&s.pool, id).await?,
     }))
-}
-
-/// Écart examiné (F-62) : le document quitte la liste « écart IA ».
-async fn clear_gap(
-    State(s): State<AppState>,
-    Writer(_): Writer,
-    Path(id): Path<Uuid>,
-) -> ApiResult<axum::http::StatusCode> {
-    documents::get(&s.pool, id).await?;
-    backfill::clear_gap(&s.pool, id).await?;
-    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 // --- Relecture des pages (F-63) ---------------------------------------------------

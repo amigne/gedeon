@@ -13,7 +13,7 @@ use gedeon_core::documents::{
 };
 use gedeon_core::{archive, audit, organize};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::app::AppState;
@@ -26,6 +26,7 @@ pub fn router(max_request_bytes: usize) -> Router<AppState> {
         .route("/{id}", get(read).patch(update).delete(trash))
         .route("/{id}/restore", post(restore))
         .route("/{id}/purge", delete(purge))
+        .route("/trash/empty", post(empty_trash))
         .route("/{id}/files", post(add_files))
         .route("/{id}/files/{file_id}", delete(remove_file))
         .route("/{id}/files/{file_id}/content", get(content))
@@ -34,8 +35,13 @@ pub fn router(max_request_bytes: usize) -> Router<AppState> {
         .route("/{id}/files/{file_id}/pages/{page}", get(page_thumbnail))
         .route("/{id}/files/{file_id}/detach", post(detach))
         .route("/{id}/split", post(split))
+        .route("/{id}/shipment", delete(leave_shipment))
         .route("/{id}/merge", post(merge))
         .route("/bulk", post(bulk))
+        .route("/confirm", post(confirm_many))
+        .route("/{id}/confirm", post(confirm))
+        .route("/{id}/unconfirm", post(unconfirm))
+        .route("/{id}/title/generate", post(generate_title))
         .route("/archive", get(archive_selection))
         .route("/{id}/links", post(link))
         .route("/{id}/links/{other}", delete(unlink))
@@ -49,6 +55,14 @@ async fn list(
 ) -> ApiResult<Json<Page>> {
     let q = f.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
     let (Some(q), Some(enc)) = (q, s.semantic.as_ref().filter(|e| e.available())) else {
+        // Second temps sans recherche ni modèle : rien à ajouter.
+        if f.meaning {
+            return Ok(Json(documents::Page {
+                total: 0,
+                items: Vec::new(),
+                semantic: None,
+            }));
+        }
         return Ok(Json(documents::list(&s.pool, &f).await?));
     };
     if f.semantic == Some(false) {
@@ -73,6 +87,17 @@ async fn list(
             None
         }
     };
+    // Second temps de la recherche (issue #101) : documents trouvés par le sens seul.
+    if f.meaning {
+        return Ok(Json(match vector {
+            Some(v) => documents::list_meaning(&s.pool, &f, &v).await?,
+            None => documents::Page {
+                total: 0,
+                items: Vec::new(),
+                semantic: Some(false),
+            },
+        }));
+    }
     let mut page = documents::list_with(&s.pool, &f, vector.as_ref()).await?;
     page.semantic = vector.is_some().then_some(true);
     Ok(Json(page))
@@ -188,6 +213,7 @@ async fn upload(
                 created_by: Some(auth.user.id),
                 allow_duplicates: form.allow_duplicates,
                 priority: gedeon_core::jobs::PRIORITY_INTERACTIVE,
+                title_source: None,
             },
         )
         .await?;
@@ -227,11 +253,61 @@ async fn add_files(
 
 async fn update(
     State(s): State<AppState>,
-    _: Writer,
+    Writer(auth): Writer,
     Path(id): Path<Uuid>,
     Json(upd): Json<Update>,
 ) -> ApiResult<Json<Detail>> {
-    Ok(Json(documents::update(&s.pool, &s.storage, id, upd).await?))
+    Ok(Json(
+        documents::update(&s.pool, &s.storage, id, upd, &auth.actor()).await?,
+    ))
+}
+
+/// Valider (F-20) : les valeurs retenues deviennent finales, le document est confirmé.
+async fn confirm(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Detail>> {
+    documents::confirm(&s.pool, &s.storage, id, &auth.actor()).await?;
+    Ok(Json(documents::get(&s.pool, id).await?))
+}
+
+/// Titre d'après le modèle (issue #91), demandé sur la fiche : remplace aussi un
+/// titre saisi ou importé.
+async fn generate_title(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Detail>> {
+    gedeon_core::titles::refresh(&s.pool, id, &auth.actor(), true).await?;
+    documents::sync_metadata(&s.pool, &s.storage, id).await?;
+    Ok(Json(documents::get(&s.pool, id).await?))
+}
+
+#[derive(Deserialize)]
+struct ConfirmMany {
+    ids: Vec<Uuid>,
+}
+
+/// Valider en lot depuis la liste.
+async fn confirm_many(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Json(req): Json<ConfirmMany>,
+) -> ApiResult<Json<documents::ConfirmResult>> {
+    Ok(Json(
+        documents::confirm_many(&s.pool, &s.storage, &req.ids, &auth.actor()).await?,
+    ))
+}
+
+/// Renvoyer à classer : le document repasse non confirmé, ses valeurs restent.
+async fn unconfirm(
+    State(s): State<AppState>,
+    Writer(auth): Writer,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Detail>> {
+    documents::unconfirm(&s.pool, &s.storage, id, &auth.actor()).await?;
+    Ok(Json(documents::get(&s.pool, id).await?))
 }
 
 async fn trash(
@@ -270,6 +346,31 @@ async fn restore(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Retire le document de son envoi (issue #4).
+async fn leave_shipment(
+    State(s): State<AppState>,
+    _: Writer,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    documents::get(&s.pool, id).await?;
+    gedeon_core::shipments::leave(&s.pool, &s.storage, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Vide la corbeille : suppression définitive de tout son contenu (administrateurs).
+async fn empty_trash(State(s): State<AppState>, Admin(auth): Admin) -> ApiResult<Json<Value>> {
+    let purged = documents::empty_trash(&s.pool, &s.storage).await?;
+    audit::record(
+        &s.pool,
+        &auth.actor(),
+        "trash.emptied",
+        None,
+        json!({ "purged": purged }),
+    )
+    .await?;
+    Ok(Json(json!({ "purged": purged })))
+}
+
 /// Suppression définitive (administrateurs uniquement, depuis la corbeille).
 async fn purge(
     State(s): State<AppState>,
@@ -294,13 +395,24 @@ async fn remove_file(
     Writer(auth): Writer,
     Path((id, file_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
-    documents::remove_file(&s.pool, &s.storage, id, file_id).await?;
+    // Nom et empreinte du fichier retiré, pour le journal d'audit.
+    let (file, _) = documents::file(&s.pool, &s.storage, id, file_id).await?;
+    let sha256: String = file.sha256.iter().map(|b| format!("{b:02x}")).collect();
+    // Le fichier n'est pas effacé : il part à la corbeille, dans un document à part.
+    let trashed =
+        organize::remove_file_to_trash(&s.pool, &s.storage, id, file_id, Some(auth.user.id))
+            .await?;
     audit::record(
         &s.pool,
         &auth.actor(),
         "document.file_removed",
         Some(&id.to_string()),
-        json!({ "file": file_id }),
+        json!({
+            "file": file_id,
+            "name": file.original_name,
+            "sha256": sha256,
+            "trashed_document": trashed,
+        }),
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -347,14 +459,15 @@ async fn content(
     Path((id, file_id)): Path<(Uuid, Uuid)>,
     Query(q): Query<ContentQuery>,
 ) -> ApiResult<Response> {
-    let (file, original) = documents::file(&s.pool, &s.storage, id, file_id).await?;
-    // `version=ocr` : PDF avec couche texte produit par l'OCR.
-    let (path, mime, name) = if q.version.as_deref() == Some("ocr") {
-        let ocr = file.ocr_name.clone().ok_or(gedeon_core::Error::NotFound)?;
-        let path = original.with_file_name(&ocr);
-        (path, "application/pdf".to_owned(), ocr)
+    // `version=ocr` : PDF avec couche texte produit par l'OCR. Le chemin est construit
+    // par `Storage::file_path`, qui refuse un nom lu en base contenant `/` ou `..`.
+    let (path, mime, name, charset) = if q.version.as_deref() == Some("ocr") {
+        let (file, path) = documents::ocr_file(&s.pool, &s.storage, id, file_id).await?;
+        let ocr = file.ocr_name.unwrap_or_default();
+        (path, "application/pdf".to_owned(), ocr, None)
     } else {
-        (original, file.mime_type.clone(), file.stored_name.clone())
+        let (file, original) = documents::file(&s.pool, &s.storage, id, file_id).await?;
+        (original, file.mime_type, file.stored_name, file.charset)
     };
     let handle = tokio::fs::File::open(&path).await.map_err(|e| {
         tracing::error!(chemin = %path.display(), erreur = %e, "fichier introuvable sur disque");
@@ -369,16 +482,32 @@ async fn content(
         mime == "application/pdf" || mime.starts_with("image/") || mime == "text/plain";
     let inline = previewable && !q.download;
     let content_type = if mime == "text/plain" {
-        "text/plain; charset=utf-8"
+        // Encodage de l'original (UTF-8 ou Windows-1252), trouvé au dépôt (issue #74).
+        // Fichier déposé avant son enregistrement : recalculé sur le fichier entier (5 Mo
+        // au plus ; au-delà, UTF-8, seul encodage accepté alors).
+        let charset = if let Some(c) = charset
+            .as_deref()
+            .and_then(gedeon_core::plaintext::Charset::parse)
+        {
+            c
+        } else if size <= gedeon_core::plaintext::MAX_BYTES as u64 {
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(gedeon_core::Error::from)?;
+            gedeon_core::plaintext::charset(&bytes).unwrap_or(gedeon_core::plaintext::Charset::Utf8)
+        } else {
+            gedeon_core::plaintext::Charset::Utf8
+        };
+        format!("text/plain; charset={}", charset.name())
     } else {
-        mime.as_str()
+        mime.clone()
     };
     let body = Body::from_stream(tokio_util::io::ReaderStream::new(handle));
     let mut res = body.into_response();
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_str(content_type)
+        HeaderValue::from_str(&content_type)
             .unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
@@ -508,7 +637,7 @@ async fn split(
         &auth.actor(),
         "document.split",
         Some(&id.to_string()),
-        json!({ "documents": out.documents, "folder_id": out.folder_id }),
+        json!({ "documents": out.documents }),
     )
     .await?;
     Ok(Json(out))
@@ -542,7 +671,7 @@ async fn bulk(
     Writer(auth): Writer,
     Json(req): Json<organize::BulkUpdate>,
 ) -> ApiResult<Json<organize::BulkResult>> {
-    let out = organize::bulk_update(&s.pool, &s.storage, &req).await?;
+    let out = organize::bulk_update(&s.pool, &s.storage, &req, &auth.actor()).await?;
     audit::record(
         &s.pool,
         &auth.actor(),

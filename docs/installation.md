@@ -7,7 +7,10 @@ HTTPS sur le réseau local. Comptez une demi-heure.
 
 - **Machine** : Debian 13 (trixie), 2 vCPU et 3 Go de RAM suffisent pour un foyer.
   La recherche par le sens, facultative, demande environ 600 Mo de mémoire de plus (voir
-  [exploitation](exploitation.md#recherche-par-le-sens)).
+  [exploitation](exploitation.md#recherche-par-le-sens)). `compose.yaml` plafonne la
+  mémoire du serveur web (1 Go) et du worker (4 Go) : ce sont des maximums, pas des
+  réservations ; voir [limites de mémoire](exploitation.md#limites-de-mémoire-et-de-processus)
+  pour les ajuster.
 - **Classification par l'IA** (facultative, désactivée par défaut) : une clé d'API
   Anthropic et un accès sortant à `api.anthropic.com`. Le texte des documents est alors
   envoyé au fournisseur : lisez [exploitation](exploitation.md#classification-par-lia)
@@ -33,7 +36,7 @@ Créez un utilisateur dédié, propriétaire des fichiers, puis récupérez la v
 
 ```bash
 sudo useradd --system --create-home --home-dir /opt/gedeon --shell /usr/sbin/nologin gedeon
-sudo -u gedeon git clone --branch v0.0.2 --depth 1 https://github.com/amigne/gedeon.git /opt/gedeon/app
+sudo -u gedeon git clone --branch v0.0.3 --depth 1 https://github.com/amigne/gedeon.git /opt/gedeon/app
 sudo mkdir -p /srv/gedeon/data /srv/gedeon/inbox /srv/gedeon/backups
 sudo chown -R gedeon:gedeon /srv/gedeon
 ```
@@ -64,11 +67,16 @@ il vous la faudra si vous restaurez sur une autre machine.
 
 ## 4. Configuration
 
-Créez le fichier `.env` à côté de `compose.yaml` :
+Créez le fichier `.env` à côté de `compose.yaml`, à partir du modèle commenté
+[.env.example](../.env.example), qui décrit toutes les variables :
 
 ```bash
-# Image publiée (sinon : construite localement avec --build)
-GEDEON_IMAGE=ghcr.io/amigne/gedeon:0.0.2
+cp .env.example .env
+```
+
+Pour une installation dédiée, les valeurs typiques sont :
+
+```bash
 GEDEON_UID=…            # id -u gedeon
 GEDEON_GID=…            # id -g gedeon
 GEDEON_DATA_DIR=/srv/gedeon/data
@@ -128,6 +136,7 @@ ged.maison.example {
 	# Certificat émis par l'autorité interne de Caddy (réseau local).
 	tls internal
 	encode zstd gzip
+	# Facultatif : Gedeon émet déjà cet en-tête (voir plus bas).
 	header Strict-Transport-Security "max-age=31536000"
 	request_body {
 		max_size 200MB
@@ -149,7 +158,23 @@ par le défi DNS, sans exposer la machine.
 Vous avez déjà un reverse proxy (Traefik, nginx…) ? Faites-le pointer sur `127.0.0.1:8080`.
 Activez alors `GEDEON_SERVER__TRUST_FORWARDED_FOR=true` uniquement si ce proxy est le seul
 à pouvoir joindre Gedeon. Sinon, n'importe qui pourrait se faire passer pour une autre
-adresse.
+adresse. Le proxy doit **écraser** l'en-tête `X-Forwarded-For` (Caddy) ou y **ajouter**
+l'adresse du client à la fin (nginx `$proxy_add_x_forwarded_for`, Traefik, Apache) :
+Gedeon retient la dernière valeur du dernier en-tête. Un proxy qui ajoute une nouvelle
+ligne d'en-tête convient aussi (HAProxy `option forwardfor`).
+
+Quel que soit le proxy :
+
+- **HSTS.** Avec le cookie sécurisé (`session.cookie_secure = true`, par défaut), Gedeon
+  envoie `Strict-Transport-Security: max-age=31536000` : le navigateur refuse ensuite
+  HTTP pour ce nom d'hôte pendant un an, même pour une adresse tapée sans `https://`, ce
+  qui empêche une fausse page de connexion servie en HTTP sur le réseau local. Sans
+  `includeSubDomains` : les autres services du domaine ne sont pas concernés. Si le proxy
+  pose lui-même cet en-tête, sa valeur est conservée. Conséquence : ne repassez pas ce
+  nom d'hôte en HTTP ; pour revenir en arrière, servez d'abord
+  `Strict-Transport-Security: max-age=0` en HTTPS aux navigateurs concernés.
+- Le proxy doit transmettre les en-têtes de sécurité de Gedeon (CSP, `X-Frame-Options`…)
+  sans les remplacer.
 
 **Sans HTTPS, sur un réseau de confiance uniquement**, vous pouvez désactiver l'attribut
 `Secure` du cookie et publier le port directement :
@@ -165,7 +190,7 @@ le réseau.
 ## 6. Démarrage
 
 ```bash
-docker compose pull          # ou : docker compose build
+docker compose pull          # image publiée sur ghcr.io
 docker compose up -d
 docker compose ps            # db, app et worker « running » / « healthy »
 docker compose run --rm app user create --role admin <identifiant>
@@ -180,9 +205,26 @@ Ouvrez `https://ged.maison.example`, connectez-vous, puis :
    indispensable avant d'y confier des documents.
 4. Si besoin, ajoutez les **sources automatiques**, dans **Paramètres › Sources** :
    - **dossier surveillé** : un sous-dossier de `GEDEON_INBOX_DIR`, alimenté par le scanner
-     (SMB, FTP…). Gedeon doit pouvoir y supprimer les fichiers importés ;
-   - **boîte IMAP** : TLS obligatoire et liste des expéditeurs autorisés. Les messages dont
-     l'authentification (DMARC, SPF) échoue sont ignorés.
+     (SMB, FTP…). Gedeon doit pouvoir y supprimer les fichiers importés. Les liens
+     symboliques ne sont jamais suivis : un sous-dossier surveillé, `erreurs/` ou
+     `doublons/` qui en est un est refusé (erreur affichée sur la source), un fichier qui
+     en est un est laissé en place ;
+   - **boîte IMAP** : TLS obligatoire et liste des expéditeurs autorisés. Seuls les
+     messages dont votre serveur de messagerie **authentifie l'expéditeur** sont
+     importés, d'après son en-tête `Authentication-Results` : `dmarc=pass` pour le
+     domaine du `From`, ou `spf=pass` / `dkim=pass` d'un domaine aligné sur celui du
+     `From` (le même, ou un sous-domaine). Les autres sont ignorés, avec leur motif dans
+     le rapport de la source. Renseignez le **serveur de confiance** : l'identifiant
+     que votre serveur écrit au début de cet en-tête (par ex. `mx.example.ch`, visible
+     dans la source d'un message reçu). Seul son verdict compte alors. Sans ce réglage,
+     seul le premier en-tête du message (le plus haut) est lu.
+
+     Si un expéditeur légitime est refusé comme « non authentifié » (il n'a ni
+     signature DKIM ni SPF à son nom), demandez-lui de corriger sa configuration, ou
+     décochez **Exiger un expéditeur authentifié** dans les réglages de la boîte
+     (**Paramètres › Sources**, administrateurs ; changement inscrit au journal). Seuls les échecs explicites
+     (`dmarc=fail`, `spf=fail` sans DKIM) sont alors refusés, et la liste des
+     expéditeurs autorisés redevient la seule protection contre un `From` falsifié.
 
 ## 7. Pare-feu
 

@@ -35,7 +35,8 @@ async fn create(
         &auth.actor(),
         "source.created",
         Some(&src.id.to_string()),
-        json!({ "name": src.name, "kind": src.kind }),
+        json!({ "name": src.name, "kind": src.kind,
+                "require_authenticated_sender": src.require_authenticated_sender }),
     )
     .await?;
     Ok((StatusCode::CREATED, Json(src)))
@@ -53,7 +54,8 @@ async fn update(
         &auth.actor(),
         "source.updated",
         Some(&id.to_string()),
-        json!({ "name": src.name, "password_changed": input.password.is_some() }),
+        json!({ "name": src.name, "password_changed": input.password.is_some(),
+                "require_authenticated_sender": src.require_authenticated_sender }),
     )
     .await?;
     Ok(Json(src))

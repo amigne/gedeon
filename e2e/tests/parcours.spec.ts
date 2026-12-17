@@ -4,7 +4,8 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
-import { textPdf, unique } from './fixtures';
+import { crawlWithoutCspViolation, watchCsp } from './csp';
+import { dayInZone, textPdf, unique } from './fixtures';
 
 const ADMIN = process.env.GEDEON_E2E_USER ?? 'e2e';
 const PASSWORD = process.env.GEDEON_E2E_PASSWORD ?? '';
@@ -22,6 +23,7 @@ async function login(page: Page, username: string, password: string) {
 }
 
 test('connexion : refus, puis accès et déconnexion', async ({ page }) => {
+	const violations = watchCsp(page);
 	// Sans session, l'application renvoie vers la page de connexion.
 	await page.goto('/documents');
 	await expect(page).toHaveURL(/\/connexion$/);
@@ -34,6 +36,11 @@ test('connexion : refus, puis accès et déconnexion', async ({ page }) => {
 	await login(page, ADMIN, PASSWORD);
 	await expect(page.getByRole('heading', { level: 1 })).toContainText('Bonjour');
 
+	// Pages principales sans violation de la CSP (même session : la limitation des
+	// tentatives compte aussi les connexions réussies).
+	await crawlWithoutCspViolation(page, violations);
+
+	await page.goto('/');
 	await page.getByRole('button', { name: 'Déconnexion' }).click();
 	await expect(page).toHaveURL(/\/connexion$/);
 	// La session est bien fermée côté serveur.
@@ -41,7 +48,7 @@ test('connexion : refus, puis accès et déconnexion', async ({ page }) => {
 	expect(me.status()).toBe(401);
 });
 
-test('dépôt, traitement, classement, recherche, téléchargement et corbeille', async ({ page }) => {
+test('dépôt, traitement, classement, recherche, téléchargement, corbeille et fichier texte', async ({ page }) => {
 	const word = unique('Zorglub');
 	const title = `facture ${word}`;
 	await login(page, ADMIN, PASSWORD);
@@ -70,9 +77,8 @@ test('dépôt, traitement, classement, recherche, téléchargement et corbeille'
 	// Classement.
 	await page.getByLabel('Titre').fill(`Facture garage ${word}`);
 	await page.getByLabel(/^Catégorie/).selectOption({ label: 'Facture' });
-	await page.locator('select').filter({ hasText: 'À classer' }).selectOption('filed');
-	const saved = page.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().includes('/api/v1/documents/'));
-	await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
+	const saved = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/confirm'));
+	await page.getByRole('button', { name: 'Valider et suivant' }).click();
 	expect((await saved).status()).toBe(200);
 
 	// Recherche plein texte depuis la liste.
@@ -87,7 +93,8 @@ test('dépôt, traitement, classement, recherche, téléchargement et corbeille'
 	// Téléchargement de l'original : contenu identique, servi en pièce jointe.
 	const docId = page.url().split('/documents/')[1].split('?')[0];
 	const detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
-	expect(detail.status).toBe('filed');
+	expect(detail.status).toBe('confirmed');
+	expect(detail.confirmed_by).toBeTruthy();
 	expect(detail.document_date).toBe('2025-03-14');
 	const fileId = detail.files[0].id;
 	const res = await page.request.get(`/api/v1/documents/${docId}/files/${fileId}/content?download=true`);
@@ -96,12 +103,46 @@ test('dépôt, traitement, classement, recherche, téléchargement et corbeille'
 	expect(res.headers()['x-content-type-options']).toBe('nosniff');
 	expect((await res.body()).subarray(0, 5).toString()).toBe('%PDF-');
 
+	// Renvoyer à classer, puis Valider depuis la fiche (F-64).
+	await expect(page.locator('.state .badge').first()).toHaveText('Confirmé');
+	await page.getByRole('button', { name: 'Renvoyer à classer' }).click();
+	await expect(page.getByText('Document renvoyé à classer.')).toBeVisible();
+	await expect(page.locator('.state .badge').first()).toHaveText('Non confirmé');
+	let state = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(state.status).toBe('unconfirmed');
+	expect(state.returned).toBe(true);
+	// Propositions remplacées par la validation : historique replié.
+	await expect(page.getByText(/^Historique des propositions \(\d+\)/)).toBeVisible();
+	const confirmed = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/confirm'));
+	await page.getByRole('button', { name: 'Valider', exact: true }).click();
+	expect((await confirmed).status()).toBe(200);
+	await expect(page.locator('.state .badge').first()).toHaveText('Confirmé');
+
+	// Valider en lot depuis la liste.
+	const me = await (await page.request.get('/api/v1/auth/me')).json();
+	const back = await page.request.post(`/api/v1/documents/${docId}/unconfirm`, {
+		headers: { 'x-csrf-token': me.csrf_token }
+	});
+	expect(back.status()).toBe(200);
+	await page.goto(`/documents?q=${word}`);
+	await page.getByLabel(`Sélectionner Facture garage ${word}`).check();
+	await page.getByLabel('État', { exact: true }).selectOption('confirm');
+	await page.getByRole('button', { name: 'Appliquer' }).click();
+	await expect
+		.poll(async () => (await (await page.request.get(`/api/v1/documents/${docId}`)).json()).status)
+		.toBe('confirmed');
+	state = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(state.returned).toBe(false);
+	await page.goto(`/documents/${docId}`);
+
 	// Corbeille puis restauration.
 	await page.getByRole('button', { name: 'Mettre à la corbeille' }).click();
 	await page.getByRole('dialog').getByRole('button', { name: 'Mettre à la corbeille' }).click();
 	await expect(page.getByRole('button', { name: 'Restaurer' })).toBeVisible();
 	await page.getByRole('button', { name: 'Restaurer' }).click();
 	await expect(page.getByRole('button', { name: 'Mettre à la corbeille' })).toBeVisible();
+
+	await latin1Text(page);
 });
 
 test('compte lecteur : consultation seule', async ({ page, browser }) => {
@@ -279,8 +320,7 @@ test('échéances : accueil, fiche, filtre et réglage des rappels', async ({ pa
 	// Échéance dans 10 jours, posée par l'API (champ « Échéance » d'origine).
 	const list = await (await page.request.get(`/api/v1/documents?q=${word}`)).json();
 	const id = list.items[0].id;
-	const due = new Date(Date.now() + 10 * 86400_000);
-	const iso = `${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, '0')}-${String(due.getDate()).padStart(2, '0')}`;
+	const iso = dayInZone(10, test.info().project.use.timezoneId ?? 'UTC');
 	const me = await (await page.request.get('/api/v1/auth/me')).json();
 	const patched = await page.request.patch(`/api/v1/documents/${id}`, {
 		data: { fields: { '00000000-0000-7000-8000-000000000205': iso } },
@@ -318,7 +358,7 @@ test('échéances : accueil, fiche, filtre et réglage des rappels', async ({ pa
 	expect(r.digest).toBe('daily');
 });
 
-test('recherche par le sens : désactivée par défaut, plein texte inchangé', async ({ page }) => {
+test('recherche par le sens désactivée par défaut ; réglages du classement automatique', async ({ page }) => {
 	await login(page, ADMIN, PASSWORD);
 	await page.goto('/parametres');
 	await page.getByRole('button', { name: 'Recherche par le sens' }).click();
@@ -331,6 +371,43 @@ test('recherche par le sens : désactivée par défaut, plein texte inchangé', 
 	await expect(page.getByLabel('Par le sens')).toHaveCount(0);
 	const list = await (await page.request.get('/api/v1/documents?q=facture')).json();
 	expect(list.semantic).toBeUndefined();
+
+	// Classement automatique : réglages, échantillon et mesures.
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'Classement automatique' }).click();
+	await expect(page.getByRole('heading', { name: 'Mesures' })).toBeVisible();
+	await expect(page.getByText(/Palier en cours : tous les documents/)).toBeVisible();
+	const field = page.getByLabel('Garde-fou : erreurs tolérées (%)');
+	await expect(field).toHaveValue('5');
+	await field.fill('6');
+	await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
+	await expect(page.getByText('Réglages enregistrés.')).toBeVisible();
+	const saved = await (await page.request.get('/api/v1/settings/classification')).json();
+	expect(saved.guard_errors).toBe(6);
+	const me = await (await page.request.get('/api/v1/auth/me')).json();
+	const back = await page.request.put('/api/v1/settings/classification', {
+		data: { ...saved, guard_errors: 5 },
+		headers: { 'x-csrf-token': me.csrf_token }
+	});
+	expect(back.status()).toBe(200);
+
+	// Titre automatique (issue #91) : désactivé par défaut, modèle proposé puis enregistré.
+	await expect(page.getByRole('heading', { name: 'Titre automatique' })).toBeVisible();
+	const model = page.getByLabel('Modèle', { exact: true });
+	await expect(model).toHaveValue('');
+	await page.getByRole('button', { name: 'Proposer un modèle' }).click();
+	await expect(model).toHaveValue('{correspondant} : {catégorie} {date}');
+	await page.getByRole('button', { name: 'Enregistrer le modèle' }).click();
+	await expect(page.getByText('Modèle enregistré.')).toBeVisible();
+	await expect(page.getByRole('button', { name: /Appliquer aux documents existants/ })).toBeVisible();
+	const title = await (await page.request.get('/api/v1/settings/title')).json();
+	expect(title.template).toBe('{correspondant} : {catégorie} {date}');
+	// Remis à vide : les autres parcours gardent les titres tirés des fichiers.
+	const off = await page.request.put('/api/v1/settings/title', {
+		data: { template: '', date_format: 'JJ.MM.AAAA' },
+		headers: { 'x-csrf-token': me.csrf_token }
+	});
+	expect(off.status()).toBe(200);
 });
 
 test('classification par l’IA : réglages, proposition automatique et manuelle (faux fournisseur)', async ({
@@ -356,7 +433,8 @@ test('classification par l’IA : réglages, proposition automatique et manuelle
 	expect(settings).not.toContain('sk-ant-e2e');
 	expect(JSON.parse(settings).has_key).toBe(true);
 
-	// Nouveau document : la proposition arrive après l'OCR, sans validation automatique.
+	// Nouveau document : la proposition arrive après l'OCR ; à 50 %, elle est retenue
+	// sans que le document soit confirmé.
 	await page.goto('/');
 	await page.locator('input[type="file"]').setInputFiles({
 		name: `scan ${word}.pdf`,
@@ -366,24 +444,32 @@ test('classification par l’IA : réglages, proposition automatique et manuelle
 	await expect(page.getByText('1 document ajouté')).toBeVisible();
 	await page.getByRole('link', { name: 'Classer maintenant' }).click();
 	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText('Facture', { timeout: 90_000 });
-	await expect(page.getByText('suggéré · proposition de l\'IA').first()).toBeVisible();
 	await expect(page.getByLabel(/^Montant/)).toHaveValue('84.20');
 	const docId = page.url().split('/documents/')[1].split('?')[0];
 	let detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
-	expect(detail.category_id).toBeNull();
-	expect(detail.status).toBe('inbox');
+	expect(detail.category_id).not.toBeNull();
+	expect(detail.status).toBe('unconfirmed');
+	expect(
+		detail.candidates.candidates.some((c: { source: string; field: string }) => c.source === 'ai' && c.field === 'category')
+	).toBe(true);
 
-	// Correspondant absent du catalogue : créé seulement à la demande.
-	await expect(page.getByText(/« Électricité du Lac », absent de la liste/)).toBeVisible();
-	await page.getByRole('button', { name: 'Créer et choisir' }).click();
+	// Correspondant absent du catalogue, proposé au niveau moyen et retenu : créé
+	// automatiquement, avec sa marque.
 	await expect(page.getByLabel(/^Correspondant/).locator('option:checked')).toHaveText('Électricité du Lac');
+	const corrs: { name: string; auto_created: boolean }[] = await (await page.request.get('/api/v1/correspondents')).json();
+	expect(corrs.find((c) => c.name === 'Électricité du Lac')?.auto_created).toBe(true);
 
 	// Action manuelle : nouvelle proposition, coût affiché.
 	await page.getByRole('button', { name: 'Proposer un classement par l’IA' }).click();
 	await expect(page.getByText(/Proposition de l’IA reçue/)).toBeVisible();
 	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
 	expect(detail.ai_error).toBeNull();
-	expect(detail.suggestions.correspondent_id).toBeTruthy();
+	expect(
+		detail.candidates.candidates.some(
+			(c: { source: string; field: string; value: unknown; stale_at: string | null }) =>
+				c.source === 'ai' && c.field === 'correspondent' && typeof c.value === 'string' && !c.stale_at
+		)
+	).toBe(true);
 
 	// Suivi de la consommation.
 	const usage = await (await page.request.get('/api/v1/settings/ai/usage')).json();
@@ -403,7 +489,7 @@ test('classification par l’IA : réglages, proposition automatique et manuelle
 	await expect(page.getByRole('button', { name: 'Proposer un classement par l’IA' })).toHaveCount(0);
 });
 
-test('IA : relecture des pages choisies et reprise du fonds migré par lots (faux fournisseur)', async ({ page }) => {
+test('IA : relecture des pages choisies et propositions par lots (faux fournisseur)', async ({ page }) => {
 	test.setTimeout(330_000);
 	const word = unique('Vorlix');
 	await login(page, ADMIN, PASSWORD);
@@ -412,7 +498,7 @@ test('IA : relecture des pages choisies et reprise du fonds migré par lots (fau
 	await page.goto('/parametres');
 	await page.getByRole('button', { name: 'Classification par l’IA' }).click();
 	const reread = page.getByRole('checkbox', { name: /^Relecture des pages par l’IA/ });
-	const backfill = page.getByRole('checkbox', { name: /^Reprise du fonds migré par lots/ });
+	const backfill = page.getByRole('checkbox', { name: /^Reproposer par lots/ });
 	await expect(reread).not.toBeChecked();
 	await expect(backfill).not.toBeChecked();
 	await page.getByLabel(/^Clé d’API/).fill('sk-ant-e2e-cle-fictive');
@@ -459,24 +545,24 @@ test('IA : relecture des pages choisies et reprise du fonds migré par lots (fau
 	expect(rereads.length).toBeGreaterThan(0);
 	for (const e of rereads) expect(JSON.stringify(e.details)).not.toContain(word);
 
-	// Reprise : le document devient « migré ».
+	// Propositions par lots : la catégorie, proposée par l'IA à l'arrivée, est
+	// retirée à la main (valeur humaine, finale) ; le lot ajoute un candidat de l'IA,
+	// que l'on choisit d'un clic sur la fiche.
 	const me = await (await page.request.get('/api/v1/auth/me')).json();
 	const headers = { 'x-csrf-token': me.csrf_token };
-	const tag = await page.request.post('/api/v1/tags', { data: { name: 'from:mayan' }, headers });
-	expect(tag.status()).toBe(201);
-	const tagId = (await tag.json()).id;
 	const patched = await page.request.patch(`/api/v1/documents/${docId}`, {
-		data: { tag_ids: [tagId] },
+		data: { category_id: null },
 		headers
 	});
 	expect(patched.status()).toBe(200);
+	const before = new Date().toISOString();
 
 	await page.goto('/parametres');
 	await page.getByRole('button', { name: 'Classification par l’IA' }).click();
-	await expect(page.getByRole('heading', { name: 'Reprise du fonds migré' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Reproposer par lots' })).toBeVisible();
 	await page.getByLabel('Reprendre aussi les documents déjà proposés').check();
 	await page.getByRole('button', { name: 'Estimer' }).click();
-	await expect(page.getByText(/^1 document\(s\), 1 lot\(s\)/)).toBeVisible();
+	await expect(page.getByText(/^\d+ document\(s\), \d+ lot\(s\)/)).toBeVisible();
 	await page.getByRole('button', { name: 'Lancer la reprise' }).click();
 	await expect(page.getByText(/Dernière reprise : en cours/)).toBeVisible();
 	// Envoi puis relevé par le worker (interrogation toutes les minutes).
@@ -487,26 +573,115 @@ test('IA : relecture des pages choisies et reprise du fonds migré par lots (fau
 		})
 		.toBe('done');
 	const done = await (await page.request.get('/api/v1/ai/backfill')).json();
-	expect(done.progress.done).toBe(1);
-	expect(done.gaps).toBe(1);
+	expect(done.progress.done).toBeGreaterThanOrEqual(1);
 
-	// Écart : rien n'a été appliqué ; examen depuis la liste filtrée.
+	// Proposition du lot reçue (un candidat identique au précédent est conservé tel
+	// quel) ; la valeur humaine reste retenue.
 	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	expect(new Date(detail.ai_suggested_at).getTime()).toBeGreaterThan(new Date(before).getTime());
 	expect(detail.category_id).toBeNull();
-	expect(detail.ai_gap).toBe(true);
-	await page.goto('/documents?ai_gap=true');
-	await page.getByRole('link', { name: new RegExp(word) }).first().click();
-	await expect(page.getByRole('heading', { name: 'Écart avec la proposition de l’IA' })).toBeVisible();
-	// Document à classer : la proposition pré-remplit déjà la fiche ; on vide la catégorie
-	// pour l'appliquer depuis le tableau des écarts.
-	await page.getByLabel(/^Catégorie/).selectOption('');
-	await page.getByRole('row', { name: /Catégorie/ }).getByRole('button', { name: 'Appliquer' }).click();
+	expect(
+		detail.candidates.candidates.some(
+			(c: { source: string; field: string; stale_at: string | null }) =>
+				c.source === 'ai' && c.field === 'category' && !c.stale_at
+		)
+	).toBe(true);
+	await page.goto(`/documents/${docId}`);
+	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText(/^—|^$/);
+	await page.getByRole('button', { name: /^Facture · IA · \d+ %$/ }).click();
 	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText('Facture');
-	await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
-	await expect(page.getByText(/enregistré/i).first()).toBeVisible();
-	await page.getByRole('button', { name: 'Marquer comme examiné' }).click();
-	await expect(page.getByRole('heading', { name: 'Écart avec la proposition de l’IA' })).toHaveCount(0);
+	const confirmed = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/confirm'));
+	await page.getByRole('button', { name: 'Valider', exact: true }).click();
+	expect((await confirmed).status()).toBe(200);
 	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
-	expect(detail.ai_gap).toBe(false);
+	expect(detail.status).toBe('confirmed');
 	expect(detail.category_id).toBeTruthy();
+});
+
+// Fichier texte en Latin-1 (issue #2) : texte converti, rendu PDF, vignette et aperçu.
+// Appelé depuis un parcours déjà connecté : le serveur limite les connexions (10 par
+// 5 minutes), que les autres parcours consomment déjà.
+async function latin1Text(page: Page) {
+	const word = unique('Texlor');
+
+	// « Reçu le 3 août : 12 € » en Windows-1252, comme un ancien corps de courriel.
+	const latin1 = Buffer.concat([
+		Buffer.from(`Re\xe7u ${word} le 3 ao\xfbt 2025 : 12 `, 'latin1'),
+		Buffer.from([0x80]),
+		Buffer.from('\r\nMerci.\r\n', 'latin1')
+	]);
+	await page.goto('/');
+	await page.locator('input[type="file"]').setInputFiles({
+		name: `message ${word}.txt`,
+		mimeType: 'text/plain',
+		buffer: latin1
+	});
+	await expect(page.getByText('1 document ajouté')).toBeVisible();
+	await page.getByRole('link', { name: 'Classer maintenant' }).click();
+	await expect(page.getByText(/Texte extrait \(/)).toBeVisible({ timeout: 90_000 });
+	await page.getByText(/Texte extrait \(/).click();
+	await expect(page.locator('pre')).toContainText(`Reçu ${word} le 3 août 2025 : 12 €`);
+
+	// Aperçu par le rendu PDF, version PDF téléchargeable, vignette produite.
+	const docId = page.url().split('/documents/')[1].split('?')[0];
+	const detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
+	const file = detail.files[0];
+	expect(file.mime_type).toBe('text/plain');
+	expect(file.process_error).toBeNull();
+	expect(file.ocr_name).toMatch(/\.ocr\.pdf$/);
+	expect(file.page_count).toBe(1);
+	expect(file.has_thumbnail).toBe(true);
+	await expect(page.getByRole('link', { name: 'Télécharger la version PDF' })).toBeVisible();
+	const base = `/api/v1/documents/${docId}/files/${file.id}`;
+	const pdf = await page.request.get(`${base}/content?version=ocr`);
+	expect(pdf.headers()['content-type']).toBe('application/pdf');
+	expect((await pdf.body()).subarray(0, 8).toString()).toBe('%PDF-1.4');
+	const thumb = await page.request.get(`${base}/thumbnail`);
+	expect(thumb.status()).toBe(200);
+	// L'original est servi tel quel, avec son encodage.
+	const original = await page.request.get(`${base}/content`);
+	expect(original.headers()['content-type']).toBe('text/plain; charset=windows-1252');
+	expect(Buffer.compare(await original.body(), latin1)).toBe(0);
+}
+
+test('liste sans fin et filtre appliqué à la liste chargée (issue #101)', async ({ page }) => {
+	await login(page, ADMIN, PASSWORD);
+	const word = unique('Lot');
+	await page.goto('/documents');
+	await page.locator('input[type="file"]').setInputFiles(
+		Array.from({ length: 55 }, (_, i) => ({
+			name: `piece ${word} ${i}.txt`,
+			mimeType: 'text/plain',
+			buffer: Buffer.from(`Pièce fictive numéro ${i} du lot ${word}`)
+		}))
+	);
+	await expect(page.getByText('55 documents ajoutés')).toBeVisible();
+
+	// Par lots de 50 : la suite se charge au défilement, sans pagination.
+	await page.goto(`/documents?q=${word}`);
+	await expect(page.getByText('55 documents')).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Suivants' })).toHaveCount(0);
+	const rows = page.locator('tbody tr');
+	await expect(rows.first()).toBeVisible();
+	await page.mouse.wheel(0, 100000);
+	await expect(rows).toHaveCount(55);
+
+	// Trois documents classés « Facture » : le filtre restreint la liste chargée.
+	const list = await (await page.request.get(`/api/v1/documents?q=${word}&semantic=false&limit=3`)).json();
+	const me = await (await page.request.get('/api/v1/auth/me')).json();
+	for (const d of list.items) {
+		const r = await page.request.patch(`/api/v1/documents/${d.id}`, {
+			data: { category_id: '00000000-0000-7000-8000-000000000101' },
+			headers: { 'x-csrf-token': me.csrf_token }
+		});
+		expect(r.status()).toBe(200);
+	}
+	await page.reload();
+	await expect(page.getByText('55 documents')).toBeVisible();
+	await page.getByLabel('Catégorie').first().selectOption({ label: 'Facture' });
+	await expect(rows).toHaveCount(3);
+	await expect(page.getByText('3 documents')).toBeVisible();
+	// Filtre retiré : nouvelle requête, la liste complète revient.
+	await page.getByLabel('Catégorie').first().selectOption({ label: 'Toutes les catégories' });
+	await expect(page.getByText('55 documents')).toBeVisible();
 });

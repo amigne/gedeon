@@ -44,6 +44,19 @@ pub struct MappingConfig {
     /// Nom retenu d'un correspondant → variantes rencontrées.
     #[serde(default)]
     pub correspondents: BTreeMap<String, Vec<String>>,
+    /// Catégories créées (même sans document) ou complétées, avec leur description.
+    #[serde(default)]
+    pub categories: BTreeMap<String, CategoryRule>,
+}
+
+/// Catégorie déclarée dans la section `[categories]`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CategoryRule {
+    /// Ce que recouvre la catégorie (300 caractères au plus), transmis à l'IA.
+    /// Écrite seulement si la catégorie n'a pas encore de description dans Gedeon.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,7 +150,9 @@ impl Default for ImportConfig {
     }
 }
 
-/// Contrôle de cohérence : valeurs issues de Mayan comparées à l'analyse du texte.
+/// Ancien contrôle de cohérence avec le texte : accepté pour ne pas invalider les
+/// fichiers existants, mais **ignoré** depuis F-64 (Gedeon compare lui-même ses
+/// propres candidats à ceux de l'import).
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CheckConfig {
@@ -352,6 +367,18 @@ impl MappingConfig {
         if self.dates.formats.is_empty() {
             bail!("dates.formats ne peut pas être vide");
         }
+        let mut seen = std::collections::HashSet::new();
+        for (name, rule) in &self.categories {
+            let n = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            if n.is_empty() || n.chars().count() > 100 {
+                bail!("categories « {name} » : nom de 1 à 100 caractères");
+            }
+            if !seen.insert(gedeon_core::text::fold(&n)) {
+                bail!("categories « {name} » : catégorie déclarée deux fois");
+            }
+            gedeon_core::catalog::clean_category_description(rule.description.as_deref())
+                .map_err(|e| anyhow::anyhow!("categories « {name} » : {e}"))?;
+        }
         Ok(())
     }
 }
@@ -395,5 +422,40 @@ mod tests {
             .is_err()
         );
         assert!(parse(&format!("{BASE}[import]\ninconnu = 1\n")).is_err());
+    }
+
+    #[test]
+    fn section_categories() {
+        let c = parse(&format!(
+            "{BASE}[categories]\n\"Information\" = {{ description = \"Circulaire d'école\" }}\n\"Quittance\" = {{}}\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            c.categories["Information"].description.as_deref(),
+            Some("Circulaire d'école")
+        );
+        assert!(c.categories["Quittance"].description.is_none());
+        // Description trop longue, clé inconnue, nom en double (casse et accents
+        // ignorés), nom vide : refusés.
+        let long = "x".repeat(301);
+        assert!(
+            parse(&format!(
+                "{BASE}[categories]\n\"Information\" = {{ description = \"{long}\" }}\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse(&format!(
+                "{BASE}[categories]\n\"Information\" = {{ desc = \"x\" }}\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            parse(&format!(
+                "{BASE}[categories]\n\"Relevé\" = {{}}\n\"releve\" = {{}}\n"
+            ))
+            .is_err()
+        );
+        assert!(parse(&format!("{BASE}[categories]\n\" \" = {{}}\n")).is_err());
     }
 }

@@ -1,16 +1,16 @@
-//! Reprise du fonds migré par l'API Message Batches (F-62).
+//! Reproposer par lots : propositions de l'IA par l'API Message Batches (F-62, F-64).
 //!
 //! - Lancée par un administrateur, avec aperçu (nombre de documents, coût estimé) et
-//!   filtres, sur les documents marqués `from:mayan` ayant du texte.
+//!   filtres, sur les documents **non confirmés** ayant du texte ; jamais sur un
+//!   document confirmé.
 //! - Lots de 100 requêtes au plus, un seul lot en cours : le coût maximal du lot est
 //!   réservé (au tarif des lots, moitié prix) jusqu'au relevé des résultats ; si le
 //!   plafond ne le permet pas, le lot est réduit, ou la reprise se met en pause.
 //! - Identifiants des lots et des requêtes enregistrés en base : le worker reprend le
 //!   suivi après un redémarrage.
 //! - Résultats lus par `custom_id` (identifiant du document), dans un ordre
-//!   quelconque. Les documents migrés sont déjà classés : la proposition est
-//!   enregistrée et un écart avec le classement existant marque le document « écart
-//!   IA » ; rien n'est appliqué sans action de l'utilisateur.
+//!   quelconque. Chaque proposition devient des candidats de l'IA et l'état du
+//!   document est recalculé, comme pour un appel direct.
 //! - Requête expirée (24 h), annulée ou en erreur passagère : renvoyée une fois dans un
 //!   lot suivant.
 
@@ -41,8 +41,6 @@ const POLL_SECS: i64 = 60;
 /// après ce délai, ses documents sont renvoyés.
 const STALE_PREPARING_MINUTES: i32 = 30;
 
-const MIGRATED_TAG: &str = "from:mayan";
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Filters {
@@ -65,11 +63,8 @@ pub struct Filters {
 fn push_selection(qb: &mut sqlx::QueryBuilder<'_, sqlx::Postgres>, f: &Filters) {
     qb.push(
         " FROM documents d WHERE d.deleted_at IS NULL AND btrim(d.content) <> ''
-          AND EXISTS (SELECT 1 FROM document_tags dt JOIN tags t ON t.id = dt.tag_id
-                      WHERE dt.document_id = d.id AND t.name = ",
-    )
-    .push_bind(MIGRATED_TAG)
-    .push(")");
+          AND d.status = 'unconfirmed'",
+    );
     if f.without_category {
         qb.push(" AND d.category_id IS NULL");
     }
@@ -85,7 +80,7 @@ fn push_selection(qb: &mut sqlx::QueryBuilder<'_, sqlx::Postgres>, f: &Filters) 
             .push_bind(v);
     }
     if !f.include_proposed {
-        qb.push(" AND d.ai_suggestions IS NULL");
+        qb.push(" AND d.ai_suggested_at IS NULL");
     }
 }
 
@@ -166,8 +161,6 @@ pub struct Backfill {
     #[sqlx(skip)]
     pub cost_micros: i64,
     #[sqlx(skip)]
-    pub gaps: i64,
-    #[sqlx(skip)]
     pub batches: Vec<BatchRow>,
 }
 
@@ -207,13 +200,6 @@ pub async fn current(pool: &PgPool) -> Result<Option<Backfill>> {
     .await?;
     b.cost_micros = sqlx::query_scalar(
         "SELECT coalesce(sum(cost_micros), 0)::bigint FROM ai_batches WHERE backfill_id = $1",
-    )
-    .bind(b.id)
-    .fetch_one(pool)
-    .await?;
-    b.gaps = sqlx::query_scalar(
-        "SELECT count(*) FROM ai_backfill_items i JOIN documents d ON d.id = i.document_id
-         WHERE i.backfill_id = $1 AND d.ai_gap",
     )
     .bind(b.id)
     .fetch_one(pool)
@@ -329,20 +315,6 @@ async fn pause(pool: &PgPool, id: Uuid, msg: &str) -> Result<()> {
     Ok(())
 }
 
-/// Écart entre une proposition et le classement existant.
-fn has_gap(doc: &documents::Detail, p: &super::Proposal) -> bool {
-    let s = &doc.summary;
-    let current: HashMap<Uuid, &Value> =
-        doc.fields.iter().map(|f| (f.field_id, &f.value)).collect();
-    p.category_id.is_some_and(|c| s.category_id != Some(c))
-        || p.correspondent_id
-            .is_some_and(|c| s.correspondent_id != Some(c))
-        || (p.new_correspondent.is_some() && s.correspondent_id.is_none())
-        || p.document_date.is_some_and(|d| s.document_date != Some(d))
-        || p.fields.iter().any(|(f, v)| current.get(f) != Some(&v))
-        || p.tag_ids.iter().any(|t| !s.tag_ids.contains(t))
-}
-
 /// Réserve le coût maximal d'un lot (verrou commun avec les appels directs). Renvoie
 /// le nombre de requêtes que le plafond permet (0 : aucune).
 #[allow(clippy::too_many_arguments)]
@@ -353,6 +325,7 @@ async fn reserve_batch(
     month: &str,
     model_id: &str,
     catalog_sha: &str,
+    refs: &prompt::Refs,
     costs: &[i64],
     budget: i64,
 ) -> Result<usize> {
@@ -374,7 +347,7 @@ async fn reserve_batch(
         return Ok(0);
     }
     let (spent, capped): (i64, bool) = sqlx::query_as(
-        "SELECT coalesce(max(cost_micros), 0), bool_or(capped_at IS NOT NULL) IS TRUE
+        "SELECT coalesce(max(cost_micros - reset_micros), 0), bool_or(capped_at IS NOT NULL) IS TRUE
          FROM ai_usage WHERE month = $1",
     )
     .bind(month)
@@ -417,14 +390,16 @@ async fn reserve_batch(
         return Ok(0);
     }
     sqlx::query(
-        "INSERT INTO ai_batches (id, backfill_id, month, model, catalog_sha, reserved_micros, requests)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO ai_batches (id, backfill_id, month, model, catalog_sha, catalog_refs,
+                                 reserved_micros, requests)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(batch)
     .bind(backfill)
     .bind(month)
     .bind(model_id)
     .bind(catalog_sha)
+    .bind(sqlx::types::Json(refs))
     .bind(total)
     .bind(i32::try_from(n).unwrap_or(i32::MAX))
     .execute(&mut *tx)
@@ -518,6 +493,7 @@ struct OpenBatch {
     month: String,
     model: String,
     catalog_sha: String,
+    catalog_refs: Option<sqlx::types::Json<prompt::Refs>>,
     checked_at: Option<DateTime<Utc>>,
     cancel_sent_at: Option<DateTime<Utc>>,
 }
@@ -557,7 +533,7 @@ impl super::Ai {
 
         let open: Vec<OpenBatch> = sqlx::query_as(
             "SELECT id, backfill_id, provider_batch_id, status, month, model, catalog_sha,
-                    checked_at, cancel_sent_at
+                    catalog_refs, checked_at, cancel_sent_at
              FROM ai_batches WHERE backfill_id = $1 AND status IN ('submitted', 'ended')
              ORDER BY created_at",
         )
@@ -818,7 +794,19 @@ impl super::Ai {
         let batch = Uuid::now_v7();
         let month = current_month();
         let budget = i64::from(s.monthly_budget_cents) * 10_000;
-        let n = reserve_batch(pool, batch, bid, &month, m.id, &catalog_sha, &costs, budget).await?;
+        let refs = catalog.refs();
+        let n = reserve_batch(
+            pool,
+            batch,
+            bid,
+            &month,
+            m.id,
+            &catalog_sha,
+            &refs,
+            &costs,
+            budget,
+        )
+        .await?;
         if n == 0 {
             pause(
                 pool,
@@ -918,7 +906,16 @@ impl super::Ai {
                 .unwrap_or(false);
         let m = model(&b.model).or_else(|| model(&s.model));
         let catalog = catalog_now(pool, &s.instructions).await?;
-        let same_catalog = sha(&catalog.text) == b.catalog_sha;
+        // Références figées à l'envoi : réponses toujours lisibles, même si le
+        // catalogue a changé (élément supprimé depuis : écarté). Lot d'une version
+        // antérieure, sans références : lisible seulement avec le même catalogue.
+        let (catalog, same_catalog) = match &b.catalog_refs {
+            Some(refs) => (catalog.with_refs(refs), true),
+            None => {
+                let same = sha(&catalog.text) == b.catalog_sha;
+                (catalog, same)
+            }
+        };
         let today = chrono::Local::now().date_naive();
         let items: Vec<(Uuid, i16)> = sqlx::query_as(
             "SELECT document_id, attempts FROM ai_backfill_items WHERE batch_id = $1 AND state = 'submitted'",
@@ -983,12 +980,12 @@ impl super::Ai {
                                 Err(e) => {
                                     failures += 1;
                                     failed += 1;
-                                    ("failed", Some(e))
+                                    ("failed", Some(format!("réponse non conforme ({e})")))
                                 }
                             }
                         }
-                        // Catalogue modifié entre l'envoi et le relevé : références
-                        // illisibles, la requête est renvoyée.
+                        // Lot sans références figées (version antérieure) et catalogue
+                        // modifié entre l'envoi et le relevé : la requête est renvoyée.
                         Outcome::Answer(_) if tries < MAX_ATTEMPTS => {
                             retried += 1;
                             ("pending", None)
@@ -1007,15 +1004,22 @@ impl super::Ai {
                             (
                                 "failed",
                                 Some(format!(
-                                    "refus du modèle{}",
-                                    c.map(|c| format!(" ({c})")).unwrap_or_default()
+                                    "refusé par le filtre de sécurité du fournisseur{}",
+                                    c.map(|c| format!(" (catégorie : {c})")).unwrap_or_default()
                                 )),
                             )
                         }
                         Outcome::MaxTokens => {
                             failures += 1;
                             failed += 1;
-                            ("failed", Some("réponse incomplète".into()))
+                            // Souvent une réponse qui boucle : de quoi ajuster la consigne.
+                            tracing::warn!(
+                                document = %id,
+                                output_tokens = reply.usage.output_tokens,
+                                input_tokens = reply.usage.input_tokens,
+                                "reprise : réponse de l'IA interrompue à la limite de longueur"
+                            );
+                            ("failed", Some("réponse trop longue, interrompue".into()))
                         }
                     }
                 }
@@ -1048,17 +1052,24 @@ impl super::Ai {
             self.set_item(pool, b.backfill_id, id, state, error.as_deref())
                 .await?;
         }
-        // Requêtes sans résultat : renvoyées.
-        sqlx::query(
+        // Requêtes sans résultat : renvoyées, ou en échec après trop d'essais.
+        let given_up: Vec<Uuid> = sqlx::query_scalar::<_, Option<Uuid>>(
             "UPDATE ai_backfill_items SET state = CASE WHEN attempts < $3 THEN 'pending' ELSE 'failed' END,
                     error = CASE WHEN attempts < $3 THEN NULL ELSE 'sans résultat' END
-             WHERE batch_id = $1 AND state = 'submitted' AND NOT (document_id = ANY($2))",
+             WHERE batch_id = $1 AND state = 'submitted' AND NOT (document_id = ANY($2))
+             RETURNING CASE WHEN state = 'failed' THEN document_id END",
         )
         .bind(b.id)
         .bind(&seen)
         .bind(MAX_ATTEMPTS)
-        .execute(pool)
-        .await?;
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
+        for id in given_up {
+            note_failure(pool, id, "sans résultat").await?;
+        }
         record_batch(pool, &b.month, b.id, &usage, cost, calls, failures).await?;
         audit::record(
             pool,
@@ -1150,25 +1161,24 @@ impl super::Ai {
         .bind(error)
         .execute(pool)
         .await?;
+        if state == "failed" {
+            note_failure(pool, id, error.unwrap_or("erreur inconnue")).await?;
+        }
         Ok(())
     }
 
-    /// Enregistre la proposition ; marque l'écart avec le classement existant.
+    /// Enregistre la proposition.
     async fn store(&self, pool: &PgPool, id: Uuid, p: &super::Proposal) -> Result<()> {
-        let Ok(doc) = documents::get(pool, id).await else {
-            return Ok(());
-        };
-        sqlx::query(
-            "UPDATE documents SET ai_suggestions = $2, ai_suggested_at = now(), ai_error = NULL,
-                    ai_gap = $3 WHERE id = $1",
+        // La proposition devient des candidats de l'IA (sauf document confirmé) ;
+        // l'état est recalculé par le worker.
+        super::store_proposal(pool, id, p).await?;
+        crate::jobs::enqueue(
+            pool,
+            crate::jobs::RECOMPUTE,
+            id,
+            crate::jobs::PRIORITY_BACKGROUND,
         )
-        .bind(id)
-        .bind(serde_json::to_value(p).unwrap_or_default())
-        .bind(has_gap(&doc, p))
-        .execute(pool)
-        .await?;
-        // Document migré encore à classer : la proposition complète ses suggestions.
-        super::apply_to_suggestions(pool, id).await
+        .await
     }
 }
 
@@ -1179,10 +1189,12 @@ fn add(total: &mut Usage, u: &Usage) {
     total.cache_read_tokens += u.cache_read_tokens;
 }
 
-/// Écart examiné : le document quitte la liste « écart IA ».
-pub async fn clear_gap(pool: &PgPool, id: Uuid) -> Result<()> {
-    sqlx::query("UPDATE documents SET ai_gap = false WHERE id = $1")
+/// Échec définitif de la reprise : noté sur le document (fiche, filtre « Échec de
+/// l'IA ») pour un classement à la main ; effacé par la prochaine proposition réussie.
+async fn note_failure(pool: &PgPool, id: Uuid, reason: &str) -> Result<()> {
+    sqlx::query("UPDATE documents SET ai_error = $2 WHERE id = $1")
         .bind(id)
+        .bind(format!("reprise du fonds : {reason}"))
         .execute(pool)
         .await?;
     Ok(())

@@ -4,8 +4,10 @@
 //! sont décrites dans un fichier de configuration non versionné.
 //!
 //! Déroulement : lecture de Mayan, application des règles, regroupement des
-//! doublons, puis (hors simulation) création du catalogue manquant et import des
-//! documents un par un. Chaque document est importé dans sa propre transaction et
+//! doublons, estimation du coût de l'IA, puis (hors simulation) création du
+//! catalogue manquant et import des documents un par un. Les valeurs de Mayan
+//! deviennent des candidats `import` ; Gedeon lit ensuite chaque document (OCR,
+//! règles, IA) et calcule son état (F-64). Chaque document est importé dans sa propre transaction et
 //! ses identifiants Mayan sont enregistrés : une nouvelle exécution reprend là où la
 //! précédente s'est arrêtée, sans doublon.
 
@@ -20,19 +22,20 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use chrono::{NaiveDate, Utc};
 use futures_util::StreamExt;
-use gedeon_core::documents::Status;
+use gedeon_core::ai::{Estimate, TYPICAL_CHARS};
+use gedeon_core::jobs;
 use gedeon_core::storage::Storage;
 use serde::Serialize;
 use sqlx::PgPool;
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
 use crate::config::MappingConfig;
 use crate::import::{Catalog, CatalogCounts, Existing};
 use crate::mapping::{Rules, UnmatchedKind};
 use crate::mayan::Client;
-use crate::plan::{ItemError, Names, Planned};
+use crate::plan::{ItemError, Planned};
 
 pub struct Options<'a> {
     pub mapping: &'a MappingConfig,
@@ -44,8 +47,12 @@ pub struct Options<'a> {
     pub dry_run: bool,
     /// Nombre maximal de documents à créer lors de cette exécution.
     pub limit: Option<usize>,
-    /// Simulation : lit aussi le texte OCR pour le contrôle de cohérence (lent).
+    /// Simulation : lit aussi le texte OCR de Mayan pour affiner l'estimation du coût
+    /// de l'IA (lent).
     pub with_text: bool,
+    /// Import : attend la lecture des documents importés par le worker avant le
+    /// rapport final.
+    pub wait: bool,
     /// Demande d'arrêt (Ctrl-C) : les imports en cours se terminent, aucun autre ne démarre.
     pub stop: Arc<AtomicBool>,
     /// Affiche l'avancement sur la sortie d'erreur.
@@ -83,7 +90,11 @@ pub struct Report {
     /// Documents restant à importer (limite atteinte ou interruption).
     pub remaining: usize,
     pub interrupted: bool,
-    pub statuses: BTreeMap<String, usize>,
+    /// États des documents créés à la fin de l'import (calculés par Gedeon après
+    /// leur lecture).
+    pub states: BTreeMap<String, usize>,
+    /// Estimation du coût des propositions de l'IA pour les documents à créer.
+    pub ai: Option<Estimate>,
     pub catalog: CatalogCounts,
     /// Éléments Mayan sans règle : type → valeur → nombre de documents.
     pub unrecognized: BTreeMap<String, BTreeMap<String, usize>>,
@@ -96,12 +107,32 @@ pub struct Report {
     pub documents: Vec<Planned>,
 }
 
-fn status_name(s: Status) -> &'static str {
-    match s {
-        Status::Inbox => "à classer",
-        Status::Filed => "classé",
-        Status::Review => "à vérifier",
-    }
+/// Libellé de lecture en cours dans les états.
+const READING: &str = "en cours de lecture";
+
+/// États des documents créés : lecture en cours, attente de l'IA, puis état calculé.
+async fn states(pool: &PgPool, ids: &[Uuid]) -> anyhow::Result<BTreeMap<String, usize>> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT CASE
+             WHEN EXISTS (SELECT 1 FROM jobs j WHERE j.document_id = d.id AND j.kind = $2
+                          AND j.status IN ('queued', 'running')) THEN $3
+             WHEN d.ai_pending THEN 'en attente de l''IA'
+             WHEN d.status = 'auto' THEN 'auto-confirmé'
+             WHEN d.status = 'sample' THEN 'à contrôler'
+             WHEN d.status = 'confirmed' THEN 'confirmé'
+             ELSE 'non confirmé' END,
+             count(*)
+         FROM documents d WHERE d.id = ANY($1) AND d.deleted_at IS NULL GROUP BY 1",
+    )
+    .bind(ids)
+    .bind(jobs::PROCESS_DOCUMENT)
+    .bind(READING)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(k, n)| (k, usize::try_from(n).unwrap_or(0)))
+        .collect())
 }
 
 fn kind_name(k: UnmatchedKind) -> &'static str {
@@ -161,7 +192,7 @@ pub async fn fetch_all(
 
 pub async fn run(client: &Client, opts: Options<'_>) -> anyhow::Result<Report> {
     let cfg = opts.mapping;
-    let today: NaiveDate = Utc::now().date_naive();
+    let today = chrono::Utc::now().date_naive();
     let rules = Rules::new(cfg, today)?;
     let concurrency = cfg.mayan.concurrency;
     let mut report = Report {
@@ -216,50 +247,64 @@ pub async fn run(client: &Client, opts: Options<'_>) -> anyhow::Result<Report> {
         .iter()
         .chain(to_complete.iter().map(|(_, p)| p))
         .collect();
-    let missing = catalog.missing(&needed, &cfg.correspondents);
+    let missing = catalog.missing(&needed, &cfg.correspondents, &cfg.categories);
     if opts.dry_run {
         report.catalog = missing.counts();
     } else {
         report.catalog = catalog.create(opts.pool, &missing).await?;
+        // Étiquette de provenance : technique, le garde-fou ne la mesure pas (issue #88).
+        if !cfg.import.tag.trim().is_empty() {
+            sqlx::query("UPDATE tags SET technical = true WHERE lower(name) = lower($1)")
+                .bind(cfg.import.tag.trim())
+                .execute(opts.pool)
+                .await?;
+        }
     }
-    let names = Names::load(opts.pool).await?;
-
     if opts.dry_run {
         report.completed = to_complete.len();
+        // Estimation du coût de l'IA : texte de Mayan s'il est lu, une page sinon.
         let fetch_text = opts.with_text && cfg.import.mayan_text;
         if fetch_text && opts.progress {
-            eprintln!("Lecture du texte OCR pour le contrôle de cohérence…");
+            eprintln!("Lecture du texte OCR pour l'estimation du coût de l'IA…");
         }
-        let checked: Vec<(Planned, Option<String>)> = futures_util::stream::iter(new)
-            .map(|mut p| {
-                let names = &names;
-                async move {
-                    if !fetch_text {
-                        return (p, None);
-                    }
-                    let r = async {
-                        let text = client.text(&p.primary).await?;
-                        plan::check(opts.pool, names, &cfg.check, &mut p, &text, today).await
-                    }
-                    .await;
-                    (p, r.err().map(|e| format!("{e:#}")))
+        let read: Vec<(Planned, Result<u64, String>)> = futures_util::stream::iter(new)
+            .map(|p| async move {
+                if !fetch_text {
+                    return (p, Ok(TYPICAL_CHARS));
                 }
+                let r = client.text(&p.primary).await;
+                let r = r
+                    .map(|t| t.chars().count() as u64)
+                    .map_err(|e| format!("{e:#}"));
+                (p, r)
             })
             .buffer_unordered(concurrency)
             .collect()
             .await;
-        for (p, err) in checked {
-            if let Some(e) = err {
-                report.errors.push(ItemError {
-                    mayan_ids: p.mayan_ids.clone(),
-                    title: p.title.clone(),
-                    message: format!("texte OCR : {e}"),
-                });
+        let mut lengths = Vec::with_capacity(read.len());
+        for (p, r) in read {
+            match r {
+                Ok(n) => lengths.push(n),
+                Err(e) => {
+                    lengths.push(TYPICAL_CHARS);
+                    report.errors.push(ItemError {
+                        mayan_ids: p.mayan_ids.clone(),
+                        title: p.title.clone(),
+                        message: format!("texte OCR : {e}"),
+                    });
+                }
             }
             report.created += 1;
             report.documents.push(p);
         }
+        report.ai = Some(gedeon_core::ai::estimate(opts.pool, &lengths).await?);
     } else {
+        let estimate =
+            gedeon_core::ai::estimate(opts.pool, &vec![TYPICAL_CHARS; new.len()]).await?;
+        if opts.progress && !new.is_empty() {
+            eprintln!("{}", estimate_line(&estimate));
+        }
+        report.ai = Some(estimate);
         for (doc, p) in &to_complete {
             match import::complete(opts.pool, opts.storage, &catalog, *doc, p).await {
                 Ok(()) => report.completed += 1,
@@ -277,7 +322,6 @@ pub async fn run(client: &Client, opts: Options<'_>) -> anyhow::Result<Report> {
         let done = AtomicUsize::new(0);
         let skipped = AtomicUsize::new(0);
         let catalog = &catalog;
-        let names = &names;
         let results = Mutex::new(Vec::new());
         let opts = &opts;
         futures_util::stream::iter(new)
@@ -288,7 +332,7 @@ pub async fn run(client: &Client, opts: Options<'_>) -> anyhow::Result<Report> {
                         skipped.fetch_add(1, Ordering::Relaxed);
                         return;
                     }
-                    let r = import_one(client, opts, catalog, names, &mut p, today).await;
+                    let r = import_one(client, opts, catalog, &mut p).await;
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                     if opts.progress && (n % 50 == 0 || n == total) {
                         eprintln!("  {n}/{total}");
@@ -299,9 +343,11 @@ pub async fn run(client: &Client, opts: Options<'_>) -> anyhow::Result<Report> {
             .await;
         report.remaining += skipped.load(Ordering::Relaxed);
         report.interrupted = opts.stop.load(Ordering::Relaxed);
+        let mut created = Vec::new();
         for (p, r) in results.into_inner() {
             match r {
-                Ok(()) => {
+                Ok(id) => {
+                    created.push(id);
                     report.created += 1;
                     report.documents.push(p);
                 }
@@ -312,15 +358,19 @@ pub async fn run(client: &Client, opts: Options<'_>) -> anyhow::Result<Report> {
                 }),
             }
         }
+        report.states = if opts.wait && !created.is_empty() {
+            if opts.progress {
+                eprintln!("Attente de la lecture des documents importés par le worker…");
+            }
+            wait_reading(opts, &created).await?
+        } else {
+            states(opts.pool, &created).await?
+        };
     }
 
     report.documents.sort_by_key(|p| p.primary.id);
     report.errors.sort_by_key(|e| e.mayan_ids.first().copied());
     for p in &report.documents {
-        *report
-            .statuses
-            .entry(status_name(p.status).into())
-            .or_default() += 1;
         if p.mayan_ids.len() > 1 {
             report.duplicates_merged += p.mayan_ids.len() - 1;
             report.duplicates.push(DuplicateGroup {
@@ -344,22 +394,64 @@ async fn import_one(
     client: &Client,
     opts: &Options<'_>,
     catalog: &Catalog,
-    names: &Names,
     p: &mut Planned,
-    today: NaiveDate,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Uuid> {
     let cfg = opts.mapping;
     let text = if cfg.import.mayan_text {
         client.text(&p.primary).await?
     } else {
         String::new()
     };
-    plan::check(opts.pool, names, &cfg.check, p, &text, today).await?;
     let staged = client
         .download(&p.primary, opts.storage, opts.max_file_size)
         .await?;
-    import::create(opts.pool, opts.storage, catalog, p, staged, &text).await?;
-    Ok(())
+    import::create(opts.pool, opts.storage, catalog, p, staged, &text).await
+}
+
+/// Attend la lecture des documents importés (OCR, règles) par le worker, puis
+/// renvoie leurs états.
+async fn wait_reading(opts: &Options<'_>, ids: &[Uuid]) -> anyhow::Result<BTreeMap<String, usize>> {
+    loop {
+        let s = states(opts.pool, ids).await?;
+        let reading = s.get(READING).copied().unwrap_or(0);
+        if reading == 0 || opts.stop.load(Ordering::Relaxed) {
+            return Ok(s);
+        }
+        if opts.progress {
+            eprintln!("  lecture par Gedeon : {reading} document(s) restant(s)…");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+    }
+}
+
+fn dollars(micros: i64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let d = micros as f64 / 1e6;
+    format!("{d:.2} $")
+}
+
+/// Estimation du coût de l'IA, sur une ligne.
+fn estimate_line(e: &Estimate) -> String {
+    if !e.enabled {
+        return format!(
+            "IA : propositions automatiques désactivées, aucun appel pour les {} documents.",
+            e.documents
+        );
+    }
+    format!(
+        "IA ({}) pour {} documents : environ {}, au plus {} ; plafond du mois {}, déjà dépensé {}.{}",
+        e.model,
+        e.documents,
+        dollars(e.likely_micros),
+        dollars(e.max_micros),
+        dollars(e.budget_micros),
+        dollars(e.spent_micros),
+        if e.likely_micros > e.budget_micros - e.spent_micros {
+            " Le plafond sera sans doute atteint : les documents restants attendront le mois suivant,              un relèvement du plafond ou sa remise à zéro."
+        } else {
+            ""
+        }
+    )
 }
 
 impl Report {
@@ -379,8 +471,11 @@ impl Report {
             self.mayan_documents
         );
         let _ = writeln!(s, "  Documents Gedeon {verb} : {}", self.created);
-        for (k, v) in &self.statuses {
+        for (k, v) in &self.states {
             let _ = writeln!(s, "    {k} : {v}");
+        }
+        if let Some(e) = &self.ai {
+            let _ = writeln!(s, "  {}", estimate_line(e));
         }
         let _ = writeln!(
             s,
@@ -407,6 +502,18 @@ impl Report {
             "  Catalogue {verb} : {} catégories, {} correspondants ({} variantes), {} étiquettes, {} champs, {} dossiers",
             c.categories, c.correspondents, c.aliases, c.tags, c.fields, c.folders
         );
+        if c.descriptions > 0 {
+            let _ = writeln!(
+                s,
+                "  Descriptions de catégorie {} : {}",
+                if self.dry_run {
+                    "à écrire"
+                } else {
+                    "écrites"
+                },
+                c.descriptions
+            );
+        }
         if !self.multiple_files.is_empty() {
             let _ = writeln!(
                 s,

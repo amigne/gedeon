@@ -58,7 +58,9 @@ def answer(body):
             "aliases": [] if corr else ["EDL SA"],
         },
         "document_date": date.group(1) if date else "",
-        "fields": [{"field": montant, "value": amount.group(1)}] if amount and montant else [],
+        "confidence": {"category": "moyen", "correspondent": "moyen", "document_date": "élevé"},
+        "fields": [{"field": montant, "value": amount.group(1), "confidence": "élevé"}]
+        if amount and montant else [],
         "tags": [],
         "split_after_pages": [],
     } | ({"pages": [{"page": n, "text": f"Texte relu par l'IA, page {n}"} for n in pages]}

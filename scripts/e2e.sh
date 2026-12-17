@@ -5,7 +5,8 @@
 #
 # Variables facultatives :
 #   GEDEON_E2E_PORT   port local (par défaut : 8099)
-#   GEDEON_IMAGE      image à tester (par défaut : construite depuis le dépôt)
+#   GEDEON_IMAGE      image à tester (par défaut : construite depuis le dépôt sous le
+#                     nom gedeon:e2e)
 #   GEDEON_E2E_KEEP=1 conserve la pile après les tests (débogage)
 #   GEDEON_E2E_RUNNER docker (par défaut : image officielle de Playwright) ou local
 set -eu
@@ -60,11 +61,10 @@ GEDEON_UID=$(id -u)
 GEDEON_GID=$(id -g)
 TZ=Europe/Zurich
 ENV
-if [ -n "${GEDEON_IMAGE:-}" ]; then
-    echo "GEDEON_IMAGE=$GEDEON_IMAGE" >> "$work/.env"
-fi
-
-image=${GEDEON_IMAGE:-gedeon:local}
+# Sans image fournie, construite sous le nom gedeon:e2e (jamais gedeon:local, nom
+# conseillé pour une image construite par l'utilisateur pour sa propre instance).
+image=${GEDEON_IMAGE:-gedeon:e2e}
+echo "GEDEON_IMAGE=$image" >> "$work/.env"
 cat > "$work/compose.override.yaml" <<YAML
 # HTTP local : cookie sans l'attribut Secure. Classification par l'IA et
 # e-mail : faux fournisseur (e2e/fake-ai.py) et faux serveur SMTP
@@ -114,11 +114,10 @@ secrets:
     file: $work/secrets/secret_key
 YAML
 
-if [ -n "${GEDEON_IMAGE:-}" ]; then
-    compose up -d --no-build
-else
-    compose up -d --build
+if [ -z "${GEDEON_IMAGE:-}" ]; then
+    docker build -t "$image" -f "$root/docker/Dockerfile" "$root"
 fi
+compose up -d
 
 echo "Attente de Gedeon sur 127.0.0.1:$port…"
 i=0

@@ -19,6 +19,26 @@ use uuid::Uuid;
 
 use crate::{Error, Result};
 
+/// Crée un dossier (et ses parents manquants) accessible au seul propriétaire (0700).
+pub async fn create_private_dir(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .await?;
+    Ok(())
+}
+
+/// Crée un fichier neuf lisible par son seul propriétaire (0600) ; erreur s'il existe.
+pub fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
 /// Nombre d'octets conservés pour identifier le type réel du fichier.
 const SNIFF_LEN: usize = 8192;
 
@@ -84,9 +104,11 @@ impl Storage {
 
     /// Dossier de travail temporaire (sur le même disque que les documents,
     /// pour des déplacements atomiques). À supprimer avec `remove_work_dir`.
+    /// Accessible au seul compte de Gedeon (0700) : il peut contenir l'export de la
+    /// base pendant une sauvegarde ou une restauration.
     pub async fn work_dir(&self) -> Result<PathBuf> {
         let dir = self.tmp_dir().join(format!("work-{}", Uuid::now_v7()));
-        fs::create_dir_all(&dir).await?;
+        create_private_dir(&dir).await?;
         Ok(dir)
     }
 
@@ -176,6 +198,7 @@ impl Storage {
             size: 0,
             max_size,
             head: Vec::with_capacity(SNIFF_LEN),
+            text: Some(crate::plaintext::TextScan::default()),
         })
     }
 
@@ -190,9 +213,16 @@ impl Storage {
 
     /// Copie un fichier existant dans la zone de dépôt (découpage, fusion, détachement).
     pub async fn stage_copy(&self, src: &Path) -> Result<StagedFile> {
+        let input = fs::File::open(src).await?.into_std().await;
+        self.stage_file(input, u64::MAX).await
+    }
+
+    /// Copie dans la zone de dépôt depuis un fichier déjà ouvert (dossier surveillé :
+    /// ouvert sans suivre de lien, puis contrôlé), dans la limite de `limit` octets.
+    pub async fn stage_file(&self, input: std::fs::File, limit: u64) -> Result<StagedFile> {
         use tokio::io::AsyncReadExt;
-        let mut input = fs::File::open(src).await?;
-        let mut up = self.begin_upload(u64::MAX).await?;
+        let mut input = fs::File::from_std(input);
+        let mut up = self.begin_upload(limit).await?;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = input.read(&mut buf).await?;
@@ -262,6 +292,9 @@ pub struct Upload {
     size: u64,
     max_size: u64,
     head: Vec<u8>,
+    /// Examen du contenu comme texte, tant que la taille permise pour un fichier texte
+    /// n'est pas dépassée.
+    text: Option<crate::plaintext::TextScan>,
 }
 
 impl Upload {
@@ -276,6 +309,11 @@ impl Upload {
         if self.head.len() < SNIFF_LEN {
             let n = (SNIFF_LEN - self.head.len()).min(chunk.len());
             self.head.extend_from_slice(&chunk[..n]);
+        }
+        if self.size > crate::plaintext::MAX_BYTES as u64 {
+            self.text = None;
+        } else if let Some(t) = self.text.as_mut() {
+            t.update(chunk);
         }
         self.hasher.update(chunk);
         self.file
@@ -295,6 +333,13 @@ impl Upload {
             sha256: std::mem::take(&mut self.hasher).finalize().into(),
             size: self.size,
             head: std::mem::take(&mut self.head),
+            // Au-delà de la taille d'un fichier texte, le début seul en décide : le
+            // fichier est alors refusé comme texte trop volumineux (message plus clair
+            // que « type non pris en charge »).
+            text: match self.text.take() {
+                Some(t) => t.finish(),
+                None => crate::plaintext::charset(&self.head),
+            },
         })
     }
 }
@@ -315,6 +360,9 @@ pub struct StagedFile {
     pub sha256: [u8; 32],
     pub size: u64,
     pub head: Vec<u8>,
+    /// Encodage du fichier entier s'il peut être du texte ; au-delà de 5 Mo, de son
+    /// début seulement (le fichier sera refusé comme trop volumineux).
+    pub text: Option<crate::plaintext::Charset>,
 }
 
 impl StagedFile {
@@ -335,8 +383,13 @@ impl Drop for StagedFile {
 }
 
 /// Types de fichiers acceptés, identifiés par leur contenu (et non leur extension).
-/// Retourne le type MIME et l'extension normalisée.
-pub fn detect_mime(head: &[u8], original_name: &str) -> Option<(&'static str, &'static str)> {
+/// `head` : début du fichier ; `text` : encodage du fichier **entier** s'il est du
+/// texte (voir [`StagedFile::text`]). Retourne le type MIME et l'extension normalisée.
+pub fn detect_mime(
+    head: &[u8],
+    text: Option<crate::plaintext::Charset>,
+    original_name: &str,
+) -> Option<(&'static str, &'static str)> {
     const ALLOWED: &[(&str, &str)] = &[
         ("application/pdf", "pdf"),
         ("image/jpeg", "jpg"),
@@ -356,19 +409,25 @@ pub fn detect_mime(head: &[u8], original_name: &str) -> Option<(&'static str, &'
             .copied()
             .find(|(m, _)| *m == kind.mime_type());
     }
+    // Texte brut (Markdown compris, jamais interprété) : extension, puis contenu en
+    // UTF-8 ou Windows-1252 / Latin-1 (voir `plaintext`). Le HTML n'est pas accepté.
     let lower = original_name.to_lowercase();
-    let is_text = (lower.ends_with(".txt") || lower.ends_with(".md"))
-        && !head.contains(&0)
-        && utf8_prefix_ok(head);
+    let is_text = (lower.ends_with(".txt") || lower.ends_with(".md")) && text.is_some();
     is_text.then_some(("text/plain", "txt"))
 }
 
-/// Vrai si `head` est de l'UTF-8 valide, en tolérant un caractère coupé en fin de tampon.
-fn utf8_prefix_ok(head: &[u8]) -> bool {
-    match std::str::from_utf8(head) {
-        Ok(_) => true,
-        Err(e) => e.error_len().is_none() && head.len() - e.valid_up_to() < 4,
+/// Taille maximale d'un fichier accepté selon son type, au-delà de la limite générale
+/// (`storage.max_file_mb`) : [`crate::plaintext::MAX_BYTES`] pour le texte, dont le
+/// contenu est entièrement indexé et rendu en PDF. Retourne le motif du refus.
+pub fn check_type_size(mime: &str, size: u64) -> std::result::Result<(), String> {
+    let max = crate::plaintext::MAX_BYTES as u64;
+    if mime == "text/plain" && size > max {
+        return Err(format!(
+            "fichier texte trop volumineux ({} Mo au plus)",
+            max / (1024 * 1024)
+        ));
     }
+    Ok(())
 }
 
 /// Nom de fichier lisible et sûr : `NN-nom-original.ext`.
@@ -403,6 +462,10 @@ pub fn stored_name(position: usize, original_name: &str, ext: &str) -> String {
 mod tests {
     use super::*;
 
+    fn sniff(bytes: &[u8], name: &str) -> Option<(&'static str, &'static str)> {
+        detect_mime(bytes, crate::plaintext::charset(bytes), name)
+    }
+
     #[test]
     fn noms_de_fichiers_surs() {
         assert_eq!(
@@ -427,23 +490,70 @@ mod tests {
     #[test]
     fn detection_du_type_par_le_contenu() {
         assert_eq!(
-            detect_mime(b"%PDF-1.7\n...", "x.bin"),
+            sniff(b"%PDF-1.7\n...", "x.bin"),
             Some(("application/pdf", "pdf"))
         );
         assert_eq!(
-            detect_mime(b"\x89PNG\r\n\x1a\n....", "x.pdf").map(|m| m.0),
+            sniff(b"\x89PNG\r\n\x1a\n....", "x.pdf").map(|m| m.0),
             Some("image/png")
         );
         assert_eq!(
-            detect_mime("Bonjour, été".as_bytes(), "note.txt").map(|m| m.0),
+            sniff("Bonjour, été".as_bytes(), "note.txt").map(|m| m.0),
             Some("text/plain")
         );
         // Exécutable renommé : refusé.
+        assert_eq!(sniff(b"MZ\x90\x00\x03\x00\x00\x00", "facture.pdf"), None);
+        assert_eq!(sniff(b"<html><script>", "page.html"), None);
+        // Texte en Latin-1 / Windows-1252 (corps de courriel, ancien fichier) : accepté.
         assert_eq!(
-            detect_mime(b"MZ\x90\x00\x03\x00\x00\x00", "facture.pdf"),
-            None
+            sniff(b"Re\xE7u le 3 ao\xFBt : 12 \x80", "message.txt").map(|m| m.0),
+            Some("text/plain")
         );
-        assert_eq!(detect_mime(b"<html><script>", "page.html"), None);
+        assert_eq!(
+            sniff(b"\xEF\xBB\xBF# Notes", "notes.md").map(|m| m.0),
+            Some("text/plain")
+        );
+        // Binaire renommé en .txt, ou texte sans extension reconnue : refusé.
+        assert_eq!(sniff(b"\x01\x02\xFF\xFE", "x.txt"), None);
+        assert_eq!(sniff(b"abc\0def", "x.txt"), None);
+        assert_eq!(sniff(b"Bonjour", "x.csv"), None);
+        // Fichier vide : reconnu (le refus « fichier vide » vient ensuite).
+        assert_eq!(sniff(b"", "vide.txt").map(|m| m.0), Some("text/plain"));
+    }
+
+    #[test]
+    fn taille_maximale_du_texte() {
+        let max = crate::plaintext::MAX_BYTES as u64;
+        assert!(check_type_size("text/plain", max).is_ok());
+        let err = check_type_size("text/plain", max + 1).unwrap_err();
+        assert_eq!(err, "fichier texte trop volumineux (5 Mo au plus)");
+        assert!(check_type_size("application/pdf", max * 10).is_ok());
+    }
+
+    #[tokio::test]
+    async fn dossier_de_travail_prive_et_nettoye() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::new(dir.path());
+        s.init().await.unwrap();
+        let work = s.work_dir().await.unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&work), 0o700);
+        // Export de la base (sauvegarde, restauration) : dossier 0700, fichiers 0600.
+        let db = work.join("db");
+        create_private_dir(&db).await.unwrap();
+        assert_eq!(mode(&db), 0o700);
+        let copy = db.join("users.copy");
+        drop(create_private_file(&copy).unwrap());
+        assert_eq!(mode(&copy), 0o600);
+        // Jamais d'écrasement d'un fichier existant.
+        assert!(create_private_file(&copy).is_err());
+        // Restes d'un arrêt brutal : supprimés au démarrage du worker.
+        let other = dir.path().join("tmp/televersement");
+        std::fs::write(&other, b"x").unwrap();
+        s.clean_work_dirs().await.unwrap();
+        assert!(!work.exists());
+        assert!(other.exists());
     }
 
     #[tokio::test]

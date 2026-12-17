@@ -12,7 +12,7 @@ zstd puis chiffrée avec age. Elle contient :
 | Entrée | Contenu |
 |---|---|
 | `manifest.json` | format, date, version de Gedeon, migrations, nombre de lignes par table |
-| `secret_key` | clé maîtresse (déchiffre les secrets TOTP et les mots de passe IMAP stockés en base) |
+| `secret_key` | clé maîtresse (déchiffre les secrets stockés en base : TOTP, mots de passe IMAP et SMTP, clé d'API de l'IA) |
 | `config/gedeon.toml` | fichier de configuration, s'il existe |
 | `db/<table>.copy` | export de chaque table (format texte de `COPY`), instantané cohérent |
 | `data/documents/…` | fichiers originaux, versions OCR, `metadata.json` |
@@ -28,13 +28,57 @@ age -d -i cle-privee.txt gedeon-20261212-030000.tar.zst.age | zstd -d | tar -t
 
 ## Mise en place
 
-1. **Sur un poste personnel** (jamais sur le serveur), créez la paire de clés :
+1. **Créez la paire de clés** avec `gedeon backup keygen`. La commande n'a besoin ni de
+   configuration ni de base de données : l'image de Gedeon suffit (à partir de la
+   0.0.3), sans rien installer d'autre. Lancez-la de préférence sur un poste
+   personnel, car la clé privée ne doit pas rester sur le serveur. L'option `-o` écrit la
+   clé privée directement dans un fichier créé en mode 600, dans le dossier courant monté
+   dans le conteneur :
+
+   ```bash
+   docker run --rm --log-driver none -v "$PWD:/out" -u "$(id -u):$(id -g)" \
+     ghcr.io/amigne/gedeon:VERSION backup keygen -o /out/gedeon-sauvegarde.key
+   ```
+
+   Depuis le dossier de `compose.yaml`, la même commande s'écrit :
+
+   ```bash
+   docker compose run --rm --no-deps -v "$PWD:/out" -u "$(id -u):$(id -g)" \
+     app backup keygen -o /out/gedeon-sauvegarde.key
+   ```
+
+   `-u` fait appartenir le fichier à votre compte ; `-o` refuse d'écraser un fichier
+   existant. La clé privée ne passe ni par l'écran ni par la sortie standard du
+   conteneur : elle ne peut pas rester dans le journal de Docker (pilotes `journald`,
+   `syslog` ou de collecte, qui gardent la sortie d'un conteneur même supprimé ;
+   `--log-driver none` l'écarte en plus pour `docker run`). La clé publique (`age1pq1…`)
+   s'affiche à l'écran, sur la sortie d'erreur, avec un rappel : la clé publique va dans
+   `GEDEON_BACKUP_RECIPIENTS`, la clé privée reste **hors** du serveur.
+
+   Sans `-o`, la clé privée part sur la sortie standard. Si vous la redirigez vers un
+   fichier, restreignez ses droits et écartez le journal de Docker, sans quoi le fichier
+   est créé lisible par tous (umask habituel) et la clé peut rester dans les journaux de
+   l'hôte :
+
+   ```bash
+   (umask 077; docker run --rm --log-driver none ghcr.io/amigne/gedeon:VERSION \
+     backup keygen > gedeon-sauvegarde.key)
+   ```
+
+   Si vous la lancez sur le serveur, copiez ensuite `gedeon-sauvegarde.key` sur un poste
+   personnel et supprimez-le du serveur.
+
+   Avec le binaire, `gedeon backup keygen -o gedeon-sauvegarde.key` fait de même, sans
+   Docker.
+
+   Si vous préférez l'outil `age` lui-même, `age-keygen -pq` (age 1.3 ou plus récent, que
+   toutes les distributions ne fournissent pas encore) produit une clé équivalente :
 
    ```bash
    age-keygen -pq -o gedeon-sauvegarde.key
    ```
 
-   La commande (age 1.3 ou plus récent) affiche la clé publique (`age1pq1…`). Ces clés
+   Les deux commandes affichent la clé publique (`age1pq1…`). Ces clés
    post-quantiques protègent aussi les archives contre un futur ordinateur quantique ; les
    clés classiques (`age-keygen` sans `-pq`, clé publique `age1…`) restent acceptées, mais
    les deux types ne peuvent pas être mélangés. Conservez `gedeon-sauvegarde.key` en lieu
@@ -66,6 +110,19 @@ configuration (`keep_daily`, `keep_weekly`, `keep_monthly`).
 En cas d'échec, l'erreur est affichée dans Paramètres › Sauvegardes, signalée sur l'accueil
 des administrateurs et écrite dans les journaux du worker. La notification par e-mail
 viendra avec la configuration SMTP.
+
+### Fichiers temporaires
+
+Pendant une sauvegarde, la base est d'abord exportée en clair dans un dossier de travail,
+`<dossier de données>/tmp/work-…` (`/data/tmp` dans le conteneur), puis archivée et
+chiffrée. Ce dossier est créé en mode 700 et les fichiers d'export en mode 600 : seul le
+compte de Gedeon (`GEDEON_UID`) peut les lire. Il est supprimé à la fin de la sauvegarde,
+réussie ou non. Si le worker s'arrête brutalement en cours de sauvegarde (coupure,
+`docker kill`), le dossier reste sur le disque jusqu'au **démarrage suivant du worker**,
+qui supprime tous les dossiers `work-*` restants. Une sauvegarde lancée à la main
+(`docker compose run --rm worker backup`) et interrompue est nettoyée de la même façon au
+prochain démarrage du worker ; l'archive incomplète (`.age.part`) l'est aussi. La
+restauration utilise le même type de dossier de travail.
 
 ## Copie hors du serveur
 
@@ -105,8 +162,28 @@ dossier de données sans documents. Elle n'écrase jamais de données existantes
    ```
 
    La commande déchiffre l'archive, vérifie son intégrité, recrée le schéma au niveau de la
-   sauvegarde, importe les tables, applique les migrations plus récentes puis contrôle
-   l'empreinte SHA-256 de chaque fichier.
+   sauvegarde et importe les tables. Avant de valider l'import, elle affiche la date et la
+   version déclarées par l'archive, le nombre de documents importés, les **comptes
+   administrateurs** qu'elle contient et l'**empreinte SHA-256** de l'archive, et demande
+   confirmation (`--yes` pour un script, sans terminal). Refusée, la restauration ne
+   laisse rien en base ni sur disque, et n'écrit ni la clé maîtresse ni la configuration. Elle applique ensuite les migrations
+   plus récentes puis contrôle l'empreinte SHA-256 de chaque fichier.
+
+   **Restaurez une archive venue d'un emplacement de confiance.** age chiffre sans
+   authentifier l'émetteur : quiconque connaît la clé publique (elle n'est pas secrète)
+   peut fabriquer une archive valide, avec ses propres comptes et réglages. Vérifiez la
+   date et la liste des administrateurs avant de confirmer ; un compte inconnu signale une
+   archive substituée. Une archive forgée peut toutefois reprendre les vrais identifiants
+   du foyer : la seule preuve fiable est l'empreinte. Le worker l'écrit dans son journal à
+   chaque sauvegarde :
+
+   ```bash
+   docker compose logs worker | grep "sauvegarde terminée"
+   ```
+
+   Pour pouvoir la comparer après un sinistre, notez-la hors du serveur et du disque de
+   sauvegarde (gestionnaire de mots de passe, avec la clé privée), ou calculez-la au moment
+   où vous copiez l'archive ailleurs (`sha256sum gedeon-….tar.zst.age`).
 
 4. La clé maîtresse de la nouvelle installation diffère de celle de la sauvegarde :
    `--key-out` l'a écrite dans `./restore/secret_key`. Remplacez `secrets/secret_key` par ce
@@ -117,7 +194,9 @@ dossier de données sans documents. Elle n'écrase jamais de données existantes
    ```
 
 5. Démarrez Gedeon (`docker compose up -d`), vérifiez, puis **supprimez `./restore/`**
-   (la clé privée n'a rien à faire sur le serveur).
+   (la clé privée n'a rien à faire sur le serveur). Les secrets d'une sauvegarde faite par
+   une version antérieure à leur liaison à l'emplacement sont rechiffrés à ce démarrage,
+   avec la clé installée à l'étape 4.
 
 Si la base a déjà été initialisée par un premier démarrage, la restauration la réinitialise
 tant qu'elle ne contient ni compte ni document.
@@ -139,7 +218,8 @@ docker compose up -d
 ```
 
 Sont reconstruits : documents et fichiers (mêmes identifiants), catégories,
-correspondants, étiquettes, champs et leurs valeurs, dossiers, liens, corbeille. Sont
+correspondants, étiquettes, champs et leurs valeurs, dossiers, envois, liens, corbeille. Sont
 perdus : comptes, alias de correspondants, règles, sources, couleurs d'étiquettes, champs
 requis par catégorie, dates et notes des dossiers, journal. Le texte des documents est
-réextrait par le worker.
+réextrait par le worker ; le texte relu par l'IA et validé est repris des `metadata.json`
+et reste appliqué.

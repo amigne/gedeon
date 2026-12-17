@@ -1,9 +1,10 @@
-//! Commandes d'administration en ligne de commande (`gedeon user …`).
+//! Commandes d'administration en ligne de commande (`gedeon user …`, `gedeon backup keygen`).
 //!
 //! Elles servent à créer le premier administrateur et à dépanner un compte
 //! (mot de passe oublié, téléphone perdu…) sans passer par l'interface web.
 
-use std::io::{BufRead, IsTerminal};
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use clap::{Subcommand, ValueEnum};
@@ -226,4 +227,91 @@ async fn set_disabled(
         }
     );
     Ok(())
+}
+
+#[derive(Subcommand)]
+pub enum BackupCommand {
+    /// Génère une clé age post-quantique pour chiffrer les sauvegardes (comme `age-keygen -pq`).
+    ///
+    /// La clé privée va dans FICHIER, ou sur la sortie standard ; la clé publique,
+    /// à placer dans backup.recipients, est affichée sur la sortie d'erreur.
+    Keygen {
+        /// Fichier où écrire la clé privée (créé en mode 600, jamais écrasé).
+        #[arg(short, long, value_name = "FICHIER")]
+        output: Option<PathBuf>,
+    },
+}
+
+pub fn run_backup(cmd: BackupCommand) -> anyhow::Result<()> {
+    match cmd {
+        BackupCommand::Keygen { output } => keygen(output.as_deref()),
+    }
+}
+
+fn keygen(output: Option<&Path>) -> anyhow::Result<()> {
+    use gedeon_core::backup;
+    let key = backup::generate_key();
+    let text = backup::expose(&key.identity_file);
+    match output {
+        Some(path) => write_private(path, text.as_bytes())
+            .with_context(|| format!("écriture de la clé privée dans {}", path.display()))?,
+        None => {
+            if std::io::stdout().is_terminal() {
+                eprintln!(
+                    "Attention : la clé privée s'affiche à l'écran. Préférez « -o FICHIER » \
+                     ou une redirection vers un fichier."
+                );
+            }
+            let mut out = std::io::stdout().lock();
+            out.write_all(text.as_bytes())?;
+            out.flush()?;
+        }
+    }
+    eprintln!("Clé publique : {}", key.public_key);
+    eprintln!(
+        "Placez-la dans backup.recipients (ou GEDEON_BACKUP_RECIPIENTS). Conservez la clé privée \
+         HORS du serveur Gedeon (gestionnaire de mots de passe, clé USB…) : sans elle, aucune \
+         sauvegarde ne peut être restaurée."
+    );
+    Ok(())
+}
+
+/// Crée `path` en mode 600 ; refuse d'écraser un fichier existant.
+fn write_private(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow::anyhow!("le fichier existe déjà, il n'est pas écrasé")
+        } else {
+            e.into()
+        }
+    })?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cle_privee_en_mode_600_sans_ecraser() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cle.key");
+        write_private(&path, b"secret").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let err = write_private(&path, b"autre").unwrap_err();
+        assert!(err.to_string().contains("existe déjà"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"secret");
+    }
 }

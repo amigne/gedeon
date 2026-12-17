@@ -22,7 +22,7 @@ pub struct SessionPolicy {
     pub absolute: Duration,
 }
 
-#[derive(Debug, Clone, FromRow, Serialize)]
+#[derive(Clone, FromRow, Serialize)]
 pub struct Session {
     pub id: Uuid,
     pub user_id: Uuid,
@@ -33,6 +33,22 @@ pub struct Session {
     pub created_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+}
+
+// Écrit à la main : le jeton anti-CSRF n'apparaît jamais dans une trace.
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("id", &self.id)
+            .field("user_id", &self.user_id)
+            .field("csrf_token", &crate::crypto::Redacted(&self.csrf_token))
+            .field("ip", &self.ip)
+            .field("user_agent", &self.user_agent)
+            .field("created_at", &self.created_at)
+            .field("last_seen_at", &self.last_seen_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Ouvre une session et retourne le jeton à confier au navigateur.
@@ -95,6 +111,50 @@ pub async fn resolve(
         session.last_seen_at = now;
     }
     Ok(Some((session, user)))
+}
+
+/// Renouvelle le jeton et le jeton CSRF d'une session (changement de mot de passe,
+/// activation ou désactivation de la double authentification) : un jeton dérobé
+/// auparavant ne sert plus. Retourne le nouveau jeton à confier au navigateur.
+pub async fn rotate(pool: &PgPool, id: Uuid) -> Result<String> {
+    let token = random_token();
+    sqlx::query("UPDATE sessions SET token_hash = $2, csrf_token = $3 WHERE id = $1")
+        .bind(id)
+        .bind(sha256(token.as_bytes()).as_slice())
+        .bind(random_token())
+        .execute(pool)
+        .await?;
+    Ok(token)
+}
+
+/// Supprime la session désignée par un jeton (reconnexion depuis le même navigateur).
+pub async fn delete_by_token(pool: &PgPool, token: &str) -> Result<()> {
+    sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+        .bind(sha256(token.as_bytes()).as_slice())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Mots de passe actuels faux tolérés par session (changement de mot de passe,
+/// double authentification) avant sa fermeture (issue #69).
+pub const MAX_PASSWORD_FAILURES: i32 = 5;
+
+/// Compte un mot de passe actuel faux pour la session ; à
+/// [`MAX_PASSWORD_FAILURES`], la ferme et retourne `true`.
+pub async fn password_failure(pool: &PgPool, id: Uuid) -> Result<bool> {
+    let failures: Option<i32> = sqlx::query_scalar(
+        "UPDATE sessions SET password_failures = password_failures + 1 WHERE id = $1
+         RETURNING password_failures",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    if failures.is_some_and(|n| n >= MAX_PASSWORD_FAILURES) {
+        delete(pool, id).await?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 pub async fn delete(pool: &PgPool, id: Uuid) -> Result<()> {

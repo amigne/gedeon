@@ -1,3 +1,4 @@
+import { texts } from './texts';
 /** Client de l'API Gedeon. */
 
 export type Role = 'admin' | 'editor' | 'reader';
@@ -45,7 +46,7 @@ export interface TotpSetup {
 	qr_svg: string;
 }
 
-export type Status = 'inbox' | 'filed' | 'review';
+export type Status = 'unconfirmed' | 'auto' | 'sample' | 'confirmed';
 export type FieldKind = 'text' | 'number' | 'monetary' | 'date' | 'select' | 'boolean';
 
 export interface Field {
@@ -65,6 +66,8 @@ export interface CategoryField {
 export interface Category {
 	id: string;
 	name: string;
+	/** Ce que recouvre la catégorie (une ligne, 300 caractères au plus), transmis à l’IA. */
+	description: string | null;
 	fields: CategoryField[];
 	document_count: number;
 }
@@ -75,12 +78,16 @@ export interface Correspondent {
 	notes: string;
 	aliases: string[];
 	document_count: number;
+	/** Créé par Gedeon (QR-facture, IA), pas encore revu. */
+	auto_created: boolean;
 }
 
 export interface Tag {
 	id: string;
 	name: string;
 	color: string | null;
+	/** Étiquette technique (provenance d'un import) : ignorée par le garde-fou. */
+	technical: boolean;
 	family: string | null;
 	document_count: number;
 }
@@ -138,19 +145,41 @@ export interface QrBill {
 	billing_info: string | null;
 }
 
-export interface Suggestions {
-	category_id?: string;
-	correspondent_id?: string;
-	document_date?: string;
-	tag_ids?: string[];
-	amount?: string;
-	/** Valeurs de champs proposées par l'IA, par identifiant de champ. */
-	fields?: Record<string, unknown>;
-	/** Correspondant absent du catalogue, proposé par l'IA. */
+/** Valeur candidate d'un champ (F-64). */
+export interface Candidate {
+	id: string;
+	field: 'category' | 'correspondent' | 'date' | 'tag' | 'custom';
+	/** Étiquette ou champ personnalisé concerné. */
+	field_id?: string;
+	/** Identifiant, date, booléen (étiquette) ou valeur ; `null` : « aucune valeur ». */
+	value: unknown;
 	new_correspondent?: { name: string; aliases: string[] };
-	/** Pages après lesquelles découper le document (IA). */
-	split_after?: number[];
-	reasons?: Record<string, string>;
+	source: 'human' | 'import' | 'gedeon' | 'ai';
+	method: string;
+	reason: string;
+	confidence: number;
+	created_at: string;
+	stale_at: string | null;
+}
+
+/** Candidats d'un document et évaluation de chaque champ. */
+export interface CandidatesView {
+	candidates: Candidate[];
+	fields: {
+		field: Candidate['field'];
+		field_id?: string;
+		options: {
+			value: unknown;
+			new_correspondent?: { name: string; aliases: string[] };
+			score: number;
+			sources: Candidate['source'][];
+		}[];
+		retained: boolean;
+		confirmable: boolean;
+		human: boolean;
+	}[];
+	/** Champs du minimum qui empêchent l'auto-confirmation. */
+	blocking: { field: Candidate['field']; field_id?: string }[];
 }
 
 export interface AiStatus {
@@ -214,6 +243,8 @@ export interface RereadPreview {
 	estimated_cost_micros: number;
 	provider: string;
 	model: string;
+	/** Préparation des pages (recadrage, contraste) et risques d'échec. */
+	notes: { number: number; notes: string[]; warnings: string[] }[];
 }
 
 /** En dessous : lecture douteuse (même seuil que le serveur). */
@@ -231,6 +262,8 @@ export interface Rule {
 	tag_ids: string[];
 	enabled: boolean;
 	position: number;
+	/** Confiance des candidats de la règle, en pour cent (50 à 100). */
+	confidence: number;
 }
 
 export interface JobStats {
@@ -257,34 +290,37 @@ export interface DocumentDetail extends DocumentSummary {
 	fields: { field_id: string; value: unknown }[];
 	folders: { id: string; title: string }[];
 	links: { document_id: string; title: string; note: string }[];
+	/** Envoi (documents reçus ou expédiés ensemble) et ses autres documents. */
+	shipment_id: string | null;
+	shipment: { id: string; title: string; document_date: string | null }[];
 	content: string;
 	extracted: { qr_bill?: QrBill | null; dates?: string[] };
-	suggestions: Suggestions;
+	candidates: CandidatesView;
+	/** Confirmation humaine (F-64). */
+	confirmed_at: string | null;
+	confirmed_by: string | null;
+	/** Renvoyé à classer : pas d'auto-confirmation avant la prochaine validation. */
+	returned: boolean;
+	/** Pages après lesquelles l'IA propose de découper le document. */
+	split_after: number[];
+	/** Proposition de l'IA attendue : l'état est calculé après sa réponse. */
+	ai_pending: boolean;
 	processing: 'idle' | 'pending' | 'failed';
-	review_notes: ReviewNote[];
 	ai_suggested_at: string | null;
 	ai_error: string | null;
 	ai_proposal: AiProposal | null;
-	/** La reprise du fonds migré a trouvé un écart avec le classement. */
-	ai_gap: boolean;
 	/** Qualité de lecture estimée, de 0 à 1. */
 	read_quality: number | null;
 	/** Identifiants d'origine (document importé d'un autre logiciel). */
 	external_refs: { system: string; external_id: string }[];
-}
-
-/** Écart à vérifier : `field` vaut title, category_id, correspondent_id, document_date ou tag_ids
- * (valeur applicable directement), ou un autre libellé (information seule). */
-export interface ReviewNote {
-	field: string;
-	current?: unknown;
-	proposed?: unknown;
-	message?: string;
+	/** Origine du titre : nom du fichier, modèle, saisi par un humain, importé. */
+	title_source: 'file' | 'generated' | 'user' | 'import';
+	/** Titre que donnerait le modèle, s'il diffère du titre en place. */
+	title_proposal: string | null;
 }
 
 export interface SplitResult {
 	documents: string[];
-	folder_id: string | null;
 }
 
 export interface BulkResult {
@@ -417,11 +453,7 @@ export function query(params: Record<string, string | number | boolean | null | 
 	return s ? `?${s}` : '';
 }
 
-export const statusLabels: Record<Status, string> = {
-	inbox: 'À classer',
-	filed: 'Classé',
-	review: 'À vérifier'
-};
+export const statusLabels: Record<Status, string> = texts.status;
 
 export const fieldKindLabels: Record<FieldKind, string> = {
 	text: 'Texte',
@@ -467,6 +499,11 @@ export const roleLabels: Record<Role, string> = {
 
 export function formatDate(iso: string): string {
 	return new Date(iso).toLocaleString('fr-CH', { dateStyle: 'short', timeStyle: 'short' });
+}
+
+/** Date seule (sans l'heure) d'un horodatage, au format court suisse. */
+export function formatDateOnly(iso: string): string {
+	return new Date(iso).toLocaleDateString('fr-CH', { dateStyle: 'short' });
 }
 
 /** Échéance d'un document (F-50). */

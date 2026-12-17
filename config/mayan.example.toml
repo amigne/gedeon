@@ -18,7 +18,8 @@ concurrency = 4
 timeout_secs = 300
 
 [import]
-# Étiquette ajoutée à chaque document importé ("" : aucune).
+# Étiquette ajoutée à chaque document importé ("" : aucune). Marquée technique :
+# le garde-fou de l'auto-confirmation ne la mesure pas.
 tag = "from:mayan"
 # Tag sans règle : "tag" (repris tel quel) ou "ignore".
 unmatched_tags = "tag"
@@ -28,14 +29,9 @@ unmatched_cabinets = "folder"
 unmatched_metadata = "notes"
 # Texte OCR de Mayan importé : recherche possible avant le ré-OCR par Gedeon.
 mayan_text = true
-# Sans date trouvée : "none" (Gedeon proposera une date) ou "created" (création Mayan).
+# Sans date trouvée : "none" (Gedeon proposera une date) ou "created" (création Mayan,
+# candidat à 50 % de confiance).
 date_fallback = "none"
-
-# Contrôle de cohérence avec le texte : un écart fait passer le document « à vérifier ».
-[check]
-category = true
-correspondent = true
-date = true
 
 [dates]
 formats = ["%d.%m.%Y", "%Y-%m-%d", "%Y.%m.%d", "%d/%m/%Y"]
@@ -130,3 +126,12 @@ CTR = "Contrat"
 [correspondents]
 "Électricité du Lac SA" = ["EDL", "Electricite du Lac", "EDL SA"]
 "Assurance Exemple SA" = ["Assurance Exemple", "AssEx"]
+
+# Catégories créées (même sans document) ou complétées, avec leur description :
+# une ligne, 300 caractères au plus, transmise à l'IA pour départager des catégories
+# voisines. Une description déjà saisie dans Gedeon n'est jamais remplacée.
+[categories]
+"Information" = { description = "Communication collective non nominative, par exemple une circulaire d'école ou une information d'un fournisseur." }
+"Courrier" = { description = "Lettre adressée personnellement au destinataire." }
+"Quittance" = { description = "Reçu attestant un paiement déjà effectué." }
+"Ticket de caisse" = {}

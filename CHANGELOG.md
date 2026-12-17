@@ -4,6 +4,478 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
+## [0.0.3] - 2026-12-17
+
+### Remarques de mise à jour
+
+- `compose.yaml` ne construit plus l'image : par défaut, il utilise l'image publiée de sa
+  version (`ghcr.io/amigne/gedeon:X.Y.Z`). Si vous construisiez avec
+  `docker compose up -d --build`, construisez l'image à part (`docker build -t gedeon:local
+  -f docker/Dockerfile .`) et indiquez `GEDEON_IMAGE=gedeon:local` dans `.env`
+  ([docs/exploitation.md](docs/exploitation.md#construire-limage)).
+- L'image de la base est désormais fixée par sa version et son empreinte
+  (`pgvector/pgvector:1.0.0-pg18-trixie@sha256:…`, la même image que celle de la 0.0.2).
+  Récupérez le nouveau `compose.yaml` ; si vous fixez l'image de `db` vous-même, voir
+  [docs/exploitation.md](docs/exploitation.md#image-de-la-base-fixée-par-son-empreinte-mise-à-jour-de-pgvector).
+- Deux migrations, instantanées. La seconde crée les **envois** et y convertit les
+  dossiers créés par le découpage d'un scan : dossiers sans notes, d'au moins deux
+  documents, tous issus d'un découpage, et absents des recherches enregistrées. Le titre
+  de ces dossiers n'est pas conservé ; les autres dossiers ne changent pas. Le worker
+  réécrit ensuite le `metadata.json` des documents concernés.
+- **Valeurs candidates (F-64)** : une migration **irréversible** convertit les états
+  (`classé` → `confirmé`, `à classer` et `à vérifier` → `non confirmé`), reconstitue les
+  candidates à partir des valeurs, suggestions et propositions existantes, puis supprime
+  les anciennes colonnes. Sauvegardez avant la mise à jour. Détails :
+  [docs/exploitation.md](docs/exploitation.md#passage-au-modèle-des-candidats-migration-irréversible).
+- Le créancier d'une QR-facture n'est plus reconnu « contenu dans » un nom : seul un nom
+  ou un alias identique (sans accents, casse ni espaces) correspond ; sinon le
+  correspondant est créé. Ajoutez des alias si besoin.
+- **Connexion** : une migration instantanée ajoute la table `known_devices` (appareils
+  connus) et trois colonnes à `users`. Chaque navigateur reçoit à la connexion un second
+  cookie, `__Host-gedeon_device`, valable un an. Une activation de la double
+  authentification commencée avant la mise à jour est à recommencer. Derrière un reverse
+  proxy, vérifiez qu'il écrase ou complète l'en-tête `X-Forwarded-For` (voir
+  [docs/installation.md](docs/installation.md)).
+- **Fichiers texte** : une migration instantanée ajoute la colonne `charset` à
+  `document_files`. Un fichier texte qui contient un caractère de contrôle (séquences
+  d'échappement d'un journal coloré, par exemple) au-delà de ses 8 premiers Kio, ou
+  n'importe où en UTF-8, est désormais refusé au dépôt.
+- **Correspondants** : créer ou renommer un correspondant avec le nom ou l'alias d'un
+  autre (sans accents, casse ni espaces) est désormais refusé. Les correspondants
+  existants ne changent pas ; fusionnez les doublons si besoin.
+- **Boîtes IMAP** : par défaut, seuls les messages dont le serveur de réception
+  authentifie l'expéditeur sont importés (`dmarc=pass` pour le domaine du `From`, ou
+  SPF/DKIM alignés sur ce domaine) ; un message sans verdict, ou à plusieurs `From`, est
+  ignoré avec son motif dans le rapport de la source. Si un expéditeur légitime est
+  refusé, décochez **Exiger un expéditeur authentifié** dans les réglages de la boîte
+  (**Paramètres › Sources** ; réglage par boîte, activé par défaut, y compris pour les
+  boîtes existantes ; [docs/installation.md](docs/installation.md)). Modifier le serveur, le port ou
+  l'identifiant d'une boîte IMAP demande désormais de ressaisir son mot de passe.
+- **Limites de mémoire** : récupérez le nouveau `compose.yaml`. Il plafonne la mémoire
+  du serveur web à 1 Go et celle du worker à 4 Go (`mem_limit`), et le nombre de
+  processus à 512 par conteneur (`pids_limit`). Ce sont des maximums, pas des
+  réservations : une VM de 3 Go convient toujours. Pour les ajuster, définissez
+  `GEDEON_APP_MEM_LIMIT` et `GEDEON_WORKER_MEM_LIMIT` dans `.env` (par exemple
+  `GEDEON_WORKER_MEM_LIMIT=6g`), puis `docker compose up -d`. Gardez au moins 2,5 Go
+  pour le worker, 400 Mo de plus avec la recherche par le sens. Détails :
+  [docs/exploitation.md](docs/exploitation.md#limites-de-mémoire-et-de-processus).
+- Les images de plus de 100 Mpx ne sont plus analysées : leur traitement échoue avec
+  « image trop grande ». Réduisez leur résolution et déposez-les de nouveau.
+- **Secrets rechiffrés au premier démarrage** : une migration ajoute la table
+  `secrets_format`, puis Gedeon rechiffre une fois les secrets en base (TOTP, mots de
+  passe IMAP et SMTP, clé d'API de l'IA) au nouveau format, lié à leur emplacement. Le
+  journal l'indique (`secrets rechiffrés au nouveau format`). Rien à faire, mais gardez la
+  même clé maîtresse : avec une autre clé, les secrets restent tels quels (avertissement
+  `secrets indéchiffrables…`) et le rechiffrement reprend au démarrage suivant. Une
+  sauvegarde antérieure restaurée est rechiffrée de la même façon au démarrage. Un retour
+  à une version précédente ne lit plus les secrets rechiffrés : il faudrait les ressaisir.
+- `gedeon restore` demande désormais confirmation après avoir affiché le résumé de
+  l'archive. Dans un script (sans terminal), ajoutez `--yes`.
+- **HSTS** : avec le cookie sécurisé (`session.cookie_secure = true`, par défaut), Gedeon
+  envoie désormais `Strict-Transport-Security: max-age=31536000`. Un navigateur qui a vu
+  cet en-tête refusera HTTP pour ce nom d'hôte pendant un an : ne repassez pas une
+  instance en HTTP sous le même nom. Un en-tête posé par votre reverse proxy reste
+  prioritaire. Détails : [docs/installation.md](docs/installation.md#5-https).
+- **Boîtes IMAP** : une migration ajoute le réglage facultatif « serveur de confiance ».
+  Renseignez-le pour chaque boîte (identifiant écrit par votre serveur de messagerie au
+  début de l'en-tête `Authentication-Results`, par ex. `mx.example.ch`). Désormais, un
+  courriel en échec SPF n'est plus sauvé par une signature DKIM d'un **autre** domaine que
+  celui de l'expéditeur : des messages de listes de diffusion ou transférés, acceptés
+  jusqu'ici, sont ignorés (ils figurent dans le compte rendu de la source). Autorisez
+  plutôt l'adresse d'origine, ou relevez une boîte qui les reçoit directement.
+- **Dossiers surveillés** : un sous-dossier surveillé qui est un lien symbolique est
+  désormais refusé (erreur sur la source), de même que `erreurs/` et `doublons/` ;
+  remplacez-les par de vrais dossiers.
+- **Auto-confirmation** : l'accord de l'IA avec une méthode de Gedeon qui lit le même
+  texte (nom reconnu, catégorie habituelle, documents semblables) ne compte plus que pour
+  la plus forte des deux. Sans règle, QR-facture ou import qui les
+  appuie, la catégorie et le correspondant ne sont plus auto-confirmés : moins de
+  documents passent `auto-confirmé`. La date n'est pas concernée. Les documents non
+  confirmés sont recalculés au fil des traitements ; pour tout recalculer, désactivez
+  puis réactivez l'auto-confirmation.
+- Correspondants « créés automatiquement » : leurs alias ne sont plus repris de l'IA, et
+  tant qu'un humain ne les a pas modifiés, leur nom n'est plus recherché dans le texte des
+  documents. Un alias identique (sans accents, casse ni espaces) au nom ou à l'alias d'un
+  autre correspondant est refusé. Au plus 500 règles de classement.
+
+- **Connexion par adresse** : une migration instantanée crée la table `login_failures`
+  (échecs par compte et adresse d'origine) et ajoute une colonne à `sessions`. Les
+  verrous en cours avant la mise à jour sont levés. Le verrouillage ne bloque plus le
+  compte entier, seulement l'adresse d'où viennent les échecs. Un changement de mot de
+  passe oblige désormais chaque navigateur à se reconnecter une fois pour redevenir
+  « appareil connu ».
+- **Administration des comptes** : un administrateur ne peut plus réinitialiser son
+  propre mot de passe ni retirer sa propre double authentification depuis la page des
+  utilisateurs ; il passe par **Mon compte** (mot de passe actuel demandé). Retirer la
+  double authentification d'un compte ferme désormais ses sessions.
+- **Retrait d'un fichier** : un fichier retiré d'un document n'est plus supprimé
+  aussitôt ; il part dans la corbeille comme un document à part et y suit le délai de
+  purge habituel.
+- **Titre automatique** (issue #91) : migration rapide. Deux colonnes de réglage et une
+  colonne `documents.title_source` (origine du titre) ; seule cette colonne est écrite
+  pour les documents existants : `import` pour ceux de `gedeon-migrate-mayan` (ou ayant
+  un identifiant d'origine), `file` si le titre est exactement celui tiré du nom du
+  premier fichier, `user` sinon. Aucun titre n'est modifié, aucun traitement n'est
+  relancé, et la fonction reste **désactivée** (modèle vide) tant qu'un administrateur
+  ne règle pas de modèle. Les `metadata.json` existants ne reçoivent `title_source`
+  qu'à leur prochaine réécriture ; `gedeon rebuild` déduit l'origine des anciens
+  fichiers avec la même prudence.
+- **Garde-fou de l'auto-confirmation** (issues #87, #88, #95) : migration instantanée
+  (trois colonnes). L'étiquette `from:mayan` existante est marquée **technique** ; si
+  vous aviez choisi un autre nom d'étiquette de provenance, cochez « Étiquette
+  technique » dans **Paramètres › Étiquettes**. Les contrôles déjà validés gardent leur
+  mesure d'origine (toute correction comptait comme une erreur) ; le garde-fou ne compte
+  que ceux validés depuis la dernière activation ou reprise.
+
+### Ajouté
+
+- **Titre automatique d'après un modèle** (issue #91), réglé dans **Paramètres ›
+  Classement automatique** : par exemple `{correspondant} : {catégorie} {date}` donne
+  « EDL SA : Facture 14.10.2026 ». Calculé à l'auto-confirmation et à la validation, puis
+  recalculé après correction de la catégorie, du correspondant ou de la date, tant que le
+  titre est celui du nom du fichier ou déjà calculé ; un titre saisi ou importé n'est
+  jamais remplacé, sauf par **Appliquer ce titre** sur la fiche. Action « Appliquer aux
+  documents existants » (en tâche de fond). Génération inscrite au journal
+  (`document.title_generated`) ; `metadata.json` indique l'origine du titre
+  (`title_source`).
+
+- `.env.example` : modèle commenté du fichier `.env` (`cp .env.example .env`), avec
+  toutes les variables de `compose.yaml`.
+- **Valeurs candidates et auto-confirmation** (F-64, issue #8) : chaque champ de
+  classement reçoit des candidats (humain, import, Gedeon, IA) avec leur confiance ; la
+  valeur retenue est écrite sur le document, avec sa provenance dans `metadata.json`.
+  Nouveaux états `non confirmé`, `auto-confirmé`, `à contrôler` et `confirmé` ; **Valider**
+  (aussi en lot) et **Renvoyer à classer** ; réglage de l'auto-confirmation (activée par
+  défaut, seuil 85 %, écart 30 points), journalisé.
+- **Candidats de Gedeon** (F-64, issue #9) : confiance réglable par règle (50 à 100 %,
+  75 % par défaut) ; QR-facture à 100 %, créancier comparé à l'identique et créé s'il est
+  absent (marque « créé automatiquement », filtre dans la liste des correspondants) ;
+  action d'administration « réappliquer les règles aux documents non confirmés ».
+- **Migration et reprise dans le modèle des candidats** (F-62, F-64, issue #13) :
+  `gedeon-migrate-mayan` verse les valeurs de Mayan comme candidats `import` (75 %,
+  réglable ; 50 % pour la date de création Mayan reprise par `date_fallback = "created"`)
+  et n'attribue plus de statut (fin de la règle « classé si tout concorde ») ;
+  l'état est calculé par Gedeon après la lecture, l'IA passant par l'appel direct (un
+  document migré compte comme arrivé à sa date d'import). Estimation du coût de l'IA
+  avant l'import, rapport final des états, option `--wait`. La reprise par lots devient
+  « reproposer par lots » : documents non confirmés seulement, résultats versés comme
+  candidats de l'IA ; marque `ai_gap`, son filtre et l'écran des écarts supprimés. La
+  section `[check]` du fichier de correspondances est ignorée.
+- **Candidats à l'écran** (F-64, issue #12) : sur la fiche, badge d'état, champs qui
+  bloquent l'auto-confirmation, valeurs candidates de chaque champ avec sources et
+  score, choix d'un clic, étiquettes proposées à ajouter, historique des propositions ;
+  boutons **Valider**, **Enregistrer** et **Renvoyer à classer** (aussi pour un document
+  à contrôler). Dans la liste, filtre « champs obligatoires manquants » et documents à
+  contrôler mis en avant. Confiances des sources réglables. Textes du classement
+  regroupés dans `frontend/src/lib/texts.ts`.
+- **Échantillon « à contrôler »** (F-64, issue #11) : tirage au hasard parmi les
+  documents qui seraient auto-confirmés (100 %, puis 10 %, puis 2 %, réglables, repris à
+  chaque activation) ; taux d'erreur mesuré à la validation, par champ et par niveau de
+  l'IA ; garde-fou qui suspend l'auto-confirmation au-delà de 5 % d'erreurs sur les 100
+  derniers contrôles, avec alerte et reprise manuelle ; écran **Paramètres › Classement
+  automatique**.
+- **IA et candidats** (F-60, F-64, issue #10) : un niveau de confiance par valeur
+  (élevé, moyen, faible : 75, 50 et 25 %, réglables) ; proposition pour tout nouveau
+  document, migration comprise, sauf minimum déjà à 100 % ; état calculé après la
+  réponse de l'IA ; correspondant nouveau créé quand il est retenu au niveau moyen ou
+  élevé ; documents « en attente de l'IA » au plafond, rattrapés dans l'ordre
+  d'arrivée ; remise à zéro du compteur du mois par un administrateur, journalisée.
+- Commande `gedeon backup keygen` : génère une clé age post-quantique pour les
+  sauvegardes, comme `age-keygen -pq`, sans installer age 1.3 (issue #1). La clé privée va
+  dans un fichier (`-o`, mode 600, jamais écrasé) ou sur la sortie standard, la clé
+  publique s'affiche sur la sortie d'erreur. La documentation des sauvegardes en fait la
+  méthode principale (`docker run` ou `docker compose run -T`), `age-keygen -pq` restant
+  une alternative.
+- **Envois** : documents reçus ou expédiés ensemble, distincts des dossiers (issue #4).
+  Les morceaux d'un scan découpé, un fichier détaché de son document et les documents
+  issus d'un même courriel forment un envoi ; la fiche montre les autres documents du
+  même envoi et permet d'en retirer le document. Repris par `gedeon rebuild`
+  (`metadata.json`).
+- « Vider la corbeille » (administrateurs) : supprime définitivement tout son contenu en
+  une fois, après confirmation ; journalisé (issue #4).
+- Reprise du fonds par l'IA : les documents en échec (refus du filtre de sécurité,
+  réponse interrompue, erreur du lot) sont signalés pour un classement à la main
+  (issue #7). Motif lisible dans un encadré de la fiche, filtre « Échec de l'IA » dans la
+  liste, nombre d'échecs et lien « Voir les échecs » dans la carte de la reprise. L'échec
+  s'efface à la proposition réussie suivante ou au classement du document ; il reste
+  visible sur un document déjà classé.
+- **Fichiers texte** (`text/plain`, issue #2) : un `.txt` (ou `.md`, affiché tel quel)
+  en UTF-8, avec ou sans BOM, ou en Windows-1252 / Latin-1, est accepté par le dépôt, les
+  dossiers surveillés, les boîtes e-mail et `gedeon-migrate-mayan` (corps de courriels
+  enregistrés par Mayan). L'original est conservé ; le texte, converti en UTF-8, est lu
+  sans OCR ; Gedeon écrit lui-même, sans outil externe, un rendu PDF (A4, Courier,
+  lignes coupées, pagination) pour l'aperçu, la vignette, le ZIP et l'envoi par e-mail.
+  5 Mo au plus par fichier texte (« fichier texte trop volumineux »), soit le texte
+  conservé par fichier. Le HTML reste refusé. Les fichiers texte déjà stockés reçoivent
+  leur rendu au prochain retraitement. Relancer `gedeon-migrate-mayan` importe les
+  fichiers texte qui avaient échoué. Voir
+  [docs/exploitation.md](docs/exploitation.md#formats-acceptés).
+- Mise à jour automatique de l'extension pgvector au démarrage (`ALTER EXTENSION vector
+  UPDATE`) quand l'image de la base en apporte une version plus récente ; testée par
+  `scripts/test-upgrade-db.sh` depuis pgvector 0.8.1.
+- **Description des catégories** (F-24, issue #17) : description facultative par
+  catégorie (une ligne, 300 caractères au plus, validée par le serveur), saisie dans
+  **Paramètres › Catégories**. Elle suit le nom de la catégorie dans le catalogue envoyé
+  à l'IA (F-60), neutralisée comme les noms, pour départager des catégories voisines
+  (Information et Courrier, Quittance et Ticket de caisse…). Migration instantanée (une
+  colonne facultative). `gedeon-migrate-mayan` : section facultative `[categories]` du
+  fichier de correspondances, pour créer des catégories ou compléter leur description.
+  `metadata.json` est inchangé.
+
+### Modifié
+
+- Découpage d'un scan : les morceaux forment un envoi au lieu d'être regroupés dans un
+  nouveau dossier (option retirée ; `folder_title` n'est plus lu par l'API).
+- Reprise du fonds par lots : les références du catalogue sont figées à l'envoi de chaque
+  lot. Un catalogue modifié pendant la reprise ne fait plus renvoyer (ni repayer) les
+  requêtes ; un élément supprimé entre-temps est écarté de la proposition.
+- Accueil : « Derniers documents ajoutés » affiche la date du document au lieu de la date
+  d'ajout (#92). Liste des documents : la colonne « Date » suit le titre, et « Ajouté le »
+  passe en retrait, sans l'heure (visible en infobulle). Dans la corbeille, « Supprimé le »
+  reste en évidence.
+- **Auto-confirmation retenue avant les premiers contrôles** (issue #85) : après une
+  activation ou une reprise, un document qui serait auto-confirmé sans être tiré au sort
+  reste « non confirmé » tant que 20 contrôles (ou le premier palier, s'il est plus
+  court) ne sont pas validés. Il est réévalué en tâche de fond dès que ce nombre est
+  atteint. Un import massif n'est donc plus auto-confirmé avant le moindre contrôle.
+  L'avancement est affiché dans **Paramètres › Classement automatique**. La réévaluation
+  des documents non confirmés à la réactivation de l'auto-confirmation (issue #84) est
+  documentée et testée.
+- **Garde-fou de l'auto-confirmation** (issue #95) : il mesure l'erreur champ par champ
+  et ne suspend que sur la catégorie, le correspondant ou la date, au-delà du seuil en
+  pourcentage et à partir de 20 contrôles (et non plus sur un nombre d'erreurs fixe
+  ramené à 100 contrôles). Les étiquettes et les champs de la catégorie restent mesurés
+  et affichés, sans suspendre. Une valeur laissée vide puis remplie à la validation est
+  comptée à part (« manquante »), pas comme une erreur. Une étiquette **technique**
+  (nouvelle case du catalogue ; `gedeon-migrate-mayan` y range son étiquette de
+  provenance, issue #88) ou supprimée du catalogue depuis le tirage n'est pas mesurée.
+  Suspension douce : seuls les documents auto-confirmés redescendent à « non confirmé »,
+  ceux « à contrôler » le restent ; l'écran et l'alerte disent quel champ, à quel taux,
+  a déclenché la suspension. **Paramètres › Classement automatique** affiche la fenêtre
+  du garde-fou par champ, à côté des mesures depuis toujours.
+- File des tâches (issue #90) : la proposition de l'IA hérite de la priorité du
+  traitement du document. Un document déposé, scanné ou reçu n'attend plus la fin d'un
+  import pour être proposé par l'IA, puis auto-confirmé ou tiré « à contrôler ». En
+  arrière-plan, l'IA, le rattrapage et les réévaluations (reprise, réactivation, nouveau
+  palier) passent en priorité intermédiaire, devant l'OCR de masse.
+- Liste des documents (issue #101) : recherche en deux temps, liste sans fin et filtres
+  appliqués à l'affichage. Les résultats du plein texte s'affichent aussitôt ; ceux
+  trouvés seulement par le sens arrivent ensuite, à la suite, sans réordonner ce qui est
+  à l'écran. La pagination « Précédents / Suivants » laisse place à un chargement au
+  défilement, par lots de 50. Un filtre qui restreint la liste s'applique d'abord aux
+  documents déjà chargés, puis le serveur complète. Au retour depuis une fiche, la liste
+  et la position sont retrouvées. API : paramètre `meaning=true` (documents trouvés par
+  le sens seulement) ; la recherche hybride reste disponible.
+- `scripts/test-upgrade-db.sh` exige l'image à tester (`GEDEON_IMAGE`) ; `scripts/e2e.sh`
+  construit par défaut l'image `gedeon:e2e`, et non plus `gedeon:local`.
+
+### Corrigé
+
+- Garde-fou de l'auto-confirmation : après une reprise ou une réactivation, les erreurs
+  d'avant ne comptent plus (issue #87) ; elles la faisaient suspendre de nouveau à la
+  première validation. Les mesures « depuis toujours » les conservent.
+- Relecture des pages par l'IA : chaque page est rendue plus finement, recadrée sur son
+  contenu et, si l'impression est pâle, son contraste est renforcé avant la réduction à
+  1568 pixels. Un petit ticket scanné sur une page entière n'est plus illisible pour le
+  modèle (issue #5). L'aperçu indique ce qui a été fait et signale une page blanche, un
+  contenu très petit ou très pâle.
+- Relecture des pages : une réponse sans texte affiche « L'IA n'a pu lire aucun texte
+  sur ces pages (image trop petite ou trop pâle ?) » au lieu de « réponse non conforme
+  au format attendu ». Elle est journalisée à part (`nothing_read`) et n'est plus
+  comptée comme une erreur de format.
+- Fiche d'un document en écart avec l'IA : « Marquer comme examiné » enregistre d'abord
+  les modifications en cours, dont les propositions appliquées, au lieu de les perdre sans
+  avertissement (issue #6).
+- Classer un document en écart avec l'IA (« Classer et suivant », « Valider et suivant »,
+  « Enregistrer et classer », ou enregistrer un document déjà classé) efface l'écart : il
+  quitte le filtre « Écart avec l'IA ».
+- Relecture des pages : une page absente de la réponse de l'IA est signalée sur la fiche
+  et dans le journal, au lieu d'être ignorée sans le dire.
+- Relecture des pages : le texte relu validé est écrit dans `metadata.json` et n'est plus
+  perdu par une reconstruction sans sauvegarde (`gedeon rebuild`).
+- Relecture des pages : l'aperçu et le retour au texte de Tesseract refusent un document
+  dans la corbeille.
+
+### Sécurité
+
+- `SECURITY.md` : la QR-facture comptée comme preuve à 100 % est décrite comme risque
+  accepté (créancier et IBAN choisis par l'émetteur ; Gedeon n'exécute aucun paiement)
+  (#63).
+- Limitation des connexions (issue #59) : seuls les essais échoués comptent (10 par
+  adresse, 100 par préfixe /64 en IPv6, sur 5 minutes) ; un navigateur qui présente un
+  cookie d'appareil connu du compte n'est pas limité. Des utilisateurs derrière une même
+  adresse publique ne se bloquent plus les uns les autres.
+- Verrouillage par adresse (issue #60) : hors appareil connu, 5 échecs ne verrouillent
+  le compte que pour l'adresse d'origine (ou son /64). Un jeton d'appareil inconnu
+  présenté par le navigateur n'est plus adopté (un tiers ne peut plus en imposer un), et
+  un changement de mot de passe révoque les appareils connus.
+- Fichier retiré d'un document (issue #65) : placé dans la corbeille comme document à
+  part au lieu d'être effacé sur-le-champ ; le journal d'audit garde son nom, son
+  empreinte et le document créé dans la corbeille. Une erreur pendant le retrait ne
+  laisse plus de copie orpheline.
+- Son propre compte (issue #69) : les routes d'administration refusent de réinitialiser
+  le mot de passe ou la double authentification de l'administrateur connecté ; retirer la
+  double authentification d'un compte ferme ses sessions ; après 5 mots de passe actuels
+  faux, la session est fermée (`auth.session_closed_password_failures`).
+- Outils externes (OCR, rendu PDF, conversion HEIC) bornés (issue #29) : chacun est lancé
+  sous `prlimit`, avec 2 Gio de mémoire par processus (RLIMIT_DATA) et un temps de calcul
+  égal au délai de traitement ; `mem_limit` et `pids_limit` sur le serveur web et le
+  worker dans `compose.yaml`. Un document piégé fait échouer son traitement au lieu
+  d'épuiser la mémoire de l'hôte.
+- Images de plus de 100 Mpx refusées avant tout décodage : les dimensions sont lues dans
+  l'en-tête (PNG, JPEG, TIFF, WebP, HEIF), avec un message clair sur la fiche (issue #29).
+- Rendu des pages pour la QR-facture limité à 16 Mpx : la résolution baisse pour une page
+  démesurée (`MediaBox` de plusieurs mètres) ; les pages A4 et A3 sont rendues à 250 dpi
+  comme avant (issue #29).
+- Rendu des pages pour la QR-facture (issue #72) : `pdftoppm` rend la `CropBox`, celle
+  que mesure `pdfinfo`, et non la `MediaBox`, qui pouvait être bien plus grande et
+  déjouer le plafond de 16 Mpx ; le décodage du rendu est borné (côté de 16 384 pixels,
+  64 Mio). Les vignettes et images de pages rendent aussi la `CropBox`.
+- Images TIFF (issue #73) : les dimensions de chaque page sont lues quel que soit leur
+  type entier (BYTE, SLONG…), et une page dont la largeur ou la hauteur est illisible
+  fait refuser le fichier au lieu d'être ignorée.
+- Fichiers texte (issue #74) : examinés en entier au dépôt, et non sur leurs 8 premiers
+  Kio ; un caractère de contrôle (hors tabulation, sauts de ligne et de page) est refusé
+  aussi en UTF-8. L'encodage trouvé est enregistré en base et sert à afficher
+  l'original sans le relire ; le rendu PDF ne produit plus les lignes au-delà de la
+  limite de pages.
+- Boîtes IMAP, authentification de l'expéditeur (issues #61 et #62) : par défaut, un
+  message n'est importé que si le serveur de réception l'authentifie pour le domaine de
+  son `From` (`dmarc=pass` avec `header.from` égal à ce domaine, `spf=pass` avec
+  `smtp.mailfrom` aligné, ou `dkim=pass` avec `header.d` aligné) ; un `From` falsifié
+  envoyé depuis un domaine au SPF valide n'est plus accepté. Réglage par boîte,
+  modifiable par un administrateur dans l'interface (« Exiger un expéditeur
+  authentifié », activé par défaut) et journalisé. Dans tous les cas, un message à plusieurs
+  `From` ou plusieurs adresses, un `dmarc=pass` pour un autre domaine, et un en-tête du
+  serveur de confiance illisible (au lieu de passer à un en-tête plus bas) sont refusés.
+- Boîtes IMAP (issue #66) : le mot de passe enregistré ne suit plus un changement de
+  serveur, de port ou d'identifiant ; il doit être ressaisi, comme pour SMTP.
+- Dossiers surveillés (issue #64) : le sous-dossier est ouvert composant par composant,
+  relativement au descripteur du précédent et sans suivre de lien, au lieu d'un contrôle
+  par `canonicalize` suivi d'une ouverture par chemin : un composant intermédiaire
+  remplacé par un lien entre les deux n'est plus suivi.
+- Version OCR d'un fichier : son chemin est construit à partir du nom validé, comme celui
+  de l'original ; un nom invalide lu en base est refusé (issue #40).
+- Verrouillage d'un compte (issue #24) : un inconnu ne peut plus bloquer un compte en
+  permanence en envoyant un mot de passe faux chaque heure. Un navigateur qui s'est déjà
+  connecté avec succès au compte (« appareil connu », cookie d'un an) n'est pas concerné
+  par le verrou du compte ; il a son propre compteur. Les échecs sont oubliés 24 h après
+  le dernier, et chaque verrouillage est inscrit au journal d'audit
+  (`auth.account_locked`, `auth.device_locked`).
+- Connexion (issue #30) : en IPv6, la limitation des tentatives porte sur le préfixe /64
+  (un hôte peut changer d'adresse à volonté) ; au plus 4 vérifications de mot de passe
+  (Argon2id, 19 Mio chacune) en même temps, et une tentative qui attend plus de 10 s est
+  refusée (« serveur occupé »).
+- Activation de la double authentification (issue #31) : la confirmation est soumise à la
+  limitation des tentatives ; l'activation en attente expire après 10 minutes et est
+  abandonnée après 5 codes faux.
+- `X-Forwarded-For` (issue #32) : l'adresse est lue dans le **dernier** en-tête, et non
+  plus dans le premier, que le client peut écrire lui-même derrière un proxy qui ajoute
+  une ligne.
+- Sessions (issue #44) : se reconnecter depuis le même navigateur ferme l'ancienne
+  session ; changer de mot de passe, activer ou désactiver la double authentification
+  renouvelle le jeton de la session courante et son jeton anti-CSRF.
+- Secrets chiffrés liés à leur emplacement (issue #38) : la table, la colonne et la ligne
+  servent de donnée associée au chiffrement (ChaCha20-Poly1305). Un secret chiffré
+  recopié sur un autre compte ou dans une autre colonne (par exemple le secret TOTP d'un
+  compte sur celui d'un administrateur, ou la clé d'API à la place du mot de passe SMTP)
+  ne se déchiffre plus. Les secrets existants sont rechiffrés au démarrage, une seule
+  fois ; l'ancien format est ensuite refusé.
+- Mots de passe, clé d'API, haché du mot de passe, secrets TOTP et jeton anti-CSRF
+  masqués dans l'affichage de débogage des structures (issue #39) : une trace ou une
+  panique ne peut plus les écrire dans les journaux. Une erreur de téléchargement du
+  modèle sémantique ne contient plus l'adresse du miroir (ni d'éventuels identifiants).
+- Sauvegarde et restauration (issue #42) : les dossiers de travail (`/data/tmp/work-*`)
+  sont créés en 0700 et l'export de la base qu'ils contiennent en 0600, au lieu de
+  0755/0644. Les restes d'une sauvegarde interrompue sont supprimés au démarrage du worker
+  (comportement existant, désormais documenté).
+- Restauration (issue #41) : age n'authentifie pas l'émetteur d'une archive. Avant de
+  valider l'import, `gedeon restore` affiche la date de la sauvegarde, le nombre de
+  documents et les comptes administrateurs qu'elle contient, et demande confirmation ;
+  refusée, elle ne laisse rien en base ni sur disque. La reconstruction redétecte le type
+  MIME de chaque fichier d'après son contenu (un type inconnu est écarté, un type
+  différent corrigé et signalé). La documentation demande une archive venue d'un
+  emplacement de confiance.
+- **Image Docker et CI** (issue #35) : images de base `node`, `rust` et `debian` fixées par
+  leur empreinte d'index multi-architecture dans `docker/Dockerfile`, avec Dependabot
+  (`.github/dependabot.yml`, écosystèmes `docker` et `github-actions`) ; pnpm installé
+  par Corepack et vérifié par l'empreinte SHA-512 du champ `packageManager` de
+  `frontend/package.json` et `e2e/package.json` (pnpm 12 l'inscrit aussi dans
+  `pnpm-lock.yaml`), seule source de la version pour `pnpm/action-setup` ; version de
+  `cargo-audit` fixée dans la CI.
+- **CSP sans style en ligne** (issue #36) : `style-src 'self'` au lieu de
+  `'self' 'unsafe-inline'`, conformément à SECURITY.md. L'attribut `style=` de
+  `app.html` devient une classe ; celui de la zone d'annonce de SvelteKit
+  (`#svelte-announcer`) est converti au build en directives `style:` (CSSOM) ; page
+  d'erreur de dernier recours (`src/error.html`) sans `<style>`. Nouveau test de bout en
+  bout : aucune violation de la CSP sur les pages principales.
+- **HSTS** (issue #37) : `Strict-Transport-Security: max-age=31536000` émis quand le
+  cookie de session est sécurisé, sans écraser un en-tête déjà posé.
+- **Boîtes IMAP** : authentification de l'expéditeur plus stricte (issue #25). Seul
+  l'en-tête `Authentication-Results` du serveur de réception compte : celui du nouveau
+  réglage « serveur de confiance » (authserv-id), ou à défaut le plus haut du message ;
+  ceux que l'expéditeur ajoute lui-même sont ignorés. L'en-tête est analysé selon la
+  RFC 8601 au lieu d'une recherche de texte, et `dkim=pass` ne compte que si le domaine
+  signataire est aligné sur celui du `From`. Un faux en-tête ou une signature DKIM de son
+  propre domaine ne permet plus de faire importer un message usurpant un expéditeur
+  autorisé.
+- **Dossiers surveillés** : plus aucun lien symbolique suivi (issue #28). Sous-dossier
+  surveillé, `erreurs/` et `doublons/` refusés s'ils sont des liens, ou si le chemin sort
+  de la racine ; fichiers ouverts avec `O_NOFOLLOW` et contrôlés sur le descripteur ouvert
+  (fichier régulier, taille et date inchangées), ce qui ferme la course entre contrôle et
+  ouverture ; mise de côté sans écrasement (`renameat2(RENAME_NOREPLACE)`).
+- Auto-confirmation (issue #27) : l'IA et les méthodes de Gedeon qui lisent le même texte
+  ne comptent plus comme deux preuves indépendantes (seule la plus forte compte) ; la
+  catégorie et le correspondant d'un document auto-confirmé doivent être appuyés par une
+  règle, une QR-facture, la source d'arrivée, l'import ou un humain. La date, toujours
+  lue dans le texte, fait exception. SECURITY.md décrit désormais l'auto-confirmation,
+  ses seuils et le risque résiduel, au lieu d'affirmer que l'IA ne fait que pré-remplir.
+- Injection de prompt persistante par le catalogue (issue #26) : les alias proposés par
+  l'IA ne sont plus enregistrés ; un alias ne peut plus reprendre le nom ou l'alias d'un
+  autre correspondant ; un correspondant créé automatiquement et non revu n'est plus
+  recherché par son nom dans le texte ; le nom du créancier d'une QR-facture est borné
+  (70 caractères) et nettoyé ; le catalogue envoyé au modèle est encadré (`<catalogue>`),
+  neutralisé et signalé comme une donnée.
+- Prompt de l'IA (issue #43) : texte et noms normalisés en NFKC, caractères de format
+  invisibles retirés et balises fermantes neutralisées, y compris en pleine chasse ou
+  avec un chevron d'apparence voisine ; le titre (nom du fichier, objet du courriel) est
+  placé dans le bloc de données.
+- Prompt de l'IA (issue #71) : une balise fermante est aussi neutralisée quand des
+  marques invisibles (sélecteurs de variante, accents combinants, U+034F, remplissages
+  invisibles) séparent le chevron de « / », avec un sosie de « / » (U+2215, U+2044,
+  U+29F8…) ou avec « « », U+29FC ou U+2991. Le nom d'un correspondant créé ou renommé
+  ne peut plus reprendre, à l'identique (sans accents, casse ni espaces), le nom ou un
+  alias d'un autre ; la migration Mayan écarte de même un alias qui désigne déjà un
+  correspondant.
+- Règles de classement (issue #33) : 500 au plus ; expressions régulières compilées une
+  fois au lieu de l'être pour chaque document.
+- Règles de classement (issue #75) : le plafond de 500 tient aussi face à des créations
+  simultanées (compte et insertion sous verrou) ; le cache des expressions régulières du
+  worker ne garde que les motifs des règles en vigueur.
+- Adresses de l'API d'IA et du miroir du modèle sémantique (issue #34) : analysées au lieu
+  d'être comparées par préfixe ; `http://localhost:@hote.example/` (hôte réel ailleurs)
+  et toute partie « utilisateur:mot de passe » sont refusés.
+- Dockerfile : la directive `# syntax=docker/dockerfile:1`, une étiquette mobile que
+  BuildKit téléchargeait et exécutait comme analyseur, est retirée ; l'analyseur intégré
+  suffit (issue #68). Dependabot surveille aussi les images de `compose.yaml`.
+- SECURITY.md et la documentation décrivent exactement l'auto-confirmation et la reprise
+  par lots (issue #76) : la source d'arrivée ne fixe que des étiquettes et n'appuie ni la
+  catégorie ni le correspondant ; un niveau élevé de l'IA réglé au seuil ou au-dessus
+  laisse l'IA auto-confirmer seule ; la reprise par lots envoie tous les documents non
+  confirmés choisis par ses filtres, pas seulement le fonds migré.
+- Restauration (issue #70) : le résumé à confirmer affiche l'empreinte SHA-256 de
+  l'archive, que le worker journalise désormais à chaque sauvegarde (« sauvegarde
+  terminée », champ `sha256`), le nombre de documents réellement importés au lieu de
+  celui du manifeste, et une version débarrassée des caractères de contrôle (séquences
+  ANSI, retours à la ligne). La clé maîtresse (`--key-out`) et la configuration
+  (`--config-out`, 1 Mio au plus) ne sont écrites qu'après la confirmation ; le volume
+  extrait est borné par la place libre.
+- `gedeon backup keygen` (issue #67) : la documentation passe par `-o`, dans un dossier
+  monté, au lieu d'une redirection de la sortie standard, qui créait la clé privée
+  lisible par tous (umask) et pouvait la laisser dans le journal de Docker (pilotes
+  `journald`, `syslog`…). La variante par redirection ajoute `umask 077` et
+  `--log-driver none`.
+
 ## [0.0.2] - 2026-12-14
 
 Première version de la V2.
