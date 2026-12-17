@@ -209,9 +209,31 @@ pub async fn detach_file(
         created_by,
     )
     .await?;
-    documents::remove_file(pool, storage, id, file_id).await?;
+    if let Err(e) = documents::remove_file(pool, storage, id, file_id).await {
+        // Retrait refusé (retrait simultané d'un autre fichier, dernier fichier) : la
+        // copie ne doit pas rester comme un document de plus.
+        let _ = documents::purge(pool, storage, new_id).await;
+        return Err(e);
+    }
     // Reçu avec le document d'origine : même envoi.
     shipments::join(pool, storage, id, &[new_id]).await?;
+    Ok(new_id)
+}
+
+/// Retire un fichier d'un document sans l'effacer (issue #65) : il devient un
+/// document à part, placé aussitôt dans la corbeille. Seule la purge (vidage de la
+/// corbeille, administrateurs) l'efface du disque ; un éditeur ne peut donc pas
+/// effacer définitivement du contenu en fusionnant puis en retirant des fichiers.
+/// Retourne le document créé dans la corbeille.
+pub async fn remove_file_to_trash(
+    pool: &PgPool,
+    storage: &Storage,
+    id: Uuid,
+    file_id: Uuid,
+    removed_by: Option<Uuid>,
+) -> Result<Uuid> {
+    let new_id = detach_file(pool, storage, id, file_id, removed_by).await?;
+    documents::trash(pool, storage, new_id).await?;
     Ok(new_id)
 }
 

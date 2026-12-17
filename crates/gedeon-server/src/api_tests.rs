@@ -393,9 +393,12 @@ async fn appareil_connu_et_oubli_des_echecs(pool: PgPool) {
     );
 
     // Les échecs sont oubliés 24 h après le dernier.
+    // (Le client de test n'a pas d'adresse : sa source est « - ».)
     sqlx::query(
-        "UPDATE users SET failed_logins = 4, locked_until = NULL,
-         last_failed_login_at = now() - interval '25 hours' WHERE id = $1",
+        "INSERT INTO login_failures (user_id, source, failed_logins, last_failed_at)
+         VALUES ($1, '-', 4, now() - interval '25 hours')
+         ON CONFLICT (user_id, source) DO UPDATE SET failed_logins = 4, locked_until = NULL,
+           last_failed_at = now() - interval '25 hours'",
     )
     .bind(other.id)
     .execute(&pool)
@@ -404,12 +407,174 @@ async fn appareil_connu_et_oubli_des_echecs(pool: PgPool) {
     Client::new(&pool)
         .login("carl", "mauvais mot de passe", None)
         .await;
-    let failures: i32 = sqlx::query_scalar("SELECT failed_logins FROM users WHERE id = $1")
-        .bind(other.id)
+    let failures: i32 = sqlx::query_scalar(
+        "SELECT failed_logins FROM login_failures WHERE user_id = $1 AND source = '-'",
+    )
+    .bind(other.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(failures, 1);
+}
+
+/// Issue #60 : hors appareil connu, le verrou ne porte que sur l'adresse d'origine
+/// (ou son /64 en IPv6) ; un jeton d'appareil choisi par un tiers n'est pas adopté ;
+/// un changement de mot de passe oublie les appareils connus.
+#[sqlx::test(migrations = "../../migrations")]
+async fn verrou_par_adresse_hors_appareil_connu(pool: PgPool) {
+    use accounts::{Login, LoginContext};
+    use std::net::IpAddr;
+    let secrets = gedeon_core::crypto::SecretBox::from_bytes([7; 32]);
+    let bob = user(&pool, "bob", Role::Reader).await;
+    let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+    let try_login = |password: &'static str, addr: Option<IpAddr>, device: Option<&'static str>| {
+        let pool = pool.clone();
+        let secrets = &secrets;
+        async move {
+            accounts::authenticate(
+                &pool,
+                secrets,
+                "bob",
+                password,
+                None,
+                LoginContext { device, ip: addr },
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    for _ in 0..accounts::MAX_FAILED_LOGINS {
+        try_login("mauvais", ip("203.0.113.9"), None).await;
+    }
+    // L'adresse de l'attaquant est verrouillée, même avec le bon mot de passe…
+    assert!(matches!(
+        try_login(PASSWORD, ip("203.0.113.9"), None).await,
+        Login::Failed
+    ));
+    // Le compte est signalé comme verrouillé à l'administrateur…
+    let shown = accounts::get(&pool, bob.id).await.unwrap();
+    assert!(shown.locked_until.is_some());
+    // … mais l'adresse de l'utilisateur n'est pas bloquée.
+    assert!(matches!(
+        try_login(PASSWORD, ip("198.51.100.4"), None).await,
+        Login::Success(_)
+    ));
+    // IPv6 : tout le /64 partage le compteur.
+    for n in 0..accounts::MAX_FAILED_LOGINS {
+        try_login("mauvais", ip(&format!("2001:db8:1:2::{n:x}")), None).await;
+    }
+    assert!(matches!(
+        try_login(PASSWORD, ip("2001:db8:1:2::ffff"), None).await,
+        Login::Failed
+    ));
+    assert!(matches!(
+        try_login(PASSWORD, ip("2001:db8:1:3::1"), None).await,
+        Login::Success(_)
+    ));
+    let sources: Vec<String> =
+        sqlx::query_scalar("SELECT source FROM login_failures WHERE user_id = $1 ORDER BY source")
+            .bind(bob.id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(sources, ["2001:db8:1:2::/64", "203.0.113.9"]);
+
+    // Jeton d'appareil inconnu (posé par un tiers) : remplacé par un nouveau.
+    let planted = "jeton-pose-par-un-tiers-0123456789";
+    let token = accounts::remember_device(&pool, bob.id, Some(planted))
+        .await
+        .unwrap();
+    assert_ne!(token, planted);
+    assert!(
+        !accounts::is_known_device(&pool, "bob", Some(planted))
+            .await
+            .unwrap()
+    );
+    assert!(
+        accounts::is_known_device(&pool, "bob", Some(&token))
+            .await
+            .unwrap()
+    );
+    // Un jeton déjà connu est conservé.
+    assert_eq!(
+        accounts::remember_device(&pool, bob.id, Some(&token))
+            .await
+            .unwrap(),
+        token
+    );
+
+    // Changement de mot de passe : appareils connus et compteurs oubliés.
+    accounts::set_password(&pool, bob.id, "un autre mot de passe solide".into())
+        .await
+        .unwrap();
+    assert!(
+        !accounts::is_known_device(&pool, "bob", Some(&token))
+            .await
+            .unwrap()
+    );
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM login_failures WHERE user_id = $1")
+        .bind(bob.id)
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(failures, 1);
+    assert_eq!(left, 0);
+}
+
+/// Issue #69 : un administrateur ne réinitialise pas son propre mot de passe ni sa
+/// 2FA par les routes d'administration ; la session est fermée après trop de mots
+/// de passe actuels faux ; retirer la 2FA d'un compte ferme ses sessions.
+#[sqlx::test(migrations = "../../migrations")]
+async fn administration_de_son_propre_compte(pool: PgPool) {
+    let alice = user(&pool, "alice", Role::Admin).await;
+    let bob = user(&pool, "bob", Role::Reader).await;
+    let mut admin = Client::new(&pool);
+    admin.login("alice", PASSWORD, None).await;
+
+    let r = admin
+        .post(
+            &format!("/users/{}/password", alice.id),
+            json!({ "new_password": "nouveau mot de passe solide" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = admin
+        .send("DELETE", &format!("/users/{}/totp", alice.id), None, true)
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(
+        accounts::check_password(&accounts::get(&pool, alice.id).await.unwrap(), PASSWORD)
+            .await
+            .unwrap()
+    );
+
+    // Retrait de la 2FA de Bob : ses sessions sont fermées.
+    let mut b = Client::new(&pool);
+    b.login("bob", PASSWORD, None).await;
+    let r = admin
+        .send("DELETE", &format!("/users/{}/totp", bob.id), None, true)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(b.get("/auth/me").await.status, StatusCode::UNAUTHORIZED);
+
+    // Mots de passe actuels faux : la session est fermée au cinquième.
+    let wrong =
+        json!({ "current_password": "faux", "new_password": "nouveau mot de passe solide" });
+    for _ in 1..gedeon_core::sessions::MAX_PASSWORD_FAILURES {
+        let r = admin.post("/auth/password", wrong.clone()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.body["error"], "wrong_password");
+    }
+    let r = admin.post("/auth/password", wrong).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(admin.get("/auth/me").await.status, StatusCode::UNAUTHORIZED);
+    let closed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'auth.session_closed_password_failures'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(closed, 1);
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -1313,6 +1478,23 @@ async fn dossiers_liens_et_fichiers(pool: PgPool) {
             .status,
         StatusCode::BAD_REQUEST
     );
+    // Le fichier retiré n'est pas effacé (#65) : il est dans la corbeille, dans un
+    // document à part, et le journal garde son nom et son empreinte.
+    let trashed: (uuid::Uuid, String) = sqlx::query_as(
+        "SELECT d.id, f.original_name FROM documents d JOIN document_files f ON f.document_id = d.id
+         WHERE d.deleted_at IS NOT NULL AND f.original_name = 'verso.pdf'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let details: Value =
+        sqlx::query_scalar("SELECT details FROM audit_log WHERE action = 'document.file_removed'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(details["name"], "verso.pdf");
+    assert_eq!(details["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(details["trashed_document"], trashed.0.to_string());
 
     // Suppression du dossier : les documents restent.
     assert_eq!(

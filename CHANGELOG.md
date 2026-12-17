@@ -98,6 +98,20 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   documents. Un alias identique (sans accents, casse ni espaces) au nom ou à l'alias d'un
   autre correspondant est refusé. Au plus 500 règles de classement.
 
+- **Connexion par adresse** : une migration instantanée crée la table `login_failures`
+  (échecs par compte et adresse d'origine) et ajoute une colonne à `sessions`. Les
+  verrous en cours avant la mise à jour sont levés. Le verrouillage ne bloque plus le
+  compte entier, seulement l'adresse d'où viennent les échecs. Un changement de mot de
+  passe oblige désormais chaque navigateur à se reconnecter une fois pour redevenir
+  « appareil connu ».
+- **Administration des comptes** : un administrateur ne peut plus réinitialiser son
+  propre mot de passe ni retirer sa propre double authentification depuis la page des
+  utilisateurs ; il passe par **Mon compte** (mot de passe actuel demandé). Retirer la
+  double authentification d'un compte ferme désormais ses sessions.
+- **Retrait d'un fichier** : un fichier retiré d'un document n'est plus supprimé
+  aussitôt ; il part dans la corbeille comme un document à part et y suit le délai de
+  purge habituel.
+
 ### Ajouté
 
 - `.env.example` : modèle commenté du fichier `.env` (`cp .env.example .env`), avec
@@ -222,6 +236,22 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - `SECURITY.md` : la QR-facture comptée comme preuve à 100 % est décrite comme risque
   accepté (créancier et IBAN choisis par l'émetteur ; Gedeon n'exécute aucun paiement)
   (#63).
+- Limitation des connexions (issue #59) : seuls les essais échoués comptent (10 par
+  adresse, 100 par préfixe /64 en IPv6, sur 5 minutes) ; un navigateur qui présente un
+  cookie d'appareil connu du compte n'est pas limité. Des utilisateurs derrière une même
+  adresse publique ne se bloquent plus les uns les autres.
+- Verrouillage par adresse (issue #60) : hors appareil connu, 5 échecs ne verrouillent
+  le compte que pour l'adresse d'origine (ou son /64). Un jeton d'appareil inconnu
+  présenté par le navigateur n'est plus adopté (un tiers ne peut plus en imposer un), et
+  un changement de mot de passe révoque les appareils connus.
+- Fichier retiré d'un document (issue #65) : placé dans la corbeille comme document à
+  part au lieu d'être effacé sur-le-champ ; le journal d'audit garde son nom, son
+  empreinte et le document créé dans la corbeille. Une erreur pendant le retrait ne
+  laisse plus de copie orpheline.
+- Son propre compte (issue #69) : les routes d'administration refusent de réinitialiser
+  le mot de passe ou la double authentification de l'administrateur connecté ; retirer la
+  double authentification d'un compte ferme ses sessions ; après 5 mots de passe actuels
+  faux, la session est fermée (`auth.session_closed_password_failures`).
 - Outils externes (OCR, rendu PDF, conversion HEIC) bornés (issue #29) : chacun est lancé
   sous `prlimit`, avec 2 Gio de mémoire par processus (RLIMIT_DATA) et un temps de calcul
   égal au délai de traitement ; `mem_limit` et `pids_limit` sur le serveur web et le

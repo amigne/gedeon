@@ -53,9 +53,15 @@ async fn login(
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
-    rate_limit(&state, &client)?;
     let attempted: String = req.username.trim().chars().take(64).collect();
     let device = read_cookie(&headers, device_cookie_name(state.cookie_secure));
+    // Appareil déjà connecté avec succès au compte visé : dispensé de la limitation
+    // par adresse, qu'un autre appareil du même réseau pourrait épuiser (issue #59).
+    // Il garde son propre compteur d'échecs et son verrou.
+    let known = accounts::is_known_device(&state.pool, &req.username, device).await?;
+    if !known {
+        rate_limit(&state, &client)?;
+    }
     let outcome = accounts::authenticate(
         &state.pool,
         &state.secrets,
@@ -69,6 +75,10 @@ async fn login(
     )
     .await?;
 
+    if !known && matches!(outcome, Login::Success(_) | Login::TotpRequired) {
+        // Mot de passe juste : la tentative n'est pas un échec.
+        state.login_limiter.forgive(client.ip);
+    }
     match outcome {
         Login::Success(user) => {
             // Reconnexion depuis ce navigateur : l'ancienne session est fermée.
@@ -148,17 +158,35 @@ fn rate_limit(state: &AppState, client: &ClientInfo) -> ApiResult<()> {
 }
 
 /// Vérifie le mot de passe actuel du compte connecté, avec limitation des essais.
+/// Après [`sessions::MAX_PASSWORD_FAILURES`] mots de passe faux, la session est
+/// fermée : une session volée ne permet pas de chercher le mot de passe en
+/// changeant d'adresse (issue #69).
 async fn confirm_password(state: &AppState, auth: &Auth, password: &str) -> ApiResult<()> {
     rate_limit(state, &auth.client)?;
     if accounts::check_password(&auth.user, password).await? {
-        Ok(())
-    } else {
-        Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "wrong_password",
-            "mot de passe incorrect",
-        ))
+        state.login_limiter.forgive(auth.client.ip);
+        return Ok(());
     }
+    if sessions::password_failure(&state.pool, auth.session.id).await? {
+        audit::record(
+            &state.pool,
+            &auth.actor(),
+            "auth.session_closed_password_failures",
+            None,
+            json!({ "failures": sessions::MAX_PASSWORD_FAILURES }),
+        )
+        .await?;
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "trop de mots de passe incorrects : la session est fermée, reconnectez-vous",
+        ));
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "wrong_password",
+        "mot de passe incorrect",
+    ))
 }
 
 async fn logout(State(state): State<AppState>, auth: Auth) -> ApiResult<Response> {
@@ -334,6 +362,7 @@ async fn totp_confirm(
             "code incorrect",
         ));
     }
+    state.login_limiter.forgive(auth.client.ip);
     sessions::delete_for_user(&state.pool, auth.user.id, Some(auth.session.id)).await?;
     audit::record(
         &state.pool,

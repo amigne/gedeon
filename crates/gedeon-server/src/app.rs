@@ -67,7 +67,8 @@ impl AppState {
             instance_name: config.server.instance_name.as_str().into(),
             trust_forwarded_for: config.server.trust_forwarded_for,
             // 10 tentatives de connexion par adresse et par tranche de 5 minutes.
-            login_limiter: Arc::new(LoginLimiter::new(10, Duration::from_secs(300))),
+            // 10 échecs par adresse et 100 par /64 IPv6, sur 5 minutes (issue #59).
+            login_limiter: Arc::new(LoginLimiter::new(10, 100, Duration::from_secs(300))),
             storage: Storage::new(&config.storage.data_dir),
             max_file_bytes: config.storage.max_file_mb * 1024 * 1024,
             tools: Tools::new(&config.processing)?,
@@ -215,7 +216,7 @@ pub mod tests {
             cookie_secure: false,
             instance_name: "Gedeon".into(),
             trust_forwarded_for: false,
-            login_limiter: Arc::new(LoginLimiter::new(1000, Duration::from_secs(60))),
+            login_limiter: Arc::new(LoginLimiter::new(1000, 1000, Duration::from_secs(60))),
             storage: Storage::new(std::env::temp_dir().join("gedeon-test-unused")),
             max_file_bytes: 1024 * 1024,
             tools: Tools::new(&Default::default()).unwrap(),

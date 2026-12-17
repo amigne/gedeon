@@ -233,28 +233,42 @@ impl FromRequestParts<AppState> for Admin {
     }
 }
 
-/// Limite le nombre de tentatives de connexion par adresse IP
-/// (fenêtre glissante), en complément du verrouillage par compte. En IPv6, les
-/// adresses d'un même préfixe /64 (celui d'un hôte, qui peut en changer à volonté)
-/// sont comptées ensemble.
+/// Limite les tentatives de connexion **échouées** (fenêtre glissante), en complément
+/// du verrouillage par compte, à deux niveaux : par adresse exacte (`max`), et, en
+/// IPv6, par préfixe /64 (`max_prefix`, nettement plus haut). Le /64 est celui d'un
+/// réseau (tous les appareils d'un foyer en SLAAC le partagent) : un seuil commun bas
+/// laisserait un appareil du réseau bloquer les autres (issue #59), mais un plafond
+/// reste utile contre une rotation d'adresses dans le même /64 (issue #30).
+///
+/// Une tentative est comptée dès son arrivée (des requêtes simultanées ne passent pas
+/// toutes), puis rendue si elle réussit ([`LoginLimiter::forgive`]).
 pub struct LoginLimiter {
     max: usize,
+    max_prefix: usize,
     window: Duration,
-    hits: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    hits: Mutex<HashMap<LimitKey, VecDeque<Instant>>>,
+}
+
+/// Clé de limitation : adresse exacte, ou préfixe /64 d'une adresse IPv6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LimitKey {
+    Exact(IpAddr),
+    Prefix(std::net::Ipv6Addr),
 }
 
 impl LoginLimiter {
-    pub fn new(max: usize, window: Duration) -> Self {
+    pub fn new(max: usize, max_prefix: usize, window: Duration) -> Self {
         Self {
             max,
+            max_prefix,
             window,
             hits: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Enregistre une tentative ; retourne `false` si la limite est dépassée.
+    /// Enregistre une tentative ; retourne `false` si une limite est atteinte.
     pub fn check(&self, ip: Option<IpAddr>) -> bool {
-        let Some(ip) = ip.map(limit_key) else {
+        let Some(ip) = ip else {
             return true;
         };
         let now = Instant::now();
@@ -263,27 +277,66 @@ impl LoginLimiter {
         if hits.len() > 10_000 {
             hits.retain(|_, q| q.back().is_some_and(|t| now - *t < self.window));
         }
-        let q = hits.entry(ip).or_default();
-        while q.front().is_some_and(|t| now - *t >= self.window) {
-            q.pop_front();
+        let keys = limit_keys(ip);
+        for (key, max) in keys.iter().flatten() {
+            let q = hits.entry(*key).or_default();
+            while q.front().is_some_and(|t| now - *t >= self.window) {
+                q.pop_front();
+            }
+            if q.len() >= self.limit(*max) {
+                return false;
+            }
         }
-        if q.len() >= self.max {
-            return false;
+        for (key, _) in keys.iter().flatten() {
+            hits.entry(*key).or_default().push_back(now);
         }
-        q.push_back(now);
         true
+    }
+
+    /// Rend la dernière tentative de cette adresse (connexion réussie) : seuls les
+    /// échecs restent comptés.
+    pub fn forgive(&self, ip: Option<IpAddr>) {
+        let Some(ip) = ip else {
+            return;
+        };
+        let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, _) in limit_keys(ip).iter().flatten() {
+            if let Some(q) = hits.get_mut(key) {
+                q.pop_back();
+            }
+        }
+    }
+
+    fn limit(&self, level: Level) -> usize {
+        match level {
+            Level::Exact => self.max,
+            Level::Prefix => self.max_prefix,
+        }
     }
 }
 
-/// Clé de limitation : l'adresse IPv4, ou le préfixe /64 d'une adresse IPv6.
-fn limit_key(ip: IpAddr) -> IpAddr {
+#[derive(Debug, Clone, Copy)]
+enum Level {
+    Exact,
+    Prefix,
+}
+
+/// Clés d'une adresse : l'adresse exacte (une IPv4 transcrite en IPv6 est ramenée à
+/// l'IPv4), plus le préfixe /64 pour une IPv6.
+fn limit_keys(ip: IpAddr) -> [Option<(LimitKey, Level)>; 2] {
     match ip {
-        IpAddr::V4(_) => ip,
+        IpAddr::V4(_) => [Some((LimitKey::Exact(ip), Level::Exact)), None],
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(std::net::Ipv6Addr::from_bits(
-                v6.to_bits() & !((1u128 << 64) - 1),
-            )),
+            Some(v4) => [Some((LimitKey::Exact(IpAddr::V4(v4)), Level::Exact)), None],
+            None => [
+                Some((LimitKey::Exact(ip), Level::Exact)),
+                Some((
+                    LimitKey::Prefix(std::net::Ipv6Addr::from_bits(
+                        v6.to_bits() & !((1u128 << 64) - 1),
+                    )),
+                    Level::Prefix,
+                )),
+            ],
         },
     }
 }
@@ -315,25 +368,39 @@ mod tests {
 
     #[test]
     fn limitation_par_adresse() {
-        let l = LoginLimiter::new(2, Duration::from_secs(60));
+        let l = LoginLimiter::new(2, 10, Duration::from_secs(60));
         let ip = Some("10.0.0.1".parse().unwrap());
         assert!(l.check(ip) && l.check(ip));
         assert!(!l.check(ip));
         assert!(l.check(Some("10.0.0.2".parse().unwrap())));
+        // Une tentative réussie est rendue : seuls les échecs comptent.
+        let ok = Some("10.0.0.3".parse().unwrap());
+        for _ in 0..5 {
+            assert!(l.check(ok));
+            l.forgive(ok);
+        }
     }
 
     #[test]
     fn limitation_par_prefixe_ipv6() {
-        let l = LoginLimiter::new(2, Duration::from_secs(60));
-        assert!(l.check(Some("2001:db8:1:2::1".parse().unwrap())));
+        // Adresse exacte : 2 essais ; préfixe /64 : 3 essais.
+        let l = LoginLimiter::new(2, 3, Duration::from_secs(60));
+        let a = Some("2001:db8:1:2::1".parse().unwrap());
+        assert!(l.check(a) && l.check(a));
+        assert!(!l.check(a), "adresse exacte au plafond");
+        // Autre appareil du même /64 (issue #59) : pas bloqué par le premier…
         assert!(l.check(Some("2001:db8:1:2:aaaa::9".parse().unwrap())));
-        // Autre adresse du même /64 : refusée.
+        // … jusqu'au plafond du /64 (rotation d'adresses, issue #30).
         assert!(!l.check(Some("2001:db8:1:2:ffff:1:2:3".parse().unwrap())));
         assert!(l.check(Some("2001:db8:1:3::1".parse().unwrap())));
         // Adresse IPv4 transcrite en IPv6 : comptée comme l'IPv4.
-        let v4 = LoginLimiter::new(1, Duration::from_secs(60));
+        let v4 = LoginLimiter::new(1, 10, Duration::from_secs(60));
         assert!(v4.check(Some("10.0.0.1".parse().unwrap())));
         assert!(!v4.check(Some("::ffff:10.0.0.1".parse().unwrap())));
+        // L'adresse « réseau » du /64 n'est pas confondue avec le préfixe.
+        let l = LoginLimiter::new(1, 5, Duration::from_secs(60));
+        assert!(l.check(Some("2001:db8:9:9::".parse().unwrap())));
+        assert!(l.check(Some("2001:db8:9:9::1".parse().unwrap())));
     }
 
     #[test]

@@ -136,6 +136,27 @@ pub async fn delete_by_token(pool: &PgPool, token: &str) -> Result<()> {
     Ok(())
 }
 
+/// Mots de passe actuels faux tolérés par session (changement de mot de passe,
+/// double authentification) avant sa fermeture (issue #69).
+pub const MAX_PASSWORD_FAILURES: i32 = 5;
+
+/// Compte un mot de passe actuel faux pour la session ; à
+/// [`MAX_PASSWORD_FAILURES`], la ferme et retourne `true`.
+pub async fn password_failure(pool: &PgPool, id: Uuid) -> Result<bool> {
+    let failures: Option<i32> = sqlx::query_scalar(
+        "UPDATE sessions SET password_failures = password_failures + 1 WHERE id = $1
+         RETURNING password_failures",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    if failures.is_some_and(|n| n >= MAX_PASSWORD_FAILURES) {
+        delete(pool, id).await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub async fn delete(pool: &PgPool, id: Uuid) -> Result<()> {
     sqlx::query("DELETE FROM sessions WHERE id = $1")
         .bind(id)
