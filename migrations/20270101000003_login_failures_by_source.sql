@@ -11,7 +11,7 @@
 -- Retour en arrière, si besoin :
 --   DROP TABLE login_failures;
 --   ALTER TABLE sessions DROP COLUMN password_failures;
---   DELETE FROM _sqlx_migrations WHERE version = 20270101000002;
+--   DELETE FROM _sqlx_migrations WHERE version = 20270101000003;
 CREATE TABLE login_failures (
     user_id        uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     -- Adresse IPv4, préfixe /64 IPv6, ou « - » (adresse inconnue).
