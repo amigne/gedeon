@@ -204,6 +204,10 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Reprise du fonds par lots : les références du catalogue sont figées à l'envoi de chaque
   lot. Un catalogue modifié pendant la reprise ne fait plus renvoyer (ni repayer) les
   requêtes ; un élément supprimé entre-temps est écarté de la proposition.
+- Accueil : « Derniers documents ajoutés » affiche la date du document au lieu de la date
+  d'ajout (#92). Liste des documents : la colonne « Date » suit le titre, et « Ajouté le »
+  passe en retrait, sans l'heure (visible en infobulle). Dans la corbeille, « Supprimé le »
+  reste en évidence.
 - `scripts/test-upgrade-db.sh` exige l'image à tester (`GEDEON_IMAGE`) ; `scripts/e2e.sh`
   construit par défaut l'image `gedeon:e2e`, et non plus `gedeon:local`.
 

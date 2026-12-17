@@ -4,7 +4,7 @@
 		api,
 		Dropzone,
 		errorMessage,
-		formatDate,
+		formatDay,
 		query,
 		saved,
 		session,
@@ -205,7 +205,7 @@
 							<td class="thumb-col"><Thumb id={d.id} fileId={d.thumbnail_file_id} small /></td>
 							<td><a href="/documents/{d.id}">{d.title}</a></td>
 							<td class="muted">{statusLabels[d.status]}</td>
-							<td class="muted">{formatDate(d.created_at)}</td>
+							<td class="nowrap" title="Date du document">{formatDay(d.document_date) || '—'}</td>
 						</tr>
 					{/each}
 				</tbody>
@@ -262,5 +262,8 @@
 	}
 	.failed {
 		border-color: var(--danger);
+	}
+	.nowrap {
+		white-space: nowrap;
 	}
 </style>

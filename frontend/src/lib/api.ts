@@ -495,6 +495,11 @@ export function formatDate(iso: string): string {
 	return new Date(iso).toLocaleString('fr-CH', { dateStyle: 'short', timeStyle: 'short' });
 }
 
+/** Date seule (sans l'heure) d'un horodatage, au format court suisse. */
+export function formatDateOnly(iso: string): string {
+	return new Date(iso).toLocaleDateString('fr-CH', { dateStyle: 'short' });
+}
+
 /** Échéance d'un document (F-50). */
 export interface Deadline {
 	document_id: string;
