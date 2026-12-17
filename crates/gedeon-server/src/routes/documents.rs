@@ -55,6 +55,14 @@ async fn list(
 ) -> ApiResult<Json<Page>> {
     let q = f.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
     let (Some(q), Some(enc)) = (q, s.semantic.as_ref().filter(|e| e.available())) else {
+        // Second temps sans recherche ni modèle : rien à ajouter.
+        if f.meaning {
+            return Ok(Json(documents::Page {
+                total: 0,
+                items: Vec::new(),
+                semantic: None,
+            }));
+        }
         return Ok(Json(documents::list(&s.pool, &f).await?));
     };
     if f.semantic == Some(false) {
@@ -79,6 +87,17 @@ async fn list(
             None
         }
     };
+    // Second temps de la recherche (issue #101) : documents trouvés par le sens seul.
+    if f.meaning {
+        return Ok(Json(match vector {
+            Some(v) => documents::list_meaning(&s.pool, &f, &v).await?,
+            None => documents::Page {
+                total: 0,
+                items: Vec::new(),
+                semantic: Some(false),
+            },
+        }));
+    }
     let mut page = documents::list_with(&s.pool, &f, vector.as_ref()).await?;
     page.semantic = vector.is_some().then_some(true);
     Ok(Json(page))

@@ -1,7 +1,9 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
+	import { tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
+	import type { Snapshot } from './$types';
 	import {
 		api,
 		ask,
@@ -14,6 +16,8 @@
 		formatDay,
 		highlight,
 		listQuery,
+		matches,
+		narrows,
 		query,
 		saved,
 		queue,
@@ -24,7 +28,9 @@
 		type BulkResult,
 		type DocumentDetail,
 		type DocumentPage,
+		type DocumentSummary,
 		type Folder,
+		type ListFilters,
 		EmailDialog
 	} from '#lib';
 
@@ -55,8 +61,7 @@
 		field_value: params.get('field_value') ?? '',
 		q: params.get('q') ?? '',
 		sort: params.get('sort') ?? '',
-		semantic: params.get('semantic') ?? '',
-		offset: Number(params.get('offset') ?? 0)
+		semantic: params.get('semantic') ?? ''
 	});
 	let selectedTags = $derived(filters.tags ? filters.tags.split(',').filter(Boolean) : []);
 	let advancedCount = $derived(
@@ -71,14 +76,28 @@
 	let currentQuery = $derived(listQuery(params));
 	let hasFilters = $derived(currentQuery.replace(/(^|&)sort=[^&]*/g, '') !== '');
 
-	let result = $state<DocumentPage>({ total: 0, items: [] });
+	// Liste sans fin (issue #101) : documents du plein texte (ou de la liste simple),
+	// puis, une fois ceux-ci épuisés, ceux trouvés par le sens seulement.
+	let textItems = $state<DocumentSummary[]>([]);
+	let textTotal = $state(0);
+	let meaningItems = $state<DocumentSummary[]>([]);
+	/** Second temps : `null` hors recherche par le sens ou en attente. */
+	let meaningTotal = $state<number | null>(null);
+	/** Position côté serveur du second temps (documents déjà demandés). */
+	let meaningOffset = $state(0);
+	let meaningPending = $state(false);
+	/** Recherche par le sens disponible (modèle chargé). */
+	let semanticAvail = $state(false);
+	let textDone = $derived(textItems.length >= textTotal);
+	let items = $derived(textDone ? [...textItems, ...meaningItems] : textItems);
+	let more = $derived(!textDone || (meaningTotal !== null && meaningOffset < meaningTotal));
 	let done = $derived(params.get('done'));
 	let loading = $state(true);
 	let error = $state('');
 	let notice = $state('');
 
 	function setFilter(changes: Record<string, string | boolean | number>) {
-		const next: Record<string, string | boolean | number | null> = { ...filters, offset: 0, ...changes };
+		const next: Record<string, string | boolean | number | null> = { ...filters, ...changes };
 		for (const k of Object.keys(next)) if (next[k] === '' || next[k] === false || next[k] === 0) next[k] = null;
 		goto(`/documents${query(next)}`, { reset: false });
 	}
@@ -131,7 +150,7 @@
 	async function emptyTrash() {
 		const ok = await ask({
 			title: 'Vider la corbeille ?',
-			message: `Les ${result.total} document(s) de la corbeille et leurs fichiers seront supprimés définitivement. Cette action est irréversible.`,
+			message: `Les ${textTotal} document(s) de la corbeille et leurs fichiers seront supprimés définitivement. Cette action est irréversible.`,
 			confirmLabel: 'Vider la corbeille',
 			danger: true
 		});
@@ -147,35 +166,237 @@
 
 	// Documents tirés au sort pour contrôle : mis en avant hors de leur onglet.
 	let toCheck = $state(0);
+	// Jeton de la liste en cours : une réponse arrivée après un changement de recherche
+	// ou de filtre est ignorée.
+	let gen = 0;
+	let busy = false;
+	/** Filtres de la liste affichée. */
+	let shown: ListFilters | null = null;
+
+	/** Premier temps d'une recherche (plein texte seul, affiché aussitôt) ou liste simple. */
+	function request(extra: Record<string, string | number | boolean>) {
+		return api.get<DocumentPage>(
+			`/documents${query({ ...filters, semantic: filters.q ? 'false' : '', limit: PAGE_SIZE, ...extra })}`
+		);
+	}
+
+	function withoutDuplicates(list: DocumentSummary[], add: DocumentSummary[]) {
+		const known = new Set(list.map((d) => d.id));
+		return [...list, ...add.filter((d) => !known.has(d.id))];
+	}
+
+	/** Second temps : documents trouvés par le sens seulement, à partir de `offset`. */
+	async function loadMeaning(g: number, offset: number) {
+		meaningPending = true;
+		try {
+			const r = await api.get<DocumentPage>(
+				`/documents${query({ ...filters, semantic: '', meaning: true, limit: PAGE_SIZE, offset })}`
+			);
+			if (g !== gen) return;
+			const known = new Set(textItems.map((d) => d.id));
+			meaningItems = withoutDuplicates(
+				meaningItems,
+				r.items.filter((d) => !known.has(d.id))
+			);
+			meaningOffset = offset + r.items.length;
+			meaningTotal = r.items.length ? r.total : meaningOffset;
+		} catch {
+			if (g === gen) meaningTotal = meaningTotal ?? 0;
+		} finally {
+			if (g === gen) meaningPending = false;
+		}
+	}
+
+	/** Nouvelle liste depuis le serveur. */
 	async function load() {
+		const g = ++gen;
+		shown = { ...filters };
 		loading = true;
+		busy = false;
+		textItems = [];
+		textTotal = 0;
+		meaningItems = [];
+		meaningTotal = null;
+		meaningOffset = 0;
+		meaningPending = false;
+		// Second temps en parallèle ; ses documents s'affichent à la suite du plein texte.
+		if (filters.q && filters.semantic !== 'false') loadMeaning(g, 0);
 		try {
 			const [r, s] = await Promise.all([
-				api.get<DocumentPage>(`/documents${query({ ...filters, limit: PAGE_SIZE })}`),
+				request({}),
 				api.get<DocumentPage>('/documents?status=sample&limit=1').catch(() => null)
 			]);
-			result = r;
+			if (g !== gen) return;
+			textItems = r.items;
+			textTotal = r.total;
+			semanticAvail = r.semantic !== undefined;
 			toCheck = s?.total ?? 0;
 			error = '';
 		} catch (e) {
-			error = errorMessage(e);
+			if (g === gen) error = errorMessage(e);
 		} finally {
-			loading = false;
+			if (g === gen) loading = false;
+		}
+		if (g === gen) {
+			await tick();
+			checkSentinel();
 		}
 	}
+
+	/** Suite de la liste, au défilement. */
+	async function loadMore() {
+		if (busy || loading || !more) return;
+		const g = gen;
+		busy = true;
+		try {
+			if (!textDone) {
+				const r = await request({ offset: textItems.length });
+				if (g !== gen) return;
+				textItems = withoutDuplicates(textItems, r.items);
+				textTotal = r.items.length ? r.total : textItems.length;
+			} else if (!meaningPending) {
+				await loadMeaning(g, meaningOffset);
+			}
+		} catch (e) {
+			if (g === gen) error = errorMessage(e);
+		} finally {
+			if (g === gen) busy = false;
+		}
+		if (g === gen) {
+			await tick();
+			checkSentinel();
+		}
+	}
+
+	/**
+	 * Filtre qui restreint la liste : appliqué tout de suite aux documents déjà chargés,
+	 * qui sont le début exact de la nouvelle liste ; la suite (et le nombre réel de
+	 * résultats) est ensuite demandée au serveur avec ce filtre.
+	 */
+	async function narrow() {
+		const g = ++gen;
+		shown = { ...filters };
+		busy = true;
+		textItems = textItems.filter((d) => matches(d, filters));
+		meaningItems = meaningItems.filter((d) => matches(d, filters));
+		meaningOffset = meaningItems.length;
+		// Second temps actif (ou en cours) : repris avec le filtre.
+		const meaning = meaningTotal !== null || meaningPending;
+		meaningPending = false;
+		try {
+			const r = await request({ offset: textItems.length });
+			if (g !== gen) return;
+			textItems = withoutDuplicates(textItems, r.items);
+			textTotal = Math.max(r.total, textItems.length);
+			if (meaning) await loadMeaning(g, meaningOffset);
+		} catch (e) {
+			if (g === gen) error = errorMessage(e);
+		} finally {
+			if (g === gen) busy = false;
+		}
+		if (g === gen) {
+			await tick();
+			checkSentinel();
+		}
+	}
+
+	// Sentinelle en bas du tableau : la suite se charge à son approche.
+	let sentinel = $state<HTMLElement | null>(null);
+	function checkSentinel() {
+		if (sentinel && sentinel.getBoundingClientRect().top < window.innerHeight + 400) loadMore();
+	}
+	$effect(() => {
+		if (!sentinel) return;
+		const o = new IntersectionObserver((e) => e.some((x) => x.isIntersecting) && loadMore(), {
+			rootMargin: '400px'
+		});
+		o.observe(sentinel);
+		return () => o.disconnect();
+	});
+
+	// Retour arrière depuis une fiche : liste chargée et position de défilement retrouvées.
+	let restoredKey: string | null = null;
+	interface Saved {
+		key: string;
+		textItems: DocumentSummary[];
+		textTotal: number;
+		meaningItems: DocumentSummary[];
+		meaningTotal: number | null;
+		meaningOffset: number;
+		semanticAvail: boolean;
+		toCheck: number;
+		y: number;
+	}
+	export const snapshot: Snapshot<Saved> = {
+		capture: () => ({
+			key: currentQuery,
+			textItems: $state.snapshot(textItems),
+			textTotal,
+			meaningItems: $state.snapshot(meaningItems),
+			meaningTotal,
+			meaningOffset,
+			semanticAvail,
+			toCheck,
+			y: window.scrollY
+		}),
+		restore: (v) => {
+			if (v.key !== currentQuery) return;
+			gen++;
+			restoredKey = v.key;
+			shown = { ...filters };
+			textItems = v.textItems;
+			textTotal = v.textTotal;
+			meaningItems = v.meaningItems;
+			meaningTotal = v.meaningTotal;
+			meaningOffset = v.meaningOffset;
+			semanticAvail = v.semanticAvail;
+			toCheck = v.toCheck;
+			loading = false;
+			meaningPending = false;
+			busy = false;
+			// Position retrouvée, puis documents remis à jour en silence (modifiés depuis
+			// la fiche, ou page rechargée).
+			tick().then(() => {
+				window.scrollTo(0, v.y);
+				refresh();
+			});
+		}
+	};
 
 	$effect(() => {
 		catalog.load().catch((e) => (error = errorMessage(e)));
 	});
 	$effect(() => {
-		void filters;
-		load();
+		const f = filters;
+		untrack(() => {
+			// Liste retrouvée au retour arrière : rien à recharger.
+			if (restoredKey !== null && restoredKey === currentQuery) {
+				restoredKey = null;
+				shown = { ...f };
+				return;
+			}
+			restoredKey = null;
+			if (shown && !loading && narrows(shown, f)) narrow();
+			else load();
+		});
 	});
 
-	// Tant que des documents sont en traitement, la liste se met à jour toute seule.
+	// Tant que des documents sont en traitement, la liste déjà chargée se met à jour
+	// toute seule, sans revenir en haut.
+	async function refresh() {
+		const g = gen;
+		try {
+			const r = await request({ limit: Math.min(Math.max(textItems.length, PAGE_SIZE), 500) });
+			if (g !== gen) return;
+			textItems = r.items;
+			textTotal = r.total;
+		} catch {
+			/* nouvel essai au prochain passage */
+		}
+	}
 	$effect(() => {
-		if (!result.items.some((d) => d.processing_pending)) return;
-		const t = setTimeout(load, 4000);
+		if (!items.some((d) => d.processing_pending)) return;
+		const t = setTimeout(refresh, 4000);
 		return () => clearTimeout(t);
 	});
 
@@ -204,10 +425,10 @@
 	const MAX_EMAIL = 50;
 	let emailIds = $state<string[] | null>(null);
 	let zipUrl = $derived(`/api/v1/documents/archive?ids=${[...selected].join(',')}`);
-	let allSelected = $derived(result.items.length > 0 && result.items.every((d) => selected.has(d.id)));
+	let allSelected = $derived(items.length > 0 && items.every((d) => selected.has(d.id)));
 	function toggleAll() {
-		if (allSelected) for (const d of result.items) selected.delete(d.id);
-		else for (const d of result.items) selected.add(d.id);
+		if (allSelected) for (const d of items) selected.delete(d.id);
+		else for (const d of items) selected.add(d.id);
 	}
 	$effect(() => {
 		void filters;
@@ -253,7 +474,7 @@
 	}
 
 	async function mergeSelected() {
-		const docs = result.items.filter((d) => selected.has(d.id));
+		const docs = items.filter((d) => selected.has(d.id));
 		if (docs.length < 2) return;
 		const [target, ...sources] = docs;
 		const ok = await ask({
@@ -316,8 +537,8 @@
 
 {#if done === 'unconfirmed' || done === 'sample'}
 	<p class="success">
-		{done === 'unconfirmed' ? 'Plus aucun document non confirmé' : 'Plus aucun document à contrôler'}{result.total
-			? ` (hors documents passés : ${result.total} restant${result.total > 1 ? 's' : ''})`
+		{done === 'unconfirmed' ? 'Plus aucun document non confirmé' : 'Plus aucun document à contrôler'}{textTotal
+			? ` (hors documents passés : ${textTotal} restant${textTotal > 1 ? 's' : ''})`
 			: ''}.
 	</p>
 {/if}
@@ -358,10 +579,10 @@
 </div>
 
 <div class="row filters">
-	{#if isAdmin && filters.trash && result.total}
+	{#if isAdmin && filters.trash && textTotal}
 		<button class="danger" onclick={emptyTrash}>Vider la corbeille</button>
 	{/if}
-	{#if canWrite && queue.isQueueMode(filters.status) && !filters.trash && result.total}
+	{#if canWrite && queue.isQueueMode(filters.status) && !filters.trash && textTotal}
 		<button onclick={() => startQueue(filters.status as queue.QueueMode)}
 			>{filters.status === 'unconfirmed' ? 'Classer un par un' : 'Contrôler un par un'}</button
 		>
@@ -411,7 +632,7 @@
 		<option value="title">Titre</option>
 		<option value="added_asc">Ajout ancien</option>
 	</select>
-	{#if filters.q && result.semantic !== undefined}
+	{#if filters.q && semanticAvail}
 		<label
 			class="inline semantic"
 			title="Trouve aussi les documents proches par le sens, sans les mots cherchés. Décochée : plein texte seul."
@@ -634,9 +855,15 @@
 
 <div class="card table-wrap">
 	<p class="muted count">
-		{loading ? 'Chargement…' : `${result.total} document${result.total > 1 ? 's' : ''}`}
+		{#if loading}
+			Chargement…
+		{:else}
+			{textTotal} document{textTotal > 1 ? 's' : ''}{#if meaningTotal}
+				+ {meaningTotal} par le sens{#if !textDone}, à la suite{/if}{/if}{#if meaningPending}
+				· recherche par le sens…{/if}
+		{/if}
 	</p>
-	{#if result.items.length}
+	{#if items.length}
 		<table>
 			<thead>
 				<tr>
@@ -655,7 +882,7 @@
 				</tr>
 			</thead>
 			<tbody>
-				{#each result.items as d (d.id)}
+				{#each items as d (d.id)}
 					<tr class:selected={selected.has(d.id)}>
 						{#if selectable}
 							<td class="check-col"
@@ -704,23 +931,8 @@
 			</tbody>
 		</table>
 	{/if}
-	{#if result.total > PAGE_SIZE}
-		<div class="row pager">
-			<button
-				class="secondary small"
-				disabled={filters.offset === 0}
-				onclick={() => setFilter({ offset: Math.max(0, filters.offset - PAGE_SIZE) })}
-				>Précédents</button
-			>
-			<span class="muted"
-				>{filters.offset + 1}–{Math.min(filters.offset + PAGE_SIZE, result.total)} sur {result.total}</span
-			>
-			<button
-				class="secondary small"
-				disabled={filters.offset + PAGE_SIZE >= result.total}
-				onclick={() => setFilter({ offset: filters.offset + PAGE_SIZE })}>Suivants</button
-			>
-		</div>
+	{#if more}
+		<p class="muted more" bind:this={sentinel}>Chargement de la suite…</p>
 	{/if}
 </div>
 
@@ -845,9 +1057,9 @@
 	.bulk .row + .row {
 		margin-top: 0.5rem;
 	}
-	.pager {
-		justify-content: center;
-		margin-top: 0.75rem;
+	.more {
+		text-align: center;
+		margin: 0.75rem 0 0;
 	}
 	.to-check {
 		justify-content: space-between;

@@ -5248,10 +5248,44 @@ async fn recherche_hybride(pool: PgPool) {
     let r = c.get("/documents?q=zzzz%20qqqq").await;
     assert_eq!(r.body["total"], 0);
 
+    // Recherche en deux temps (issue #101) : le second temps ne renvoie que les
+    // documents trouvés par le sens et pas par le plein texte.
+    let first = c.get("/documents?q=transport&semantic=false").await;
+    let first = titles(&first.body);
+    assert!(first.contains(&"Transport scolaire".to_owned()));
+    let second = c.get("/documents?q=transatlantique&meaning=true").await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.body);
+    assert_eq!(second.body["semantic"], true);
+    let mut found = titles(&second.body);
+    found.sort();
+    assert_eq!(found, ["Garage du Lac", "Transport scolaire"]);
+    // « transport » : ce que trouve le plein texte n'est pas renvoyé une seconde fois.
+    let r = c.get("/documents?q=transport&meaning=true").await;
+    assert!(
+        titles(&r.body).iter().all(|t| !first.contains(t)),
+        "{}",
+        r.body
+    );
+    // Filtres et pagination appliqués au second temps.
+    let r = c
+        .get("/documents?q=transatlantique&meaning=true&status=confirmed")
+        .await;
+    assert_eq!(r.body["total"], 0);
+    let r = c
+        .get("/documents?q=transatlantique&meaning=true&sort=title&limit=1&offset=1")
+        .await;
+    assert_eq!(
+        (r.body["total"].clone(), titles(&r.body)),
+        (json!(2), vec!["Transport scolaire".to_owned()])
+    );
+
     // Sans modèle : plein texte seul, sans indication.
     let mut plain = Client::with_state(test_state_with_storage(pool.clone(), dir.path()));
     plain.login("lea", PASSWORD, None).await;
     let r = plain.get("/documents?q=transatlantique").await;
+    assert_eq!(r.body["total"], 0);
+    assert!(r.body.get("semantic").is_none());
+    let r = plain.get("/documents?q=transatlantique&meaning=true").await;
     assert_eq!(r.body["total"], 0);
     assert!(r.body.get("semantic").is_none());
 
