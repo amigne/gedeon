@@ -6181,9 +6181,13 @@ async fn ia_proposition_automatique_apres_traitement(pool: PgPool) {
         .unwrap();
 
     for id in old.iter().chain(&ids) {
-        gedeon_core::ai::after_processing(&pool, id.parse().unwrap())
-            .await
-            .unwrap();
+        gedeon_core::ai::after_processing(
+            &pool,
+            id.parse().unwrap(),
+            gedeon_core::jobs::PRIORITY_BACKGROUND,
+        )
+        .await
+        .unwrap();
     }
     // Tout nouveau document avec du texte, migration comprise (F-64).
     let mut queued: Vec<String> = sqlx::query_scalar(
@@ -6266,7 +6270,7 @@ async fn ia_proposition_automatique_apres_traitement(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    gedeon_core::ai::after_processing(&pool, next_id)
+    gedeon_core::ai::after_processing(&pool, next_id, gedeon_core::jobs::PRIORITY_BACKGROUND)
         .await
         .unwrap();
     let queued = |pool: PgPool| async move {
@@ -8250,7 +8254,27 @@ async fn f64_ia_niveaux_et_attente(pool: PgPool) {
     .unwrap();
     let storage = gedeon_core::storage::Storage::new(dir.path());
     let id0: uuid::Uuid = ids[0].parse().unwrap();
-    gedeon_core::ai::after_processing(&pool, id0).await.unwrap();
+    gedeon_core::ai::after_processing(&pool, id0, gedeon_core::jobs::PRIORITY_INTERACTIVE)
+        .await
+        .unwrap();
+    // Document déposé : sa proposition de l'IA reste interactive (issue #90).
+    let ai_priority = |id: uuid::Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i16>(
+                "SELECT priority FROM jobs WHERE kind = 'ai_classify' AND document_id = $1
+                 AND status = 'queued'",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        ai_priority(id0).await,
+        gedeon_core::jobs::PRIORITY_INTERACTIVE
+    );
     gedeon_core::candidates::recompute(&pool, &storage, id0)
         .await
         .unwrap();
@@ -8293,9 +8317,18 @@ async fn f64_ia_niveaux_et_attente(pool: PgPool) {
         (1, "Garage du Port", "moyen"),
         (2, "Boulangerie Dupain", "faible"),
     ] {
-        gedeon_core::ai::after_processing(&pool, ids[i].parse().unwrap())
-            .await
-            .unwrap();
+        gedeon_core::ai::after_processing(
+            &pool,
+            ids[i].parse().unwrap(),
+            gedeon_core::jobs::PRIORITY_BACKGROUND,
+        )
+        .await
+        .unwrap();
+        // Traitement en arrière-plan : la suite passe avant l'OCR de masse (issue #90).
+        assert_eq!(
+            ai_priority(ids[i].parse().unwrap()).await,
+            gedeon_core::jobs::PRIORITY_FOLLOW_UP
+        );
         fake.push(fake_ai::answer(&new_corr(name, level)));
         run(1).await;
     }
@@ -8333,9 +8366,13 @@ async fn f64_ia_niveaux_et_attente(pool: PgPool) {
     assert_eq!(origin, "ai");
 
     // 3. « Aucun correspondant » affirmé : candidat « aucune valeur ».
-    gedeon_core::ai::after_processing(&pool, ids[3].parse().unwrap())
-        .await
-        .unwrap();
+    gedeon_core::ai::after_processing(
+        &pool,
+        ids[3].parse().unwrap(),
+        gedeon_core::jobs::PRIORITY_BACKGROUND,
+    )
+    .await
+    .unwrap();
     fake.push(fake_ai::answer(
         r#"{"category":"","correspondent":"AUCUN","new_correspondent":{"name":"","aliases":[]},
         "document_date":"","confidence":{"category":"faible","correspondent":"élevé",
@@ -8361,7 +8398,9 @@ async fn f64_ia_niveaux_et_attente(pool: PgPool) {
     .await;
     let id4: uuid::Uuid = ids[4].parse().unwrap();
     assert!(!gedeon_core::ai::wants_auto(&pool, id4).await.unwrap());
-    gedeon_core::ai::after_processing(&pool, id4).await.unwrap();
+    gedeon_core::ai::after_processing(&pool, id4, gedeon_core::jobs::PRIORITY_BACKGROUND)
+        .await
+        .unwrap();
     assert_eq!(
         a.get(&format!("/documents/{}", ids[4])).await.body["ai_pending"],
         false

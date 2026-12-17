@@ -50,7 +50,7 @@ impl Processor {
 
     pub async fn run(&self, job: &Job) -> Result<()> {
         match (job.kind.as_str(), job.document_id) {
-            (jobs::PROCESS_DOCUMENT, Some(id)) => self.process_document(id).await,
+            (jobs::PROCESS_DOCUMENT, Some(id)) => self.process_document(id, job.priority).await,
             (jobs::AI_CLASSIFY, Some(id)) => match &self.ai {
                 Some(ai) => {
                     if let Err(e) = ai.run_job(&self.pool, id).await {
@@ -104,7 +104,8 @@ impl Processor {
         }
     }
 
-    pub async fn process_document(&self, id: Uuid) -> Result<()> {
+    /// `priority` : celle de la tâche, transmise à la proposition de l'IA qui suit.
+    pub async fn process_document(&self, id: Uuid, priority: i16) -> Result<()> {
         let doc = match documents::get(&self.pool, id).await {
             Ok(d) => d,
             // Document purgé entre-temps : rien à faire.
@@ -177,7 +178,7 @@ impl Processor {
             semantic::apply_neighbor_suggestions(&self.pool, id).await?;
         }
         // Proposition de l'IA : mise en file si besoin.
-        ai::after_processing(&self.pool, id).await?;
+        ai::after_processing(&self.pool, id, priority).await?;
         // Valeur retenue et état (metadata.json compris).
         candidates::recompute(&self.pool, &self.storage, id).await?;
 

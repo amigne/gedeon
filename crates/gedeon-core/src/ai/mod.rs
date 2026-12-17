@@ -650,7 +650,7 @@ pub async fn catch_up(pool: &PgPool) -> Result<u64> {
         .fetch_all(pool)
         .await?;
         for id in &ids {
-            jobs::enqueue(pool, jobs::RECOMPUTE, *id, jobs::PRIORITY_BACKGROUND).await?;
+            jobs::enqueue(pool, jobs::RECOMPUTE, *id, jobs::PRIORITY_FOLLOW_UP).await?;
         }
         return Ok(0);
     }
@@ -675,7 +675,7 @@ pub async fn catch_up(pool: &PgPool) -> Result<u64> {
          ON CONFLICT (kind, document_id) WHERE status = 'queued' DO NOTHING",
     )
     .bind(jobs::AI_CLASSIFY)
-    .bind(jobs::PRIORITY_BACKGROUND)
+    .bind(jobs::PRIORITY_FOLLOW_UP)
     .execute(pool)
     .await?
     .rows_affected())
@@ -1331,16 +1331,17 @@ pub async fn wants_auto(pool: &PgPool, id: Uuid) -> Result<bool> {
 }
 
 /// Après le traitement d'un document : proposition automatique attendue si besoin
-/// (l'état n'est calculé qu'après la réponse) ; mise en file à basse priorité, sauf
-/// plafond atteint (« en attente de l'IA », rattrapé plus tard).
-pub async fn after_processing(pool: &PgPool, id: Uuid) -> Result<()> {
+/// (l'état n'est calculé qu'après la réponse) ; mise en file avec la priorité du
+/// traitement, au plus celle d'une suite (issue #90), sauf plafond atteint (« en attente
+/// de l'IA », rattrapé plus tard).
+pub async fn after_processing(pool: &PgPool, id: Uuid, priority: i16) -> Result<()> {
     if wants_auto(pool, id).await? {
         sqlx::query("UPDATE documents SET ai_pending = true WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await?;
         if !capped(pool).await? {
-            jobs::enqueue(pool, jobs::AI_CLASSIFY, id, jobs::PRIORITY_BACKGROUND).await?;
+            jobs::enqueue(pool, jobs::AI_CLASSIFY, id, jobs::follow_up(priority)).await?;
         }
     } else {
         settle(pool, id).await?;

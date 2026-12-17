@@ -253,6 +253,11 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   ceux « à contrôler » le restent ; l'écran et l'alerte disent quel champ, à quel taux,
   a déclenché la suspension. **Paramètres › Classement automatique** affiche la fenêtre
   du garde-fou par champ, à côté des mesures depuis toujours.
+- File des tâches (issue #90) : la proposition de l'IA hérite de la priorité du
+  traitement du document. Un document déposé, scanné ou reçu n'attend plus la fin d'un
+  import pour être proposé par l'IA, puis auto-confirmé ou tiré « à contrôler ». En
+  arrière-plan, l'IA, le rattrapage et les réévaluations (reprise, réactivation, nouveau
+  palier) passent en priorité intermédiaire, devant l'OCR de masse.
 - `scripts/test-upgrade-db.sh` exige l'image à tester (`GEDEON_IMAGE`) ; `scripts/e2e.sh`
   construit par défaut l'image `gedeon:e2e`, et non plus `gedeon:local`.
 
