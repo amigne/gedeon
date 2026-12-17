@@ -174,10 +174,12 @@ Il ne protège pas contre :
   texte envoyé ni la réponse.
 - Le texte du document et son titre sont encadrés et signalés au modèle comme une donnée,
   jamais une instruction ; normalisés en NFKC, sans caractères de format invisibles, toute
-  balise fermante qu'ils contiendraient est neutralisée (pleine chasse et chevrons
-  voisins compris). Les noms du catalogue le sont de même (`<catalogue>`) : un
+  balise fermante qu'ils contiendraient est neutralisée (pleine chasse, chevrons
+  voisins comme « ‹ » ou « « », sosies de « / » comme « ∕ » ou « ⁄ », et marques
+  invisibles intercalées compris). Les noms du catalogue le sont de même (`<catalogue>`) : un
   correspondant créé d'après un document ne reçoit pas les alias proposés par l'IA,
-  aucun alias ne peut reprendre le nom d'un autre correspondant, et un correspondant
+  aucun alias ne peut reprendre le nom ou l'alias d'un autre correspondant, ni
+  aucun nom l'alias d'un autre (comparaison sans accents, casse ni espaces), et un correspondant
   créé automatiquement n'est recherché par son nom dans le texte qu'une fois revu par
   un humain. La réponse est validée strictement (schéma JSON, références au catalogue
   existant, valeurs des champs). Elle devient un candidat de l'IA, écrit dans la fiche
