@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 # Images de base épinglées par empreinte (index multi-architecture) : une étiquette
 # republiée n'est jamais récupérée en silence. L'étiquette reste pour la lisibilité ;
 # Dependabot (.github/dependabot.yml) propose les nouvelles empreintes.

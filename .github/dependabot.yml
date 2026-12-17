@@ -8,6 +8,12 @@ updates:
     target-branch: dev
     schedule:
       interval: weekly
+  # Images de compose.yaml (base de données, épinglée par empreinte).
+  - package-ecosystem: docker-compose
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
   # Actions des workflows, épinglées par empreinte de commit.
   - package-ecosystem: github-actions
     directory: /

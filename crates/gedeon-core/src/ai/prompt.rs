@@ -272,7 +272,7 @@ impl Catalog {
                 .iter()
                 .filter_map(|cf| field_ref.get(&cf.field_id).map(String::as_str))
                 .collect();
-            // Description saisie par un administrateur (ou reprise de Mayan) : dans le
+            // Description saisie par un éditeur (ou reprise de Mayan) : dans le
             // bloc de données, neutralisée comme les noms.
             let description = c.description.as_deref().map(clean).unwrap_or_default();
             t.push_str(&format!(
