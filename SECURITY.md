@@ -84,24 +84,37 @@ Il ne protège pas contre :
 
 **Sources automatiques**
 
-- IMAP en TLS uniquement, liste d'expéditeurs autorisés.
+- IMAP en TLS uniquement, liste d'expéditeurs autorisés. Mot de passe chiffré, jamais
+  réaffiché ; il doit être ressaisi si le serveur, le port ou l'identifiant change : un
+  administrateur (ou une session volée) ne peut pas l'envoyer vers un autre serveur.
 - Authentification de l'expéditeur : seul l'en-tête `Authentication-Results` du serveur
   de réception compte, analysé selon la RFC 8601 (commentaires et guillemets compris).
   C'est celui du **serveur de confiance** réglé sur la source (le premier dont
   l'identifiant, l'authserv-id, correspond), ou à défaut le plus haut du message. Les
-  autres, que l'expéditeur peut écrire lui-même, sont ignorés. Un message est ignoré si
-  cet en-tête indique `dmarc=fail`, ou `spf=fail`/`softfail` sans signature `dkim=pass`
-  dont le domaine (`header.d`) est aligné sur celui du `From` (même domaine ou
-  sous-domaine l'un de l'autre). `dmarc=pass` suffit à l'accepter.
-- Limites : un message **sans** verdict du serveur de confiance (ou sans aucun en-tête)
-  est accepté, de même qu'un SPF `neutral`/`none` sans DMARC ; la liste des expéditeurs
-  autorisés reste alors la seule protection. Sans serveur de confiance réglé, le premier
-  en-tête n'est fiable que si le serveur de réception en ajoute toujours un ; et un
-  serveur de confiance qui ne retire pas les en-têtes portant son propre identifiant
-  (RFC 8601, § 5) peut laisser passer un faux en-tête quand il n'en ajoute pas. L'alignement
-  ne consulte pas la liste des suffixes publics.
+  autres, que l'expéditeur peut écrire lui-même, sont ignorés ; un en-tête illisible
+  rencontré avant celui du serveur de confiance fait refuser le message (on ne passe pas
+  à un en-tête plus bas). Un message à plusieurs en-têtes `From`, ou à plusieurs
+  adresses dans son `From`, est refusé.
+- Par défaut (`sources.require_authenticated_sender = true`), un message n'est importé
+  que si cet en-tête l'authentifie pour le domaine de son `From` : `dmarc=pass` dont
+  `header.from` est ce domaine, ou `spf=pass` dont `smtp.mailfrom` est aligné, ou
+  `dkim=pass` dont `header.d` est aligné (même domaine ou sous-domaine l'un de l'autre).
+  Un `From` falsifié envoyé depuis un domaine dont le SPF est valide est donc refusé,
+  de même qu'un message sans verdict du serveur de réception. Dans tous les cas, un
+  message est refusé si l'en-tête indique `dmarc=fail`, `dmarc=pass` pour un autre
+  domaine que celui du `From`, ou `spf=fail`/`softfail` sans signature DKIM alignée.
+- Limites : avec `require_authenticated_sender = false` (expéditeurs légitimes sans
+  signature DKIM ni SPF aligné), un message sans verdict, ou authentifié pour un autre
+  domaine sans politique DMARC, est accepté : la liste des expéditeurs autorisés reste
+  alors la seule protection contre un `From` falsifié. Sans serveur de confiance réglé,
+  le premier en-tête n'est fiable que si le serveur de réception en ajoute toujours un ;
+  et un serveur de confiance qui ne retire pas les en-têtes portant son propre
+  identifiant (RFC 8601, § 5) peut laisser passer un faux en-tête quand il n'en ajoute
+  pas. L'alignement ne consulte pas la liste des suffixes publics.
 - Dossiers surveillés : aucun lien symbolique suivi. Le sous-dossier (et chacun de ses
-  composants sous la racine) ne doit pas être un lien ; les fichiers sont ouverts avec
+  composants sous la racine) ne doit pas être un lien : il est ouvert composant par
+  composant, chacun relativement au précédent et sans suivre de lien, ce qui ne laisse
+  aucune fenêtre entre contrôle et ouverture ; les fichiers sont ouverts avec
   `O_NOFOLLOW` puis contrôlés sur le descripteur ouvert (fichier régulier, taille et date
   inchangées depuis le contrôle) ; `erreurs/` et `doublons/` sont refusés s'ils sont des
   liens ; la mise de côté n'écrase jamais un fichier (`renameat2(RENAME_NOREPLACE)`).

@@ -209,15 +209,24 @@ Ouvrez `https://ged.maison.example`, connectez-vous, puis :
      symboliques ne sont jamais suivis : un sous-dossier surveillé, `erreurs/` ou
      `doublons/` qui en est un est refusé (erreur affichée sur la source), un fichier qui
      en est un est laissé en place ;
-   - **boîte IMAP** : TLS obligatoire et liste des expéditeurs autorisés. Les messages dont
-     l'authentification échoue sont ignorés, d'après l'en-tête `Authentication-Results`
-     de votre serveur de messagerie : `dmarc=fail`, ou `spf=fail`/`softfail` sans
-     signature DKIM valide du domaine de l'expéditeur (celui du `From`, ou un sous-domaine).
-     Renseignez le **serveur de confiance** : l'identifiant que votre serveur écrit au
-     début de cet en-tête (par ex. `mx.example.ch`, visible dans la source d'un message
-     reçu). Seul son verdict compte alors. Sans ce réglage, seul le premier en-tête du
-     message (le plus haut) est lu. Un message sans verdict de ce serveur est accepté :
-     la liste des expéditeurs autorisés reste la protection principale.
+   - **boîte IMAP** : TLS obligatoire et liste des expéditeurs autorisés. Seuls les
+     messages dont votre serveur de messagerie **authentifie l'expéditeur** sont
+     importés, d'après son en-tête `Authentication-Results` : `dmarc=pass` pour le
+     domaine du `From`, ou `spf=pass` / `dkim=pass` d'un domaine aligné sur celui du
+     `From` (le même, ou un sous-domaine). Les autres sont ignorés, avec leur motif dans
+     le rapport de la source. Renseignez le **serveur de confiance** : l'identifiant
+     que votre serveur écrit au début de cet en-tête (par ex. `mx.example.ch`, visible
+     dans la source d'un message reçu). Seul son verdict compte alors. Sans ce réglage,
+     seul le premier en-tête du message (le plus haut) est lu.
+
+     Si un expéditeur légitime est refusé comme « non authentifié » (il n'a ni
+     signature DKIM ni SPF à son nom), demandez-lui de corriger sa configuration, ou
+     désactivez l'exigence pour toute l'installation : réglage `GEDEON_SOURCES__REQUIRE_AUTHENTICATED_SENDER:
+     "false"` dans l'`environment` du service `worker` de `compose.override.yaml`
+     (`require_authenticated_sender = false`, section `[sources]`, dans un `gedeon.toml`),
+     puis `docker compose up -d`. Seuls les échecs explicites
+     (`dmarc=fail`, `spf=fail` sans DKIM) sont alors refusés, et la liste des
+     expéditeurs autorisés redevient la seule protection contre un `From` falsifié.
 
 ## 7. Pare-feu
 

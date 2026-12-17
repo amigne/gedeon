@@ -2214,10 +2214,38 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
     let mid = m.body["id"].as_str().unwrap();
     let u = c
         .send("PUT", &format!("/sources/{mid}"), Some(json!({ "kind": "imap", "name": "Courriel", "enabled": false,
-               "settings": { "host": "imap.example.org", "username": "ged2", "allowed_senders": ["@example.org"] } })), true)
+               "settings": { "host": "IMAP.example.org", "username": "ged", "allowed_senders": ["@example.org", "@banque.ch"] } })), true)
         .await;
     assert_eq!(u.status, StatusCode::OK, "{}", u.body);
     assert_eq!(u.body["has_password"], true);
+    // Serveur, port ou identifiant changé : le mot de passe enregistré ne suit pas (#66).
+    for settings in [
+        json!({ "host": "imap.attaquant.example", "username": "ged", "allowed_senders": ["@example.org"] }),
+        json!({ "host": "imap.example.org", "port": 1993, "username": "ged", "allowed_senders": ["@example.org"] }),
+        json!({ "host": "imap.example.org", "username": "ged2", "allowed_senders": ["@example.org"] }),
+    ] {
+        let u = c
+            .send(
+                "PUT",
+                &format!("/sources/{mid}"),
+                Some(json!({ "kind": "imap", "name": "Courriel",
+                   "enabled": false, "settings": settings })),
+                true,
+            )
+            .await;
+        assert_eq!(u.status, StatusCode::BAD_REQUEST, "{}", u.body);
+        assert!(
+            u.body["message"].as_str().unwrap().contains("ressaisissez"),
+            "{}",
+            u.body
+        );
+    }
+    let u = c
+        .send("PUT", &format!("/sources/{mid}"), Some(json!({ "kind": "imap", "name": "Courriel", "enabled": false,
+               "password": "s3cret-app2",
+               "settings": { "host": "imap.example.org", "username": "ged2", "allowed_senders": ["@example.org"] } })), true)
+        .await;
+    assert_eq!(u.status, StatusCode::OK, "{}", u.body);
     // Serveur de confiance (authserv-id) : normalisé, contrôlé, effaçable.
     let imap = |trusted: &str| {
         json!({ "kind": "imap", "name": "Courriel", "enabled": false, "trusted_authserv_id": trusted,
@@ -2275,7 +2303,7 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
         gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
         gedeon_core::config::SourcesConfig {
             watch_root: inbox.path().to_path_buf(),
-            imap_ca_file: None,
+            ..Default::default()
         },
         1024 * 1024,
     );
@@ -4184,7 +4212,8 @@ async fn courriel_recu_corps_joint_au_document(pool: PgPool) {
     let pdf_b64 = "JVBERi0xLjQKMSAwIG9iajw8Pj5lbmRvYmoKdHJhaWxlcjw8Pj4KJSVFT0YK";
     let mail = |subject: &str, body: &str, parts: &[(&str, &str, &str)]| {
         let mut m = format!(
-            "From: Scanner <scan@example.org>\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\n\
+            "Authentication-Results: mx.example.org; dkim=pass header.d=example.org\r\n\
+             From: Scanner <scan@example.org>\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\n\
              Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
              --b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n"
         );
@@ -4333,6 +4362,46 @@ async fn courriel_recu_corps_joint_au_document(pool: PgPool) {
             .import_message(&src, &settings, raw.as_bytes(), &mut report)
             .await
             .unwrap()
+    );
+
+    // Expéditeur autorisé mais non authentifié par le serveur de réception (#61) :
+    // ignoré par défaut, accepté si `sources.require_authenticated_sender = false`.
+    let unauthenticated = String::from_utf8(mail("Non authentifié", "z", &[]))
+        .unwrap()
+        .replace(
+            "dkim=pass header.d=example.org",
+            "spf=pass smtp.mailfrom=x@autre.org",
+        );
+    let mut report = Report::default();
+    assert!(
+        !runner
+            .import_message(&src, &settings, unauthenticated.as_bytes(), &mut report)
+            .await
+            .unwrap()
+    );
+    assert!(
+        report.events.iter().any(|e| e.contains("non authentifié")),
+        "{:?}",
+        report.events
+    );
+    let lenient = sources::Runner::new(
+        pool.clone(),
+        gedeon_core::storage::Storage::new(dir.path()),
+        secrets.clone(),
+        gedeon_core::config::SourcesConfig {
+            require_authenticated_sender: false,
+            ..Default::default()
+        },
+        1024 * 1024,
+    );
+    let mut report = Report::default();
+    assert!(
+        lenient
+            .import_message(&src, &settings, unauthenticated.as_bytes(), &mut report)
+            .await
+            .unwrap(),
+        "{:?}",
+        report.events
     );
 
     // Option désactivée : le texte n'est pas conservé.
