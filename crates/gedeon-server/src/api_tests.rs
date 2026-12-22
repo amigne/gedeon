@@ -5282,6 +5282,71 @@ fn titles(page: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Tolérance aux fautes (issue #118) : sous 50 correspondances exactes, les approchées
+/// s'ajoutent à la fin ; à partir de 50, elles ne sont plus cherchées. Dans les deux cas,
+/// total exact et tous les résultats accessibles, quel que soit le tri.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recherche_approchee_seulement_si_peu_d_exactes(pool: PgPool) {
+    async fn add(pool: &PgPool, title: &str) {
+        sqlx::query(
+            "WITH d AS (INSERT INTO documents (id, title, storage_path)
+                        VALUES (gen_random_uuid(), $1, $1) RETURNING id)
+             SELECT id FROM d",
+        )
+        .bind(title)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("SELECT gedeon_search_refresh(id) FROM documents WHERE title = $1")
+            .bind(title)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    /// Titres de toutes les pages, dans l'ordre, et total annoncé.
+    async fn all(c: &mut Client, query: &str) -> (Vec<String>, i64) {
+        let (mut titles, mut total) = (Vec::new(), 0);
+        for offset in [0, 20, 40, 60] {
+            let r = c
+                .get(&format!("/documents?{query}&limit=20&offset={offset}"))
+                .await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+            total = r.body["total"].as_i64().unwrap();
+            for d in r.body["items"].as_array().unwrap() {
+                titles.push(d["title"].as_str().unwrap().to_owned());
+            }
+        }
+        (titles, total)
+    }
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("alice", PASSWORD, None).await;
+    for i in 0..49 {
+        add(&pool, &format!("Arrosage {i:02}")).await;
+    }
+    // Faute d'OCR : trouvé par approximation seulement.
+    add(&pool, "Arrosaqe du jardin").await;
+    add(&pool, "Contrat de bail").await;
+
+    let (titles, total) = all(&mut c, "q=arrosage").await;
+    assert_eq!((titles.len(), total), (50, 50));
+    assert_eq!(titles[49], "Arrosaqe du jardin", "approchées en dernier");
+    let (titles, total) = all(&mut c, "q=arrosage&sort=title").await;
+    assert_eq!((titles.len(), total), (50, 50));
+
+    // Cinquantième correspondance exacte.
+    add(&pool, "Arrosage 49").await;
+    for query in ["q=arrosage", "q=arrosage&sort=title"] {
+        let (titles, total) = all(&mut c, query).await;
+        assert_eq!((titles.len(), total), (50, 50), "{query}");
+        assert!(titles.iter().all(|t| t.starts_with("Arrosage")), "{query}");
+    }
+    // Recherche avec la faute : toujours tolérante.
+    let (titles, total) = all(&mut c, "q=arrosaqe").await;
+    assert_eq!((titles.len(), total), (51, 51));
+    assert_eq!(titles[0], "Arrosaqe du jardin");
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn recherche_hybride(pool: PgPool) {
     let dir = tempfile::tempdir().unwrap();

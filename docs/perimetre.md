@@ -109,7 +109,7 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
 
 ### 5.4 Recherche (V1, sémantique en V2)
 
-- **F-30 Plein texte** sur le contenu OCR, le titre, les notes et les champs : langue française (racinisation), insensible aux accents et à la casse, tolérante aux fautes de frappe et d'OCR (trigrammes), recherche d'expressions exactes.
+- **F-30 Plein texte** sur le contenu OCR, le titre, les notes et les champs : langue française (racinisation), insensible aux accents et à la casse, tolérante aux fautes de frappe et d'OCR (trigrammes) quand la recherche a moins de 50 correspondances exactes, recherche d'expressions exactes.
 - **F-31 Filtres combinables** : catégorie, correspondant, étiquettes, dossier, période (date du document ou d'ajout), statut, champs personnalisés (ex. montant > 100).
 - **F-32 Résultats** classés par pertinence avec extraits surlignés ; tri par date possible.
 - **F-33 Recherches enregistrées** (voir §4).
