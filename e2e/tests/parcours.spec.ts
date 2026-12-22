@@ -28,6 +28,9 @@ test('connexion : refus, puis accès et déconnexion', async ({ page }) => {
 	await page.goto('/documents');
 	await expect(page).toHaveURL(/\/connexion$/);
 
+	// Pas de pied de page (donc pas de version) avant la connexion.
+	await expect(page.getByRole('contentinfo')).toHaveCount(0);
+
 	await page.getByLabel('Identifiant').fill(ADMIN);
 	await page.getByLabel('Mot de passe').fill('mauvais mot de passe');
 	await page.getByRole('button', { name: 'Se connecter' }).click();
@@ -35,6 +38,33 @@ test('connexion : refus, puis accès et déconnexion', async ({ page }) => {
 
 	await login(page, ADMIN, PASSWORD);
 	await expect(page.getByRole('heading', { level: 1 })).toContainText('Bonjour');
+
+	// Pied de page commun (issue #117) : version du serveur, code source, licence ; en bas
+	// de la fenêtre sur une page courte.
+	const { version } = await (await page.request.get('/api/v1/version')).json();
+	const footer = page.getByRole('contentinfo');
+	for (const path of ['/', '/dossiers', '/compte']) {
+		await page.goto(path);
+		await expect(footer.getByRole('link', { name: `Gedeon ${version}` })).toBeVisible();
+	}
+	await expect(footer.getByRole('link', { name: 'Code source' })).toHaveAttribute('href', /github\.com/);
+	await expect(footer.getByRole('link', { name: 'AGPL-3.0' })).toBeVisible();
+	await page.goto('/dossiers');
+	await expect(footer).toBeVisible();
+	const box = await footer.boundingBox();
+	expect(box!.y + box!.height).toBeGreaterThanOrEqual(page.viewportSize()!.height - 1);
+	// Version illisible : « Gedeon » sans numéro ni erreur.
+	await page.route('**/api/v1/version', (r) => r.abort());
+	await page.goto('/compte');
+	await expect(footer.getByRole('link', { name: 'Gedeon', exact: true })).toBeVisible();
+	await expect(page.getByRole('alert')).toHaveCount(0);
+	await page.unroute('**/api/v1/version');
+	await page.setViewportSize({ width: 390, height: 800 });
+	await page.goto('/');
+	await expect(footer.getByRole('link', { name: `Gedeon ${version}` })).toBeVisible();
+	await page.setViewportSize({ width: 1280, height: 720 });
+	await page.goto('/dossiers');
+	await expect(footer.getByRole('link', { name: `Gedeon ${version}` })).toBeVisible();
 
 	// Pages principales sans violation de la CSP (même session : la limitation des
 	// tentatives compte aussi les connexions réussies).
