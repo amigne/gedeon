@@ -334,9 +334,13 @@ Il ne protège pas contre :
   correspondant. Une règle IBAN se déclenche sur n'importe quel IBAN du texte, même si la
   QR-facture désigne un autre compte. Un document piégé peut donc être classé chez un
   correspondant connu, avec un rappel d'échéance, alors que sa QR-facture désigne le
-  compte d'un tiers. Ce risque est accepté : Gedeon classe des documents, il n'exécute
-  aucun paiement, et vérifier le bénéficiaire reste l'affaire de l'application bancaire
-  au moment de payer. Pour le réduire : baissez la confiance de la QR-facture dans les
+  compte d'un tiers. La fiche peut aussi réafficher le code à scanner (« Afficher le QR
+  de paiement ») : une fausse facture classée chez un correspondant connu paraît alors
+  plus crédible. La fenêtre avertit donc que Gedeon n'a pas vérifié le compte du
+  créancier, et le code n'est proposé que si son contenu est strictement conforme et
+  correspond aux données montrées. Ce risque est accepté : Gedeon n'exécute aucun
+  paiement, et vérifier le bénéficiaire reste l'affaire de la personne qui paie, dans
+  son application bancaire. Pour le réduire : baissez la confiance de la QR-facture dans les
   réglages du classement, ou gardez une liste d'expéditeurs courte (voir
   **Authentification des courriels**).
 

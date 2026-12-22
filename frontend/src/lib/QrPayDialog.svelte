@@ -34,6 +34,10 @@
 		Scannez ce code avec l’appli de votre banque. Le paiement se vérifie et se signe dans l’appli ; Gedeon n’envoie
 		rien à la banque.
 	</p>
+	<p class="caution small">
+		<strong>Gedeon n’a pas vérifié le compte du créancier.</strong> Ces données viennent de la facture elle-même : avant
+		de payer, comparez le compte à celui d’une facture précédente ou demandez-le au créancier par un canal connu.
+	</p>
 	<img class="code" src="/api/v1/documents/{documentId}/qr-bill" alt="QR-code de paiement de la facture" />
 	<dl>
 		<dt>Créancier</dt>
@@ -64,6 +68,12 @@
 	}
 	h2 {
 		margin-top: 0;
+	}
+	.caution {
+		padding: 0.5rem 0.75rem;
+		border: 1px solid var(--border);
+		border-left: 4px solid var(--warning, #c80);
+		border-radius: var(--radius);
 	}
 	.code {
 		display: block;

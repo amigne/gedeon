@@ -52,6 +52,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   (montant bien formé, clé de l'IBAN juste, aucun caractère de contrôle ou invisible),
   pour que les données montrées soient celles que lira l'appli bancaire. Une facture au
   code non conforme reste lue et classée (issue #110).
+- QR de paiement : la fenêtre avertit que Gedeon n'a pas vérifié le compte du créancier.
+  SECURITY.md décrit ce risque, lié à la QR-facture comptée comme preuve à 100 %
+  (issue #111).
 
 ### Corrigé
 
