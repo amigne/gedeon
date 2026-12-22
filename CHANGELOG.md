@@ -4,6 +4,70 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
+## [Non publié]
+
+### Remarques de mise à jour
+
+- Avec la recherche par le sens activée, le serveur web garde le modèle chargé : environ
+  250 Mo de mémoire en plus, en permanence. Sur une petite machine, rétablissez la
+  libération avec `GEDEON_SEMANTIC__IDLE_MINUTES=10`.
+- Sans paramètre `sort`, l'API liste les documents par date du document (la plus
+  récente d'abord) et non plus par date d'ajout. Un script qui comptait sur l'ordre
+  d'ajout doit passer `sort=added`.
+
+### Ajouté
+
+- Fiche d'une QR-facture : « Afficher le QR de paiement » montre le code d'origine en
+  grand (correction M, croix suisse), à scanner avec l'appli bancaire, avec le
+  créancier, le compte, le montant et la référence à contrôler. Gedeon conserve
+  désormais le contenu exact du code à la lecture ; pour une facture lue par une version
+  antérieure, relancez le traitement du document (issue #107).
+- Liste des documents : tri en cliquant sur l'en-tête d'une colonne (titre, date,
+  catégorie, correspondant, date d'ajout ou de suppression), un second clic inverse le
+  sens ; une flèche montre la colonne et le sens en cours. Chaque tri existe dans les
+  deux sens, dans la liste déroulante comme dans l'API (`sort=title_desc`,
+  `date_asc`, `category`, `correspondent_desc`, `deleted_asc`…) (issue #100).
+
+### Modifié
+
+- Liste des documents : tri par défaut sur la date du document, la plus récente
+  d'abord (documents sans date à la fin), au lieu de la date d'ajout ; avec une
+  recherche, la pertinence ; dans la corbeille, la date de suppression. Un appel de
+  l'API sans `sort` suit ce nouveau défaut : passez `sort=added` pour l'ordre
+  d'ajout (issue #100).
+- Recherche par le sens : le serveur web charge le modèle dès le démarrage (ou dès qu'il
+  est téléchargé) et le garde, au lieu de le libérer après 10 minutes sans recherche ;
+  la première recherche n'attend plus son chargement. `semantic.idle_minutes` vaut
+  désormais 0 (jamais) ; une valeur positive rétablit la libération, pour une petite
+  machine. La durée de chaque étape d'une recherche est journalisée au niveau `debug`
+  (issue #102).
+- Construction du frontend (image Docker et CI) avec Node 24, la version LTS active, au
+  lieu de Node 22. Dependabot ne propose plus de version majeure de Node (issue #106).
+
+### Sécurité
+
+- QR-facture : un caractère nul dans le code faisait échouer le traitement du document,
+  qui restait sans texte cherchable ni classement. Il est désormais retiré (issue #109).
+- QR de paiement : proposé seulement si le contenu du code est strictement conforme
+  (montant bien formé, clé de l'IBAN juste, aucun caractère de contrôle ou invisible),
+  pour que les données montrées soient celles que lira l'appli bancaire. Une facture au
+  code non conforme reste lue et classée (issue #110).
+- QR de paiement : la fenêtre avertit que Gedeon n'a pas vérifié le compte du créancier.
+  SECURITY.md décrit ce risque, lié à la QR-facture comptée comme preuve à 100 %
+  (issue #111).
+
+### Corrigé
+
+- Sources avec plusieurs workers : une même source pouvait être relevée par deux workers
+  en même temps, et chaque fichier ou message importé deux fois. Chaque source est
+  désormais réservée et relevée sous un verrou qui lui est propre (issue #99).
+- Fiche d'un document en cours de traitement (juste après une découpe, par exemple) :
+  « Aperçu en préparation… » au lieu d'un aperçu cassé, cartes « Échéances » et
+  « Lecture du texte » affichées à la fin du traitement ; une erreur de chargement
+  passagère disparaît au chargement suivant (issue #86).
+- Fiche d'un document : « ← Documents » ramène à la liste telle qu'on l'a quittée (même
+  onglet, filtres, recherche et tri) au lieu de l'onglet « Tous » (issue #89).
+
 ## [0.0.3] - 2026-12-17
 
 ### Remarques de mise à jour

@@ -1617,6 +1617,7 @@ dependencies = [
  "clap",
  "gedeon-core",
  "http-body-util",
+ "image",
  "qrcode",
  "rpassword",
  "serde",

@@ -301,6 +301,10 @@ async fn check_tags(pool: &PgPool, tags: &[Uuid]) -> Result<()> {
 
 // --- CRUD ----------------------------------------------------------------------------
 
+/// Condition d'une source à relever : active, et demandée ou arrivée à échéance.
+const DUE: &str = "enabled AND (run_requested OR last_run_at IS NULL
+     OR last_run_at + make_interval(secs => interval_secs) <= now())";
+
 const SELECT: &str = "SELECT id, kind, name, enabled, settings, secret, tag_ids, interval_secs,
     run_requested, last_run_at, last_ok_at, last_error, last_report, created_at,
     trusted_authserv_id, require_authenticated_sender FROM sources";
@@ -550,64 +554,85 @@ impl Runner {
         }
     }
 
-    /// Relève les sources actives arrivées à échéance (ou demandées).
+    /// Relève les sources actives arrivées à échéance (ou demandées) et renvoie le
+    /// nombre de sources relevées. Avec plusieurs workers, chaque source est relevée
+    /// sous un verrou qui lui est propre et réservée de façon atomique : un worker qui
+    /// la trouve déjà prise ou déjà relevée passe à la suivante (issue #99).
     pub async fn run_due(&self) -> Result<usize> {
         let due: Vec<Source> = sqlx::query_as(&format!(
-            "{SELECT} WHERE enabled AND (run_requested OR last_run_at IS NULL
-                 OR last_run_at + make_interval(secs => interval_secs) <= now())
-             ORDER BY last_run_at NULLS FIRST LIMIT 10"
+            "{SELECT} WHERE {DUE} ORDER BY last_run_at NULLS FIRST LIMIT 10"
         ))
         .fetch_all(&self.pool)
         .await?;
-        let n = due.len();
+        let mut n = 0;
         for src in due {
-            sqlx::query(
-                "UPDATE sources SET run_requested = false, last_run_at = now() WHERE id = $1",
-            )
-            .bind(src.id)
-            .execute(&self.pool)
+            let ran = crate::lock::exclusive_source(&self.pool, src.id, async {
+                // Toujours due une fois le verrou pris ? Un autre worker a pu la relever
+                // entre la lecture ci-dessus et ce verrou.
+                let claimed = sqlx::query(&format!(
+                    "UPDATE sources SET run_requested = false, last_run_at = now()
+                     WHERE id = $1 AND {DUE}"
+                ))
+                .bind(src.id)
+                .execute(&self.pool)
+                .await?
+                .rows_affected()
+                    > 0;
+                if claimed {
+                    self.run_and_record(&src).await?;
+                }
+                Ok(claimed)
+            })
             .await?;
-            let started = std::time::Instant::now();
-            let result = tokio::time::timeout(Duration::from_secs(900), self.run(&src))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(Error::Processing(
-                        "relève interrompue (plus de 15 minutes)".into(),
-                    ))
-                });
-            match result {
-                Ok(report) => {
-                    if report.imported + report.duplicates + report.rejected + report.ignored > 0 {
-                        tracing::info!(
-                            source = %src.name,
-                            importes = report.imported,
-                            doublons = report.duplicates,
-                            refuses = report.rejected,
-                            ignores = report.ignored,
-                            duree_ms = started.elapsed().as_millis() as u64,
-                            "relève terminée"
-                        );
-                    }
-                    sqlx::query(
-                        "UPDATE sources SET last_ok_at = now(), last_error = NULL, last_report = $2 WHERE id = $1",
-                    )
-                    .bind(src.id)
-                    .bind(serde_json::to_value(&report).map_err(json)?)
-                    .execute(&self.pool)
-                    .await?;
-                }
-                Err(e) => {
-                    let msg: String = e.to_string().chars().take(500).collect();
-                    tracing::warn!(source = %src.name, erreur = %msg, "échec de la relève");
-                    sqlx::query("UPDATE sources SET last_error = $2 WHERE id = $1")
-                        .bind(src.id)
-                        .bind(msg)
-                        .execute(&self.pool)
-                        .await?;
-                }
+            if ran == Some(true) {
+                n += 1;
             }
         }
         Ok(n)
+    }
+
+    /// Relève une source réservée et enregistre le rapport ou l'erreur.
+    async fn run_and_record(&self, src: &Source) -> Result<()> {
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(900), self.run(src))
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Processing(
+                    "relève interrompue (plus de 15 minutes)".into(),
+                ))
+            });
+        match result {
+            Ok(report) => {
+                if report.imported + report.duplicates + report.rejected + report.ignored > 0 {
+                    tracing::info!(
+                        source = %src.name,
+                        importes = report.imported,
+                        doublons = report.duplicates,
+                        refuses = report.rejected,
+                        ignores = report.ignored,
+                        duree_ms = started.elapsed().as_millis() as u64,
+                        "relève terminée"
+                    );
+                }
+                sqlx::query(
+                    "UPDATE sources SET last_ok_at = now(), last_error = NULL, last_report = $2 WHERE id = $1",
+                )
+                .bind(src.id)
+                .bind(serde_json::to_value(&report).map_err(json)?)
+                .execute(&self.pool)
+                .await?;
+            }
+            Err(e) => {
+                let msg: String = e.to_string().chars().take(500).collect();
+                tracing::warn!(source = %src.name, erreur = %msg, "échec de la relève");
+                sqlx::query("UPDATE sources SET last_error = $2 WHERE id = $1")
+                    .bind(src.id)
+                    .bind(msg)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn run(&self, src: &Source) -> Result<Report> {

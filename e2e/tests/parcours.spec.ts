@@ -338,6 +338,11 @@ test('échéances : accueil, fiche, filtre et réglage des rappels', async ({ pa
 	await page.goto(`/documents?deadline_before=${iso}&q=${word}`);
 	await expect(page.getByRole('link', { name: `bail ${word}` })).toBeVisible();
 	await expect(page.getByLabel('Échéance avant le')).toHaveValue(iso);
+	// « ← Documents » ramène à la liste telle qu'on l'a quittée (issue #89).
+	await page.getByRole('link', { name: `bail ${word}` }).click();
+	await page.getByRole('link', { name: '← Documents' }).click();
+	await expect(page).toHaveURL(new RegExp(`deadline_before=${iso}`));
+	await expect(page.getByLabel('Échéance avant le')).toHaveValue(iso);
 
 	// Fiche : marquer traitée, puis rouvrir.
 	await page.goto(`/documents/${id}`);

@@ -2548,7 +2548,32 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
             .status,
         StatusCode::ACCEPTED
     );
-    assert_eq!(runner.run_due().await.unwrap(), 1);
+    // Deux workers relèvent en même temps : la source n'est relevée qu'une fois et
+    // chaque fichier n'est importé qu'une fois (issue #99).
+    put("facture-1.txt", b"Facture fictive numero un.");
+    put("facture-2.txt", b"Facture fictive numero deux.");
+    let other = gedeon_core::sources::Runner::new(
+        pool.clone(),
+        gedeon_core::storage::Storage::new(dir.path()),
+        gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        gedeon_core::config::SourcesConfig {
+            watch_root: inbox.path().to_path_buf(),
+            ..Default::default()
+        },
+        1024 * 1024,
+    );
+    let (a, b) = tokio::join!(runner.run_due(), other.run_due());
+    assert_eq!(a.unwrap() + b.unwrap(), 1, "une seule relève");
+    let docs = c.get("/documents?status=unconfirmed").await;
+    for title in ["facture 1", "facture 2"] {
+        let found = docs.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["title"] == title)
+            .count();
+        assert_eq!(found, 1, "{title} : {}", docs.body);
+    }
 
     // Dossier surveillé remplacé par un lien symbolique : refusé, rien n'est importé.
     let elsewhere = tempfile::tempdir().unwrap();
@@ -9479,4 +9504,159 @@ async fn description_de_categorie_transmise_a_l_ia(pool: PgPool) {
         "{after}"
     );
     assert_eq!(after.matches("</").count(), 1, "{after}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn qr_de_paiement_d_une_qr_facture(pool: PgPool) {
+    const SAMPLE: &str = "SPC\r\n0200\r\n1\r\nCH44 3199 9123 0008 8901 2\r\nS\r\nRobert Schneider AG\r\nRue du Lac\r\n1268\r\n2501\r\nBiel\r\nCH\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\nCHF\r\nS\r\nPia-Maria Rutschmann-Schnyder\r\nGrosse Marktgasse\r\n28\r\n9400\r\nRorschach\r\nCH\r\nQRR\r\n210000000003139471430009017\r\nOrdre du 15.10.2020\r\nEPD\r\n";
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "rita", Role::Reader).await;
+    let mut a = Client::with_storage(&pool, dir.path());
+    a.login("admin", PASSWORD, None).await;
+    let mut ids = Vec::new();
+    for name in ["facture.txt", "lettre.txt", "ancienne.txt"] {
+        let up = a
+            .upload("/documents", &[(name, name.as_bytes())], &[])
+            .await;
+        ids.push(up.body["documents"][0]["id"].as_str().unwrap().to_owned());
+    }
+    // Facture lue (montant libre) ; lecture antérieure à la 0.0.4, sans contenu d'origine.
+    let bill = gedeon_core::qrbill::parse(SAMPLE).unwrap();
+    assert_eq!(bill.amount, None);
+    let mut old = serde_json::to_value(&bill).unwrap();
+    old.as_object_mut().unwrap().remove("payload");
+    for (id, qr) in [(&ids[0], json!(bill)), (&ids[2], old)] {
+        sqlx::query("UPDATE documents SET extracted = $2 WHERE id = $1::uuid")
+            .bind(id)
+            .bind(json!({ "qr_bill": qr }))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    // Visible par qui peut consulter le document, lecteurs compris.
+    let mut r = Client::with_storage(&pool, dir.path());
+    r.login("rita", PASSWORD, None).await;
+    let res = r.raw_get(&format!("/documents/{}/qr-bill", ids[0])).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "image/svg+xml");
+    assert!(
+        res.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("sandbox")
+    );
+    let body = http_body_util::BodyExt::collect(res.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    assert!(body.starts_with(b"<svg "));
+    let d = r.get(&format!("/documents/{}", ids[0])).await;
+    assert_eq!(d.body["extracted"]["qr_bill"]["payload"], SAMPLE);
+    // Sans QR-facture, ou lue avant la 0.0.4 : pas de code.
+    for id in [&ids[1], &ids[2]] {
+        let res = r.raw_get(&format!("/documents/{id}/qr-bill")).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+    // Sans session : refusé.
+    let mut anon = Client::with_storage(&pool, dir.path());
+    let res = anon
+        .raw_get(&format!("/documents/{}/qr-bill", ids[0]))
+        .await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn tri_par_colonne_dans_les_deux_sens(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut a = Client::with_storage(&pool, dir.path());
+    a.login("admin", PASSWORD, None).await;
+    let mut corr = Vec::new();
+    for name in ["Banque Alpha", "Zéphyr Assurances"] {
+        let r = a.post("/correspondents", json!({ "name": name })).await;
+        corr.push(r.body["id"].as_str().unwrap().to_owned());
+    }
+    // Ajoutés dans l'ordre : bail, avis, note (note sans date, catégorie ni correspondant).
+    let docs = [
+        (
+            "bail.txt",
+            "2025-03-01",
+            Some("00000000-0000-7000-8000-000000000102"),
+            Some(&corr[1]),
+        ),
+        (
+            "avis.txt",
+            "2026-01-15",
+            Some("00000000-0000-7000-8000-000000000103"),
+            Some(&corr[0]),
+        ),
+        ("note.txt", "", None, None),
+    ];
+    let mut ids = Vec::new();
+    for (i, (name, date, cat, cor)) in docs.iter().enumerate() {
+        let up = a
+            .upload("/documents", &[(name, name.as_bytes())], &[])
+            .await;
+        let id = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+        sqlx::query(
+            "UPDATE documents SET document_date = NULLIF($2, '')::date, category_id = $3::uuid,
+                 correspondent_id = $4::uuid, created_at = now() + make_interval(secs => $5)
+             WHERE id = $1::uuid",
+        )
+        .bind(&id)
+        .bind(date)
+        .bind(cat)
+        .bind(cor)
+        .bind(i as f64)
+        .execute(&pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    let (bail, avis, note) = (ids[0].as_str(), ids[1].as_str(), ids[2].as_str());
+    let order = async |c: &mut Client, sort: &str| -> Vec<String> {
+        let r = c.get(&format!("/documents{sort}")).await;
+        assert_eq!(r.status, StatusCode::OK, "{sort} : {}", r.body);
+        r.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    for (sort, expected) in [
+        // Défaut : date du document, la plus récente d'abord, sans date à la fin.
+        ("", [avis, bail, note]),
+        ("?sort=date", [avis, bail, note]),
+        ("?sort=date_asc", [bail, avis, note]),
+        ("?sort=added", [note, avis, bail]),
+        ("?sort=added_asc", [bail, avis, note]),
+        ("?sort=title", [avis, bail, note]),
+        ("?sort=title_desc", [note, bail, avis]),
+        // Contrat < Courrier ; sans catégorie à la fin dans les deux sens.
+        ("?sort=category", [bail, avis, note]),
+        ("?sort=category_desc", [avis, bail, note]),
+        ("?sort=correspondent", [avis, bail, note]),
+        ("?sort=correspondent_desc", [bail, avis, note]),
+        // Pertinence sans recherche : ordre par défaut.
+        ("?sort=relevance", [avis, bail, note]),
+    ] {
+        assert_eq!(order(&mut a, sort).await, expected, "{sort}");
+    }
+    // Corbeille : par défaut la suppression la plus récente d'abord.
+    for id in [avis, note, bail] {
+        a.send("DELETE", &format!("/documents/{id}"), None, true)
+            .await;
+        sqlx::query("UPDATE documents SET deleted_at = clock_timestamp() WHERE id = $1::uuid")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(order(&mut a, "?trash=true").await, [bail, note, avis]);
+    assert_eq!(
+        order(&mut a, "?trash=true&sort=deleted_asc").await,
+        [avis, note, bail]
+    );
 }

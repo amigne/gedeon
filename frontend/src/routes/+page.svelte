@@ -21,11 +21,11 @@
 	const version = api.get<Version>('/version');
 	let inbox = $state(api.get<DocumentPage>('/documents?status=unconfirmed&limit=1'));
 	let review = $state(api.get<DocumentPage>('/documents?status=sample&limit=1'));
-	let recent = $state(api.get<DocumentPage>('/documents?limit=8'));
+	let recent = $state(api.get<DocumentPage>('/documents?sort=added&limit=8'));
 
 	function refresh() {
 		inbox = api.get<DocumentPage>('/documents?status=unconfirmed&limit=1');
-		recent = api.get<DocumentPage>('/documents?limit=8');
+		recent = api.get<DocumentPage>('/documents?sort=added&limit=8');
 		loadJobs();
 	}
 

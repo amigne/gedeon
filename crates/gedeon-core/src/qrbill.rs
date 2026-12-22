@@ -32,6 +32,14 @@ pub struct QrBill {
     pub reference: Option<String>,
     pub message: Option<String>,
     pub billing_info: Option<String>,
+    /// Contenu exact du QR-code (« SPC… »), pour réafficher un code identique à celui
+    /// de la facture (issue #107). Absent des lectures antérieures à la 0.0.4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<String>,
+    /// Contenu non conforme (voir [`conforming`]) : la facture est lue, mais son code
+    /// n'est pas proposé pour payer (issue #110).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub payload_rejected: bool,
 }
 
 fn party(lines: &[&str]) -> Option<Party> {
@@ -65,7 +73,11 @@ fn opt(s: Option<&&str>) -> Option<String> {
 
 /// Analyse le contenu d'un QR-code ; `None` s'il ne s'agit pas d'une QR-facture valide.
 pub fn parse(payload: &str) -> Option<QrBill> {
-    let lines: Vec<&str> = payload.trim_start_matches('\u{feff}').lines().collect();
+    let payload = payload.trim_start_matches('\u{feff}');
+    // Caractère nul : sans usage dans une QR-facture, et refusé par PostgreSQL dans du
+    // JSON (le traitement du document échouerait, issue #109).
+    let clean = payload.replace('\0', "");
+    let lines: Vec<&str> = clean.lines().collect();
     if lines.len() < 31 || lines[0].trim() != "SPC" || !lines[1].trim().starts_with("02") {
         return None;
     }
@@ -105,6 +117,7 @@ pub fn parse(payload: &str) -> Option<QrBill> {
     } else {
         None
     };
+    let conforms = conforming(payload, &iban, lines[18], amount.as_deref());
     Some(QrBill {
         iban,
         creditor,
@@ -115,7 +128,54 @@ pub fn parse(payload: &str) -> Option<QrBill> {
         reference,
         message,
         billing_info,
+        payload: conforms.then(|| payload.to_owned()),
+        payload_rejected: !conforms,
     })
+}
+
+/// Longueur maximale du contenu d'une QR-facture (directives SIX), en caractères.
+const MAX_PAYLOAD: usize = 997;
+
+/// Le contenu peut-il être réaffiché pour payer ? L'analyse est tolérante, une appli
+/// bancaire peut lire autre chose : on exige que les données montrées à côté du code
+/// soient bien celles qu'il contient (issue #110). Longueur permise, aucun caractère
+/// de contrôle ou invisible hors des fins de ligne (LF ou CR LF), montant vide ou bien
+/// formé (`amount` : montant lu sur la ligne `raw_amount`), clé de l'IBAN juste.
+fn conforming(payload: &str, iban: &str, raw_amount: &str, amount: Option<&str>) -> bool {
+    payload.chars().count() <= MAX_PAYLOAD
+        && !payload.replace("\r\n", "\n").chars().any(|c| {
+            (c.is_control() && c != '\n')
+                || matches!(c, '\u{2028}' | '\u{2029}')
+                || crate::ai::prompt::is_format(c)
+        })
+        && raw_amount.trim() == amount.unwrap_or_default()
+        && iban_checksum(iban)
+}
+
+/// Clé de contrôle d'un IBAN sans espaces (ISO 7064, modulo 97).
+fn iban_checksum(iban: &str) -> bool {
+    if iban.len() < 5 || !iban.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let (head, tail) = iban.split_at(4);
+    tail.chars()
+        .chain(head.chars())
+        .filter_map(|c| c.to_digit(36))
+        .fold(0, |r, d| (if d < 10 { r * 10 } else { r * 100 } + d) % 97)
+        == 1
+}
+
+/// Contenu à réafficher pour payer : le contenu d'origine, s'il est toujours une
+/// QR-facture valide qui correspond aux données lues.
+pub fn payment_payload(bill: &QrBill) -> Option<&str> {
+    let payload = bill.payload.as_deref()?;
+    let again = parse(payload)?;
+    (again.payload.is_some()
+        && again.iban == bill.iban
+        && again.amount == bill.amount
+        && again.currency == bill.currency
+        && again.reference == bill.reference)
+        .then_some(payload)
 }
 
 /// Côté maximal d'une image décodée pour la recherche de QR-facture, en pixels : le
@@ -208,6 +268,82 @@ mod tests {
         assert_eq!(b.reference.as_deref(), Some("210000000003139471430009017"));
         assert_eq!(b.message.as_deref(), Some("Ordre du 15.10.2020"));
         assert!(b.billing_info.unwrap().starts_with("//S1/"));
+    }
+
+    #[test]
+    fn contenu_d_origine_conserve_pour_le_paiement() {
+        let b = parse(SAMPLE).unwrap();
+        assert_eq!(b.payload.as_deref(), Some(SAMPLE));
+        assert_eq!(payment_payload(&b), Some(SAMPLE));
+        // L'enregistrement en JSON (extraction du document) le conserve.
+        let back: QrBill = serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
+        assert_eq!(payment_payload(&back), Some(SAMPLE));
+        // Marque d'ordre des octets retirée ; contenu sans rapport avec les données : refusé.
+        assert_eq!(
+            parse(&format!("\u{feff}{SAMPLE}"))
+                .unwrap()
+                .payload
+                .as_deref(),
+            Some(SAMPLE)
+        );
+        let mut other = b.clone();
+        other.iban = "CH5800791123000889012".into();
+        assert_eq!(payment_payload(&other), None);
+        // Lecture antérieure, sans contenu d'origine.
+        let mut old: serde_json::Value = serde_json::to_value(&b).unwrap();
+        old.as_object_mut().unwrap().remove("payload");
+        let old: QrBill = serde_json::from_value(old).unwrap();
+        assert_eq!(payment_payload(&old), None);
+    }
+
+    #[test]
+    fn caracteres_nuls_retires() {
+        // PostgreSQL refuse U+0000 dans du jsonb : le traitement échouerait (issue #109).
+        for piege in [
+            SAMPLE.replace("Ordre du", "Ordre\0 du"),
+            SAMPLE.replace("Robert", "Rob\0ert"),
+            // Ligne réservée, ignorée par l'analyse.
+            SAMPLE.replacen("CH\r\n\r\n", "CH\r\n\0\r\n", 1),
+        ] {
+            assert!(piege.contains('\0'));
+            let b = parse(&piege).unwrap();
+            assert_eq!(b.creditor.name, "Robert Schneider AG");
+            assert_eq!(b.message.as_deref(), Some("Ordre du 15.10.2020"));
+            assert_eq!(b.payload, None);
+            assert!(!serde_json::to_string(&b).unwrap().contains("\\u0000"));
+        }
+    }
+
+    #[test]
+    fn contenu_non_conforme_lu_mais_pas_reaffiche() {
+        for (cas, contenu) in [
+            ("virgule", SAMPLE.replace("1949.75", "1949,75")),
+            ("milliers", SAMPLE.replace("1949.75", "1'949.75")),
+            ("clé de l'IBAN", SAMPLE.replace("CH44", "CH45")),
+            ("CR isolé", SAMPLE.replace("Ordre du", "Ordre\rdu")),
+            ("contrôle", SAMPLE.replace("Ordre du", "Ordre\u{1b}du")),
+            (
+                "sens d'écriture",
+                SAMPLE.replace("Robert", "\u{202e}Robert"),
+            ),
+            ("trop long", format!("{SAMPLE}{}", "x".repeat(MAX_PAYLOAD))),
+        ] {
+            let mut b = parse(&contenu).unwrap_or_else(|| panic!("{cas} : facture lue"));
+            assert!(b.payload.is_none() && b.payload_rejected, "{cas}");
+            // Contenu conservé avant ce contrôle : refusé aussi à l'affichage.
+            b.payload = Some(contenu);
+            assert_eq!(payment_payload(&b), None, "{cas}");
+        }
+        for (cas, contenu) in [
+            ("montant libre", SAMPLE.replace("1949.75", "")),
+            ("sans décimales", SAMPLE.replace("1949.75", "1949")),
+            ("LF seul", SAMPLE.replace("\r\n", "\n")),
+            ("accents", SAMPLE.replace("Robert", "Zoé & Jürg")),
+        ] {
+            let b = parse(&contenu).unwrap();
+            assert!(!b.payload_rejected, "{cas}");
+            assert_eq!(payment_payload(&b), Some(contenu.as_str()), "{cas}");
+        }
     }
 
     #[test]
