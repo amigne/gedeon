@@ -283,11 +283,12 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
     }
     let state = app::AppState::new(pool, &config)?;
     if let Some(enc) = state.semantic.clone() {
-        // Le modèle des questions est libéré après un temps d'inactivité.
+        // Modèle des questions chargé dès le démarrage (ou dès qu'il est téléchargé) et
+        // gardé, sauf délai de libération configuré (issue #102).
         tokio::spawn(async move {
             loop {
+                enc.maintain().await;
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                enc.unload_idle().await;
             }
         });
     }

@@ -64,16 +64,29 @@ async fn list(
                 semantic: None,
             }));
         }
-        return Ok(Json(documents::list(&s.pool, &f).await?));
+        let started = std::time::Instant::now();
+        let page = documents::list(&s.pool, &f).await?;
+        if q.is_some() {
+            tracing::debug!(duree_ms = ms(started), "recherche : plein texte");
+        }
+        return Ok(Json(page));
     };
     if f.semantic == Some(false) {
+        let started = std::time::Instant::now();
         let mut page = documents::list(&s.pool, &f).await?;
+        tracing::debug!(duree_ms = ms(started), "recherche : plein texte");
         page.semantic = Some(false);
         return Ok(Json(page));
     }
     // Question limitée (comme le plein texte) ; en cas de souci, plein texte seul.
     let q: String = q.chars().take(500).collect();
-    let vector = match tokio::time::timeout(Duration::from_secs(20), enc.encode(&q)).await {
+    let started = std::time::Instant::now();
+    let encoded = tokio::time::timeout(Duration::from_secs(20), enc.encode(&q)).await;
+    tracing::debug!(
+        duree_ms = ms(started),
+        "recherche : encodage de la question"
+    );
+    let vector = match encoded {
         Ok(Ok(Some(v))) => Some(documents::QueryVector {
             literal: gedeon_core::semantic::literal(&v),
             min_similarity: enc.min_similarity,
@@ -89,9 +102,14 @@ async fn list(
         }
     };
     // Second temps de la recherche (issue #101) : documents trouvés par le sens seul.
+    let started = std::time::Instant::now();
     if f.meaning {
         return Ok(Json(match vector {
-            Some(v) => documents::list_meaning(&s.pool, &f, &v).await?,
+            Some(v) => {
+                let page = documents::list_meaning(&s.pool, &f, &v).await?;
+                tracing::debug!(duree_ms = ms(started), "recherche : par le sens");
+                page
+            }
             None => documents::Page {
                 total: 0,
                 items: Vec::new(),
@@ -100,6 +118,11 @@ async fn list(
         }));
     }
     let mut page = documents::list_with(&s.pool, &f, vector.as_ref()).await?;
+    tracing::debug!(
+        duree_ms = ms(started),
+        sens = vector.is_some(),
+        "recherche : plein texte et sens"
+    );
     page.semantic = vector.is_some().then_some(true);
     Ok(Json(page))
 }
@@ -541,6 +564,11 @@ fn file_security_headers(h: &mut axum::http::HeaderMap, pdf: bool) {
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
     );
+}
+
+/// Durée écoulée en millisecondes, pour les journaux de mesure de la recherche (#102).
+fn ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// QR de paiement d'une QR-facture lue (issue #107) : le contenu d'origine du code,

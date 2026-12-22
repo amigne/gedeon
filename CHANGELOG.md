@@ -6,6 +6,15 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ## [Non publié]
 
+### Remarques de mise à jour
+
+- Avec la recherche par le sens activée, le serveur web garde le modèle chargé : environ
+  250 Mo de mémoire en plus, en permanence. Sur une petite machine, rétablissez la
+  libération avec `GEDEON_SEMANTIC__IDLE_MINUTES=10`.
+- Sans paramètre `sort`, l'API liste les documents par date du document (la plus
+  récente d'abord) et non plus par date d'ajout. Un script qui comptait sur l'ordre
+  d'ajout doit passer `sort=added`.
+
 ### Ajouté
 
 - Fiche d'une QR-facture : « Afficher le QR de paiement » montre le code d'origine en
@@ -26,6 +35,12 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   recherche, la pertinence ; dans la corbeille, la date de suppression. Un appel de
   l'API sans `sort` suit ce nouveau défaut : passez `sort=added` pour l'ordre
   d'ajout (issue #100).
+- Recherche par le sens : le serveur web charge le modèle dès le démarrage (ou dès qu'il
+  est téléchargé) et le garde, au lieu de le libérer après 10 minutes sans recherche ;
+  la première recherche n'attend plus son chargement. `semantic.idle_minutes` vaut
+  désormais 0 (jamais) ; une valeur positive rétablit la libération, pour une petite
+  machine. La durée de chaque étape d'une recherche est journalisée au niveau `debug`
+  (issue #102).
 - Construction du frontend (image Docker et CI) avec Node 24, la version LTS active, au
   lieu de Node 22. Dependabot ne propose plus de version majeure de Node (issue #106).
 
