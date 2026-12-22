@@ -44,6 +44,11 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Construction du frontend (image Docker et CI) avec Node 24, la version LTS active, au
   lieu de Node 22. Dependabot ne propose plus de version majeure de Node (issue #106).
 
+### Sécurité
+
+- QR-facture : un caractère nul dans le code faisait échouer le traitement du document,
+  qui restait sans texte cherchable ni classement. Il est désormais retiré (issue #109).
+
 ### Corrigé
 
 - Sources avec plusieurs workers : une même source pouvait être relevée par deux workers

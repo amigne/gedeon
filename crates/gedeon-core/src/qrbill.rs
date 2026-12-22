@@ -70,7 +70,10 @@ fn opt(s: Option<&&str>) -> Option<String> {
 /// Analyse le contenu d'un QR-code ; `None` s'il ne s'agit pas d'une QR-facture valide.
 pub fn parse(payload: &str) -> Option<QrBill> {
     let payload = payload.trim_start_matches('\u{feff}');
-    let lines: Vec<&str> = payload.lines().collect();
+    // Caractère nul : sans usage dans une QR-facture, et refusé par PostgreSQL dans du
+    // JSON (le traitement du document échouerait, issue #109).
+    let clean = payload.replace('\0', "");
+    let lines: Vec<&str> = clean.lines().collect();
     if lines.len() < 31 || lines[0].trim() != "SPC" || !lines[1].trim().starts_with("02") {
         return None;
     }
@@ -120,7 +123,8 @@ pub fn parse(payload: &str) -> Option<QrBill> {
         reference,
         message,
         billing_info,
-        payload: (payload.chars().count() <= MAX_PAYLOAD).then(|| payload.to_owned()),
+        payload: (clean.len() == payload.len() && payload.chars().count() <= MAX_PAYLOAD)
+            .then(|| payload.to_owned()),
     })
 }
 
@@ -255,6 +259,24 @@ mod tests {
         old.as_object_mut().unwrap().remove("payload");
         let old: QrBill = serde_json::from_value(old).unwrap();
         assert_eq!(payment_payload(&old), None);
+    }
+
+    #[test]
+    fn caracteres_nuls_retires() {
+        // PostgreSQL refuse U+0000 dans du jsonb : le traitement échouerait (issue #109).
+        for piege in [
+            SAMPLE.replace("Ordre du", "Ordre\0 du"),
+            SAMPLE.replace("Robert", "Rob\0ert"),
+            // Ligne réservée, ignorée par l'analyse.
+            SAMPLE.replacen("CH\r\n\r\n", "CH\r\n\0\r\n", 1),
+        ] {
+            assert!(piege.contains('\0'));
+            let b = parse(&piege).unwrap();
+            assert_eq!(b.creditor.name, "Robert Schneider AG");
+            assert_eq!(b.message.as_deref(), Some("Ordre du 15.10.2020"));
+            assert_eq!(b.payload, None);
+            assert!(!serde_json::to_string(&b).unwrap().contains("\\u0000"));
+        }
     }
 
     #[test]
