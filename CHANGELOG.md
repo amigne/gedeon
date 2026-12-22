@@ -20,6 +20,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   l'ordinaire, Gedeon affiche comme avant un code au même contenu (issue #115).
 - Fiche d'une QR-facture : le bouton « Afficher le QR de paiement » est placé juste sous
   l'aperçu du document, au lieu de la carte « QR-facture » en bas de page (issue #116).
+- CI et publication : les images de base sont de nouveau téléchargées depuis Docker Hub,
+  avec un compte, au lieu du miroir `mirror.gcr.io` (issue #57).
 
 ## [0.0.4] - 2026-12-22
 
