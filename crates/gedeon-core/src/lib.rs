@@ -28,6 +28,7 @@ pub mod password;
 pub mod plaintext;
 pub mod processing;
 pub mod qrbill;
+pub mod qrdraw;
 pub mod quality;
 pub mod rebuild;
 pub mod restore;

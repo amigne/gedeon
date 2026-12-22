@@ -4,6 +4,21 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
+## [Non publié]
+
+### Remarques de mise à jour
+
+- QR de paiement : les factures déjà lues gardent un code au même contenu, mais dessiné
+  autrement que sur la facture. Pour obtenir le dessin identique, relancez le traitement
+  du document.
+
+### Modifié
+
+- QR de paiement : le code affiché est désormais identique à celui de la facture, module
+  pour module (même taille, même masque, même découpage), et peut donc se comparer à
+  l'œil. Les erreurs de lecture d'un scan sont corrigées. Si un code sort de
+  l'ordinaire, Gedeon affiche comme avant un code au même contenu (issue #115).
+
 ## [0.0.4] - 2026-12-22
 
 ### Remarques de mise à jour
