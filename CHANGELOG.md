@@ -12,6 +12,12 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   autrement que sur la facture. Pour obtenir le dessin identique, relancez le traitement
   du document.
 
+### Ajouté
+
+- Pied de page sur toutes les pages, une fois connecté : version de Gedeon (lien vers le
+  journal des modifications), code source et licence. La version n'est plus affichée sur
+  l'accueil seulement (issue #117).
+
 ### Modifié
 
 - QR de paiement : le code affiché est désormais identique à celui de la facture, module
