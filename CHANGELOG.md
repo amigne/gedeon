@@ -6,6 +6,11 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ## [Non publié]
 
+### Modifié
+
+- Construction du frontend (image Docker et CI) avec Node 24, la version LTS active, au
+  lieu de Node 22. Dependabot ne propose plus de version majeure de Node (issue #106).
+
 ### Corrigé
 
 - Sources avec plusieurs workers : une même source pouvait être relevée par deux workers
