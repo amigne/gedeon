@@ -107,6 +107,7 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         .merge(routes::backups::router())
         .merge(routes::mail::router())
         .merge(routes::semantic::router())
+        .merge(routes::rendering::router())
         .merge(routes::ai::router())
         .merge(routes::deadlines::router())
         .fallback(api_not_found)

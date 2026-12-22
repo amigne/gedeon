@@ -204,7 +204,11 @@ impl Processor {
     ) -> Result<()> {
         let rel = &doc.storage_path;
         let source = self.storage.file_path(rel, &f.stored_name)?;
-        let ex = self.tools.extract(work, &source, &f.mime_type).await?;
+        let format = crate::rendering::settings(&self.pool).await?.page_format;
+        let ex = self
+            .tools
+            .extract(work, &source, &f.mime_type, format)
+            .await?;
 
         // Version OCR (ou rendu PDF d'un texte) rangée à côté de l'original (l'original
         // n'est jamais modifié).

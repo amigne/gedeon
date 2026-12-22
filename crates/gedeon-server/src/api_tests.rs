@@ -1623,6 +1623,84 @@ async fn fichiers_texte(pool: PgPool) {
     );
 }
 
+/// Format des pages générées (issue #56) : A4 par défaut, réglable par un administrateur,
+/// changement journalisé, appliqué aux rendus produits ensuite seulement.
+#[sqlx::test(migrations = "../../migrations")]
+async fn format_des_pages_generees(pool: PgPool) {
+    const A4: &str = "/MediaBox [0 0 595.28 841.89]";
+    const LETTER: &str = "/MediaBox [0 0 612 792]";
+    async fn rendered(c: &mut Client, id: &str) -> String {
+        let d = c.get(&format!("/documents/{id}")).await.body;
+        let fid = d["files"][0]["id"].as_str().unwrap().to_owned();
+        let res = c
+            .raw_get(&format!("/documents/{id}/files/{fid}/content?version=ocr"))
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let pdf = res.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8_lossy(&pdf).into_owned()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("admin", PASSWORD, None).await;
+
+    let r = c.get("/settings/rendering").await;
+    assert_eq!(r.body, json!({ "page_format": "a4" }));
+    let up = c
+        .upload("/documents", &[("un.txt", b"Premier texte.")], &[])
+        .await;
+    let first = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    run_worker_once(&pool, dir.path()).await;
+    assert!(rendered(&mut c, &first).await.contains(A4));
+
+    // Valeur inconnue refusée, réglage inchangé.
+    let r = c
+        .send(
+            "PUT",
+            "/settings/rendering",
+            Some(json!({ "page_format": "a3" })),
+            true,
+        )
+        .await;
+    assert!(r.status.is_client_error(), "{}", r.status);
+    // Enregistré deux fois : un seul changement au journal.
+    for _ in 0..2 {
+        let r = c
+            .send(
+                "PUT",
+                "/settings/rendering",
+                Some(json!({ "page_format": "letter" })),
+                true,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body, json!({ "page_format": "letter" }));
+    }
+    let logged: Vec<(Option<String>, serde_json::Value)> = sqlx::query_as(
+        "SELECT username, details FROM audit_log WHERE action = 'rendering.settings_updated'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        logged,
+        [(Some("admin".into()), json!({ "page_format": "letter" }))]
+    );
+
+    let up = c
+        .upload("/documents", &[("deux.txt", b"Second texte.")], &[])
+        .await;
+    let second = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    run_worker_once(&pool, dir.path()).await;
+    assert!(rendered(&mut c, &second).await.contains(LETTER));
+    // Rendu existant inchangé, jusqu'au prochain traitement du document.
+    assert!(rendered(&mut c, &first).await.contains(A4));
+    c.post(&format!("/documents/{first}/reprocess"), json!({}))
+        .await;
+    run_worker_once(&pool, dir.path()).await;
+    assert!(rendered(&mut c, &first).await.contains(LETTER));
+}
+
 async fn run_worker_once(pool: &PgPool, dir: &std::path::Path) -> usize {
     use gedeon_core::{jobs, processing::Processor, storage::Storage};
     let p = Processor::new(pool.clone(), Storage::new(dir), &Default::default()).unwrap();
@@ -3556,6 +3634,7 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
         ("PUT", "/settings/smtp".into(), true),
         ("POST", "/settings/smtp/test".into(), true),
         ("PUT", "/settings/ai".into(), true),
+        ("PUT", "/settings/rendering".into(), true),
         ("POST", "/settings/ai/test".into(), true),
         ("POST", format!("/documents/{id}/ai-suggest"), true),
         ("POST", format!("/documents/{id}/reread"), true),
@@ -3620,6 +3699,7 @@ async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
         "/semantic",
         "/settings/ai",
         "/settings/ai/usage",
+        "/settings/rendering",
         "/ai/status",
         "/ai/backfill",
     ] {
@@ -3661,6 +3741,7 @@ async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
         "/settings/smtp",
         "/settings/ai",
         "/settings/ai/usage",
+        "/settings/rendering",
         "/ai/backfill",
     ] {
         assert_eq!(
