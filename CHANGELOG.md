@@ -4,6 +4,14 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
+## [Non publié]
+
+### Corrigé
+
+- Sources avec plusieurs workers : une même source pouvait être relevée par deux workers
+  en même temps, et chaque fichier ou message importé deux fois. Chaque source est
+  désormais réservée et relevée sous un verrou qui lui est propre (issue #99).
+
 ## [0.0.3] - 2026-12-17
 
 ### Remarques de mise à jour

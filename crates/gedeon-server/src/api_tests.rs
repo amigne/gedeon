@@ -2548,7 +2548,32 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
             .status,
         StatusCode::ACCEPTED
     );
-    assert_eq!(runner.run_due().await.unwrap(), 1);
+    // Deux workers relèvent en même temps : la source n'est relevée qu'une fois et
+    // chaque fichier n'est importé qu'une fois (issue #99).
+    put("facture-1.txt", b"Facture fictive numero un.");
+    put("facture-2.txt", b"Facture fictive numero deux.");
+    let other = gedeon_core::sources::Runner::new(
+        pool.clone(),
+        gedeon_core::storage::Storage::new(dir.path()),
+        gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        gedeon_core::config::SourcesConfig {
+            watch_root: inbox.path().to_path_buf(),
+            ..Default::default()
+        },
+        1024 * 1024,
+    );
+    let (a, b) = tokio::join!(runner.run_due(), other.run_due());
+    assert_eq!(a.unwrap() + b.unwrap(), 1, "une seule relève");
+    let docs = c.get("/documents?status=unconfirmed").await;
+    for title in ["facture 1", "facture 2"] {
+        let found = docs.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["title"] == title)
+            .count();
+        assert_eq!(found, 1, "{title} : {}", docs.body);
+    }
 
     // Dossier surveillé remplacé par un lien symbolique : refusé, rien n'est importé.
     let elsewhere = tempfile::tempdir().unwrap();
