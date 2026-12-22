@@ -13,9 +13,19 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   créancier, le compte, le montant et la référence à contrôler. Gedeon conserve
   désormais le contenu exact du code à la lecture ; pour une facture lue par une version
   antérieure, relancez le traitement du document (issue #107).
+- Liste des documents : tri en cliquant sur l'en-tête d'une colonne (titre, date,
+  catégorie, correspondant, date d'ajout ou de suppression), un second clic inverse le
+  sens ; une flèche montre la colonne et le sens en cours. Chaque tri existe dans les
+  deux sens, dans la liste déroulante comme dans l'API (`sort=title_desc`,
+  `date_asc`, `category`, `correspondent_desc`, `deleted_asc`…) (issue #100).
 
 ### Modifié
 
+- Liste des documents : tri par défaut sur la date du document, la plus récente
+  d'abord (documents sans date à la fin), au lieu de la date d'ajout ; avec une
+  recherche, la pertinence ; dans la corbeille, la date de suppression. Un appel de
+  l'API sans `sort` suit ce nouveau défaut : passez `sort=added` pour l'ordre
+  d'ajout (issue #100).
 - Construction du frontend (image Docker et CI) avec Node 24, la version LTS active, au
   lieu de Node 22. Dependabot ne propose plus de version majeure de Node (issue #106).
 

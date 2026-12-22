@@ -350,16 +350,72 @@ fn ai_proposal(v: &crate::candidates::View) -> Option<Value> {
 
 // --- Liste -----------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+/// Tri de la liste : une colonne, dans un sens ou dans l'autre (issue #100). Les
+/// valeurs sans suffixe gardent leur sens d'avant (`added`, `date` : plus récents
+/// d'abord ; `title` : A → Z), pour ne pas casser les liens existants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sort {
-    #[default]
-    Added,
     Relevance,
-    /// Plus anciens d'abord (file de classement).
+    /// Ajout, plus récents d'abord.
+    Added,
+    /// Ajout, plus anciens d'abord (file de classement).
     AddedAsc,
+    /// Date du document, plus récente d'abord ; sans date à la fin.
     Date,
+    DateAsc,
     Title,
+    TitleDesc,
+    /// Catégorie, par nom ; sans catégorie à la fin, dans les deux sens.
+    Category,
+    CategoryDesc,
+    Correspondent,
+    CorrespondentDesc,
+    /// Suppression (corbeille), plus récente d'abord.
+    Deleted,
+    DeletedAsc,
+}
+
+impl Sort {
+    /// Tri par défaut : pertinence avec une recherche, date de suppression dans la
+    /// corbeille, date du document sinon.
+    fn default_for(f: &ListFilter, search: bool) -> Self {
+        if search {
+            Sort::Relevance
+        } else if f.trash {
+            Sort::Deleted
+        } else {
+            Sort::Date
+        }
+    }
+
+    /// Clause ORDER BY, toujours départagée par l'identifiant (pagination stable).
+    /// `relevance` : ordre de la pertinence, selon la requête.
+    fn order_by(self, relevance: &'static str) -> &'static str {
+        match self {
+            Sort::Relevance => relevance,
+            Sort::Added => " ORDER BY d.created_at DESC, d.id DESC",
+            Sort::AddedAsc => " ORDER BY d.created_at, d.id",
+            Sort::Date => " ORDER BY d.document_date DESC NULLS LAST, d.created_at DESC, d.id DESC",
+            Sort::DateAsc => " ORDER BY d.document_date ASC NULLS LAST, d.created_at, d.id",
+            Sort::Title => " ORDER BY lower(d.title), d.id",
+            Sort::TitleDesc => " ORDER BY lower(d.title) DESC, d.id DESC",
+            Sort::Category => {
+                " ORDER BY (SELECT lower(c.name) FROM categories c WHERE c.id = d.category_id) NULLS LAST, lower(d.title), d.id"
+            }
+            Sort::CategoryDesc => {
+                " ORDER BY (SELECT lower(c.name) FROM categories c WHERE c.id = d.category_id) DESC NULLS LAST, lower(d.title), d.id"
+            }
+            Sort::Correspondent => {
+                " ORDER BY (SELECT lower(c.name) FROM correspondents c WHERE c.id = d.correspondent_id) NULLS LAST, lower(d.title), d.id"
+            }
+            Sort::CorrespondentDesc => {
+                " ORDER BY (SELECT lower(c.name) FROM correspondents c WHERE c.id = d.correspondent_id) DESC NULLS LAST, lower(d.title), d.id"
+            }
+            Sort::Deleted => " ORDER BY d.deleted_at DESC NULLS LAST, d.id DESC",
+            Sort::DeletedAsc => " ORDER BY d.deleted_at ASC NULLS LAST, d.id",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -700,20 +756,14 @@ pub async fn list_with(
             .execute(&mut *tx)
             .await?;
     }
-    let sort = f.sort.unwrap_or(if search.is_some() {
-        Sort::Relevance
-    } else {
-        Sort::Added
-    });
-    let order = match sort {
-        Sort::Relevance if search.is_some() => {
-            " ORDER BY rank DESC, d.document_date DESC NULLS LAST, d.id"
-        }
-        Sort::Added | Sort::Relevance => " ORDER BY d.created_at DESC, d.id DESC",
-        Sort::AddedAsc => " ORDER BY d.created_at, d.id",
-        Sort::Date => " ORDER BY d.document_date DESC NULLS LAST, d.created_at DESC",
-        Sort::Title => " ORDER BY lower(d.title), d.id",
-    };
+    let mut sort = f
+        .sort
+        .unwrap_or_else(|| Sort::default_for(f, search.is_some()));
+    if sort == Sort::Relevance && search.is_none() {
+        // Pertinence sans recherche : sans objet, ordre par défaut.
+        sort = Sort::default_for(f, false);
+    }
+    let order = sort.order_by(" ORDER BY rank DESC, d.document_date DESC NULLS LAST, d.id");
     let limit = f.limit.unwrap_or(50).clamp(1, 500);
     let offset = f.offset.unwrap_or(0).max(0);
 
@@ -842,13 +892,10 @@ pub async fn list_meaning(pool: &PgPool, f: &ListFilter, v: &QueryVector) -> Res
     from(&mut count);
     let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
 
-    let order = match f.sort.unwrap_or(Sort::Relevance) {
-        Sort::Relevance => " ORDER BY v.sim DESC, d.id",
-        Sort::Added => " ORDER BY d.created_at DESC, d.id DESC",
-        Sort::AddedAsc => " ORDER BY d.created_at, d.id",
-        Sort::Date => " ORDER BY d.document_date DESC NULLS LAST, d.created_at DESC",
-        Sort::Title => " ORDER BY lower(d.title), d.id",
-    };
+    let order = f
+        .sort
+        .unwrap_or(Sort::Relevance)
+        .order_by(" ORDER BY v.sim DESC, d.id");
     let mut qb = QueryBuilder::<Postgres>::new("");
     push_search_cte(&mut qb, &s, Some((v, f)));
     qb.push(summary_columns!()).push(", v.sim AS rank");

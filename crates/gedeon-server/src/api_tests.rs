@@ -9565,3 +9565,98 @@ async fn qr_de_paiement_d_une_qr_facture(pool: PgPool) {
         .await;
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn tri_par_colonne_dans_les_deux_sens(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut a = Client::with_storage(&pool, dir.path());
+    a.login("admin", PASSWORD, None).await;
+    let mut corr = Vec::new();
+    for name in ["Banque Alpha", "Zéphyr Assurances"] {
+        let r = a.post("/correspondents", json!({ "name": name })).await;
+        corr.push(r.body["id"].as_str().unwrap().to_owned());
+    }
+    // Ajoutés dans l'ordre : bail, avis, note (note sans date, catégorie ni correspondant).
+    let docs = [
+        (
+            "bail.txt",
+            "2025-03-01",
+            Some("00000000-0000-7000-8000-000000000102"),
+            Some(&corr[1]),
+        ),
+        (
+            "avis.txt",
+            "2026-01-15",
+            Some("00000000-0000-7000-8000-000000000103"),
+            Some(&corr[0]),
+        ),
+        ("note.txt", "", None, None),
+    ];
+    let mut ids = Vec::new();
+    for (i, (name, date, cat, cor)) in docs.iter().enumerate() {
+        let up = a
+            .upload("/documents", &[(name, name.as_bytes())], &[])
+            .await;
+        let id = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+        sqlx::query(
+            "UPDATE documents SET document_date = NULLIF($2, '')::date, category_id = $3::uuid,
+                 correspondent_id = $4::uuid, created_at = now() + make_interval(secs => $5)
+             WHERE id = $1::uuid",
+        )
+        .bind(&id)
+        .bind(date)
+        .bind(cat)
+        .bind(cor)
+        .bind(i as f64)
+        .execute(&pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    let (bail, avis, note) = (ids[0].as_str(), ids[1].as_str(), ids[2].as_str());
+    let order = async |c: &mut Client, sort: &str| -> Vec<String> {
+        let r = c.get(&format!("/documents{sort}")).await;
+        assert_eq!(r.status, StatusCode::OK, "{sort} : {}", r.body);
+        r.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    for (sort, expected) in [
+        // Défaut : date du document, la plus récente d'abord, sans date à la fin.
+        ("", [avis, bail, note]),
+        ("?sort=date", [avis, bail, note]),
+        ("?sort=date_asc", [bail, avis, note]),
+        ("?sort=added", [note, avis, bail]),
+        ("?sort=added_asc", [bail, avis, note]),
+        ("?sort=title", [avis, bail, note]),
+        ("?sort=title_desc", [note, bail, avis]),
+        // Contrat < Courrier ; sans catégorie à la fin dans les deux sens.
+        ("?sort=category", [bail, avis, note]),
+        ("?sort=category_desc", [avis, bail, note]),
+        ("?sort=correspondent", [avis, bail, note]),
+        ("?sort=correspondent_desc", [bail, avis, note]),
+        // Pertinence sans recherche : ordre par défaut.
+        ("?sort=relevance", [avis, bail, note]),
+    ] {
+        assert_eq!(order(&mut a, sort).await, expected, "{sort}");
+    }
+    // Corbeille : par défaut la suppression la plus récente d'abord.
+    for id in [avis, note, bail] {
+        a.send("DELETE", &format!("/documents/{id}"), None, true)
+            .await;
+        sqlx::query("UPDATE documents SET deleted_at = clock_timestamp() WHERE id = $1::uuid")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(order(&mut a, "?trash=true").await, [bail, note, avis]);
+    assert_eq!(
+        order(&mut a, "?trash=true&sort=deleted_asc").await,
+        [avis, note, bail]
+    );
+}
