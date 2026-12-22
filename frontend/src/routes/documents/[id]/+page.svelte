@@ -238,6 +238,10 @@
 		const m = file.mime_type;
 		if (['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(m)) return { kind: 'img', url: fileUrl };
 		if (file.ocr_name) return { kind: 'frame', url: `${fileUrl}?version=ocr` };
+		// Pendant le traitement (juste après une découpe, par exemple), la version OCR
+		// n'existe pas encore : « Aperçu en préparation… » plutôt qu'un cadre cassé.
+		// Le cadre s'affiche à la fin du traitement (issue #86).
+		if (doc?.processing === 'pending') return null;
 		if (m === 'application/pdf' || m === 'text/plain') return { kind: 'frame', url: fileUrl };
 		if (file.has_thumbnail) return { kind: 'thumb', url: `/api/v1/documents/${id}/files/${file.id}/thumbnail` };
 		return null;
@@ -948,7 +952,9 @@
 				</details>
 			{/if}
 
-			{#if !doc.deleted_at}
+			<!-- Pendant le traitement, échéances et relecture ne sont pas encore lisibles :
+			     les cartes apparaissent à la fin du traitement (issue #86). -->
+			{#if !doc.deleted_at && doc.processing !== 'pending'}
 				<DocumentDeadlines documentId={doc.id} {canWrite} version={doc.updated_at} />
 			{/if}
 
@@ -969,7 +975,7 @@
 				</div>
 			{/if}
 
-			{#if !doc.deleted_at}
+			{#if !doc.deleted_at && doc.processing !== 'pending'}
 				<RereadPanel documentId={doc.id} {canWrite} {ai} version={doc.updated_at} onchanged={load} />
 			{/if}
 

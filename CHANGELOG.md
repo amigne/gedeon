@@ -11,6 +11,10 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Sources avec plusieurs workers : une même source pouvait être relevée par deux workers
   en même temps, et chaque fichier ou message importé deux fois. Chaque source est
   désormais réservée et relevée sous un verrou qui lui est propre (issue #99).
+- Fiche d'un document en cours de traitement (juste après une découpe, par exemple) :
+  « Aperçu en préparation… » au lieu d'un aperçu cassé, cartes « Échéances » et
+  « Lecture du texte » affichées à la fin du traitement ; une erreur de chargement
+  passagère disparaît au chargement suivant (issue #86).
 
 ## [0.0.3] - 2026-12-17
 

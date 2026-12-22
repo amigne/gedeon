@@ -42,6 +42,7 @@
 		try {
 			const s = await api.get<RereadState>(`/documents/${documentId}/reread`);
 			st = s;
+			error = '';
 			if (s.latest?.status === 'ready') {
 				for (const p of s.latest.result ?? [])
 					if (keep[p.number] === undefined) keep[p.number] = p.text !== undefined;
