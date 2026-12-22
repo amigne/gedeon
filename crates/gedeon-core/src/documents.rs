@@ -507,7 +507,15 @@ struct Search {
     /// Tolérance aux fautes (trigrammes) : pas pour les expressions exactes,
     /// les exclusions ni les recherches trop courtes.
     fuzzy: bool,
+    /// Documents trouvés par approximation seulement (voir [`Search::resolve`]).
+    approx: Vec<Uuid>,
 }
+
+/// Tolérance aux fautes : à partir de ce nombre de correspondances exactes, les
+/// approchées ne sont plus cherchées (issue #118). Elles sont toujours classées après
+/// les exactes, et les trouver oblige à comparer la recherche au texte de presque chaque
+/// document (plusieurs secondes sur quelques milliers de documents).
+const FUZZY_BELOW: i64 = 50;
 
 impl Search {
     fn from(q: Option<&str>) -> Option<Self> {
@@ -518,7 +526,38 @@ impl Search {
         let fuzzy = !q.contains('"')
             && !q.split_whitespace().any(|w| w.starts_with('-'))
             && q.chars().count() >= 4;
-        Some(Self { q, fuzzy })
+        Some(Self {
+            q,
+            fuzzy,
+            approx: Vec::new(),
+        })
+    }
+
+    /// Compte les correspondances du plein texte, filtres appliqués, et retient celles
+    /// trouvées par approximation : cette comparaison, de loin l'étape la plus lente,
+    /// n'est faite qu'une fois, et seulement s'il y a peu de correspondances exactes. La
+    /// décision ne dépend ni de la page ni du tri.
+    async fn resolve(&mut self, db: &mut sqlx::PgConnection, f: &ListFilter) -> Result<i64> {
+        let mut qb = QueryBuilder::<Postgres>::new("");
+        push_search_cte(&mut qb, self, None);
+        qb.push("SELECT count(*) FROM documents d, s");
+        push_filters(&mut qb, f, None, None);
+        qb.push(" AND d.search_vector @@ s.tsq");
+        let exact: i64 = qb.build_query_scalar().fetch_one(&mut *db).await?;
+        if !self.fuzzy || exact >= FUZZY_BELOW {
+            return Ok(exact);
+        }
+        // Seuil de similarité des mots (0.6 par défaut) un peu plus tolérant.
+        sqlx::query("SET LOCAL pg_trgm.word_similarity_threshold = 0.5")
+            .execute(&mut *db)
+            .await?;
+        let mut qb = QueryBuilder::<Postgres>::new("");
+        push_search_cte(&mut qb, self, None);
+        qb.push("SELECT d.id FROM documents d, s");
+        push_filters(&mut qb, f, None, None);
+        qb.push(" AND NOT d.search_vector @@ s.tsq AND s.uq <% d.search_text");
+        self.approx = qb.build_query_scalar().fetch_all(&mut *db).await?;
+        Ok(exact + i64::try_from(self.approx.len()).unwrap_or(0))
     }
 }
 
@@ -561,11 +600,13 @@ fn push_search_cte(
     }
 }
 
-/// Correspondance plein texte (exacte, ou approchée si la recherche le permet).
+/// Correspondance plein texte : exacte, ou approchée (retenue par [`Search::resolve`]).
 fn push_text_match(qb: &mut QueryBuilder<'_, Postgres>, s: &Search) {
     qb.push("(d.search_vector @@ s.tsq");
-    if s.fuzzy {
-        qb.push(" OR s.uq <% d.search_text");
+    if !s.approx.is_empty() {
+        qb.push(" OR d.id = ANY(")
+            .push_bind(s.approx.clone())
+            .push(")");
     }
     qb.push(")");
 }
@@ -573,7 +614,7 @@ fn push_text_match(qb: &mut QueryBuilder<'_, Postgres>, s: &Search) {
 /// Pertinence plein texte : correspondances exactes d'abord, puis approchées.
 fn push_text_rank(qb: &mut QueryBuilder<'_, Postgres>, s: &Search) {
     qb.push("(CASE WHEN d.search_vector @@ s.tsq THEN 1 + ts_rank_cd(d.search_vector, s.tsq, 32)");
-    if s.fuzzy {
+    if !s.approx.is_empty() {
         qb.push(" ELSE word_similarity(s.uq, d.search_text)");
     } else {
         qb.push(" ELSE 0");
@@ -735,16 +776,14 @@ pub async fn list_with(
     f: &ListFilter,
     vector: Option<&QueryVector>,
 ) -> Result<Page> {
-    let search = Search::from(f.q.as_deref());
+    let mut search = Search::from(f.q.as_deref());
+    let mut tx = pool.begin().await?;
+    let mut text_total = 0;
+    if let Some(s) = &mut search {
+        text_total = s.resolve(&mut tx, f).await?;
+    }
     let search = search.as_ref();
     let vector = vector.filter(|_| search.is_some());
-    let mut tx = pool.begin().await?;
-    if search.is_some_and(|s| s.fuzzy) {
-        // Seuil de similarité des mots (0.6 par défaut) un peu plus tolérant.
-        sqlx::query("SET LOCAL pg_trgm.word_similarity_threshold = 0.5")
-            .execute(&mut *tx)
-            .await?;
-    }
     if vector.is_some() {
         // Assez de candidats pour la limite de la sous-requête vectorielle (40 par
         // défaut) ; parcours itératif (pgvector 0.8) : l'index continue tant que les
@@ -813,15 +852,13 @@ pub async fn list_with(
             (total, items)
         }
         _ => {
-            let mut count = QueryBuilder::<Postgres>::new("");
-            if let Some(s) = search {
-                push_search_cte(&mut count, s, None);
-                count.push("SELECT count(*) FROM documents d, s");
+            let total = if search.is_some() {
+                text_total
             } else {
-                count.push("SELECT count(*) FROM documents d");
-            }
-            push_filters(&mut count, f, search, None);
-            let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
+                let mut count = QueryBuilder::<Postgres>::new("SELECT count(*) FROM documents d");
+                push_filters(&mut count, f, None, None);
+                count.build_query_scalar().fetch_one(&mut *tx).await?
+            };
 
             let mut qb = QueryBuilder::<Postgres>::new("");
             if let Some(s) = search {
@@ -857,7 +894,7 @@ pub async fn list_with(
 /// plein texte ne trouve pas, filtres appliqués, les plus proches d'abord (ou selon le
 /// tri demandé). Ils s'ajoutent à la suite des résultats du plein texte.
 pub async fn list_meaning(pool: &PgPool, f: &ListFilter, v: &QueryVector) -> Result<Page> {
-    let Some(s) = Search::from(f.q.as_deref()) else {
+    let Some(mut s) = Search::from(f.q.as_deref()) else {
         return Ok(Page {
             total: 0,
             items: Vec::new(),
@@ -865,11 +902,8 @@ pub async fn list_meaning(pool: &PgPool, f: &ListFilter, v: &QueryVector) -> Res
         });
     };
     let mut tx = pool.begin().await?;
-    if s.fuzzy {
-        sqlx::query("SET LOCAL pg_trgm.word_similarity_threshold = 0.5")
-            .execute(&mut *tx)
-            .await?;
-    }
+    // Mêmes correspondances du plein texte qu'au premier temps.
+    s.resolve(&mut tx, f).await?;
     sqlx::query("SET LOCAL hnsw.ef_search = 200")
         .execute(&mut *tx)
         .await?;

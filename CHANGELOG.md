@@ -31,6 +31,10 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   l'aperçu du document, au lieu de la carte « QR-facture » en bas de page (issue #116).
 - CI et publication : les images de base sont de nouveau téléchargées depuis Docker Hub,
   avec un compte, au lieu du miroir `mirror.gcr.io` (issue #57).
+- Recherche nettement plus rapide sur une grande base : les documents trouvés par
+  tolérance aux fautes ne sont cherchés que s'il y a moins de 50 correspondances exactes
+  (ils étaient de toute façon classés après), et une seule fois par recherche
+  (issue #118).
 
 ## [0.0.4] - 2026-12-22
 
