@@ -3,6 +3,7 @@
 	import { page } from '$app/state';
 	import {
 		api,
+		listUrl,
 		ask,
 		askText,
 		catalog,
@@ -28,6 +29,7 @@
 		type Tag,
 		type UploadResult,
 		EmailDialog,
+		QrPayDialog,
 		DocumentDeadlines,
 		RereadPanel
 	} from '#lib';
@@ -70,6 +72,7 @@
 
 	let doc = $state<DocumentDetail | null>(null);
 	let emailOpen = $state(false);
+	let qrOpen = $state(false);
 	let error = $state('');
 	let notice = $state('');
 	let saving = $state(false);
@@ -238,9 +241,18 @@
 		const m = file.mime_type;
 		if (['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(m)) return { kind: 'img', url: fileUrl };
 		if (file.ocr_name) return { kind: 'frame', url: `${fileUrl}?version=ocr` };
+		// Pendant le traitement (juste après une découpe, par exemple), la version OCR
+		// n'existe pas encore : « Aperçu en préparation… » plutôt qu'un cadre cassé.
+		// Le cadre s'affiche à la fin du traitement (issue #86).
+		if (doc?.processing === 'pending') return null;
 		if (m === 'application/pdf' || m === 'text/plain') return { kind: 'frame', url: fileUrl };
 		if (file.has_thumbnail) return { kind: 'thumb', url: `/api/v1/documents/${id}/files/${file.id}/thumbnail` };
 		return null;
+	});
+	// « ← Documents » : la liste telle qu'on l'a quittée (issue #89).
+	let backUrl = $derived.by(() => {
+		void id;
+		return listUrl();
 	});
 	let zipUrl = $derived(`/api/v1/documents/archive?ids=${id}`);
 	let qr = $derived(doc?.extracted?.qr_bill ?? null);
@@ -613,7 +625,7 @@
 		<a href="/documents?status={mode}">Quitter</a>
 	</div>
 {:else}
-	<p><a href="/documents">← Documents</a></p>
+	<p><a href={backUrl}>← Documents</a></p>
 {/if}
 
 {#if error}<p class="error">{error}</p>{/if}
@@ -948,7 +960,9 @@
 				</details>
 			{/if}
 
-			{#if !doc.deleted_at}
+			<!-- Pendant le traitement, échéances et relecture ne sont pas encore lisibles :
+			     les cartes apparaissent à la fin du traitement (issue #86). -->
+			{#if !doc.deleted_at && doc.processing !== 'pending'}
 				<DocumentDeadlines documentId={doc.id} {canWrite} version={doc.updated_at} />
 			{/if}
 
@@ -966,10 +980,22 @@
 						{#if qr.message}<dt>Communication</dt><dd>{qr.message}</dd>{/if}
 						{#if qr.debtor}<dt>Payable par</dt><dd>{qr.debtor.name}</dd>{/if}
 					</dl>
+					{#if qr.payload}
+						<button class="secondary small" onclick={() => (qrOpen = true)}>Afficher le QR de paiement</button>
+					{:else if qr.payload_rejected}
+						<p class="muted small">
+							Pas de QR de paiement : le code de cette facture n’est pas conforme (montant, IBAN ou caractères). Contrôlez-le
+							sur le document avant de payer.
+						</p>
+					{:else}
+						<p class="muted small">
+							Relancez le traitement du document pour afficher le QR de paiement (facture lue par une version antérieure).
+						</p>
+					{/if}
 				</div>
 			{/if}
 
-			{#if !doc.deleted_at}
+			{#if !doc.deleted_at && doc.processing !== 'pending'}
 				<RereadPanel documentId={doc.id} {canWrite} {ai} version={doc.updated_at} onchanged={load} />
 			{/if}
 
@@ -1197,6 +1223,9 @@
 	{/if}
 {/snippet}
 
+{#if qrOpen && doc && qr?.payload}
+	<QrPayDialog documentId={doc.id} bill={qr} onclose={() => (qrOpen = false)} />
+{/if}
 {#if emailOpen && doc}
 	<EmailDialog documentIds={[doc.id]} subject={doc.title} count={1} onclose={() => (emailOpen = false)} />
 {/if}

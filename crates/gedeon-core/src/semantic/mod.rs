@@ -80,7 +80,8 @@ pub async fn prepare(
 pub struct QueryEncoder {
     dir: std::path::PathBuf,
     threads: usize,
-    idle: std::time::Duration,
+    /// Libération après ce délai sans recherche ; `None` : modèle gardé (défaut).
+    idle: Option<std::time::Duration>,
     pub min_similarity: f32,
     fixed: Option<Engine>,
     loaded: tokio::sync::Mutex<Option<(Engine, std::time::Instant)>>,
@@ -91,7 +92,8 @@ impl QueryEncoder {
         Self {
             dir: model::dir(&cfg.model_dir(storage)),
             threads: cfg.server_threads,
-            idle: std::time::Duration::from_secs(cfg.idle_minutes.max(1) * 60),
+            idle: (cfg.idle_minutes > 0)
+                .then(|| std::time::Duration::from_secs(cfg.idle_minutes * 60)),
             min_similarity: cfg.min_similarity,
             fixed: None,
             loaded: tokio::sync::Mutex::new(None),
@@ -103,7 +105,7 @@ impl QueryEncoder {
         Self {
             dir: std::path::PathBuf::new(),
             threads: 1,
-            idle: std::time::Duration::from_secs(60),
+            idle: None,
             min_similarity,
             fixed: Some(engine),
             loaded: tokio::sync::Mutex::new(None),
@@ -120,6 +122,14 @@ impl QueryEncoder {
         if let Some(e) = &self.fixed {
             return e.embed(query, Kind::Query).await.map(Some);
         }
+        match self.engine().await? {
+            Some(engine) => engine.embed(query, Kind::Query).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Moteur chargé (et chargé au besoin) ; `None` si le modèle n'est pas téléchargé.
+    async fn engine(&self) -> Result<Option<Engine>> {
         if !model::present(&self.dir) {
             return Ok(None);
         }
@@ -150,18 +160,33 @@ impl QueryEncoder {
                 }
             }
         };
-        engine.embed(query, Kind::Query).await.map(Some)
+        Ok(Some(engine))
     }
 
-    /// Libère le modèle inutilisé depuis le délai configuré.
-    pub async fn unload_idle(&self) {
-        let mut guard = self.loaded.lock().await;
-        if guard
-            .as_ref()
-            .is_some_and(|(_, used)| used.elapsed() >= self.idle)
-        {
-            *guard = None;
-            tracing::info!("modèle d'embeddings libéré (inactif)");
+    /// Entretien périodique (issue #102) : sans délai de libération, charge le modèle
+    /// dès qu'il est présent (au démarrage, ou une fois téléchargé par le worker), pour
+    /// que la première recherche ne l'attende pas ; avec un délai, libère le modèle
+    /// inutilisé depuis ce délai.
+    pub async fn maintain(&self) {
+        if self.fixed.is_some() {
+            return;
+        }
+        match self.idle {
+            None => {
+                if let Err(e) = self.engine().await {
+                    tracing::warn!(erreur = %e, "chargement du modèle d'embeddings");
+                }
+            }
+            Some(idle) => {
+                let mut guard = self.loaded.lock().await;
+                if guard
+                    .as_ref()
+                    .is_some_and(|(_, used)| used.elapsed() >= idle)
+                {
+                    *guard = None;
+                    tracing::info!("modèle d'embeddings libéré (inactif)");
+                }
+            }
         }
     }
 }

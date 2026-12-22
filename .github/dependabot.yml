@@ -8,6 +8,11 @@ updates:
     target-branch: dev
     schedule:
       interval: weekly
+    # Node : seulement les nouvelles empreintes de la version LTS choisie. Les versions
+    # majeures (dont les impaires, jamais LTS) se décident à la main (issue #106).
+    ignore:
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
   # Images de compose.yaml (base de données, épinglée par empreinte).
   - package-ecosystem: docker-compose
     directory: /

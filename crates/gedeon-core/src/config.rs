@@ -118,7 +118,8 @@ pub struct SemanticConfig {
     pub threads: usize,
     /// Fils de calcul du serveur web pour encoder les questions.
     pub server_threads: usize,
-    /// Le serveur web libère le modèle après ce nombre de minutes sans recherche.
+    /// Le serveur web libère le modèle après ce nombre de minutes sans recherche ;
+    /// 0 (défaut) : il le charge au démarrage et le garde (issue #102).
     pub idle_minutes: u64,
     /// Taille d'un morceau de texte, en tokens.
     pub chunk_tokens: usize,
@@ -136,7 +137,7 @@ impl Default for SemanticConfig {
             download_url: crate::semantic::model::DEFAULT_URL.into(),
             threads: 2,
             server_threads: 1,
-            idle_minutes: 10,
+            idle_minutes: 0,
             chunk_tokens: 512,
             max_chunks: 16,
             min_similarity: 0.45,

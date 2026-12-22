@@ -18,6 +18,7 @@
 	async function load() {
 		try {
 			items = await api.get<Deadline[]>(`/deadlines/${documentId}`);
+			error = '';
 		} catch (e) {
 			error = errorMessage(e);
 		}

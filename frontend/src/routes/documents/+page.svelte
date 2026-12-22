@@ -6,6 +6,7 @@
 	import type { Snapshot } from './$types';
 	import {
 		api,
+		rememberList,
 		ask,
 		askText,
 		catalog,
@@ -40,6 +41,8 @@
 
 	// Filtres lus depuis l'URL (partageables, conservés au retour arrière).
 	let params = $derived(page.url.searchParams);
+	// Retenue pour le lien « ← Documents » de la fiche (issue #89).
+	$effect(() => rememberList(page.url.search));
 	let filters = $derived({
 		status: params.get('status') ?? '',
 		trash: params.get('trash') === 'true',
@@ -73,6 +76,56 @@
 	$effect(() => {
 		if (advancedCount) advancedOpen = true;
 	});
+	// Tri (issue #100) : une colonne, dans un sens ou dans l'autre ; `first` est le sens
+	// du premier clic sur l'en-tête. Valeurs du paramètre `sort` de l'API.
+	const SORTS = {
+		title: { asc: 'title', desc: 'title_desc', first: 'asc' },
+		date: { asc: 'date_asc', desc: 'date', first: 'desc' },
+		category: { asc: 'category', desc: 'category_desc', first: 'asc' },
+		correspondent: { asc: 'correspondent', desc: 'correspondent_desc', first: 'asc' },
+		added: { asc: 'added_asc', desc: 'added', first: 'desc' },
+		deleted: { asc: 'deleted_asc', desc: 'deleted', first: 'desc' }
+	} as const;
+	type SortColumn = keyof typeof SORTS;
+	const SORT_LABELS: Record<string, string> = {
+		relevance: 'Pertinence',
+		date: 'Date du document, récente',
+		date_asc: 'Date du document, ancienne',
+		added: 'Ajout récent',
+		added_asc: 'Ajout ancien',
+		title: 'Titre, A → Z',
+		title_desc: 'Titre, Z → A',
+		category: 'Catégorie, A → Z',
+		category_desc: 'Catégorie, Z → A',
+		correspondent: 'Correspondant, A → Z',
+		correspondent_desc: 'Correspondant, Z → A',
+		deleted: 'Suppression récente',
+		deleted_asc: 'Suppression ancienne'
+	};
+	// Défaut du serveur : pertinence avec une recherche, suppression dans la corbeille,
+	// date du document sinon.
+	let defaultSort = $derived(filters.q ? 'relevance' : filters.trash ? 'deleted' : 'date');
+	let sort = $derived(filters.sort || defaultSort);
+	let sortOptions = $derived(
+		Object.keys(SORT_LABELS).filter(
+			(k) =>
+				k !== defaultSort &&
+				(k !== 'relevance' || !!filters.q) &&
+				(!k.startsWith('deleted') || filters.trash)
+		)
+	);
+	function sortState(col: SortColumn): 'ascending' | 'descending' | 'none' {
+		if (sort === SORTS[col].asc) return 'ascending';
+		if (sort === SORTS[col].desc) return 'descending';
+		return 'none';
+	}
+	function sortBy(col: SortColumn) {
+		const state = sortState(col);
+		const dir = state === 'none' ? SORTS[col].first : state === 'ascending' ? 'desc' : 'asc';
+		const value: string = SORTS[col][dir];
+		setFilter({ sort: value === defaultSort ? '' : value });
+	}
+	const arrow = (state: string) => (state === 'ascending' ? ' ▲' : state === 'descending' ? ' ▼' : '');
 	let currentQuery = $derived(listQuery(params));
 	let hasFilters = $derived(currentQuery.replace(/(^|&)sort=[^&]*/g, '') !== '');
 
@@ -623,14 +676,11 @@
 	{/each}
 	<select
 		aria-label="Tri"
-		value={filters.sort}
+		value={sort === defaultSort ? '' : sort}
 		onchange={(e) => setFilter({ sort: e.currentTarget.value })}
 	>
-		<option value="">{filters.q ? 'Pertinence' : 'Ajout récent'}</option>
-		{#if filters.q}<option value="added">Ajout récent</option>{/if}
-		<option value="date">Date du document</option>
-		<option value="title">Titre</option>
-		<option value="added_asc">Ajout ancien</option>
+		<option value="">{SORT_LABELS[defaultSort]}</option>
+		{#each sortOptions as k (k)}<option value={k}>{SORT_LABELS[k]}</option>{/each}
 	</select>
 	{#if filters.q && semanticAvail}
 		<label
@@ -873,12 +923,24 @@
 						>
 					{/if}
 					<th class="thumb-col"></th>
-					<th>Titre</th>
-					<th>Date</th>
-					<th>Catégorie</th>
-					<th>Correspondant</th>
+					{#snippet sortable(col: SortColumn, label: string, muted = false)}
+						{@const state = sortState(col)}
+						<th aria-sort={state} class:muted
+							><button type="button" class="sort" onclick={() => sortBy(col)}
+								>{label}<span aria-hidden="true">{arrow(state)}</span></button
+							></th
+						>
+					{/snippet}
+					{@render sortable('title', 'Titre')}
+					{@render sortable('date', 'Date')}
+					{@render sortable('category', 'Catégorie')}
+					{@render sortable('correspondent', 'Correspondant')}
 					<th>Étiquettes</th>
-					<th class:muted={!filters.trash}>{filters.trash ? 'Supprimé le' : 'Ajouté le'}</th>
+					{#if filters.trash}
+						{@render sortable('deleted', 'Supprimé le')}
+					{:else}
+						{@render sortable('added', 'Ajouté le', true)}
+					{/if}
 				</tr>
 			</thead>
 			<tbody>
@@ -1034,6 +1096,20 @@
 		color: var(--text);
 		border-radius: 2px;
 		padding: 0 0.1em;
+	}
+	th button.sort {
+		all: unset;
+		cursor: pointer;
+		font: inherit;
+		color: inherit;
+		white-space: nowrap;
+	}
+	th button.sort:hover {
+		text-decoration: underline;
+	}
+	th button.sort:focus-visible {
+		outline: 2px solid var(--accent, currentColor);
+		outline-offset: 2px;
 	}
 	.check-col {
 		width: 1.5rem;

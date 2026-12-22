@@ -100,8 +100,9 @@ enabled = false
 # Fils de calcul du worker (basse priorité) et du serveur web (questions).
 threads = 2
 server_threads = 1
-# Le serveur web libère le modèle (environ 250 Mo) après ce nombre de minutes sans recherche.
-idle_minutes = 10
+# Le serveur web charge le modèle (environ 250 Mo) au démarrage et le garde : 0. Pour une
+# petite machine, nombre de minutes sans recherche après lequel il le libère.
+idle_minutes = 0
 # Morceaux de texte : taille en tokens, nombre maximal par document.
 chunk_tokens = 512
 max_chunks = 16
