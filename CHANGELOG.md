@@ -8,6 +8,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Remarques de mise à jour
 
+- La mise à jour de la base relève les mots de tous les documents pour la recherche :
+  comptez une vingtaine de secondes pour 8 000 documents.
 - QR de paiement : les factures déjà lues gardent un code au même contenu, mais dessiné
   autrement que sur la facture. Pour obtenir le dessin identique, relancez le traitement
   du document.
@@ -35,6 +37,13 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   tolérance aux fautes ne sont cherchés que s'il y a moins de 50 correspondances exactes
   (ils étaient de toute façon classés après), et une seule fois par recherche
   (issue #118).
+- Recherche d'un mot rare ou mal orthographié : moins d'une seconde au lieu de plusieurs
+  sur quelques milliers de documents. Les résultats approchés changent (issue #118) :
+  - ils contiennent chaque mot cherché, à deux fautes près au plus (une pour un mot de
+    quatre lettres ; deux lettres inversées comptent pour une), ou un mot plus long qui le
+    contient. Les mots simplement ressemblants ne sont plus proposés ;
+  - les mots cherchés n'ont plus besoin de se suivre dans le document ;
+  - un nombre est cherché tel quel, ou comme partie d'un numéro plus long.
 
 ## [0.0.4] - 2026-12-22
 

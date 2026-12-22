@@ -507,15 +507,58 @@ struct Search {
     /// Tolérance aux fautes (trigrammes) : pas pour les expressions exactes,
     /// les exclusions ni les recherches trop courtes.
     fuzzy: bool,
-    /// Documents trouvés par approximation seulement (voir [`Search::resolve`]).
+    /// Documents trouvés par approximation seulement, triés par identifiant, et leur
+    /// ressemblance de 0 à 1 (voir [`Search::resolve`]).
     approx: Vec<Uuid>,
+    scores: Vec<f32>,
 }
 
 /// Tolérance aux fautes : à partir de ce nombre de correspondances exactes, les
 /// approchées ne sont plus cherchées (issue #118). Elles sont toujours classées après
-/// les exactes, et les trouver oblige à comparer la recherche au texte de presque chaque
-/// document (plusieurs secondes sur quelques milliers de documents).
+/// les exactes.
 const FUZZY_BELOW: i64 = 50;
+/// Au-delà de ce nombre de mots, la recherche n'est plus tolérante aux fautes.
+const FUZZY_MAX_TOKENS: usize = 20;
+/// Mots proches retenus pour chaque mot cherché, les plus ressemblants d'abord.
+const FUZZY_MAX_WORDS: usize = 200;
+
+/// Nombre de fautes entre deux mots : lettre ajoutée, retirée ou remplacée, ou deux
+/// lettres voisines inversées.
+fn typos(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut before: Vec<usize> = Vec::new();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut row = vec![i; b.len() + 1];
+        for j in 1..=b.len() {
+            row[j] = (prev[j] + 1)
+                .min(row[j - 1] + 1)
+                .min(prev[j - 1] + usize::from(a[i - 1] != b[j - 1]));
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                row[j] = row[j].min(before[j - 2] + 1);
+            }
+        }
+        before = std::mem::replace(&mut prev, row);
+    }
+    prev[b.len()]
+}
+
+/// Ressemblance (de 0 à 1) d'un mot des documents avec un mot cherché, ou `None` s'il en
+/// est trop éloigné : deux fautes au plus (une pour un mot de quatre lettres), ou un mot
+/// qui contient celui cherché. Un nombre n'a pas de faute : 2023 n'est pas 2024.
+#[allow(clippy::cast_precision_loss)]
+fn closeness(token: &str, word: &str) -> Option<f32> {
+    let len = token.chars().count();
+    let allowed = match len {
+        _ if !token.chars().any(char::is_alphabetic) => 0,
+        0..4 => 0,
+        4 => 1,
+        _ => 2,
+    };
+    let n = typos(token, word);
+    (n <= allowed || word.contains(token))
+        .then(|| 1.0 - n as f32 / len.max(word.chars().count()).max(1) as f32)
+}
 
 impl Search {
     fn from(q: Option<&str>) -> Option<Self> {
@@ -530,12 +573,12 @@ impl Search {
             q,
             fuzzy,
             approx: Vec::new(),
+            scores: Vec::new(),
         })
     }
 
     /// Compte les correspondances du plein texte, filtres appliqués, et retient celles
-    /// trouvées par approximation : cette comparaison, de loin l'étape la plus lente,
-    /// n'est faite qu'une fois, et seulement s'il y a peu de correspondances exactes. La
+    /// trouvées par approximation, seulement s'il y a peu de correspondances exactes. La
     /// décision ne dépend ni de la page ni du tri.
     async fn resolve(&mut self, db: &mut sqlx::PgConnection, f: &ListFilter) -> Result<i64> {
         let mut qb = QueryBuilder::<Postgres>::new("");
@@ -547,21 +590,104 @@ impl Search {
         if !self.fuzzy || exact >= FUZZY_BELOW {
             return Ok(exact);
         }
-        // Seuil de similarité des mots (0.6 par défaut) un peu plus tolérant.
-        sqlx::query("SET LOCAL pg_trgm.word_similarity_threshold = 0.5")
-            .execute(&mut *db)
+        self.approximate(db, f).await?;
+        Ok(exact + i64::try_from(self.approx.len()).unwrap_or(0))
+    }
+
+    /// Documents qui contiennent chaque mot cherché, tel quel ou à quelques fautes près :
+    /// mots proches pris dans le vocabulaire (`search_words`), puis plein texte.
+    async fn approximate(&mut self, db: &mut sqlx::PgConnection, f: &ListFilter) -> Result<()> {
+        // Mots cherchés, découpés comme les documents. 12 : espaces ; 15 à 17 : mots
+        // composés, dont les parties sont aussi rendues. Mots vides écartés.
+        let tokens: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT token FROM ts_parse('pg_catalog.default', gedeon_unaccent(lower($1)))
+             WHERE tokid NOT IN (12, 15, 16, 17)
+               AND numnode(plainto_tsquery('gedeon_fr', token)) > 0",
+        )
+        .bind(&self.q)
+        .fetch_all(&mut *db)
+        .await?;
+        if tokens.is_empty() || tokens.len() > FUZZY_MAX_TOKENS {
+            return Ok(());
+        }
+        // Présélection large par trigrammes, triée ensuite par `closeness`. Deux critères,
+        // chacun avec l'index (un OR ne l'utiliserait pas) : partie du mot, mot entier.
+        sqlx::query(
+            "SELECT set_config('pg_trgm.word_similarity_threshold', '0.5', true),
+                    set_config('pg_trgm.similarity_threshold', '0.4', true)",
+        )
+        .execute(&mut *db)
+        .await?;
+        let (mut ords, mut words, mut sims) = (Vec::new(), Vec::new(), Vec::new());
+        for (ord, token) in (0i32..).zip(&tokens) {
+            let near: Vec<String> = sqlx::query_scalar(
+                "SELECT word FROM search_words WHERE $1 <% word
+                 UNION SELECT word FROM search_words WHERE word % $1",
+            )
+            .bind(token)
+            .fetch_all(&mut *db)
             .await?;
+            let mut near: Vec<(f32, String)> = near
+                .into_iter()
+                .filter(|w| w != token)
+                .filter_map(|w| closeness(token, &w).map(|c| (c, w)))
+                .collect();
+            near.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            near.truncate(FUZZY_MAX_WORDS);
+            near.push((1.0, token.clone()));
+            for (sim, word) in near {
+                ords.push(ord);
+                words.push(word);
+                sims.push(sim);
+            }
+        }
+        // Le planificateur sous-estime le coût de lecture des `search_vector` et
+        // parcourrait tous les documents pour chaque mot : index du plein texte imposé.
+        set_index_only(db, true).await?;
         let mut qb = QueryBuilder::<Postgres>::new("");
         push_search_cte(&mut qb, self, None);
-        qb.push("SELECT d.id FROM documents d, s");
+        qb.push(
+            ", near AS MATERIALIZED (
+                 SELECT ord, plainto_tsquery('gedeon_fr', word) AS tsq, max(sim) AS sim
+                 FROM unnest(",
+        )
+        .push_bind(ords)
+        .push("::int[], ")
+        .push_bind(words)
+        .push("::text[], ")
+        .push_bind(sims)
+        .push(
+            "::real[]) u(ord, word, sim) GROUP BY 1, 2),
+             hits AS MATERIALIZED (
+                 SELECT n.ord, x.id, max(n.sim) AS sim
+                 FROM near n JOIN documents x ON x.search_vector @@ n.tsq GROUP BY 1, 2),
+             found AS MATERIALIZED (
+                 SELECT id, avg(sim)::real AS score FROM hits GROUP BY id HAVING count(*) = ",
+        )
+        .push_bind(i64::try_from(tokens.len()).unwrap_or(i64::MAX))
+        .push(") SELECT d.id, a.score FROM found a JOIN documents d ON d.id = a.id CROSS JOIN s");
         push_filters(&mut qb, f, None, None);
-        qb.push(" AND NOT d.search_vector @@ s.tsq AND s.uq <% d.search_text");
-        self.approx = qb.build_query_scalar().fetch_all(&mut *db).await?;
-        Ok(exact + i64::try_from(self.approx.len()).unwrap_or(0))
+        qb.push(" AND NOT d.search_vector @@ s.tsq ORDER BY d.id");
+        let found: Vec<(Uuid, f32)> = qb.build_query_as().fetch_all(&mut *db).await?;
+        set_index_only(db, false).await?;
+        (self.approx, self.scores) = found.into_iter().unzip();
+        Ok(())
     }
 }
 
-/// `WITH s AS (…)` : requête plein texte et texte sans accents, une seule fois.
+/// Impose les index (parcours « bitmap », le seul possible avec GIN) jusqu'à la fin de la
+/// transaction, ou rétablit les réglages du serveur.
+async fn set_index_only(db: &mut sqlx::PgConnection, on: bool) -> Result<()> {
+    let value = if on { "off" } else { "DEFAULT" };
+    for setting in ["enable_seqscan", "enable_indexscan", "jit"] {
+        sqlx::query(&format!("SET LOCAL {setting} = {value}"))
+            .execute(&mut *db)
+            .await?;
+    }
+    Ok(())
+}
+
+/// `WITH s AS (…)` : requête plein texte, une seule fois.
 /// Avec `v` (recherche hybride), `v` : documents des morceaux les plus proches.
 fn push_search_cte(
     qb: &mut QueryBuilder<'_, Postgres>,
@@ -570,9 +696,7 @@ fn push_search_cte(
 ) {
     qb.push("WITH s AS (SELECT websearch_to_tsquery('gedeon_fr', ")
         .push_bind(s.q.clone())
-        .push(") AS tsq, gedeon_unaccent(lower(")
-        .push_bind(s.q.clone())
-        .push(")) AS uq) ");
+        .push(") AS tsq) ");
     if let Some((v, f)) = v {
         // Documents des morceaux les plus proches (index HNSW, parcours itératif) :
         // filtres de la liste appliqués pendant le parcours, sinon les candidats
@@ -601,25 +725,34 @@ fn push_search_cte(
 }
 
 /// Correspondance plein texte : exacte, ou approchée (retenue par [`Search::resolve`]).
+/// Les approchées sont testées d'abord : cela évite de lire leur `search_vector`.
 fn push_text_match(qb: &mut QueryBuilder<'_, Postgres>, s: &Search) {
-    qb.push("(d.search_vector @@ s.tsq");
+    qb.push("(");
     if !s.approx.is_empty() {
-        qb.push(" OR d.id = ANY(")
+        qb.push("d.id = ANY(")
             .push_bind(s.approx.clone())
-            .push(")");
+            .push(") OR ");
     }
-    qb.push(")");
+    qb.push("d.search_vector @@ s.tsq)");
 }
 
-/// Pertinence plein texte : correspondances exactes d'abord, puis approchées.
+/// Pertinence plein texte : correspondances exactes d'abord (plus de 1), puis approchées.
 fn push_text_rank(qb: &mut QueryBuilder<'_, Postgres>, s: &Search) {
-    qb.push("(CASE WHEN d.search_vector @@ s.tsq THEN 1 + ts_rank_cd(d.search_vector, s.tsq, 32)");
+    qb.push("(CASE");
     if !s.approx.is_empty() {
-        qb.push(" ELSE word_similarity(s.uq, d.search_text)");
-    } else {
-        qb.push(" ELSE 0");
+        // Position dans les identifiants triés, par dichotomie.
+        qb.push(" WHEN d.id = ANY(")
+            .push_bind(s.approx.clone())
+            .push(") THEN (")
+            .push_bind(s.scores.clone())
+            .push("::real[])[width_bucket(d.id, ")
+            .push_bind(s.approx.clone())
+            .push("::uuid[])]");
     }
-    qb.push(" END)");
+    qb.push(
+        " WHEN d.search_vector @@ s.tsq THEN 1 + ts_rank_cd(d.search_vector, s.tsq, 32)
+          ELSE 0 END)",
+    );
 }
 
 fn push_filters(
@@ -1901,6 +2034,26 @@ pub async fn purge_expired(pool: &PgPool, storage: &Storage, days: i64) -> Resul
     Ok(ids.len() as u64)
 }
 
+/// Retire du vocabulaire de recherche les mots qui ne sont plus dans aucun document
+/// (documents supprimés ou modifiés). Le verrou fait attendre l'indexation des documents,
+/// pas les recherches : sinon un mot redevenu utile entre-temps serait perdu.
+pub async fn purge_search_words(pool: &PgPool) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("LOCK TABLE search_words IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
+    let n = sqlx::query(
+        "WITH used AS MATERIALIZED (
+             SELECT DISTINCT w AS word FROM documents d, gedeon_search_tokens(d.search_text) w)
+         DELETE FROM search_words s WHERE NOT EXISTS (SELECT 1 FROM used u WHERE u.word = s.word)",
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(n)
+}
+
 // --- Liens libres ----------------------------------------------------------------
 
 fn ordered(a: Uuid, b: Uuid) -> (Uuid, Uuid) {
@@ -2185,6 +2338,25 @@ mod tests {
             crate::titles::default_title("___.pdf"),
             "Document sans titre"
         );
+    }
+
+    #[test]
+    fn mots_proches() {
+        assert_eq!(typos("brancrad", "brancard"), 1); // lettres inversées
+        assert_eq!(typos("rnontant", "montant"), 2); // OCR : rn pour m
+        assert_eq!(typos("", "abc"), 3);
+        assert!(closeness("c1ient", "client").is_some());
+        assert!(closeness("exemple", "info@exemple.ch").is_some());
+        assert!(closeness("brancrad", "branche").is_none());
+        // Mots courts : une faute à quatre lettres, aucune en dessous.
+        assert!(closeness("bail", "bain").is_some());
+        assert!(closeness("bail", "brin").is_none());
+        assert!(closeness("eau", "eaz").is_none());
+        // Nombres : pas de faute, mais une partie d'un numéro suffit.
+        assert!(closeness("2024", "2023").is_none());
+        assert!(closeness("2024", "20240012").is_some());
+        // Le plus ressemblant d'abord.
+        assert!(closeness("terraeu", "terreau") > closeness("terraeu", "terrine"));
     }
 
     #[test]

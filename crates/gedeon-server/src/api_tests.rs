@@ -5347,6 +5347,95 @@ async fn recherche_approchee_seulement_si_peu_d_exactes(pool: PgPool) {
     assert_eq!(titles[0], "Arrosaqe du jardin");
 }
 
+/// Fautes de frappe et d'OCR : documents retrouvés, ordre, filtres, et vocabulaire tenu à
+/// jour (ajout, puis nettoyage après suppression).
+#[sqlx::test(migrations = "../../migrations")]
+async fn recherche_avec_fautes_de_frappe_et_d_ocr(pool: PgPool) {
+    let docs = [
+        ("Brancard", "Location d'un brancard pliant."),
+        ("Branche", "Taille d'une branche morte."),
+        (
+            "Relevé",
+            "Le rnontant dû est de 120 francs. Voir info@exemple.ch",
+        ),
+        (
+            "Contrat 2024",
+            "Copie remise au client, montant forfaitaire.",
+        ),
+        ("Contrat 2023", "Copie remise au c1ient."),
+    ];
+    for (title, content) in docs {
+        sqlx::query(
+            "INSERT INTO documents (id, title, content, storage_path)
+             VALUES (gen_random_uuid(), $1, $2, $1)",
+        )
+        .bind(title)
+        .bind(content)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("SELECT gedeon_search_refresh(id) FROM documents WHERE title = $1")
+            .bind(title)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("alice", PASSWORD, None).await;
+    for (q, expected) in [
+        // Faute de frappe : lettres inversées, puis lettre oubliée (« branche » est à deux
+        // fautes de « brancad », donc après).
+        ("brancrad", vec!["Brancard"]),
+        ("brancad", vec!["Brancard", "Branche"]),
+        // Faute d'OCR dans la recherche ou dans le document, l'exact d'abord.
+        ("montant", vec!["Contrat 2024", "Relevé"]),
+        ("rnontant", vec!["Relevé", "Contrat 2024"]),
+        ("client", vec!["Contrat 2024", "Contrat 2023"]),
+        // Chaque mot compte, où qu'il soit dans le document.
+        ("pliant brancrad", vec!["Brancard"]),
+        ("branche brancrad", vec![]),
+        // Un nombre n'a pas de faute.
+        ("contart 2024", vec!["Contrat 2024"]),
+        // Partie d'une adresse.
+        ("exemple", vec!["Relevé"]),
+        // Ni expression exacte, ni exclusion.
+        ("\"brancrad\"", vec![]),
+        ("brancrad -pliant", vec![]),
+    ] {
+        let r = c.get(&format!("/documents?q={}", urlencoding(q))).await;
+        assert_eq!(r.status, StatusCode::OK, "{q} : {}", r.body);
+        let titles: Vec<&str> = r.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, expected, "{q}");
+        assert_eq!(r.body["total"], expected.len(), "{q}");
+    }
+    // Filtres de la liste appliqués aux approchées.
+    let r = c.get("/documents?q=brancrad&trash=true").await;
+    assert_eq!(r.body["total"], 0, "{}", r.body);
+
+    // Vocabulaire : le mot reste tant qu'un document le contient.
+    let known = async |w: &str| -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM search_words WHERE word = $1)")
+            .bind(w)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let core = gedeon_core::documents::purge_search_words;
+    assert_eq!(core(&pool).await.unwrap(), 0);
+    sqlx::query("DELETE FROM documents WHERE title = 'Brancard'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(core(&pool).await.unwrap() > 0);
+    assert!(!known("brancard").await && known("branche").await);
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn recherche_hybride(pool: PgPool) {
     let dir = tempfile::tempdir().unwrap();

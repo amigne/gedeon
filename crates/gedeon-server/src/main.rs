@@ -472,12 +472,22 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
 
     let policy = config.session.policy();
     let mut last_maintenance: Option<std::time::Instant> = None;
+    let mut last_words_purge: Option<std::time::Instant> = None;
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     loop {
         if last_maintenance.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) {
             maintain(&config, &pool, &storage, policy).await;
             last_maintenance = Some(std::time::Instant::now());
+        }
+        // Une fois par jour : relit le texte de tous les documents.
+        if last_words_purge.is_none_or(|t| t.elapsed() >= Duration::from_secs(24 * 3600)) {
+            match documents::purge_search_words(&pool).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(mots = n, "vocabulaire de recherche nettoyé"),
+                Err(e) => tracing::error!(erreur = %e, "nettoyage du vocabulaire de recherche"),
+            }
+            last_words_purge = Some(std::time::Instant::now());
         }
         // La réservation n'est jamais interrompue : une tâche réservée puis perdue
         // resterait bloquée.
