@@ -658,7 +658,8 @@
 		/>
 	{:else}
 	<div class="layout">
-		<section class="preview card">
+		<div class="preview">
+		<section class="card">
 			{#if doc.files.length > 1}
 				<div class="tabs">
 					{#each doc.files as f, i (f.id)}
@@ -707,6 +708,11 @@
 				</div>
 			{/if}
 		</section>
+		<!-- Sous l'aperçu, pour l'avoir sous la main au moment de payer (issue #116). -->
+		{#if qr?.payload}
+			<button class="qr-pay" onclick={() => (qrOpen = true)}>Afficher le QR de paiement</button>
+		{/if}
+		</div>
 
 		<section class="meta">
 			{#if doc.processing === 'pending'}
@@ -980,14 +986,12 @@
 						{#if qr.message}<dt>Communication</dt><dd>{qr.message}</dd>{/if}
 						{#if qr.debtor}<dt>Payable par</dt><dd>{qr.debtor.name}</dd>{/if}
 					</dl>
-					{#if qr.payload}
-						<button class="secondary small" onclick={() => (qrOpen = true)}>Afficher le QR de paiement</button>
-					{:else if qr.payload_rejected}
+					{#if qr.payload_rejected}
 						<p class="muted small">
 							Pas de QR de paiement : le code de cette facture n’est pas conforme (montant, IBAN ou caractères). Contrôlez-le
 							sur le document avant de payer.
 						</p>
-					{:else}
+					{:else if !qr.payload}
 						<p class="muted small">
 							Relancez le traitement du document pour afficher le QR de paiement (facture lue par une version antérieure).
 						</p>
@@ -1274,6 +1278,9 @@
 	.preview {
 		position: sticky;
 		top: 1rem;
+	}
+	.qr-pay {
+		width: 100%;
 	}
 	.preview iframe,
 	.preview img {

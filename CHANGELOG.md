@@ -18,6 +18,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   pour module (même taille, même masque, même découpage), et peut donc se comparer à
   l'œil. Les erreurs de lecture d'un scan sont corrigées. Si un code sort de
   l'ordinaire, Gedeon affiche comme avant un code au même contenu (issue #115).
+- Fiche d'une QR-facture : le bouton « Afficher le QR de paiement » est placé juste sous
+  l'aperçu du document, au lieu de la carte « QR-facture » en bas de page (issue #116).
 
 ## [0.0.4] - 2026-12-22
 

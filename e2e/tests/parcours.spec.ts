@@ -5,7 +5,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { crawlWithoutCspViolation, watchCsp } from './csp';
-import { dayInZone, textPdf, unique } from './fixtures';
+import { dayInZone, qrBillModules, qrBillPdf, textPdf, unique } from './fixtures';
 
 const ADMIN = process.env.GEDEON_E2E_USER ?? 'e2e';
 const PASSWORD = process.env.GEDEON_E2E_PASSWORD ?? '';
@@ -689,4 +689,50 @@ test('liste sans fin et filtre appliqué à la liste chargée (issue #101)', asy
 	// Filtre retiré : nouvelle requête, la liste complète revient.
 	await page.getByLabel('Catégorie').first().selectOption({ label: 'Toutes les catégories' });
 	await expect(page.getByText('55 documents')).toBeVisible();
+});
+
+test('QR-facture : code de paiement identique, sous l’aperçu (issues #115 et #116)', async ({ page }) => {
+	await login(page, ADMIN, PASSWORD);
+	await page.goto('/documents');
+	const word = unique('Qrfacture');
+	await page.locator('input[type="file"]').setInputFiles([
+		{
+			name: `${word}.pdf`,
+			mimeType: 'application/pdf',
+			buffer: qrBillPdf([`Facture fictive ${word}`, 'Section paiement', 'Compte / Payable à', 'Robert Schneider AG'])
+		},
+		{
+			name: `lettre ${word}.pdf`,
+			mimeType: 'application/pdf',
+			buffer: textPdf([`Lettre fictive ${word}, sans paiement`])
+		}
+	]);
+	await expect(page.getByText('2 documents ajoutés')).toBeVisible();
+	const { items } = await (await page.request.get(`/api/v1/documents?q=${word}&semantic=false`)).json();
+	const id = (letter: boolean) =>
+		items.find((d: { id: string; title: string }) => d.title.startsWith('lettre') === letter).id;
+
+	// Le bouton suit directement la carte d'aperçu.
+	const pay = page.getByRole('button', { name: 'Afficher le QR de paiement' });
+	await page.goto(`/documents/${id(false)}`);
+	await expect(pay).toBeVisible({ timeout: 90_000 });
+	await expect(pay).toHaveCount(1);
+	await expect(page.locator('.card + button', { hasText: 'Afficher le QR de paiement' })).toBeVisible();
+
+	await pay.click();
+	const dialog = page.getByRole('dialog');
+	await expect(dialog.getByText('Gedeon n’a pas vérifié le compte du créancier.')).toBeVisible();
+	const code = dialog.getByRole('img', { name: 'QR-code de paiement de la facture' });
+	await expect.poll(() => code.evaluate((i: HTMLImageElement) => i.complete && i.naturalWidth > 0)).toBe(true);
+	// Mêmes modules que sur la facture (marge de 4 modules).
+	const svg = await (await page.request.get(`/api/v1/documents/${id(false)}/qr-bill`)).text();
+	const drawn = [...svg.matchAll(/M(\d+) (\d+)h1v1h-1z/g)].map((m) => `${+m[1] - 4} ${+m[2] - 4}`);
+	expect(drawn).toEqual(qrBillModules);
+	await dialog.getByRole('button', { name: 'Fermer' }).click();
+	await expect(dialog).toBeHidden();
+
+	// Sans QR-facture : pas de bouton.
+	await page.goto(`/documents/${id(true)}`);
+	await expect(page.getByText('Texte extrait')).toBeVisible({ timeout: 90_000 });
+	await expect(pay).toHaveCount(0);
 });
