@@ -145,6 +145,8 @@ export interface QrBill {
 	billing_info: string | null;
 	/** Contenu exact du QR-code, pour le QR de paiement (absent des lectures avant 0.0.4). */
 	payload?: string;
+	/** Code lu mais non conforme : pas de QR de paiement (issue #110). */
+	payload_rejected?: boolean;
 }
 
 /** Valeur candidate d'un champ (F-64). */

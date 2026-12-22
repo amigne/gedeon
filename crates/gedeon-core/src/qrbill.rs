@@ -36,6 +36,10 @@ pub struct QrBill {
     /// de la facture (issue #107). Absent des lectures antérieures à la 0.0.4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<String>,
+    /// Contenu non conforme (voir [`conforming`]) : la facture est lue, mais son code
+    /// n'est pas proposé pour payer (issue #110).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub payload_rejected: bool,
 }
 
 fn party(lines: &[&str]) -> Option<Party> {
@@ -113,6 +117,7 @@ pub fn parse(payload: &str) -> Option<QrBill> {
     } else {
         None
     };
+    let conforms = conforming(payload, &iban, lines[18], amount.as_deref());
     Some(QrBill {
         iban,
         creditor,
@@ -123,20 +128,50 @@ pub fn parse(payload: &str) -> Option<QrBill> {
         reference,
         message,
         billing_info,
-        payload: (clean.len() == payload.len() && payload.chars().count() <= MAX_PAYLOAD)
-            .then(|| payload.to_owned()),
+        payload: conforms.then(|| payload.to_owned()),
+        payload_rejected: !conforms,
     })
 }
 
 /// Longueur maximale du contenu d'une QR-facture (directives SIX), en caractères.
 const MAX_PAYLOAD: usize = 997;
 
+/// Le contenu peut-il être réaffiché pour payer ? L'analyse est tolérante, une appli
+/// bancaire peut lire autre chose : on exige que les données montrées à côté du code
+/// soient bien celles qu'il contient (issue #110). Longueur permise, aucun caractère
+/// de contrôle ou invisible hors des fins de ligne (LF ou CR LF), montant vide ou bien
+/// formé (`amount` : montant lu sur la ligne `raw_amount`), clé de l'IBAN juste.
+fn conforming(payload: &str, iban: &str, raw_amount: &str, amount: Option<&str>) -> bool {
+    payload.chars().count() <= MAX_PAYLOAD
+        && !payload.replace("\r\n", "\n").chars().any(|c| {
+            (c.is_control() && c != '\n')
+                || matches!(c, '\u{2028}' | '\u{2029}')
+                || crate::ai::prompt::is_format(c)
+        })
+        && raw_amount.trim() == amount.unwrap_or_default()
+        && iban_checksum(iban)
+}
+
+/// Clé de contrôle d'un IBAN sans espaces (ISO 7064, modulo 97).
+fn iban_checksum(iban: &str) -> bool {
+    if iban.len() < 5 || !iban.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let (head, tail) = iban.split_at(4);
+    tail.chars()
+        .chain(head.chars())
+        .filter_map(|c| c.to_digit(36))
+        .fold(0, |r, d| (if d < 10 { r * 10 } else { r * 100 } + d) % 97)
+        == 1
+}
+
 /// Contenu à réafficher pour payer : le contenu d'origine, s'il est toujours une
 /// QR-facture valide qui correspond aux données lues.
 pub fn payment_payload(bill: &QrBill) -> Option<&str> {
     let payload = bill.payload.as_deref()?;
     let again = parse(payload)?;
-    (again.iban == bill.iban
+    (again.payload.is_some()
+        && again.iban == bill.iban
         && again.amount == bill.amount
         && again.currency == bill.currency
         && again.reference == bill.reference)
@@ -276,6 +311,38 @@ mod tests {
             assert_eq!(b.message.as_deref(), Some("Ordre du 15.10.2020"));
             assert_eq!(b.payload, None);
             assert!(!serde_json::to_string(&b).unwrap().contains("\\u0000"));
+        }
+    }
+
+    #[test]
+    fn contenu_non_conforme_lu_mais_pas_reaffiche() {
+        for (cas, contenu) in [
+            ("virgule", SAMPLE.replace("1949.75", "1949,75")),
+            ("milliers", SAMPLE.replace("1949.75", "1'949.75")),
+            ("clé de l'IBAN", SAMPLE.replace("CH44", "CH45")),
+            ("CR isolé", SAMPLE.replace("Ordre du", "Ordre\rdu")),
+            ("contrôle", SAMPLE.replace("Ordre du", "Ordre\u{1b}du")),
+            (
+                "sens d'écriture",
+                SAMPLE.replace("Robert", "\u{202e}Robert"),
+            ),
+            ("trop long", format!("{SAMPLE}{}", "x".repeat(MAX_PAYLOAD))),
+        ] {
+            let mut b = parse(&contenu).unwrap_or_else(|| panic!("{cas} : facture lue"));
+            assert!(b.payload.is_none() && b.payload_rejected, "{cas}");
+            // Contenu conservé avant ce contrôle : refusé aussi à l'affichage.
+            b.payload = Some(contenu);
+            assert_eq!(payment_payload(&b), None, "{cas}");
+        }
+        for (cas, contenu) in [
+            ("montant libre", SAMPLE.replace("1949.75", "")),
+            ("sans décimales", SAMPLE.replace("1949.75", "1949")),
+            ("LF seul", SAMPLE.replace("\r\n", "\n")),
+            ("accents", SAMPLE.replace("Robert", "Zoé & Jürg")),
+        ] {
+            let b = parse(&contenu).unwrap();
+            assert!(!b.payload_rejected, "{cas}");
+            assert_eq!(payment_payload(&b), Some(contenu.as_str()), "{cas}");
         }
     }
 

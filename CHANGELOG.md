@@ -48,6 +48,10 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 - QR-facture : un caractère nul dans le code faisait échouer le traitement du document,
   qui restait sans texte cherchable ni classement. Il est désormais retiré (issue #109).
+- QR de paiement : proposé seulement si le contenu du code est strictement conforme
+  (montant bien formé, clé de l'IBAN juste, aucun caractère de contrôle ou invisible),
+  pour que les données montrées soient celles que lira l'appli bancaire. Une facture au
+  code non conforme reste lue et classée (issue #110).
 
 ### Corrigé
 

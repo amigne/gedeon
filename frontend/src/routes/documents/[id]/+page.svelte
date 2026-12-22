@@ -982,6 +982,11 @@
 					</dl>
 					{#if qr.payload}
 						<button class="secondary small" onclick={() => (qrOpen = true)}>Afficher le QR de paiement</button>
+					{:else if qr.payload_rejected}
+						<p class="muted small">
+							Pas de QR de paiement : le code de cette facture n’est pas conforme (montant, IBAN ou caractères). Contrôlez-le
+							sur le document avant de payer.
+						</p>
 					{:else}
 						<p class="muted small">
 							Relancez le traitement du document pour afficher le QR de paiement (facture lue par une version antérieure).
