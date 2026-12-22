@@ -33,6 +33,7 @@ workspace = true
 gedeon-core = { path = "../gedeon-core", features = ["testing"] }
 age = { version = "0.13.0", default-features = false, features = ["legacy"] }
 http-body-util = "0.1.5"
+image = { version = "0.25.9", default-features = false }
 tempfile = "3.27.0"
 totp-rs = "5.7.2"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }

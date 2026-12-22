@@ -29,6 +29,7 @@
 		type Tag,
 		type UploadResult,
 		EmailDialog,
+		QrPayDialog,
 		DocumentDeadlines,
 		RereadPanel
 	} from '#lib';
@@ -71,6 +72,7 @@
 
 	let doc = $state<DocumentDetail | null>(null);
 	let emailOpen = $state(false);
+	let qrOpen = $state(false);
 	let error = $state('');
 	let notice = $state('');
 	let saving = $state(false);
@@ -978,6 +980,13 @@
 						{#if qr.message}<dt>Communication</dt><dd>{qr.message}</dd>{/if}
 						{#if qr.debtor}<dt>Payable par</dt><dd>{qr.debtor.name}</dd>{/if}
 					</dl>
+					{#if qr.payload}
+						<button class="secondary small" onclick={() => (qrOpen = true)}>Afficher le QR de paiement</button>
+					{:else}
+						<p class="muted small">
+							Relancez le traitement du document pour afficher le QR de paiement (facture lue par une version antérieure).
+						</p>
+					{/if}
 				</div>
 			{/if}
 
@@ -1209,6 +1218,9 @@
 	{/if}
 {/snippet}
 
+{#if qrOpen && doc && qr?.payload}
+	<QrPayDialog documentId={doc.id} bill={qr} onclose={() => (qrOpen = false)} />
+{/if}
 {#if emailOpen && doc}
 	<EmailDialog documentIds={[doc.id]} subject={doc.title} count={1} onclose={() => (emailOpen = false)} />
 {/if}

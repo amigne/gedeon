@@ -9505,3 +9505,63 @@ async fn description_de_categorie_transmise_a_l_ia(pool: PgPool) {
     );
     assert_eq!(after.matches("</").count(), 1, "{after}");
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn qr_de_paiement_d_une_qr_facture(pool: PgPool) {
+    const SAMPLE: &str = "SPC\r\n0200\r\n1\r\nCH44 3199 9123 0008 8901 2\r\nS\r\nRobert Schneider AG\r\nRue du Lac\r\n1268\r\n2501\r\nBiel\r\nCH\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\nCHF\r\nS\r\nPia-Maria Rutschmann-Schnyder\r\nGrosse Marktgasse\r\n28\r\n9400\r\nRorschach\r\nCH\r\nQRR\r\n210000000003139471430009017\r\nOrdre du 15.10.2020\r\nEPD\r\n";
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    user(&pool, "rita", Role::Reader).await;
+    let mut a = Client::with_storage(&pool, dir.path());
+    a.login("admin", PASSWORD, None).await;
+    let mut ids = Vec::new();
+    for name in ["facture.txt", "lettre.txt", "ancienne.txt"] {
+        let up = a
+            .upload("/documents", &[(name, name.as_bytes())], &[])
+            .await;
+        ids.push(up.body["documents"][0]["id"].as_str().unwrap().to_owned());
+    }
+    // Facture lue (montant libre) ; lecture antérieure à la 0.0.4, sans contenu d'origine.
+    let bill = gedeon_core::qrbill::parse(SAMPLE).unwrap();
+    assert_eq!(bill.amount, None);
+    let mut old = serde_json::to_value(&bill).unwrap();
+    old.as_object_mut().unwrap().remove("payload");
+    for (id, qr) in [(&ids[0], json!(bill)), (&ids[2], old)] {
+        sqlx::query("UPDATE documents SET extracted = $2 WHERE id = $1::uuid")
+            .bind(id)
+            .bind(json!({ "qr_bill": qr }))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    // Visible par qui peut consulter le document, lecteurs compris.
+    let mut r = Client::with_storage(&pool, dir.path());
+    r.login("rita", PASSWORD, None).await;
+    let res = r.raw_get(&format!("/documents/{}/qr-bill", ids[0])).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "image/svg+xml");
+    assert!(
+        res.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("sandbox")
+    );
+    let body = http_body_util::BodyExt::collect(res.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    assert!(body.starts_with(b"<svg "));
+    let d = r.get(&format!("/documents/{}", ids[0])).await;
+    assert_eq!(d.body["extracted"]["qr_bill"]["payload"], SAMPLE);
+    // Sans QR-facture, ou lue avant la 0.0.4 : pas de code.
+    for id in [&ids[1], &ids[2]] {
+        let res = r.raw_get(&format!("/documents/{id}/qr-bill")).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+    // Sans session : refusé.
+    let mut anon = Client::with_storage(&pool, dir.path());
+    let res = anon
+        .raw_get(&format!("/documents/{}/qr-bill", ids[0]))
+        .await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}

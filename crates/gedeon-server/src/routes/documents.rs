@@ -31,6 +31,7 @@ pub fn router(max_request_bytes: usize) -> Router<AppState> {
         .route("/{id}/files/{file_id}", delete(remove_file))
         .route("/{id}/files/{file_id}/content", get(content))
         .route("/{id}/files/{file_id}/thumbnail", get(thumbnail))
+        .route("/{id}/qr-bill", get(qr_bill))
         .route("/{id}/reprocess", post(reprocess))
         .route("/{id}/files/{file_id}/pages/{page}", get(page_thumbnail))
         .route("/{id}/files/{file_id}/detach", post(detach))
@@ -542,6 +543,81 @@ fn file_security_headers(h: &mut axum::http::HeaderMap, pdf: bool) {
     );
 }
 
+/// QR de paiement d'une QR-facture lue (issue #107) : le contenu d'origine du code,
+/// redessiné en SVG (correction M, croix suisse au centre), à scanner avec l'appli
+/// bancaire. Rien n'est modifié ni journalisé.
+async fn qr_bill(
+    State(s): State<AppState>,
+    _auth: Auth,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Response> {
+    let value: Option<Value> =
+        sqlx::query_scalar("SELECT extracted->'qr_bill' FROM documents WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&s.pool)
+            .await
+            .map_err(gedeon_core::Error::from)?
+            .flatten();
+    let bill: gedeon_core::qrbill::QrBill = value
+        .and_then(|v| serde_json::from_value(v).ok())
+        .ok_or(gedeon_core::Error::NotFound)?;
+    let svg = gedeon_core::qrbill::payment_payload(&bill)
+        .and_then(payment_svg)
+        .ok_or(gedeon_core::Error::NotFound)?;
+    let mut res = svg.into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("image/svg+xml"),
+    );
+    file_security_headers(h, false);
+    Ok(res)
+}
+
+/// Dessine un QR-code de QR-facture : correction d'erreur M et croix suisse de 7 mm
+/// pour un code de 46 mm (directives SIX), marge de 4 modules.
+fn payment_svg(payload: &str) -> Option<String> {
+    use qrcode::{Color, EcLevel, QrCode};
+    use std::fmt::Write;
+    let code = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M).ok()?;
+    let n = code.width();
+    let quiet = 4;
+    let size = n + 2 * quiet;
+    let mut path = String::new();
+    for (i, c) in code.to_colors().iter().enumerate() {
+        if *c == Color::Dark {
+            let (x, y) = (i % n + quiet, i / n + quiet);
+            let _ = write!(path, "M{x} {y}h1v1h-1z");
+        }
+    }
+    let center = size as f64 / 2.0;
+    // Croix : carré blanc de 7/46 du code, carré noir de 6/7 de celui-ci, croix
+    // blanche aux proportions du drapeau (bras de 6/32, longueur totale de 20/32).
+    let square = |side: f64, fill: &str| {
+        format!(
+            r#"<rect x="{x:.3}" y="{x:.3}" width="{side:.3}" height="{side:.3}" fill="{fill}"/>"#,
+            x = center - side / 2.0
+        )
+    };
+    let outer = n as f64 * 7.0 / 46.0;
+    let black = outer * 6.0 / 7.0;
+    let (arm, length) = (black * 6.0 / 32.0, black * 20.0 / 32.0);
+    let bar = |w: f64, h: f64| {
+        format!(
+            r##"<rect x="{:.3}" y="{:.3}" width="{w:.3}" height="{h:.3}" fill="#fff"/>"##,
+            center - w / 2.0,
+            center - h / 2.0
+        )
+    };
+    Some(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" shape-rendering="crispEdges"><rect width="{size}" height="{size}" fill="#fff"/><path d="{path}" fill="#000"/>{}{}{}{}</svg>"##,
+        square(outer, "#fff"),
+        square(black, "#000"),
+        bar(length, arm),
+        bar(arm, length),
+    ))
+}
+
 /// Vignette JPEG de la première page (produite par le worker).
 async fn thumbnail(
     State(s): State<AppState>,
@@ -722,6 +798,61 @@ async fn unlink(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exemple fictif conforme aux directives SIX.
+    const QR_SAMPLE: &str = "SPC\r\n0200\r\n1\r\nCH44 3199 9123 0008 8901 2\r\nS\r\nRobert Schneider AG\r\nRue du Lac\r\n1268\r\n2501\r\nBiel\r\nCH\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n1949.75\r\nCHF\r\nS\r\nPia-Maria Rutschmann-Schnyder\r\nGrosse Marktgasse\r\n28\r\n9400\r\nRorschach\r\nCH\r\nQRR\r\n210000000003139471430009017\r\nOrdre du 15.10.2020\r\nEPD\r\n//S1/10/1234/11/201021/30/102673386/32/7.7/40/0:30\r\n";
+
+    /// Rastérise le SVG produit par `payment_svg` (modules, puis carrés de la croix).
+    fn rasterize(svg: &str, scale: u32) -> image::GrayImage {
+        let attr = |tag: &str, name: &str| -> f64 {
+            let start = tag.find(&format!(" {name}=\"")).unwrap() + name.len() + 3;
+            tag[start..start + tag[start..].find('"').unwrap()]
+                .parse()
+                .unwrap()
+        };
+        let size = svg.split("viewBox=\"0 0 ").nth(1).unwrap();
+        let size: u32 = size[..size.find(' ').unwrap()].parse().unwrap();
+        let mut img = image::GrayImage::from_pixel(size * scale, size * scale, image::Luma([255]));
+        let mut fill = |x: f64, y: f64, w: f64, h: f64, v: u8| {
+            let s = f64::from(scale);
+            for py in (y * s).round() as u32..((y + h) * s).round() as u32 {
+                for px in (x * s).round() as u32..((x + w) * s).round() as u32 {
+                    img.put_pixel(px, py, image::Luma([v]));
+                }
+            }
+        };
+        let path = svg.split(" d=\"").nth(1).unwrap();
+        for m in path[..path.find('"').unwrap()].split('M').skip(1) {
+            let xy = m.trim_end_matches("h1v1h-1z");
+            let (x, y) = xy.split_once(' ').unwrap();
+            fill(x.parse().unwrap(), y.parse().unwrap(), 1.0, 1.0, 0);
+        }
+        for tag in svg.split("<rect").skip(2) {
+            let v = if tag.contains("#000") { 0 } else { 255 };
+            fill(
+                attr(tag, "x"),
+                attr(tag, "y"),
+                attr(tag, "width"),
+                attr(tag, "height"),
+                v,
+            );
+        }
+        img
+    }
+
+    #[test]
+    fn qr_de_paiement_identique_a_la_facture() {
+        let svg = payment_svg(QR_SAMPLE).unwrap();
+        assert_eq!(
+            svg.matches("<rect").count(),
+            5,
+            "fond, croix (2 carrés, 2 barres)"
+        );
+        let bill = gedeon_core::qrbill::decode_luma(rasterize(&svg, 6))
+            .expect("le code redessiné, croix comprise, se lit");
+        assert_eq!(bill.payload.as_deref(), Some(QR_SAMPLE));
+        assert_eq!(bill.creditor.name, "Robert Schneider AG");
+    }
 
     #[test]
     fn nom_de_fichier_encode() {

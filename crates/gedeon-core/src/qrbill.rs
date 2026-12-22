@@ -32,6 +32,10 @@ pub struct QrBill {
     pub reference: Option<String>,
     pub message: Option<String>,
     pub billing_info: Option<String>,
+    /// Contenu exact du QR-code (« SPC… »), pour réafficher un code identique à celui
+    /// de la facture (issue #107). Absent des lectures antérieures à la 0.0.4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<String>,
 }
 
 fn party(lines: &[&str]) -> Option<Party> {
@@ -65,7 +69,8 @@ fn opt(s: Option<&&str>) -> Option<String> {
 
 /// Analyse le contenu d'un QR-code ; `None` s'il ne s'agit pas d'une QR-facture valide.
 pub fn parse(payload: &str) -> Option<QrBill> {
-    let lines: Vec<&str> = payload.trim_start_matches('\u{feff}').lines().collect();
+    let payload = payload.trim_start_matches('\u{feff}');
+    let lines: Vec<&str> = payload.lines().collect();
     if lines.len() < 31 || lines[0].trim() != "SPC" || !lines[1].trim().starts_with("02") {
         return None;
     }
@@ -115,7 +120,23 @@ pub fn parse(payload: &str) -> Option<QrBill> {
         reference,
         message,
         billing_info,
+        payload: (payload.chars().count() <= MAX_PAYLOAD).then(|| payload.to_owned()),
     })
+}
+
+/// Longueur maximale du contenu d'une QR-facture (directives SIX), en caractères.
+const MAX_PAYLOAD: usize = 997;
+
+/// Contenu à réafficher pour payer : le contenu d'origine, s'il est toujours une
+/// QR-facture valide qui correspond aux données lues.
+pub fn payment_payload(bill: &QrBill) -> Option<&str> {
+    let payload = bill.payload.as_deref()?;
+    let again = parse(payload)?;
+    (again.iban == bill.iban
+        && again.amount == bill.amount
+        && again.currency == bill.currency
+        && again.reference == bill.reference)
+        .then_some(payload)
 }
 
 /// Côté maximal d'une image décodée pour la recherche de QR-facture, en pixels : le
@@ -208,6 +229,32 @@ mod tests {
         assert_eq!(b.reference.as_deref(), Some("210000000003139471430009017"));
         assert_eq!(b.message.as_deref(), Some("Ordre du 15.10.2020"));
         assert!(b.billing_info.unwrap().starts_with("//S1/"));
+    }
+
+    #[test]
+    fn contenu_d_origine_conserve_pour_le_paiement() {
+        let b = parse(SAMPLE).unwrap();
+        assert_eq!(b.payload.as_deref(), Some(SAMPLE));
+        assert_eq!(payment_payload(&b), Some(SAMPLE));
+        // L'enregistrement en JSON (extraction du document) le conserve.
+        let back: QrBill = serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
+        assert_eq!(payment_payload(&back), Some(SAMPLE));
+        // Marque d'ordre des octets retirée ; contenu sans rapport avec les données : refusé.
+        assert_eq!(
+            parse(&format!("\u{feff}{SAMPLE}"))
+                .unwrap()
+                .payload
+                .as_deref(),
+            Some(SAMPLE)
+        );
+        let mut other = b.clone();
+        other.iban = "CH5800791123000889012".into();
+        assert_eq!(payment_payload(&other), None);
+        // Lecture antérieure, sans contenu d'origine.
+        let mut old: serde_json::Value = serde_json::to_value(&b).unwrap();
+        old.as_object_mut().unwrap().remove("payload");
+        let old: QrBill = serde_json::from_value(old).unwrap();
+        assert_eq!(payment_payload(&old), None);
     }
 
     #[test]

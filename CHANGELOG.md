@@ -6,6 +6,14 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ## [Non publié]
 
+### Ajouté
+
+- Fiche d'une QR-facture : « Afficher le QR de paiement » montre le code d'origine en
+  grand (correction M, croix suisse), à scanner avec l'appli bancaire, avec le
+  créancier, le compte, le montant et la référence à contrôler. Gedeon conserve
+  désormais le contenu exact du code à la lecture ; pour une facture lue par une version
+  antérieure, relancez le traitement du document (issue #107).
+
 ### Modifié
 
 - Construction du frontend (image Docker et CI) avec Node 24, la version LTS active, au
