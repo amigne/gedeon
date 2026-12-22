@@ -3,6 +3,7 @@
 	import { page } from '$app/state';
 	import {
 		api,
+		listUrl,
 		ask,
 		askText,
 		catalog,
@@ -245,6 +246,11 @@
 		if (m === 'application/pdf' || m === 'text/plain') return { kind: 'frame', url: fileUrl };
 		if (file.has_thumbnail) return { kind: 'thumb', url: `/api/v1/documents/${id}/files/${file.id}/thumbnail` };
 		return null;
+	});
+	// « ← Documents » : la liste telle qu'on l'a quittée (issue #89).
+	let backUrl = $derived.by(() => {
+		void id;
+		return listUrl();
 	});
 	let zipUrl = $derived(`/api/v1/documents/archive?ids=${id}`);
 	let qr = $derived(doc?.extracted?.qr_bill ?? null);
@@ -617,7 +623,7 @@
 		<a href="/documents?status={mode}">Quitter</a>
 	</div>
 {:else}
-	<p><a href="/documents">← Documents</a></p>
+	<p><a href={backUrl}>← Documents</a></p>
 {/if}
 
 {#if error}<p class="error">{error}</p>{/if}

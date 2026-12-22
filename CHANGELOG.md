@@ -15,6 +15,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   « Aperçu en préparation… » au lieu d'un aperçu cassé, cartes « Échéances » et
   « Lecture du texte » affichées à la fin du traitement ; une erreur de chargement
   passagère disparaît au chargement suivant (issue #86).
+- Fiche d'un document : « ← Documents » ramène à la liste telle qu'on l'a quittée (même
+  onglet, filtres, recherche et tri) au lieu de l'onglet « Tous » (issue #89).
 
 ## [0.0.3] - 2026-12-17
 

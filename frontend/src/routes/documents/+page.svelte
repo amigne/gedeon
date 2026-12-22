@@ -6,6 +6,7 @@
 	import type { Snapshot } from './$types';
 	import {
 		api,
+		rememberList,
 		ask,
 		askText,
 		catalog,
@@ -40,6 +41,8 @@
 
 	// Filtres lus depuis l'URL (partageables, conservés au retour arrière).
 	let params = $derived(page.url.searchParams);
+	// Retenue pour le lien « ← Documents » de la fiche (issue #89).
+	$effect(() => rememberList(page.url.search));
 	let filters = $derived({
 		status: params.get('status') ?? '',
 		trash: params.get('trash') === 'true',
