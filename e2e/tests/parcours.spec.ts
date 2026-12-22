@@ -443,6 +443,19 @@ test('recherche par le sens désactivée par défaut ; réglages du classement a
 		headers: { 'x-csrf-token': me.csrf_token }
 	});
 	expect(off.status()).toBe(200);
+
+	// Format des pages générées (issue #56) : A4 par défaut, puis Letter, puis remis en A4.
+	await page.getByRole('button', { name: 'Pages générées' }).click();
+	const format = page.getByRole('combobox', { name: 'Format', exact: true });
+	await expect(format).toHaveValue('a4');
+	for (const value of ['letter', 'a4']) {
+		await format.selectOption(value);
+		await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
+		await expect(page.getByRole('button', { name: 'Enregistrer', exact: true })).toBeDisabled();
+		await expect(page.getByText('Format enregistré.')).toBeVisible();
+		const rendering = await (await page.request.get('/api/v1/settings/rendering')).json();
+		expect(rendering.page_format).toBe(value);
+	}
 });
 
 test('classification par l’IA : réglages, proposition automatique et manuelle (faux fournisseur)', async ({

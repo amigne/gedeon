@@ -19,6 +19,7 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use crate::config::ProcessingConfig;
+use crate::rendering::PageFormat;
 use crate::{Error, Result, imagesize};
 
 /// Taille maximale du texte conservé par fichier.
@@ -155,8 +156,15 @@ impl Tools {
             .and_then(|n| n.trim().parse().ok())
     }
 
-    /// Extrait le contenu d'un fichier. `mime` est le type validé au dépôt.
-    pub async fn extract(&self, work: &Path, source: &Path, mime: &str) -> Result<Extraction> {
+    /// Extrait le contenu d'un fichier. `mime` est le type validé au dépôt ; `format`,
+    /// celui des pages que Gedeon produit lui-même (fichiers texte).
+    pub async fn extract(
+        &self,
+        work: &Path,
+        source: &Path,
+        mime: &str,
+        format: PageFormat,
+    ) -> Result<Extraction> {
         match mime {
             "application/pdf" => self.extract_pdf(work, source).await,
             "image/jpeg" | "image/png" | "image/tiff" | "image/webp" => {
@@ -172,7 +180,7 @@ impl Tools {
                 imagesize::check(&jpg, "image/jpeg").await?;
                 self.extract_image(work, &jpg).await
             }
-            "text/plain" => self.extract_plain_text(work, source).await,
+            "text/plain" => self.extract_plain_text(work, source, format).await,
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
                 office_text(source.to_owned(), "word/document.xml", "w:p").await
             }
@@ -233,7 +241,12 @@ impl Tools {
     /// Texte brut : le contenu lui-même (UTF-8 ou Windows-1252, normalisé en UTF-8),
     /// sans OCR, et son rendu PDF pour l'aperçu, la vignette et l'archive. Le rendu est
     /// écrit par Gedeon (`plaintext`) : aucun outil externe.
-    async fn extract_plain_text(&self, work: &Path, source: &Path) -> Result<Extraction> {
+    async fn extract_plain_text(
+        &self,
+        work: &Path,
+        source: &Path,
+        format: PageFormat,
+    ) -> Result<Extraction> {
         use tokio::io::AsyncReadExt;
         let mut bytes = Vec::new();
         tokio::fs::File::open(source)
@@ -243,7 +256,7 @@ impl Tools {
             .await?;
         let (text, rendered) = tokio::task::spawn_blocking(move || {
             let text = crate::plaintext::decode(&bytes);
-            let rendered = crate::plaintext::render_pdf(&text);
+            let rendered = crate::plaintext::render_pdf(&text, format);
             (text, rendered)
         })
         .await?;

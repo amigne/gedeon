@@ -31,6 +31,7 @@ pub mod qrbill;
 pub mod qrdraw;
 pub mod quality;
 pub mod rebuild;
+pub mod rendering;
 pub mod restore;
 pub mod sampling;
 pub mod saved;

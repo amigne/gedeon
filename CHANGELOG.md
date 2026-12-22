@@ -17,6 +17,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Pied de page sur toutes les pages, une fois connecté : version de Gedeon (lien vers le
   journal des modifications), code source et licence. La version n'est plus affichée sur
   l'accueil seulement (issue #117).
+- Format des pages générées : A4 (par défaut) ou Letter, au choix de l'administrateur
+  (Paramètres › Pages générées), pour le PDF que Gedeon produit à partir d'un fichier
+  texte. Il s'applique aux prochains rendus (issue #56).
 
 ### Modifié
 
