@@ -2,7 +2,7 @@
 
 GED (gestion électronique des documents) **personnelle**, pensée pour un foyer : déposer, classer et retrouver factures, contrats, courriers et autres papiers, sans la complexité des outils d'entreprise.
 
-> Version 0.0.4 : QR de paiement des QR-factures, tri de la liste par colonne, retour à la liste quittée, sources relevées une seule fois avec plusieurs workers. Voir le [journal des modifications](CHANGELOG.md), le [cahier des charges](docs/perimetre.md) et les plans de développement ([V1](docs/plan-v1.md), [V2](docs/plan-v2.md)).
+> Version 0.0.5 : recherche nettement plus rapide et tolérante aux fautes, QR de paiement identique à celui de la facture, format A4 ou Letter des pages générées. Voir le [journal des modifications](CHANGELOG.md), le [cahier des charges](docs/perimetre.md) et les plans de développement ([V1](docs/plan-v1.md), [V2](docs/plan-v2.md)).
 
 ## Points clés
 
