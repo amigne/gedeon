@@ -997,6 +997,14 @@
 						</p>
 					{/if}
 				</div>
+			{:else if doc.extracted?.qr_unread && doc.processing !== 'pending'}
+				<div class="card">
+					<h2>QR-facture</h2>
+					<p class="muted small">
+						Section de paiement repérée, mais son QR-code n’a pas pu être lu : ni données de paiement, ni QR de paiement. Contrôlez
+						le montant et le créancier, et payez avec le document d’origine.
+					</p>
+				</div>
 			{/if}
 
 			{#if !doc.deleted_at && doc.processing !== 'pending'}

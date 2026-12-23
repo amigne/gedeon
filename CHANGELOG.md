@@ -4,6 +4,25 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
+## [Non publié]
+
+### Remarques de mise à jour
+
+- QR-factures numérisées déjà traitées : leur code n'est pas relu tout seul. Pour un
+  document, « Relancer le traitement » sur sa fiche. Pour toutes les factures sans code
+  lu, sans refaire l'OCR, une fois Gedeon à jour :
+
+  ```bash
+  docker compose exec -T db psql -U gedeon -d gedeon -c "INSERT INTO jobs (kind, document_id, priority) SELECT 'process_document', id, 100 FROM documents WHERE deleted_at IS NULL AND jsonb_typeof(extracted->'qr_bill') = 'null' AND gedeon_unaccent(content) ~* 'section paiement|zahlteil|payment part|sezione pagamento' ON CONFLICT DO NOTHING"
+  ```
+
+### Corrigé
+
+- QR-factures numérisées : un code net que Gedeon ne trouvait pas, ou dont il relevait mal
+  les points, est maintenant lu, et son QR de paiement reste identique à celui de la
+  facture. Si aucun code n'est lu alors qu'une section de paiement est repérée, la fiche
+  et les journaux le signalent (issue #136).
+
 ## [0.0.5] - 2026-12-23
 
 ### Remarques de mise à jour

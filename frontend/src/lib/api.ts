@@ -298,7 +298,8 @@ export interface DocumentDetail extends DocumentSummary {
 	shipment_id: string | null;
 	shipment: { id: string; title: string; document_date: string | null }[];
 	content: string;
-	extracted: { qr_bill?: QrBill | null; dates?: string[] };
+	/** `qr_unread` : section de paiement repérée, mais aucun QR-code lu (issue #136). */
+	extracted: { qr_bill?: QrBill | null; qr_unread?: boolean; dates?: string[] };
 	candidates: CandidatesView;
 	/** Confirmation humaine (F-64). */
 	confirmed_at: string | null;

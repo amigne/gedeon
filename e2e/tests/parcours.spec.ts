@@ -748,16 +748,21 @@ test('QR-facture : code de paiement identique, sous l’aperçu (issues #115 et 
 			name: `lettre ${word}.pdf`,
 			mimeType: 'application/pdf',
 			buffer: textPdf([`Lettre fictive ${word}, sans paiement`])
+		},
+		{
+			name: `illisible ${word}.pdf`,
+			mimeType: 'application/pdf',
+			buffer: textPdf([`Facture fictive ${word}`, 'Section paiement', 'Compte / Payable à', 'Robert Schneider AG'])
 		}
 	]);
-	await expect(page.getByText('2 documents ajoutés')).toBeVisible();
+	await expect(page.getByText('3 documents ajoutés')).toBeVisible();
 	const { items } = await (await page.request.get(`/api/v1/documents?q=${word}&semantic=false`)).json();
-	const id = (letter: boolean) =>
-		items.find((d: { id: string; title: string }) => d.title.startsWith('lettre') === letter).id;
+	const id = (prefix: string) =>
+		items.find((d: { id: string; title: string }) => d.title.startsWith(prefix)).id;
 
 	// Le bouton suit directement la carte d'aperçu.
 	const pay = page.getByRole('button', { name: 'Afficher le QR de paiement' });
-	await page.goto(`/documents/${id(false)}`);
+	await page.goto(`/documents/${id(word)}`);
 	await expect(pay).toBeVisible({ timeout: 90_000 });
 	await expect(pay).toHaveCount(1);
 	await expect(page.locator('.card + button', { hasText: 'Afficher le QR de paiement' })).toBeVisible();
@@ -768,14 +773,21 @@ test('QR-facture : code de paiement identique, sous l’aperçu (issues #115 et 
 	const code = dialog.getByRole('img', { name: 'QR-code de paiement de la facture' });
 	await expect.poll(() => code.evaluate((i: HTMLImageElement) => i.complete && i.naturalWidth > 0)).toBe(true);
 	// Mêmes modules que sur la facture (marge de 4 modules).
-	const svg = await (await page.request.get(`/api/v1/documents/${id(false)}/qr-bill`)).text();
+	const svg = await (await page.request.get(`/api/v1/documents/${id(word)}/qr-bill`)).text();
 	const drawn = [...svg.matchAll(/M(\d+) (\d+)h1v1h-1z/g)].map((m) => `${+m[1] - 4} ${+m[2] - 4}`);
 	expect(drawn).toEqual(qrBillModules);
 	await dialog.getByRole('button', { name: 'Fermer' }).click();
 	await expect(dialog).toBeHidden();
 
 	// Sans QR-facture : pas de bouton.
-	await page.goto(`/documents/${id(true)}`);
+	await page.goto(`/documents/${id('lettre')}`);
 	await expect(page.getByText('Texte extrait')).toBeVisible({ timeout: 90_000 });
+	await expect(pay).toHaveCount(0);
+	const unread = page.getByText('Section de paiement repérée, mais son QR-code n’a pas pu être lu');
+	await expect(unread).toHaveCount(0);
+
+	// Section de paiement sans code lisible : signalée sur la fiche (issue #136).
+	await page.goto(`/documents/${id('illisible')}`);
+	await expect(unread).toBeVisible({ timeout: 90_000 });
 	await expect(pay).toHaveCount(0);
 });
