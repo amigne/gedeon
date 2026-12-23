@@ -85,7 +85,7 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
 
 - **F-10 OCR automatique** (Tesseract via OCRmyPDF, langues configurables) produisant un PDF avec couche texte. L'original est conservé intact à côté.
 - **F-11 Extraction de la date du document** depuis le texte (formats usuels).
-- **F-12 Lecture des QR-factures suisses** (Swiss QR Code) : IBAN, créancier, montant, devise, référence, sans IA. La fiche affiche aussi le **QR de paiement** : le code d'origine redessiné (correction M, croix suisse), à scanner avec l'appli bancaire, sans lien avec la banque. Les factures lues avant la 0.0.4 demandent de relancer le traitement.
+- **F-12 Lecture des QR-factures suisses** (Swiss QR Code) : IBAN, créancier, montant, devise, référence, sans IA. La fiche affiche aussi le **QR de paiement** : le code de la facture redessiné à l'identique, module pour module (ou, à défaut, un code au même contenu), avec la croix suisse, à scanner avec l'appli bancaire, sans lien avec la banque. Les factures lues avant la 0.0.4 demandent de relancer le traitement ; celles lues par la 0.0.4 aussi, pour obtenir le dessin identique.
 - **F-13 Candidats de Gedeon** : catégorie, correspondant, date, étiquettes, à partir de règles configurables (mots-clés, IBAN, expressions régulières), de la QR-facture, du nom reconnu dans le texte, de la date extraite et de la similarité avec les documents **confirmés** (jamais les documents auto-confirmés, pour éviter l'auto-renforcement). Confiances : voir F-64.
   - Décision (QR-facture) : le nom du créancier est comparé à l'identique (sans accents, casse ni espaces) aux noms et alias du catalogue ; sans correspondance, le correspondant est créé. Plus de recherche « contenu dans » pour la QR-facture ; elle reste pour le nom trouvé dans le texte.
   - Décision (changement de règle) : une règle créée ou modifiée n'est pas réappliquée automatiquement ; un administrateur lance « réappliquer les règles aux documents non confirmés », après un aperçu du nombre de documents touchés.
@@ -109,7 +109,7 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
 
 ### 5.4 Recherche (V1, sémantique en V2)
 
-- **F-30 Plein texte** sur le contenu OCR, le titre, les notes et les champs : langue française (racinisation), insensible aux accents et à la casse, tolérante aux fautes de frappe et d'OCR (trigrammes), recherche d'expressions exactes.
+- **F-30 Plein texte** sur le contenu OCR, le titre, les notes et les champs : langue française (racinisation), insensible aux accents et à la casse, tolérante aux fautes de frappe et d'OCR (trigrammes) quand la recherche a moins de 50 correspondances exactes, recherche d'expressions exactes.
 - **F-31 Filtres combinables** : catégorie, correspondant, étiquettes, dossier, période (date du document ou d'ajout), statut, champs personnalisés (ex. montant > 100).
 - **F-32 Résultats** classés par pertinence avec extraits surlignés ; tri par date possible.
 - **F-33 Recherches enregistrées** (voir §4).

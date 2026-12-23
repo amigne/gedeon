@@ -8,6 +8,7 @@ pub mod documents;
 pub mod folders;
 pub mod mail;
 pub mod processing;
+pub mod rendering;
 pub mod saved;
 pub mod semantic;
 pub mod sources;

@@ -6,7 +6,7 @@
 //!   est enregistré en base et sert à afficher l'original.
 //! - **Encodage** : le texte est normalisé en UTF-8 (NFC) pour l'extraction et le rendu ;
 //!   l'original est conservé tel quel.
-//! - **Rendu** : PDF A4 écrit directement par Gedeon (aucun outil externe, aucune
+//! - **Rendu** : PDF (A4 ou Letter, voir `rendering`) écrit directement par Gedeon (aucun outil externe, aucune
 //!   dépendance), police Courier (l'une des 14 polices standard des lecteurs PDF, non
 //!   incorporée), retour à la ligne et pagination. Les caractères hors de Windows-1252
 //!   (alphabets non latins, émojis…) y sont remplacés par « ? » : le texte extrait et
@@ -17,6 +17,8 @@
 
 use unicode_normalization::UnicodeNormalization;
 
+use crate::rendering::PageFormat;
+
 /// Taille maximale d'un fichier texte accepté : celle du texte conservé par fichier
 /// (`extract`), pour que le texte soit indexé et rendu en entier.
 pub const MAX_BYTES: usize = 5 * 1024 * 1024;
@@ -25,9 +27,7 @@ pub const MAX_BYTES: usize = 5 * 1024 * 1024;
 /// le rendu est tronqué, avec une mention ; le texte extrait reste complet.
 const MAX_PAGES: usize = 2000;
 
-/// Page A4, en points (1/72 de pouce).
-const PAGE_WIDTH: f64 = 595.28;
-const PAGE_HEIGHT: f64 = 841.89;
+/// Marges et caractères, en points (1/72 de pouce).
 const MARGIN: f64 = 50.0;
 const FONT_SIZE: f64 = 10.0;
 const LEADING: f64 = 12.0;
@@ -237,11 +237,19 @@ pub struct Rendered {
     pub truncated: bool,
 }
 
+/// Colonnes et lignes d'une page, marges déduites.
+fn grid(format: PageFormat) -> (usize, usize) {
+    let (width, height) = format.size();
+    (
+        ((width - 2.0 * MARGIN) / CHAR_WIDTH).floor() as usize,
+        ((height - 2.0 * MARGIN) / LEADING).floor() as usize,
+    )
+}
+
 /// Lignes de chaque page : tabulations développées, lignes trop longues coupées (de
 /// préférence à une espace), saut de page (`\f`) respecté.
-fn paginate(text: &str) -> (Vec<Vec<String>>, bool) {
-    let columns = ((PAGE_WIDTH - 2.0 * MARGIN) / CHAR_WIDTH).floor() as usize;
-    let rows = ((PAGE_HEIGHT - 2.0 * MARGIN) / LEADING).floor() as usize;
+fn paginate(text: &str, format: PageFormat) -> (Vec<Vec<String>>, bool) {
+    let (columns, rows) = grid(format);
     let mut pages: Vec<Vec<String>> = vec![Vec::new()];
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     // Lignes encore permises (une de plus, pour constater la troncature).
@@ -325,9 +333,10 @@ fn pdf_string(s: &str, out: &mut Vec<u8>) {
     out.push(b')');
 }
 
-/// Rendu PDF du texte : A4, Courier 10 points, au moins une page.
-pub fn render_pdf(text: &str) -> Rendered {
-    let (mut pages, truncated) = paginate(text);
+/// Rendu PDF du texte : Courier 10 points, au moins une page.
+pub fn render_pdf(text: &str, format: PageFormat) -> Rendered {
+    let (page_width, page_height) = format.size();
+    let (mut pages, truncated) = paginate(text, format);
     if truncated && let Some(last) = pages.last_mut() {
         last.pop();
         last.push(format!(
@@ -352,7 +361,7 @@ pub fn render_pdf(text: &str) -> Rendered {
         &mut pdf,
         2,
         format!(
-            "<< /Type /Pages /Count {count} /Kids [{}] /MediaBox [0 0 {PAGE_WIDTH} {PAGE_HEIGHT}] \
+            "<< /Type /Pages /Count {count} /Kids [{}] /MediaBox [0 0 {page_width} {page_height}] \
              /Resources << /Font << /F1 3 0 R >> >> >>",
             kids.join(" ")
         )
@@ -376,7 +385,7 @@ pub fn render_pdf(text: &str) -> Rendered {
         );
         let mut content = format!(
             "BT\n/F1 {FONT_SIZE} Tf\n{LEADING} TL\n{MARGIN} {:.2} Td\n",
-            PAGE_HEIGHT - MARGIN - FONT_SIZE
+            page_height - MARGIN - FONT_SIZE
         )
         .into_bytes();
         for (j, line) in lines.iter().enumerate() {
@@ -512,21 +521,21 @@ mod tests {
 
     #[test]
     fn pagination() {
-        let (pages, truncated) = paginate("a\r\nb\rc\u{c}d");
+        let (pages, truncated) = paginate("a\r\nb\rc\u{c}d", PageFormat::A4);
         assert!(!truncated);
         assert_eq!(pages, [vec!["a", "b", "c"], vec!["d"]]);
         let long = "ligne\n".repeat(200);
-        let (pages, _) = paginate(&long);
+        let (pages, _) = paginate(&long, PageFormat::A4);
         assert_eq!(pages.len(), 4);
         // Fichier pathologique : rendu borné.
-        let (pages, truncated) = paginate(&"\u{c}".repeat(MAX_PAGES + 10));
+        let (pages, truncated) = paginate(&"\u{c}".repeat(MAX_PAGES + 10), PageFormat::A4);
         assert!(truncated);
         assert_eq!(pages.len(), MAX_PAGES);
     }
 
     #[test]
     fn rendu_pdf() {
-        let r = render_pdf("Facture (mars) \\ été : 12 €\nĀ 日本");
+        let r = render_pdf("Facture (mars) \\ été : 12 €\nĀ 日本", PageFormat::A4);
         assert_eq!(r.pages, 1);
         assert!(!r.truncated);
         let pdf = String::from_utf8(r.pdf).expect("PDF entièrement ASCII");
@@ -543,12 +552,34 @@ mod tests {
                 "{n}"
             );
         }
-        assert_eq!(render_pdf("").pages, 1);
+        assert_eq!(render_pdf("", PageFormat::A4).pages, 1);
+    }
+
+    #[test]
+    fn formats_de_page() {
+        // (format, MediaBox, colonnes, lignes, ordonnée de la première ligne)
+        for (format, media, columns, rows, top) in [
+            (PageFormat::A4, "[0 0 595.28 841.89]", 82, 61, "781.89"),
+            (PageFormat::Letter, "[0 0 612 792]", 85, 57, "732.00"),
+        ] {
+            assert_eq!(grid(format), (columns, rows));
+            // Page pleine, puis une ligne de plus.
+            let full = vec!["x"; rows].join("\n");
+            assert_eq!(render_pdf(&full, format).pages, 1);
+            let r = render_pdf(&format!("{full}\nx"), format);
+            assert_eq!(r.pages, 2);
+            let pdf = String::from_utf8(r.pdf).unwrap();
+            assert!(pdf.contains(&format!("/MediaBox {media}")), "{format:?}");
+            assert!(pdf.contains(&format!("\n50 {top} Td\n")), "{format:?}");
+            // Largeur : une ligne pleine tient, un caractère de plus est coupé.
+            assert_eq!(paginate(&"m".repeat(columns), format).0[0].len(), 1);
+            assert_eq!(paginate(&"m".repeat(columns + 1), format).0[0].len(), 2);
+        }
     }
 
     #[test]
     fn rendu_tronque_mentionne() {
-        let r = render_pdf(&"\u{c}".repeat(MAX_PAGES + 1));
+        let r = render_pdf(&"\u{c}".repeat(MAX_PAGES + 1), PageFormat::A4);
         assert!(r.truncated);
         assert_eq!(r.pages, MAX_PAGES);
         assert!(String::from_utf8_lossy(&r.pdf).contains("texte complet dans le fichier original"));

@@ -14,11 +14,9 @@
 		type DocumentPage,
 		type FailedJob,
 		type JobStats,
-		type SemanticProgress,
-		type Version
+		type SemanticProgress
 	} from '#lib';
 
-	const version = api.get<Version>('/version');
 	let inbox = $state(api.get<DocumentPage>('/documents?status=unconfirmed&limit=1'));
 	let review = $state(api.get<DocumentPage>('/documents?status=sample&limit=1'));
 	let recent = $state(api.get<DocumentPage>('/documents?sort=added&limit=8'));
@@ -213,10 +211,6 @@
 		{/if}
 	{/await}
 </div>
-
-{#await version then v}
-	<p class="muted small">Gedeon {v.version}</p>
-{/await}
 
 <style>
 	.backup-warning {

@@ -8,6 +8,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::qrdraw::{self, Drawing, Symbol};
 use crate::text::fold;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +41,10 @@ pub struct QrBill {
     /// n'est pas proposé pour payer (issue #110).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub payload_rejected: bool,
+    /// Dessin du code, pour le réafficher à l'identique (issue #115). Absent si le
+    /// contenu l'est, si le code sort de l'ordinaire, ou des lectures d'avant la 0.0.5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing: Option<Drawing>,
 }
 
 fn party(lines: &[&str]) -> Option<Party> {
@@ -130,6 +135,7 @@ pub fn parse(payload: &str) -> Option<QrBill> {
         billing_info,
         payload: conforms.then(|| payload.to_owned()),
         payload_rejected: !conforms,
+        drawing: None,
     })
 }
 
@@ -178,6 +184,12 @@ pub fn payment_payload(bill: &QrBill) -> Option<&str> {
         .then_some(payload)
 }
 
+/// QR-code à réafficher pour payer : identique à celui de la facture si son dessin est
+/// connu, sinon un code au même contenu.
+pub fn payment_symbol(bill: &QrBill) -> Option<Symbol> {
+    qrdraw::symbol(payment_payload(bill)?, bill.drawing.as_ref())
+}
+
 /// Côté maximal d'une image décodée pour la recherche de QR-facture, en pixels : le
 /// rendu est limité à 16 Mpx (voir `extract::render_page`), une page très allongée
 /// comprise.
@@ -205,11 +217,14 @@ pub fn decode_image(path: &Path) -> Option<QrBill> {
 
 pub fn decode_luma(img: image::GrayImage) -> Option<QrBill> {
     let mut prepared = rqrr::PreparedImage::prepare(img);
-    prepared
-        .detect_grids()
-        .into_iter()
-        .filter_map(|g| g.decode().ok().map(|(_, content)| content))
-        .find_map(|c| parse(&c))
+    prepared.detect_grids().into_iter().find_map(|g| {
+        let (meta, content) = g.decode().ok()?;
+        let mut bill = parse(&content)?;
+        if bill.payload.is_some() {
+            bill.drawing = qrdraw::capture(&g.grid, &meta, &content);
+        }
+        Some(bill)
+    })
 }
 
 /// Indices (base 1) des pages qui mentionnent une section de paiement, d'après le
