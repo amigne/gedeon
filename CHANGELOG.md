@@ -22,6 +22,12 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   les points, est maintenant lu, et son QR de paiement reste identique à celui de la
   facture. Si aucun code n'est lu alors qu'une section de paiement est repérée, la fiche
   et les journaux le signalent (issue #136).
+- Recherche : « 3ème », « 1ère » et les autres mots mêlant chiffres et accents sont de
+  nouveau surlignés dans les extraits (issue #132).
+- Recherche : l'extrait n'est plus lent quand la recherche et le document répètent les mêmes
+  mots des milliers de fois (issue #132).
+- Un très long texte fait de mots tous différents ne fait plus échouer l'indexation du
+  document : seul son début est cherchable (issue #132).
 
 ## [0.0.5] - 2026-12-23
 

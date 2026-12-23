@@ -5347,6 +5347,83 @@ async fn recherche_approchee_seulement_si_peu_d_exactes(pool: PgPool) {
     assert_eq!(titles[0], "Arrosaqe du jardin");
 }
 
+/// Ordinaux accentués surlignés, et textes extrêmes ni trop lents ni refusés (issue #132).
+#[sqlx::test(migrations = "../../migrations")]
+async fn recherche_ordinaux_et_textes_extremes(pool: PgPool) {
+    // Mots composés cyrilliques tous différents : au-delà de 1 Mo d'index.
+    let word = |i: u32| -> String {
+        (0..32)
+            .map(|k| {
+                char::from_u32(0x430 + (i.wrapping_mul(2_654_435_761) >> (k % 28)) % 32).unwrap()
+            })
+            .chain(
+                format!("{i}")
+                    .chars()
+                    .map(|c| char::from_u32(0x430 + c as u32 - 48).unwrap()),
+            )
+            .collect()
+    };
+    let unique: String = (0..6000)
+        .map(|i| format!("{}-{} ", word(2 * i), word(2 * i + 1)))
+        .collect();
+    let docs = [
+        (
+            "Ordinaux",
+            "Porte du 3ème étage, 21ème-siècle, 1ère année.".to_owned(),
+        ),
+        ("Répétitions", "xa ".repeat(16_000)),
+        ("Unique", format!("debutdutexte {unique}")),
+    ];
+    for (title, content) in docs {
+        sqlx::query(
+            "INSERT INTO documents (id, title, content, storage_path)
+             VALUES (gen_random_uuid(), $1, $2, $1)",
+        )
+        .bind(title)
+        .bind(content)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("SELECT gedeon_search_refresh(id) FROM documents WHERE title = $1")
+            .bind(title)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    // Le texte entier dépasse bien la limite de PostgreSQL.
+    let whole = sqlx::query(
+        "SELECT to_tsvector('gedeon_fr', gedeon_search_clean(left(content, 300000)))
+         FROM documents WHERE title = 'Unique'",
+    )
+    .execute(&pool)
+    .await;
+    assert!(whole.is_err());
+
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("alice", PASSWORD, None).await;
+    let many = "xa ".repeat(160);
+    for (q, title, marked) in [
+        ("3ème", "Ordinaux", "3ème"),
+        ("3eme", "Ordinaux", "3ème"),
+        ("1ere", "Ordinaux", "1ère"),
+        ("21eme", "Ordinaux", "21ème"),
+        ("debutdutexte", "Unique", "debutdutexte"),
+        // Plus de 30 secondes, donc une erreur, sans réduction de la recherche.
+        (many.as_str(), "Répétitions", "xa"),
+        (&format!("\"{many}\""), "Répétitions", "xa"),
+    ] {
+        let r = c.get(&format!("/documents?q={}", urlencoding(q))).await;
+        assert_eq!(r.status, StatusCode::OK, "{q} : {}", r.body);
+        assert_eq!(r.body["items"][0]["title"], title, "{q}");
+        let snippet = r.body["items"][0]["snippet"].as_str().unwrap();
+        assert!(
+            snippet.contains(&format!("\u{2063}{marked}\u{2064}")),
+            "{q} : {snippet}"
+        );
+    }
+}
+
 /// Fautes de frappe et d'OCR : documents retrouvés, ordre, filtres, et vocabulaire tenu à
 /// jour (ajout, puis nettoyage après suppression).
 #[sqlx::test(migrations = "../../migrations")]

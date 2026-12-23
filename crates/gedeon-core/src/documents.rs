@@ -1,6 +1,6 @@
 //! Documents : dépôt, consultation, classement, corbeille, liens libres.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -766,6 +766,77 @@ fn quote_joined(q: &str) -> String {
         .join("\"")
 }
 
+/// Retire d'une recherche (guillemets droits) les termes répétés, sans en changer le sens :
+/// l'extrait se calcule en un temps proportionnel aux répétitions de la recherche
+/// multipliées par celles du document (issue #132).
+fn dedupe_terms(q: &str) -> String {
+    let mut quoted = false;
+    let terms: Vec<&str> = q
+        .split(|c: char| {
+            quoted ^= c == '"';
+            !quoted && c.is_whitespace()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    // « OR » sépare des groupes de termes, tous exigés dans un groupe.
+    let groups: Vec<&[&str]> = terms.split(|t| t.eq_ignore_ascii_case("or")).collect();
+    if groups.iter().any(|g| g.is_empty()) {
+        // « or » en début ou en fin est un mot, pas un opérateur.
+        return q.to_owned();
+    }
+    let mut seen_groups = HashSet::new();
+    groups
+        .into_iter()
+        .filter_map(|group| {
+            let mut seen = HashSet::new();
+            let (mut keys, kept): (Vec<String>, Vec<&str>) = group
+                .iter()
+                .map(|t| (crate::text::fold(t), *t))
+                .filter(|(key, _)| seen.insert(key.clone()))
+                .unzip();
+            keys.sort_unstable();
+            seen_groups.insert(keys).then(|| kept.join(" "))
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+/// Répétitions admises dans une expression pour la surligner telle quelle.
+const MAX_REPEATS: usize = 10;
+
+/// Recherche à surligner dans l'extrait. Une expression qui répète sans cesse les mêmes
+/// mots y est remplacée par ces mots, pour la même raison que [`dedupe_terms`].
+fn highlighted(q: &str) -> String {
+    let mut quoted = false;
+    let terms = q.split(|c: char| {
+        quoted ^= c == '"';
+        !quoted && c.is_whitespace()
+    });
+    terms
+        .map(|term| {
+            let words: Vec<&str> = term
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect();
+            let mut seen = HashSet::new();
+            let distinct: Vec<&str> = words
+                .iter()
+                .filter(|w| seen.insert(crate::text::fold(w)))
+                .copied()
+                .collect();
+            if words.len() - distinct.len() <= MAX_REPEATS {
+                term.to_owned()
+            } else if term.starts_with('-') {
+                // Terme exclu : rien à surligner.
+                String::new()
+            } else {
+                distinct.join(" ")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Sépare d'une recherche les dates et références à barre oblique (« 15/03/2024 ») : sans
 /// tolérance aux fautes, elles restent des expressions exactes, rendues entre guillemets.
 fn split_references(q: &str) -> (String, String) {
@@ -775,16 +846,20 @@ fn split_references(q: &str) -> (String, String) {
     (rest.join(" "), quote_joined(&exact.join(" ")))
 }
 
-/// `WITH s AS (…)` : requête plein texte, une seule fois.
+/// `WITH s AS (…)` : requête plein texte (`tsq`) et mots à surligner (`hl`), une seule fois.
 /// Avec `v` (recherche hybride), `v` : documents des morceaux les plus proches.
 fn push_search_cte(
     qb: &mut QueryBuilder<'_, Postgres>,
     s: &Search,
     v: Option<(&QueryVector, &ListFilter)>,
 ) {
+    let q = dedupe_terms(&quote_joined(&s.q));
+    let hl = highlighted(&q);
     qb.push("WITH s AS (SELECT websearch_to_tsquery('gedeon_fr', gedeon_search_clean(")
-        .push_bind(quote_joined(&s.q))
-        .push(")) AS tsq) ");
+        .push_bind(q)
+        .push(")) AS tsq, websearch_to_tsquery('gedeon_fr', gedeon_search_clean(")
+        .push_bind(hl)
+        .push(")) AS hl) ");
     if let Some((v, f)) = v {
         // Documents des morceaux les plus proches (index HNSW, parcours itératif) :
         // filtres de la liste appliqués pendant le parcours, sinon les candidats
@@ -990,7 +1065,7 @@ pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<Page> {
 /// caractères à usage privé, puis rétablis : mots découpés comme dans l'index, et pas de
 /// balise à analyser (coût quadratique sur des commentaires HTML répétés).
 const SNIPPET: &str = "translate(ts_headline('gedeon_fr', gedeon_break_runs(translate( \
-     left(d.content, 50000), '<>/\\', '\u{e000}\u{e001}\u{e002}\u{e003}')), s.tsq, \
+     left(d.content, 50000), '<>/\\', '\u{e000}\u{e001}\u{e002}\u{e003}')), s.hl, \
      'StartSel=\u{2063}, StopSel=\u{2064}, MaxFragments=2, MaxWords=18, MinWords=6, \
       FragmentDelimiter=\" … \"'), '\u{e000}\u{e001}\u{e002}\u{e003}', '<>/\\') AS snippet";
 
@@ -2453,6 +2528,31 @@ pub async fn sync_metadata_where(pool: &PgPool, storage: &Storage, ids: &[Uuid])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn termes_repetes_retires_de_la_recherche() {
+        for (q, expected) in [
+            ("bail loyer", "bail loyer"),
+            ("bail Bail loyer BAIL", "bail loyer"),
+            ("bail -bail", "bail -bail"),
+            ("\"le bail\" bail \"Le bail\"", "\"le bail\" bail"),
+            // « OR » : répétitions retirées dans chaque groupe, puis entre les groupes.
+            ("a b a or c c OR b a", "a b OR c"),
+            ("or bail bail", "or bail bail"),
+            ("bail bail or", "bail bail or"),
+            ("\"a or a\" b", "\"a or a\" b"),
+        ] {
+            assert_eq!(dedupe_terms(q), expected, "{q}");
+        }
+        let many = "xa ".repeat(20);
+        assert_eq!(
+            highlighted("\"porte à porte\" bail"),
+            "\"porte à porte\" bail"
+        );
+        assert_eq!(highlighted(&format!("\"{many}xb\" bail")), "xa xb bail");
+        assert_eq!(highlighted(&format!("bail -\"{many}\"")).trim(), "bail");
+        assert_eq!(highlighted(&"xa/".repeat(20)), "xa");
+    }
 
     #[test]
     fn titres_par_defaut() {
