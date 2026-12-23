@@ -1623,6 +1623,84 @@ async fn fichiers_texte(pool: PgPool) {
     );
 }
 
+/// Format des pages générées (issue #56) : A4 par défaut, réglable par un administrateur,
+/// changement journalisé, appliqué aux rendus produits ensuite seulement.
+#[sqlx::test(migrations = "../../migrations")]
+async fn format_des_pages_generees(pool: PgPool) {
+    const A4: &str = "/MediaBox [0 0 595.28 841.89]";
+    const LETTER: &str = "/MediaBox [0 0 612 792]";
+    async fn rendered(c: &mut Client, id: &str) -> String {
+        let d = c.get(&format!("/documents/{id}")).await.body;
+        let fid = d["files"][0]["id"].as_str().unwrap().to_owned();
+        let res = c
+            .raw_get(&format!("/documents/{id}/files/{fid}/content?version=ocr"))
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let pdf = res.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8_lossy(&pdf).into_owned()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("admin", PASSWORD, None).await;
+
+    let r = c.get("/settings/rendering").await;
+    assert_eq!(r.body, json!({ "page_format": "a4" }));
+    let up = c
+        .upload("/documents", &[("un.txt", b"Premier texte.")], &[])
+        .await;
+    let first = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    run_worker_once(&pool, dir.path()).await;
+    assert!(rendered(&mut c, &first).await.contains(A4));
+
+    // Valeur inconnue refusée, réglage inchangé.
+    let r = c
+        .send(
+            "PUT",
+            "/settings/rendering",
+            Some(json!({ "page_format": "a3" })),
+            true,
+        )
+        .await;
+    assert!(r.status.is_client_error(), "{}", r.status);
+    // Enregistré deux fois : un seul changement au journal.
+    for _ in 0..2 {
+        let r = c
+            .send(
+                "PUT",
+                "/settings/rendering",
+                Some(json!({ "page_format": "letter" })),
+                true,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body, json!({ "page_format": "letter" }));
+    }
+    let logged: Vec<(Option<String>, serde_json::Value)> = sqlx::query_as(
+        "SELECT username, details FROM audit_log WHERE action = 'rendering.settings_updated'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        logged,
+        [(Some("admin".into()), json!({ "page_format": "letter" }))]
+    );
+
+    let up = c
+        .upload("/documents", &[("deux.txt", b"Second texte.")], &[])
+        .await;
+    let second = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    run_worker_once(&pool, dir.path()).await;
+    assert!(rendered(&mut c, &second).await.contains(LETTER));
+    // Rendu existant inchangé, jusqu'au prochain traitement du document.
+    assert!(rendered(&mut c, &first).await.contains(A4));
+    c.post(&format!("/documents/{first}/reprocess"), json!({}))
+        .await;
+    run_worker_once(&pool, dir.path()).await;
+    assert!(rendered(&mut c, &first).await.contains(LETTER));
+}
+
 async fn run_worker_once(pool: &PgPool, dir: &std::path::Path) -> usize {
     use gedeon_core::{jobs, processing::Processor, storage::Storage};
     let p = Processor::new(pool.clone(), Storage::new(dir), &Default::default()).unwrap();
@@ -3556,6 +3634,7 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
         ("PUT", "/settings/smtp".into(), true),
         ("POST", "/settings/smtp/test".into(), true),
         ("PUT", "/settings/ai".into(), true),
+        ("PUT", "/settings/rendering".into(), true),
         ("POST", "/settings/ai/test".into(), true),
         ("POST", format!("/documents/{id}/ai-suggest"), true),
         ("POST", format!("/documents/{id}/reread"), true),
@@ -3620,6 +3699,7 @@ async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
         "/semantic",
         "/settings/ai",
         "/settings/ai/usage",
+        "/settings/rendering",
         "/ai/status",
         "/ai/backfill",
     ] {
@@ -3661,6 +3741,7 @@ async fn controle_d_acces_de_toutes_les_routes(pool: PgPool) {
         "/settings/smtp",
         "/settings/ai",
         "/settings/ai/usage",
+        "/settings/rendering",
         "/ai/backfill",
     ] {
         assert_eq!(
@@ -5201,6 +5282,261 @@ fn titles(page: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Tolérance aux fautes (issue #118) : sous 50 correspondances exactes, les approchées
+/// s'ajoutent à la fin ; à partir de 50, elles ne sont plus cherchées. Dans les deux cas,
+/// total exact et tous les résultats accessibles, quel que soit le tri.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recherche_approchee_seulement_si_peu_d_exactes(pool: PgPool) {
+    async fn add(pool: &PgPool, title: &str) {
+        sqlx::query(
+            "WITH d AS (INSERT INTO documents (id, title, storage_path)
+                        VALUES (gen_random_uuid(), $1, $1) RETURNING id)
+             SELECT id FROM d",
+        )
+        .bind(title)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("SELECT gedeon_search_refresh(id) FROM documents WHERE title = $1")
+            .bind(title)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    /// Titres de toutes les pages, dans l'ordre, et total annoncé.
+    async fn all(c: &mut Client, query: &str) -> (Vec<String>, i64) {
+        let (mut titles, mut total) = (Vec::new(), 0);
+        for offset in [0, 20, 40, 60] {
+            let r = c
+                .get(&format!("/documents?{query}&limit=20&offset={offset}"))
+                .await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+            total = r.body["total"].as_i64().unwrap();
+            for d in r.body["items"].as_array().unwrap() {
+                titles.push(d["title"].as_str().unwrap().to_owned());
+            }
+        }
+        (titles, total)
+    }
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("alice", PASSWORD, None).await;
+    for i in 0..49 {
+        add(&pool, &format!("Arrosage {i:02}")).await;
+    }
+    // Faute d'OCR : trouvé par approximation seulement.
+    add(&pool, "Arrosaqe du jardin").await;
+    add(&pool, "Contrat de bail").await;
+
+    let (titles, total) = all(&mut c, "q=arrosage").await;
+    assert_eq!((titles.len(), total), (50, 50));
+    assert_eq!(titles[49], "Arrosaqe du jardin", "approchées en dernier");
+    let (titles, total) = all(&mut c, "q=arrosage&sort=title").await;
+    assert_eq!((titles.len(), total), (50, 50));
+
+    // Cinquantième correspondance exacte.
+    add(&pool, "Arrosage 49").await;
+    for query in ["q=arrosage", "q=arrosage&sort=title"] {
+        let (titles, total) = all(&mut c, query).await;
+        assert_eq!((titles.len(), total), (50, 50), "{query}");
+        assert!(titles.iter().all(|t| t.starts_with("Arrosage")), "{query}");
+    }
+    // Recherche avec la faute : toujours tolérante.
+    let (titles, total) = all(&mut c, "q=arrosaqe").await;
+    assert_eq!((titles.len(), total), (51, 51));
+    assert_eq!(titles[0], "Arrosaqe du jardin");
+}
+
+/// Fautes de frappe et d'OCR : documents retrouvés, ordre, filtres, et vocabulaire tenu à
+/// jour (ajout, puis nettoyage après suppression).
+#[sqlx::test(migrations = "../../migrations")]
+async fn recherche_avec_fautes_de_frappe_et_d_ocr(pool: PgPool) {
+    let docs = [
+        ("Brancard", "Location d'un brancard pliant."),
+        ("Branche", "Taille d'une branche morte."),
+        (
+            "Relevé",
+            "Le rnontant dû est de 120 francs. Voir info@exemple.ch",
+        ),
+        (
+            "Contrat 2024",
+            "Copie remise au client, montant forfaitaire.",
+        ),
+        ("Contrat 2023", "Copie remise au c1ient."),
+        // Mots collés à un mot accentué, chevrons, tirets longs.
+        (
+            "Trajet Genève/Lausanne",
+            "Étage 2ème porte gauche, été2024.",
+        ),
+        (
+            "Bail",
+            "Avis de «résiliation» août/septembre 2020–2022, loyer.",
+        ),
+        ("Pièce FA2024001", "Compte CH120240012 clos, Dupont."),
+        ("Quittance", "Payé le 15/03/2024 <comptant>."),
+        ("Quittance bis", "Mars 2024, le 15, page 03."),
+    ];
+    for (title, content) in docs {
+        sqlx::query(
+            "INSERT INTO documents (id, title, content, storage_path)
+             VALUES (gen_random_uuid(), $1, $2, $1)",
+        )
+        .bind(title)
+        .bind(content)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("SELECT gedeon_search_refresh(id) FROM documents WHERE title = $1")
+            .bind(title)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("alice", PASSWORD, None).await;
+    for (q, expected) in [
+        // Faute de frappe : lettres inversées, puis lettre oubliée (« branche » est à deux
+        // fautes de « brancad », donc après).
+        ("brancrad", vec!["Brancard"]),
+        ("brancad", vec!["Brancard", "Branche"]),
+        // Faute d'OCR dans la recherche ou dans le document, l'exact d'abord.
+        ("montant", vec!["Contrat 2024", "Relevé"]),
+        ("rnontant", vec!["Relevé", "Contrat 2024"]),
+        ("client", vec!["Contrat 2024", "Contrat 2023"]),
+        // Chaque mot compte, où qu'il soit dans le document.
+        ("pliant brancrad", vec!["Brancard"]),
+        ("branche brancrad", vec![]),
+        // Un nombre n'a pas de faute.
+        ("contart 2024", vec!["Contrat 2024"]),
+        // Lettres inversées ou fausses dans un mot court.
+        ("dupnot", vec!["Pièce FA2024001"]),
+        ("bial", vec!["Bail"]),
+        ("layer", vec!["Bail"]),
+        // Référence : pas d'autre numéro, mais une partie, même au milieu.
+        ("FA2024002", vec![]),
+        ("20240012", vec!["Pièce FA2024001"]),
+        // Même découpage du texte dans l'index et le vocabulaire.
+        ("lausanne", vec!["Trajet Genève/Lausanne"]),
+        ("genevre", vec!["Trajet Genève/Lausanne"]),
+        ("2ème", vec!["Trajet Genève/Lausanne"]),
+        ("2eme etage", vec!["Trajet Genève/Lausanne"]),
+        ("Genève/Lausanne", vec!["Trajet Genève/Lausanne"]),
+        ("septembre", vec!["Bail"]),
+        ("resiliaton", vec!["Bail"]),
+        ("2022", vec!["Bail"]),
+        // Date ou terme à barre oblique : une expression, y compris exclue.
+        ("15/03/2024", vec!["Quittance"]),
+        ("quitance 15/03/2024", vec!["Quittance"]),
+        ("Genevre/Lausanne", vec!["Trajet Genève/Lausanne"]),
+        ("quittance -15/03/2024", vec!["Quittance bis"]),
+        ("mars -Berne/Lausanne", vec!["Quittance bis"]),
+        // Partie d'une adresse.
+        ("exemple", vec!["Relevé"]),
+        // Ni expression exacte, ni exclusion.
+        ("\"brancrad\"", vec![]),
+        ("“brancrad”", vec![]),
+        ("brancrad -pliant", vec![]),
+    ] {
+        let r = c.get(&format!("/documents?q={}", urlencoding(q))).await;
+        assert_eq!(r.status, StatusCode::OK, "{q} : {}", r.body);
+        let titles: Vec<&str> = r.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, expected, "{q}");
+        assert_eq!(r.body["total"], expected.len(), "{q}");
+    }
+    // Terme surligné, texte de l'extrait inchangé.
+    let r = c.get("/documents?q=lausanne").await;
+    assert_eq!(r.body["items"][0]["title"], "Trajet Genève/Lausanne");
+    let r = c.get("/documents?q=15%2F03%2F2024").await;
+    let snippet = r.body["items"][0]["snippet"].as_str().unwrap();
+    assert!(snippet.contains('\u{2063}'), "{snippet}");
+    assert!(
+        snippet
+            .replace(['\u{2063}', '\u{2064}'], "")
+            .contains("Payé le 15/03/2024 <comptant"),
+        "{snippet}"
+    );
+    // Tout mot du vocabulaire retrouve au moins un document.
+    let lost: Vec<String> = sqlx::query_scalar(
+        "SELECT word FROM search_words w, plainto_tsquery('gedeon_fr', w.word) q
+         WHERE numnode(q) > 0
+           AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.search_vector @@ q)",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(lost.is_empty(), "{lost:?}");
+    // Filtres de la liste appliqués aux approchées.
+    sqlx::query("UPDATE documents SET document_date = '2025-01-15' WHERE title = 'Brancard'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (filter, total) in [
+        ("trash=true", 0),
+        ("date_from=2025-01-01", 1),
+        ("date_from=2025-02-01", 0),
+    ] {
+        let r = c.get(&format!("/documents?q=brancrad&{filter}")).await;
+        assert_eq!(r.body["total"], total, "{filter} : {}", r.body);
+    }
+
+    // Vocabulaire : le mot reste tant qu'un document le contient.
+    let known = async |w: &str| -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM search_words WHERE word = $1)")
+            .bind(w)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let core = gedeon_core::documents::purge_search_words;
+    assert_eq!(core(&pool).await.unwrap(), 0);
+    sqlx::query("DELETE FROM documents WHERE title = 'Brancard'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(core(&pool).await.unwrap() > 0);
+    assert!(!known("brancard").await && known("branche").await);
+}
+
+/// Longues suites sans espace (issue #123) : l'analyseur de PostgreSQL y passerait
+/// plusieurs minutes. La limite est large, pour une machine chargée.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recherche_texte_sans_espaces(pool: PgPool) {
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("alice", PASSWORD, None).await;
+    let started = std::time::Instant::now();
+    for (title, motif) in [
+        ("Suite un", "a_"),
+        ("Suite deux", "1@a"),
+        ("Suite trois", "./"),
+        ("Suite quatre", "<!-- "),
+        ("Suite cinq", "!?.........-"),
+    ] {
+        sqlx::query(
+            "INSERT INTO documents (id, title, content, storage_path)
+             VALUES (gen_random_uuid(), $1, 'suite ' || repeat($2, 300000 / length($2)), $1)",
+        )
+        .bind(title)
+        .bind(motif)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("SELECT gedeon_search_refresh(id) FROM documents")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r = c.get("/documents?q=suite").await;
+    assert_eq!(r.body["total"], 5, "{}", r.status);
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn recherche_hybride(pool: PgPool) {
     let dir = tempfile::tempdir().unwrap();
@@ -5288,6 +5624,16 @@ async fn recherche_hybride(pool: PgPool) {
     let r = c.get("/documents?q=transport&meaning=true").await;
     assert!(
         titles(&r.body).iter().all(|t| !first.contains(t)),
+        "{}",
+        r.body
+    );
+    // De même pour ce qu'il trouve avec une faute.
+    let approx = titles(&c.get("/documents?q=transpotr&semantic=false").await.body);
+    assert!(approx.contains(&"Transport scolaire".to_owned()));
+    let r = c.get("/documents?q=transpotr&meaning=true").await;
+    assert_eq!(r.body["semantic"], true);
+    assert!(
+        titles(&r.body).iter().all(|t| !approx.contains(t)),
         "{}",
         r.body
     );

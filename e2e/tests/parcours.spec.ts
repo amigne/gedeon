@@ -5,7 +5,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { crawlWithoutCspViolation, watchCsp } from './csp';
-import { dayInZone, textPdf, unique } from './fixtures';
+import { dayInZone, qrBillModules, qrBillPdf, textPdf, unique } from './fixtures';
 
 const ADMIN = process.env.GEDEON_E2E_USER ?? 'e2e';
 const PASSWORD = process.env.GEDEON_E2E_PASSWORD ?? '';
@@ -28,6 +28,9 @@ test('connexion : refus, puis accès et déconnexion', async ({ page }) => {
 	await page.goto('/documents');
 	await expect(page).toHaveURL(/\/connexion$/);
 
+	// Pas de pied de page (donc pas de version) avant la connexion.
+	await expect(page.getByRole('contentinfo')).toHaveCount(0);
+
 	await page.getByLabel('Identifiant').fill(ADMIN);
 	await page.getByLabel('Mot de passe').fill('mauvais mot de passe');
 	await page.getByRole('button', { name: 'Se connecter' }).click();
@@ -35,6 +38,33 @@ test('connexion : refus, puis accès et déconnexion', async ({ page }) => {
 
 	await login(page, ADMIN, PASSWORD);
 	await expect(page.getByRole('heading', { level: 1 })).toContainText('Bonjour');
+
+	// Pied de page commun (issue #117) : version du serveur, code source, licence ; en bas
+	// de la fenêtre sur une page courte.
+	const { version } = await (await page.request.get('/api/v1/version')).json();
+	const footer = page.getByRole('contentinfo');
+	for (const path of ['/', '/dossiers', '/compte']) {
+		await page.goto(path);
+		await expect(footer.getByRole('link', { name: `Gedeon ${version}` })).toBeVisible();
+	}
+	await expect(footer.getByRole('link', { name: 'Code source' })).toHaveAttribute('href', /github\.com/);
+	await expect(footer.getByRole('link', { name: 'AGPL-3.0' })).toBeVisible();
+	await page.goto('/dossiers');
+	await expect(footer).toBeVisible();
+	const box = await footer.boundingBox();
+	expect(box!.y + box!.height).toBeGreaterThanOrEqual(page.viewportSize()!.height - 1);
+	// Version illisible : « Gedeon » sans numéro ni erreur.
+	await page.route('**/api/v1/version', (r) => r.abort());
+	await page.goto('/compte');
+	await expect(footer.getByRole('link', { name: 'Gedeon', exact: true })).toBeVisible();
+	await expect(page.getByRole('alert')).toHaveCount(0);
+	await page.unroute('**/api/v1/version');
+	await page.setViewportSize({ width: 390, height: 800 });
+	await page.goto('/');
+	await expect(footer.getByRole('link', { name: `Gedeon ${version}` })).toBeVisible();
+	await page.setViewportSize({ width: 1280, height: 720 });
+	await page.goto('/dossiers');
+	await expect(footer.getByRole('link', { name: `Gedeon ${version}` })).toBeVisible();
 
 	// Pages principales sans violation de la CSP (même session : la limitation des
 	// tentatives compte aussi les connexions réussies).
@@ -413,6 +443,19 @@ test('recherche par le sens désactivée par défaut ; réglages du classement a
 		headers: { 'x-csrf-token': me.csrf_token }
 	});
 	expect(off.status()).toBe(200);
+
+	// Format des pages générées (issue #56) : A4 par défaut, puis Letter, puis remis en A4.
+	await page.getByRole('button', { name: 'Pages générées' }).click();
+	const format = page.getByRole('combobox', { name: 'Format', exact: true });
+	await expect(format).toHaveValue('a4');
+	for (const value of ['letter', 'a4']) {
+		await format.selectOption(value);
+		await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
+		await expect(page.getByRole('button', { name: 'Enregistrer', exact: true })).toBeDisabled();
+		await expect(page.getByText('Format enregistré.')).toBeVisible();
+		const rendering = await (await page.request.get('/api/v1/settings/rendering')).json();
+		expect(rendering.page_format).toBe(value);
+	}
 });
 
 test('classification par l’IA : réglages, proposition automatique et manuelle (faux fournisseur)', async ({
@@ -689,4 +732,50 @@ test('liste sans fin et filtre appliqué à la liste chargée (issue #101)', asy
 	// Filtre retiré : nouvelle requête, la liste complète revient.
 	await page.getByLabel('Catégorie').first().selectOption({ label: 'Toutes les catégories' });
 	await expect(page.getByText('55 documents')).toBeVisible();
+});
+
+test('QR-facture : code de paiement identique, sous l’aperçu (issues #115 et #116)', async ({ page }) => {
+	await login(page, ADMIN, PASSWORD);
+	await page.goto('/documents');
+	const word = unique('Qrfacture');
+	await page.locator('input[type="file"]').setInputFiles([
+		{
+			name: `${word}.pdf`,
+			mimeType: 'application/pdf',
+			buffer: qrBillPdf([`Facture fictive ${word}`, 'Section paiement', 'Compte / Payable à', 'Robert Schneider AG'])
+		},
+		{
+			name: `lettre ${word}.pdf`,
+			mimeType: 'application/pdf',
+			buffer: textPdf([`Lettre fictive ${word}, sans paiement`])
+		}
+	]);
+	await expect(page.getByText('2 documents ajoutés')).toBeVisible();
+	const { items } = await (await page.request.get(`/api/v1/documents?q=${word}&semantic=false`)).json();
+	const id = (letter: boolean) =>
+		items.find((d: { id: string; title: string }) => d.title.startsWith('lettre') === letter).id;
+
+	// Le bouton suit directement la carte d'aperçu.
+	const pay = page.getByRole('button', { name: 'Afficher le QR de paiement' });
+	await page.goto(`/documents/${id(false)}`);
+	await expect(pay).toBeVisible({ timeout: 90_000 });
+	await expect(pay).toHaveCount(1);
+	await expect(page.locator('.card + button', { hasText: 'Afficher le QR de paiement' })).toBeVisible();
+
+	await pay.click();
+	const dialog = page.getByRole('dialog');
+	await expect(dialog.getByText('Gedeon n’a pas vérifié le compte du créancier.')).toBeVisible();
+	const code = dialog.getByRole('img', { name: 'QR-code de paiement de la facture' });
+	await expect.poll(() => code.evaluate((i: HTMLImageElement) => i.complete && i.naturalWidth > 0)).toBe(true);
+	// Mêmes modules que sur la facture (marge de 4 modules).
+	const svg = await (await page.request.get(`/api/v1/documents/${id(false)}/qr-bill`)).text();
+	const drawn = [...svg.matchAll(/M(\d+) (\d+)h1v1h-1z/g)].map((m) => `${+m[1] - 4} ${+m[2] - 4}`);
+	expect(drawn).toEqual(qrBillModules);
+	await dialog.getByRole('button', { name: 'Fermer' }).click();
+	await expect(dialog).toBeHidden();
+
+	// Sans QR-facture : pas de bouton.
+	await page.goto(`/documents/${id(true)}`);
+	await expect(page.getByText('Texte extrait')).toBeVisible({ timeout: 90_000 });
+	await expect(pay).toHaveCount(0);
 });

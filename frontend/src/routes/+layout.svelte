@@ -2,7 +2,7 @@
 	import '../app.css';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { Dialog, listQuery, saved, session } from '#lib';
+	import { api, Dialog, listQuery, saved, session, type Version } from '#lib';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
@@ -25,6 +25,20 @@
 	});
 	let currentList = $derived(page.url.pathname === '/documents' ? listQuery(page.url.searchParams) : null);
 
+	// Pied de page : version du serveur, lue une fois par chargement de l'application (et
+	// jamais avant la connexion). En cas d'échec, le numéro manque, sans message d'erreur.
+	const REPO = 'https://github.com/amigne/gedeon';
+	let version = $state('');
+	let versionAsked = false;
+	$effect(() => {
+		if (!session.user || versionAsked) return;
+		versionAsked = true;
+		api
+			.get<Version>('/version')
+			.then((v) => (version = v.version))
+			.catch(() => {});
+	});
+
 	// Accès direct à une page protégée après déconnexion.
 	$effect(() => {
 		if (session.loaded && !session.user && !isPublic) goto('/connexion');
@@ -38,38 +52,47 @@
 {#if isPublic}
 	{@render children()}
 {:else if session.user}
-	<header>
-		<nav>
-			<a class="brand" href="/">Gedeon</a>
-			<a href="/documents" class:active={page.url.pathname.startsWith('/documents')}>Documents</a>
-			<a href="/dossiers" class:active={page.url.pathname.startsWith('/dossiers')}>Dossiers</a>
-			{#each saved.pinned as s (s.id)}
-				<a href="/documents?{s.query}" class="pinned" class:active={currentList === s.query} title="Recherche enregistrée"
-					>{s.name}</a
-				>
-			{/each}
-			{#if session.user.role !== 'reader'}
-				<a href="/parametres" class:active={page.url.pathname.startsWith('/parametres')}
-					>Paramètres</a
-				>
-			{/if}
-			{#if session.user.role === 'admin'}
-				<a href="/admin/utilisateurs" class:active={page.url.pathname.startsWith('/admin/utilisateurs')}
-					>Utilisateurs</a
-				>
-				<a href="/admin/journal" class:active={page.url.pathname.startsWith('/admin/journal')}
-					>Journal</a
-				>
-			{/if}
-		</nav>
-		<div class="user">
-			<a href="/compte" class:active={page.url.pathname === '/compte'}>{session.user.display_name}</a>
-			<button class="secondary small" onclick={() => session.logout()}>Déconnexion</button>
-		</div>
-	</header>
-	<main>
-		{@render children()}
-	</main>
+	<div class="page">
+		<header>
+			<nav>
+				<a class="brand" href="/">Gedeon</a>
+				<a href="/documents" class:active={page.url.pathname.startsWith('/documents')}>Documents</a>
+				<a href="/dossiers" class:active={page.url.pathname.startsWith('/dossiers')}>Dossiers</a>
+				{#each saved.pinned as s (s.id)}
+					<a href="/documents?{s.query}" class="pinned" class:active={currentList === s.query} title="Recherche enregistrée"
+						>{s.name}</a
+					>
+				{/each}
+				{#if session.user.role !== 'reader'}
+					<a href="/parametres" class:active={page.url.pathname.startsWith('/parametres')}
+						>Paramètres</a
+					>
+				{/if}
+				{#if session.user.role === 'admin'}
+					<a href="/admin/utilisateurs" class:active={page.url.pathname.startsWith('/admin/utilisateurs')}
+						>Utilisateurs</a
+					>
+					<a href="/admin/journal" class:active={page.url.pathname.startsWith('/admin/journal')}
+						>Journal</a
+					>
+				{/if}
+			</nav>
+			<div class="user">
+				<a href="/compte" class:active={page.url.pathname === '/compte'}>{session.user.display_name}</a>
+				<button class="secondary small" onclick={() => session.logout()}>Déconnexion</button>
+			</div>
+		</header>
+		<main>
+			{@render children()}
+		</main>
+		<footer class="muted small">
+			<a href="{REPO}/blob/master/CHANGELOG.md" target="_blank" rel="noopener noreferrer" title="Journal des modifications"
+				>Gedeon{version ? ` ${version}` : ''}</a
+			>
+			<a href={REPO} target="_blank" rel="noopener noreferrer">Code source</a>
+			<a href="{REPO}/blob/master/LICENSE" target="_blank" rel="noopener noreferrer" title="Licence">AGPL-3.0</a>
+		</footer>
+	</div>
 	<Dialog />
 {:else}
 	<p class="loading muted">Chargement…</p>
@@ -117,7 +140,33 @@
 		margin-right: 0.5rem;
 	}
 
+	/* Pied de page en bas de la fenêtre même si la page est courte, sans être fixe. */
+	.page {
+		display: flex;
+		flex-direction: column;
+		min-height: 100vh;
+		min-height: 100dvh;
+	}
+	footer {
+		display: flex;
+		justify-content: center;
+		flex-wrap: wrap;
+		gap: 0.25rem 1.25rem;
+		padding: 0.75rem 1rem;
+	}
+	footer a {
+		color: inherit;
+		text-decoration: none;
+	}
+	footer a:hover,
+	footer a:focus-visible {
+		color: var(--text);
+		text-decoration: underline;
+	}
+
 	main {
+		flex: 1;
+		width: 100%;
 		max-width: 80rem;
 		margin: 1.5rem auto;
 		padding: 0 1rem;

@@ -571,9 +571,9 @@ fn ms(started: std::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// QR de paiement d'une QR-facture lue (issue #107) : le contenu d'origine du code,
-/// redessiné en SVG (correction M, croix suisse au centre), à scanner avec l'appli
-/// bancaire. Rien n'est modifié ni journalisé.
+/// QR de paiement d'une QR-facture lue (issue #107) : le code de la facture redessiné à
+/// l'identique (issue #115) ou, si son dessin n'est pas connu, un code au même contenu ;
+/// en SVG, croix suisse au centre, à scanner avec l'appli bancaire. Rien n'est modifié ni journalisé.
 async fn qr_bill(
     State(s): State<AppState>,
     _auth: Auth,
@@ -589,9 +589,8 @@ async fn qr_bill(
     let bill: gedeon_core::qrbill::QrBill = value
         .and_then(|v| serde_json::from_value(v).ok())
         .ok_or(gedeon_core::Error::NotFound)?;
-    let svg = gedeon_core::qrbill::payment_payload(&bill)
-        .and_then(payment_svg)
-        .ok_or(gedeon_core::Error::NotFound)?;
+    let symbol = gedeon_core::qrbill::payment_symbol(&bill).ok_or(gedeon_core::Error::NotFound)?;
+    let svg = payment_svg(&symbol);
     let mut res = svg.into_response();
     let h = res.headers_mut();
     h.insert(
@@ -602,18 +601,16 @@ async fn qr_bill(
     Ok(res)
 }
 
-/// Dessine un QR-code de QR-facture : correction d'erreur M et croix suisse de 7 mm
-/// pour un code de 46 mm (directives SIX), marge de 4 modules.
-fn payment_svg(payload: &str) -> Option<String> {
-    use qrcode::{Color, EcLevel, QrCode};
+/// Dessine un QR-code de QR-facture : croix suisse de 7 mm pour un code de 46 mm
+/// (directives SIX), marge de 4 modules.
+fn payment_svg(symbol: &gedeon_core::qrdraw::Symbol) -> String {
     use std::fmt::Write;
-    let code = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::M).ok()?;
-    let n = code.width();
+    let n = symbol.width;
     let quiet = 4;
     let size = n + 2 * quiet;
     let mut path = String::new();
-    for (i, c) in code.to_colors().iter().enumerate() {
-        if *c == Color::Dark {
+    for (i, dark) in symbol.dark.iter().enumerate() {
+        if *dark {
             let (x, y) = (i % n + quiet, i / n + quiet);
             let _ = write!(path, "M{x} {y}h1v1h-1z");
         }
@@ -637,13 +634,13 @@ fn payment_svg(payload: &str) -> Option<String> {
             center - h / 2.0
         )
     };
-    Some(format!(
+    format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" shape-rendering="crispEdges"><rect width="{size}" height="{size}" fill="#fff"/><path d="{path}" fill="#000"/>{}{}{}{}</svg>"##,
         square(outer, "#fff"),
         square(black, "#000"),
         bar(length, arm),
         bar(arm, length),
-    ))
+    )
 }
 
 /// Vignette JPEG de la première page (produite par le worker).
@@ -870,7 +867,8 @@ mod tests {
 
     #[test]
     fn qr_de_paiement_identique_a_la_facture() {
-        let svg = payment_svg(QR_SAMPLE).unwrap();
+        let read = gedeon_core::qrbill::parse(QR_SAMPLE).unwrap();
+        let svg = payment_svg(&gedeon_core::qrbill::payment_symbol(&read).unwrap());
         assert_eq!(
             svg.matches("<rect").count(),
             5,
@@ -880,6 +878,26 @@ mod tests {
             .expect("le code redessiné, croix comprise, se lit");
         assert_eq!(bill.payload.as_deref(), Some(QR_SAMPLE));
         assert_eq!(bill.creditor.name, "Robert Schneider AG");
+        // Code d'un autre émetteur (plus grand, autre masque, autre découpage), lu sur une
+        // image avec sa croix : redessiné à l'identique (issue #115).
+        let v = qrcode::Version::Normal(15);
+        let mut bits = qrcode::bits::Bits::new(v);
+        bits.push_byte_data(QR_SAMPLE.as_bytes()).unwrap();
+        bits.push_terminator(qrcode::EcLevel::M).unwrap();
+        let other = qrcode::QrCode::with_bits(bits, qrcode::EcLevel::M).unwrap();
+        let original = payment_svg(&gedeon_core::qrdraw::Symbol {
+            width: other.width(),
+            dark: other
+                .to_colors()
+                .iter()
+                .map(|c| *c == qrcode::Color::Dark)
+                .collect(),
+        });
+        assert_ne!(original, svg);
+        let bill = gedeon_core::qrbill::decode_luma(rasterize(&original, 6)).unwrap();
+        assert!(bill.drawing.is_some());
+        let again = payment_svg(&gedeon_core::qrbill::payment_symbol(&bill).unwrap());
+        assert!(again == original, "même dessin, module pour module");
     }
 
     #[test]

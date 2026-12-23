@@ -15,6 +15,7 @@
 		MailSettings,
 		SemanticSettings,
 		AiSettings,
+		RenderingSettings,
 		ClassificationSettings,
 		type Field,
 		type FieldKind,
@@ -34,7 +35,8 @@
 		| 'mail'
 		| 'semantic'
 		| 'classification'
-		| 'ai';
+		| 'ai'
+		| 'rendering';
 	let tabs = $derived<[Tab, string][]>([
 		['categories', 'Catégories'],
 		['fields', 'Champs'],
@@ -48,7 +50,8 @@
 					['mail', 'E-mail'],
 					['semantic', 'Recherche par le sens'],
 					['classification', 'Classement automatique'],
-					['ai', 'Classification par l’IA']
+					['ai', 'Classification par l’IA'],
+					['rendering', 'Pages générées']
 				] as [Tab, string][])
 			: [])
 	]);
@@ -629,6 +632,8 @@
 	<ClassificationSettings />
 {:else if tab === 'ai'}
 	<AiSettings />
+{:else if tab === 'rendering'}
+	<RenderingSettings />
 {:else if tab === 'rules'}
 	<p class="muted">
 		Les règles proposent une catégorie, un correspondant ou des étiquettes quand un document est traité, avec
