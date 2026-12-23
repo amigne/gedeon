@@ -543,9 +543,35 @@ fn typos(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// Chiffres d'une référence, y compris ceux que l'OCR lit comme des lettres.
+fn digits(word: &str) -> String {
+    word.chars()
+        .map(|c| match c {
+            'o' => '0',
+            'i' | 'l' => '1',
+            c => c,
+        })
+        .filter(char::is_ascii_digit)
+        .collect()
+}
+
+/// Mots obtenus en inversant deux lettres voisines.
+fn swaps(word: &str) -> Vec<String> {
+    let chars: Vec<char> = word.chars().collect();
+    (1..chars.len())
+        .filter(|i| chars[i - 1] != chars[*i])
+        .map(|i| {
+            let mut c = chars.clone();
+            c.swap(i - 1, i);
+            c.into_iter().collect()
+        })
+        .collect()
+}
+
 /// Ressemblance (de 0 à 1) d'un mot des documents avec un mot cherché, ou `None` s'il en
 /// est trop éloigné : deux fautes au plus (une pour un mot de quatre lettres), ou un mot
-/// qui contient celui cherché. Un nombre n'a pas de faute : 2023 n'est pas 2024.
+/// qui contient celui cherché. Les chiffres d'un nombre ou d'une référence n'ont pas de
+/// faute, confusions d'OCR mises à part : 2023 n'est pas 2024.
 #[allow(clippy::cast_precision_loss)]
 fn closeness(token: &str, word: &str) -> Option<f32> {
     let len = token.chars().count();
@@ -556,7 +582,8 @@ fn closeness(token: &str, word: &str) -> Option<f32> {
         _ => 2,
     };
     let n = typos(token, word);
-    (n <= allowed || word.contains(token))
+    let is_reference = token.chars().filter(char::is_ascii_digit).count() >= 3;
+    (word.contains(token) || n <= allowed && (!is_reference || digits(token) == digits(word)))
         .then(|| 1.0 - n as f32 / len.max(word.chars().count()).max(1) as f32)
 }
 
@@ -566,7 +593,8 @@ impl Search {
         if q.is_empty() {
             return None;
         }
-        let fuzzy = !q.contains('"')
+        // Guillemets : droits ou typographiques (rendus droits par `gedeon_search_clean`).
+        let fuzzy = !q.contains(['"', '“', '”', '„'])
             && !q.split_whitespace().any(|w| w.starts_with('-'))
             && q.chars().count() >= 4;
         Some(Self {
@@ -581,6 +609,10 @@ impl Search {
     /// trouvées par approximation, seulement s'il y a peu de correspondances exactes. La
     /// décision ne dépend ni de la page ni du tri.
     async fn resolve(&mut self, db: &mut sqlx::PgConnection, f: &ListFilter) -> Result<i64> {
+        // Garde-fou : une recherche ne garde pas une connexion indéfiniment.
+        sqlx::query("SET LOCAL statement_timeout = '30s'")
+            .execute(&mut *db)
+            .await?;
         let mut qb = QueryBuilder::<Postgres>::new("");
         push_search_cte(&mut qb, self, None);
         qb.push("SELECT count(*) FROM documents d, s");
@@ -600,7 +632,7 @@ impl Search {
         // Mots cherchés, découpés comme les documents. 12 : espaces ; 15 à 17 : mots
         // composés, dont les parties sont aussi rendues. Mots vides écartés.
         let tokens: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT token FROM ts_parse('pg_catalog.default', gedeon_unaccent(lower($1)))
+            "SELECT DISTINCT token FROM ts_parse('pg_catalog.default', lower(gedeon_search_clean($1)))
              WHERE tokid NOT IN (12, 15, 16, 17)
                AND numnode(plainto_tsquery('gedeon_fr', token)) > 0",
         )
@@ -612,9 +644,11 @@ impl Search {
         }
         // Présélection large par trigrammes, triée ensuite par `closeness`. Deux critères,
         // chacun avec l'index (un OR ne l'utiliserait pas) : partie du mot, mot entier.
+        // Deux lettres inversées changent presque tous les trigrammes d'un mot court : ces
+        // variantes sont cherchées telles quelles.
         sqlx::query(
-            "SELECT set_config('pg_trgm.word_similarity_threshold', '0.5', true),
-                    set_config('pg_trgm.similarity_threshold', '0.4', true)",
+            "SELECT set_config('pg_trgm.word_similarity_threshold', '0.3', true),
+                    set_config('pg_trgm.similarity_threshold', '0.25', true)",
         )
         .execute(&mut *db)
         .await?;
@@ -622,9 +656,11 @@ impl Search {
         for (ord, token) in (0i32..).zip(&tokens) {
             let near: Vec<String> = sqlx::query_scalar(
                 "SELECT word FROM search_words WHERE $1 <% word
-                 UNION SELECT word FROM search_words WHERE word % $1",
+                 UNION SELECT word FROM search_words WHERE word % $1
+                 UNION SELECT word FROM search_words WHERE word = ANY($2)",
             )
             .bind(token)
+            .bind(swaps(token))
             .fetch_all(&mut *db)
             .await?;
             let mut near: Vec<(f32, String)> = near
@@ -694,9 +730,9 @@ fn push_search_cte(
     s: &Search,
     v: Option<(&QueryVector, &ListFilter)>,
 ) {
-    qb.push("WITH s AS (SELECT websearch_to_tsquery('gedeon_fr', ")
+    qb.push("WITH s AS (SELECT websearch_to_tsquery('gedeon_fr', gedeon_search_clean(")
         .push_bind(s.q.clone())
-        .push(") AS tsq) ");
+        .push(")) AS tsq) ");
     if let Some((v, f)) = v {
         // Documents des morceaux les plus proches (index HNSW, parcours itératif) :
         // filtres de la liste appliqués pendant le parcours, sinon les candidats
@@ -898,7 +934,7 @@ pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<Page> {
     list_with(pool, f, None).await
 }
 
-const SNIPPET: &str = "ts_headline('gedeon_fr', left(d.content, 50000), s.tsq, \
+const SNIPPET: &str = "ts_headline('gedeon_fr', gedeon_break_runs(left(d.content, 50000)), s.tsq, \
      'StartSel=\u{2063}, StopSel=\u{2064}, MaxFragments=2, MaxWords=18, MinWords=6, \
       FragmentDelimiter=\" … \"') AS snippet";
 
@@ -2034,19 +2070,54 @@ pub async fn purge_expired(pool: &PgPool, storage: &Storage, days: i64) -> Resul
     Ok(ids.len() as u64)
 }
 
-/// Retire du vocabulaire de recherche les mots qui ne sont plus dans aucun document
-/// (documents supprimés ou modifiés). Le verrou fait attendre l'indexation des documents,
-/// pas les recherches : sinon un mot redevenu utile entre-temps serait perdu.
-pub async fn purge_search_words(pool: &PgPool) -> Result<u64> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("LOCK TABLE search_words IN SHARE ROW EXCLUSIVE MODE")
-        .execute(&mut *tx)
+/// Fait attendre l'indexation des documents, pas les recherches. Si une indexation dure
+/// trop, abandon : le prochain nettoyage s'en chargera.
+async fn lock_search_words(db: &mut sqlx::PgConnection) -> Result<()> {
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *db)
         .await?;
-    let n = sqlx::query(
+    sqlx::query("LOCK TABLE search_words IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *db)
+        .await?;
+    Ok(())
+}
+
+/// Retire du vocabulaire de recherche les mots qui ne sont plus dans aucun document
+/// (documents supprimés ou modifiés). La relecture de tous les documents se fait sans
+/// verrou ; l'indexation n'attend que la vérification finale, limitée aux mots à retirer
+/// et aux documents indexés entre-temps.
+pub async fn purge_search_words(pool: &PgPool) -> Result<u64> {
+    // Verrou pris et rendu aussitôt : les indexations en cours sont terminées, donc vues par
+    // la relecture ; les suivantes seront datées d'après `since`.
+    let mut tx = pool.begin().await?;
+    lock_search_words(&mut tx).await?;
+    let since: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    let unused: Vec<String> = sqlx::query_scalar(
         "WITH used AS MATERIALIZED (
              SELECT DISTINCT w AS word FROM documents d, gedeon_search_tokens(d.search_text) w)
-         DELETE FROM search_words s WHERE NOT EXISTS (SELECT 1 FROM used u WHERE u.word = s.word)",
+         SELECT s.word FROM search_words s
+         WHERE NOT EXISTS (SELECT 1 FROM used u WHERE u.word = s.word)",
     )
+    .fetch_all(pool)
+    .await?;
+    if unused.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = pool.begin().await?;
+    lock_search_words(&mut tx).await?;
+    let n = sqlx::query(
+        "WITH used AS MATERIALIZED (
+             SELECT DISTINCT w AS word FROM documents d, gedeon_search_tokens(d.search_text) w
+             WHERE d.search_at >= $2)
+         DELETE FROM search_words s USING unnest($1::text[]) x(word)
+         WHERE s.word = x.word AND NOT EXISTS (SELECT 1 FROM used u WHERE u.word = s.word)",
+    )
+    .bind(&unused)
+    .bind(since)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -2355,6 +2426,13 @@ mod tests {
         // Nombres : pas de faute, mais une partie d'un numéro suffit.
         assert!(closeness("2024", "2023").is_none());
         assert!(closeness("2024", "20240012").is_some());
+        // Références : mêmes chiffres, sauf confusions d'OCR.
+        assert!(closeness("fa2024001", "fa2024002").is_none());
+        assert!(closeness("fa2024001", "fa2o24001").is_some());
+        assert!(closeness("af2024001", "fa2024001").is_some());
+        assert!(closeness("resiliaton", "resiliation").is_some());
+        assert_eq!(swaps("bail"), ["abil", "bial", "bali"]);
+        assert_eq!(swaps("aab"), ["aba"]);
         // Le plus ressemblant d'abord.
         assert!(closeness("terraeu", "terreau") > closeness("terraeu", "terrine"));
     }

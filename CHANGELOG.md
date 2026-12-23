@@ -8,8 +8,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 
 ### Remarques de mise à jour
 
-- La mise à jour de la base relève les mots de tous les documents pour la recherche :
-  comptez une vingtaine de secondes pour 8 000 documents.
+- La mise à jour réindexe tous les documents pour la recherche ; Gedeon démarre ensuite.
+  Comptez une à quelques minutes pour 8 000 documents.
 - QR de paiement : les factures déjà lues gardent un code au même contenu, mais dessiné
   autrement que sur la facture. Pour obtenir le dessin identique, relancez le traitement
   du document.
@@ -35,7 +35,7 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   avec un compte, au lieu du miroir `mirror.gcr.io` (issue #57).
 - Recherche nettement plus rapide sur une grande base : les documents trouvés par
   tolérance aux fautes ne sont cherchés que s'il y a moins de 50 correspondances exactes
-  (ils étaient de toute façon classés après), et une seule fois par recherche
+  (ils étaient de toute façon classés après), et une seule fois par requête
   (issue #118).
 - Recherche d'un mot rare ou mal orthographié : moins d'une seconde au lieu de plusieurs
   sur quelques milliers de documents. Les résultats approchés changent (issue #118) :
@@ -43,7 +43,19 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
     quatre lettres ; deux lettres inversées comptent pour une), ou un mot plus long qui le
     contient. Les mots simplement ressemblants ne sont plus proposés ;
   - les mots cherchés n'ont plus besoin de se suivre dans le document ;
-  - un nombre est cherché tel quel, ou comme partie d'un numéro plus long.
+  - un nombre est cherché tel quel, ou comme partie d'un numéro plus long ; les chiffres
+    d'une référence (« FA2024001 ») ne tolèrent pas de faute.
+- Une recherche est interrompue au bout de 30 secondes par étape (issue #123).
+
+### Corrigé
+
+- Recherche : un mot collé à un autre par une barre oblique (« Genève/Lausanne »),
+  un guillemet ou un tiret long est trouvé (issue #124).
+
+### Sécurité
+
+- Un texte contenant de très longues suites sans espace n'occupe plus Gedeon pendant
+  plusieurs minutes à l'indexation et dans les recherches (issue #123).
 
 ## [0.0.4] - 2026-12-22
 

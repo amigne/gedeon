@@ -5363,6 +5363,16 @@ async fn recherche_avec_fautes_de_frappe_et_d_ocr(pool: PgPool) {
             "Copie remise au client, montant forfaitaire.",
         ),
         ("Contrat 2023", "Copie remise au c1ient."),
+        // Mots collés à un mot accentué, chevrons, tirets longs.
+        (
+            "Trajet Genève/Lausanne",
+            "Étage 2ème porte gauche, été2024.",
+        ),
+        (
+            "Bail",
+            "Avis de «résiliation» août/septembre 2020–2022, loyer.",
+        ),
+        ("Pièce FA2024001", "Compte CH120240012 clos, Dupont."),
     ];
     for (title, content) in docs {
         sqlx::query(
@@ -5397,10 +5407,27 @@ async fn recherche_avec_fautes_de_frappe_et_d_ocr(pool: PgPool) {
         ("branche brancrad", vec![]),
         // Un nombre n'a pas de faute.
         ("contart 2024", vec!["Contrat 2024"]),
+        // Lettres inversées ou fausses dans un mot court.
+        ("dupnot", vec!["Pièce FA2024001"]),
+        ("bial", vec!["Bail"]),
+        ("layer", vec!["Bail"]),
+        // Référence : pas d'autre numéro, mais une partie, même au milieu.
+        ("FA2024002", vec![]),
+        ("20240012", vec!["Pièce FA2024001"]),
+        // Même découpage du texte dans l'index et le vocabulaire.
+        ("lausanne", vec!["Trajet Genève/Lausanne"]),
+        ("genevre", vec!["Trajet Genève/Lausanne"]),
+        ("2ème", vec!["Trajet Genève/Lausanne"]),
+        ("2eme etage", vec!["Trajet Genève/Lausanne"]),
+        ("Genève/Lausanne", vec!["Trajet Genève/Lausanne"]),
+        ("septembre", vec!["Bail"]),
+        ("resiliaton", vec!["Bail"]),
+        ("2022", vec!["Bail"]),
         // Partie d'une adresse.
         ("exemple", vec!["Relevé"]),
         // Ni expression exacte, ni exclusion.
         ("\"brancrad\"", vec![]),
+        ("“brancrad”", vec![]),
         ("brancrad -pliant", vec![]),
     ] {
         let r = c.get(&format!("/documents?q={}", urlencoding(q))).await;
@@ -5414,9 +5441,29 @@ async fn recherche_avec_fautes_de_frappe_et_d_ocr(pool: PgPool) {
         assert_eq!(titles, expected, "{q}");
         assert_eq!(r.body["total"], expected.len(), "{q}");
     }
+    // Tout mot du vocabulaire retrouve au moins un document.
+    let lost: Vec<String> = sqlx::query_scalar(
+        "SELECT word FROM search_words w, plainto_tsquery('gedeon_fr', w.word) q
+         WHERE numnode(q) > 0
+           AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.search_vector @@ q)",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(lost.is_empty(), "{lost:?}");
     // Filtres de la liste appliqués aux approchées.
-    let r = c.get("/documents?q=brancrad&trash=true").await;
-    assert_eq!(r.body["total"], 0, "{}", r.body);
+    sqlx::query("UPDATE documents SET document_date = '2025-01-15' WHERE title = 'Brancard'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (filter, total) in [
+        ("trash=true", 0),
+        ("date_from=2025-01-01", 1),
+        ("date_from=2025-02-01", 0),
+    ] {
+        let r = c.get(&format!("/documents?q=brancrad&{filter}")).await;
+        assert_eq!(r.body["total"], total, "{filter} : {}", r.body);
+    }
 
     // Vocabulaire : le mot reste tant qu'un document le contient.
     let known = async |w: &str| -> bool {
@@ -5434,6 +5481,38 @@ async fn recherche_avec_fautes_de_frappe_et_d_ocr(pool: PgPool) {
         .unwrap();
     assert!(core(&pool).await.unwrap() > 0);
     assert!(!known("brancard").await && known("branche").await);
+}
+
+/// Longues suites sans espace (issue #123) : l'analyseur de PostgreSQL y passerait
+/// plusieurs minutes. La limite est large, pour une machine chargée.
+#[sqlx::test(migrations = "../../migrations")]
+async fn recherche_texte_sans_espaces(pool: PgPool) {
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("alice", PASSWORD, None).await;
+    let started = std::time::Instant::now();
+    for (title, motif) in [
+        ("Suite un", "a_"),
+        ("Suite deux", "1@a"),
+        ("Suite trois", "./"),
+    ] {
+        sqlx::query(
+            "INSERT INTO documents (id, title, content, storage_path)
+             VALUES (gen_random_uuid(), $1, repeat($2, 300000 / length($2)), $1)",
+        )
+        .bind(title)
+        .bind(motif)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("SELECT gedeon_search_refresh(id) FROM documents")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r = c.get("/documents?q=suite").await;
+    assert_eq!(r.body["total"], 3, "{}", r.body);
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -5523,6 +5602,16 @@ async fn recherche_hybride(pool: PgPool) {
     let r = c.get("/documents?q=transport&meaning=true").await;
     assert!(
         titles(&r.body).iter().all(|t| !first.contains(t)),
+        "{}",
+        r.body
+    );
+    // De même pour ce qu'il trouve avec une faute.
+    let approx = titles(&c.get("/documents?q=transpotr&semantic=false").await.body);
+    assert!(approx.contains(&"Transport scolaire".to_owned()));
+    let r = c.get("/documents?q=transpotr&meaning=true").await;
+    assert_eq!(r.body["semantic"], true);
+    assert!(
+        titles(&r.body).iter().all(|t| !approx.contains(t)),
         "{}",
         r.body
     );
