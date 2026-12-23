@@ -3,15 +3,23 @@
 -- texte de chaque document prenait plusieurs secondes sur quelques milliers de documents.
 
 -- Coupe les suites de plus de 100 caractères sans espace : l'analyseur de PostgreSQL y
--- passe un temps quadratique (plusieurs minutes pour certains textes de 300 Ko).
+-- passe un temps quadratique (plusieurs minutes pour certains textes de 300 Ko). Longues
+-- répétitions d'un même signe (pointillés, soulignés) d'abord remplacées par une espace,
+-- pour ne pas couper le mot ou le montant qui les suit.
+-- Pas de « \1 » dans l'expression : coût explosif sur une ponctuation variée.
 CREATE FUNCTION gedeon_break_runs(txt text) RETURNS text
     LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT
-    AS $$ SELECT regexp_replace(txt, '(\S{100})(?=\S)', '\1 ', 'g') $$;
+    AS $$
+    SELECT regexp_replace(
+        regexp_replace(txt, '\.{10,}|_{10,}|-{10,}|={10,}|\*{10,}|~{10,}|…{10,}|·{10,}', ' ', 'g'),
+        '(\S{100})(?=\S)', '\1 ', 'g')
+$$;
 
 -- Texte à analyser, le même pour l'index, le vocabulaire et les recherches, sans quoi
 -- PostgreSQL ne le découpe pas toujours de la même façon. Sans accents ; remplacés par des
 -- espaces : barres obliques (« Berne/Lausanne » serait un seul mot, un nom de fichier),
 -- chevrons (lus comme des balises) et tirets longs (« 2020–2024 » deviendrait 2020 et -2024).
+-- Mêmes signes dans `JOINERS` (documents.rs), pour les recherches et les extraits.
 CREATE FUNCTION gedeon_search_clean(txt text) RETURNS text
     LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT
     AS $$

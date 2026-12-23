@@ -629,6 +629,7 @@ impl Search {
     /// Documents qui contiennent chaque mot cherché, tel quel ou à quelques fautes près :
     /// mots proches pris dans le vocabulaire (`search_words`), puis plein texte.
     async fn approximate(&mut self, db: &mut sqlx::PgConnection, f: &ListFilter) -> Result<()> {
+        let (rest, exact) = split_references(&self.q);
         // Mots cherchés, découpés comme les documents. 12 : espaces ; 15 à 17 : mots
         // composés, dont les parties sont aussi rendues. Mots vides écartés.
         let tokens: Vec<String> = sqlx::query_scalar(
@@ -636,7 +637,7 @@ impl Search {
              WHERE tokid NOT IN (12, 15, 16, 17)
                AND numnode(plainto_tsquery('gedeon_fr', token)) > 0",
         )
-        .bind(&self.q)
+        .bind(&rest)
         .fetch_all(&mut *db)
         .await?;
         if tokens.is_empty() || tokens.len() > FUZZY_MAX_TOKENS {
@@ -703,6 +704,13 @@ impl Search {
         .push_bind(i64::try_from(tokens.len()).unwrap_or(i64::MAX))
         .push(") SELECT d.id, a.score FROM found a JOIN documents d ON d.id = a.id CROSS JOIN s");
         push_filters(&mut qb, f, None, None);
+        if !exact.is_empty() {
+            qb.push(
+                " AND d.search_vector @@ websearch_to_tsquery('gedeon_fr', gedeon_search_clean(",
+            )
+            .push_bind(exact)
+            .push("))");
+        }
         qb.push(" AND NOT d.search_vector @@ s.tsq ORDER BY d.id");
         let found: Vec<(Uuid, f32)> = qb.build_query_as().fetch_all(&mut *db).await?;
         set_index_only(db, false).await?;
@@ -723,6 +731,44 @@ async fn set_index_only(db: &mut sqlx::PgConnection, on: bool) -> Result<()> {
     Ok(())
 }
 
+/// Signes que `gedeon_search_clean` remplace par des espaces.
+const JOINERS: [char; 6] = ['/', '\\', '<', '>', '–', '—'];
+
+/// Met entre guillemets les termes que `gedeon_search_clean` couperait en plusieurs mots
+/// (« 15/03/2024 ») : ils sont cherchés, ou exclus, comme des expressions exactes. Ce qui
+/// est déjà entre guillemets n'est pas modifié.
+fn quote_joined(q: &str) -> String {
+    let q = q.replace(['“', '”', '„'], "\"");
+    let quote = |w: &str| {
+        let (minus, term) = w.strip_prefix('-').map_or(("", w), |t| ("-", t));
+        if term.contains(JOINERS) && term.contains(char::is_alphanumeric) {
+            format!("{minus}\"{term}\"")
+        } else {
+            w.to_owned()
+        }
+    };
+    q.split('"')
+        .enumerate()
+        .map(|(i, part)| {
+            if i % 2 == 1 {
+                part.to_owned()
+            } else {
+                part.split(' ').map(quote).collect::<Vec<_>>().join(" ")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\"")
+}
+
+/// Sépare d'une recherche les dates et références à barre oblique (« 15/03/2024 ») : sans
+/// tolérance aux fautes, elles restent des expressions exactes, rendues entre guillemets.
+fn split_references(q: &str) -> (String, String) {
+    let (exact, rest): (Vec<&str>, Vec<&str>) = q
+        .split_whitespace()
+        .partition(|w| w.contains(JOINERS) && w.chars().filter(char::is_ascii_digit).count() >= 3);
+    (rest.join(" "), quote_joined(&exact.join(" ")))
+}
+
 /// `WITH s AS (…)` : requête plein texte, une seule fois.
 /// Avec `v` (recherche hybride), `v` : documents des morceaux les plus proches.
 fn push_search_cte(
@@ -731,7 +777,7 @@ fn push_search_cte(
     v: Option<(&QueryVector, &ListFilter)>,
 ) {
     qb.push("WITH s AS (SELECT websearch_to_tsquery('gedeon_fr', gedeon_search_clean(")
-        .push_bind(s.q.clone())
+        .push_bind(quote_joined(&s.q))
         .push(")) AS tsq) ");
     if let Some((v, f)) = v {
         // Documents des morceaux les plus proches (index HNSW, parcours itératif) :
@@ -934,9 +980,13 @@ pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<Page> {
     list_with(pool, f, None).await
 }
 
-const SNIPPET: &str = "ts_headline('gedeon_fr', gedeon_break_runs(left(d.content, 50000)), s.tsq, \
+/// Extrait surligné. Barres obliques et chevrons sont remplacés pendant l'analyse par des
+/// caractères à usage privé, puis rétablis : mots découpés comme dans l'index, et pas de
+/// balise à analyser (coût quadratique sur des commentaires HTML répétés).
+const SNIPPET: &str = "translate(ts_headline('gedeon_fr', gedeon_break_runs(translate( \
+     left(d.content, 50000), '<>/\\', '\u{e000}\u{e001}\u{e002}\u{e003}')), s.tsq, \
      'StartSel=\u{2063}, StopSel=\u{2064}, MaxFragments=2, MaxWords=18, MinWords=6, \
-      FragmentDelimiter=\" … \"') AS snippet";
+      FragmentDelimiter=\" … \"'), '\u{e000}\u{e001}\u{e002}\u{e003}', '<>/\\') AS snippet";
 
 /// Liste ; avec `vector`, la recherche est hybride : les classements plein texte et
 /// par le sens sont fusionnés (RRF), et les extraits restent ceux du plein texte.
@@ -2408,6 +2458,30 @@ mod tests {
         assert_eq!(
             crate::titles::default_title("___.pdf"),
             "Document sans titre"
+        );
+    }
+
+    #[test]
+    fn termes_a_barre_oblique() {
+        for (q, expected) in [
+            ("facture 15/03/2024", "facture \"15/03/2024\""),
+            ("trajet -Berne/Lausanne", "trajet -\"Berne/Lausanne\""),
+            (
+                "\"trajet Berne/Lausanne direct\" km/h",
+                "\"trajet Berne/Lausanne direct\" \"km/h\"",
+            ),
+            ("“a/b c” d", "\"a/b c\" d"),
+            ("facture / avoir – 2024", "facture / avoir – 2024"),
+            ("simple -mot \"exact\"", "simple -mot \"exact\""),
+        ] {
+            assert_eq!(quote_joined(q), expected);
+        }
+        assert_eq!(
+            split_references("facutre 15/03/2024 Genevre/Lausanne"),
+            (
+                "facutre Genevre/Lausanne".to_owned(),
+                "\"15/03/2024\"".to_owned()
+            )
         );
     }
 

@@ -50,7 +50,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 ### Corrigé
 
 - Recherche : un mot collé à un autre par une barre oblique (« Genève/Lausanne »),
-  un guillemet ou un tiret long est trouvé (issue #124).
+  un guillemet ou un tiret long est trouvé (issue #124). Une date ou un terme
+  avec une barre oblique (« 15/03/2024 ») reste cherché en entier.
 
 ### Sécurité
 

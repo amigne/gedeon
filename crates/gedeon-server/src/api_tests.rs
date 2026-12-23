@@ -5373,6 +5373,8 @@ async fn recherche_avec_fautes_de_frappe_et_d_ocr(pool: PgPool) {
             "Avis de «résiliation» août/septembre 2020–2022, loyer.",
         ),
         ("Pièce FA2024001", "Compte CH120240012 clos, Dupont."),
+        ("Quittance", "Payé le 15/03/2024 <comptant>."),
+        ("Quittance bis", "Mars 2024, le 15, page 03."),
     ];
     for (title, content) in docs {
         sqlx::query(
@@ -5423,6 +5425,12 @@ async fn recherche_avec_fautes_de_frappe_et_d_ocr(pool: PgPool) {
         ("septembre", vec!["Bail"]),
         ("resiliaton", vec!["Bail"]),
         ("2022", vec!["Bail"]),
+        // Date ou terme à barre oblique : une expression, y compris exclue.
+        ("15/03/2024", vec!["Quittance"]),
+        ("quitance 15/03/2024", vec!["Quittance"]),
+        ("Genevre/Lausanne", vec!["Trajet Genève/Lausanne"]),
+        ("quittance -15/03/2024", vec!["Quittance bis"]),
+        ("mars -Berne/Lausanne", vec!["Quittance bis"]),
         // Partie d'une adresse.
         ("exemple", vec!["Relevé"]),
         // Ni expression exacte, ni exclusion.
@@ -5441,6 +5449,18 @@ async fn recherche_avec_fautes_de_frappe_et_d_ocr(pool: PgPool) {
         assert_eq!(titles, expected, "{q}");
         assert_eq!(r.body["total"], expected.len(), "{q}");
     }
+    // Terme surligné, texte de l'extrait inchangé.
+    let r = c.get("/documents?q=lausanne").await;
+    assert_eq!(r.body["items"][0]["title"], "Trajet Genève/Lausanne");
+    let r = c.get("/documents?q=15%2F03%2F2024").await;
+    let snippet = r.body["items"][0]["snippet"].as_str().unwrap();
+    assert!(snippet.contains('\u{2063}'), "{snippet}");
+    assert!(
+        snippet
+            .replace(['\u{2063}', '\u{2064}'], "")
+            .contains("Payé le 15/03/2024 <comptant"),
+        "{snippet}"
+    );
     // Tout mot du vocabulaire retrouve au moins un document.
     let lost: Vec<String> = sqlx::query_scalar(
         "SELECT word FROM search_words w, plainto_tsquery('gedeon_fr', w.word) q
@@ -5495,10 +5515,12 @@ async fn recherche_texte_sans_espaces(pool: PgPool) {
         ("Suite un", "a_"),
         ("Suite deux", "1@a"),
         ("Suite trois", "./"),
+        ("Suite quatre", "<!-- "),
+        ("Suite cinq", "!?.........-"),
     ] {
         sqlx::query(
             "INSERT INTO documents (id, title, content, storage_path)
-             VALUES (gen_random_uuid(), $1, repeat($2, 300000 / length($2)), $1)",
+             VALUES (gen_random_uuid(), $1, 'suite ' || repeat($2, 300000 / length($2)), $1)",
         )
         .bind(title)
         .bind(motif)
@@ -5511,7 +5533,7 @@ async fn recherche_texte_sans_espaces(pool: PgPool) {
         .await
         .unwrap();
     let r = c.get("/documents?q=suite").await;
-    assert_eq!(r.body["total"], 3, "{}", r.body);
+    assert_eq!(r.body["total"], 5, "{}", r.status);
     assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
 }
 
