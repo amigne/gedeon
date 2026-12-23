@@ -741,7 +741,10 @@ fn quote_joined(q: &str) -> String {
     let q = q.replace(['“', '”', '„'], "\"");
     let quote = |w: &str| {
         let (minus, term) = w.strip_prefix('-').map_or(("", w), |t| ("-", t));
-        if term.contains(JOINERS) && term.contains(char::is_alphanumeric) {
+        if !term.contains(char::is_alphanumeric) {
+            // Signes seuls : rien à chercher (trop de tirets feraient échouer PostgreSQL).
+            String::new()
+        } else if term.contains(JOINERS) {
             format!("{minus}\"{term}\"")
         } else {
             w.to_owned()
@@ -753,7 +756,10 @@ fn quote_joined(q: &str) -> String {
             if i % 2 == 1 {
                 part.to_owned()
             } else {
-                part.split(' ').map(quote).collect::<Vec<_>>().join(" ")
+                part.split(char::is_whitespace)
+                    .map(quote)
+                    .collect::<Vec<_>>()
+                    .join(" ")
             }
         })
         .collect::<Vec<_>>()
@@ -2471,7 +2477,9 @@ mod tests {
                 "\"trajet Berne/Lausanne direct\" \"km/h\"",
             ),
             ("“a/b c” d", "\"a/b c\" d"),
-            ("facture / avoir – 2024", "facture / avoir – 2024"),
+            ("facture / avoir – 2024", "facture  avoir  2024"),
+            ("Dupont\u{a0}15/03/2024", "Dupont \"15/03/2024\""),
+            ("--- <!-- /---/", "  "),
             ("simple -mot \"exact\"", "simple -mot \"exact\""),
         ] {
             assert_eq!(quote_joined(q), expected);
