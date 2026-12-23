@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { ApiError, api, session, type Me } from '#lib';
+	import { ApiError, api, m, session, type Me } from '#lib';
 
 	let username = $state('');
 	let password = $state('');
@@ -30,7 +30,7 @@
 			if (e instanceof ApiError && e.code === 'totp_required') {
 				needTotp = true;
 			} else {
-				error = e instanceof ApiError ? e.message : 'Connexion impossible.';
+				error = e instanceof ApiError ? e.message : m.login_failed();
 				totp = '';
 			}
 		} finally {
@@ -40,7 +40,7 @@
 </script>
 
 <svelte:head>
-	<title>Connexion — Gedeon</title>
+	<title>{m.common_page_title({ page: m.login_title() })}</title>
 </svelte:head>
 
 <div class="center">
@@ -48,17 +48,17 @@
 		<h1>Gedeon</h1>
 		{#if !needTotp}
 			<label>
-				Identifiant
+				{m.login_username()}
 				<input bind:value={username} autocomplete="username" required autocapitalize="none" />
 			</label>
 			<label>
-				Mot de passe
+				{m.common_password()}
 				<input type="password" bind:value={password} autocomplete="current-password" required />
 			</label>
 		{:else}
-			<p class="muted">Saisissez le code affiché par votre application d'authentification.</p>
+			<p class="muted">{m.login_enter_code()}</p>
 			<label>
-				Code à 6 chiffres
+				{m.login_code()}
 				<!-- svelte-ignore a11y_autofocus -->
 				<input
 					bind:value={totp}
@@ -74,7 +74,7 @@
 		{#if error}
 			<p class="error" role="alert">{error}</p>
 		{/if}
-		<button type="submit" disabled={busy}>{needTotp ? 'Valider' : 'Se connecter'}</button>
+		<button type="submit" disabled={busy}>{needTotp ? m.common_validate() : m.login_submit()}</button>
 		{#if needTotp}
 			<button
 				type="button"
@@ -83,7 +83,7 @@
 					needTotp = false;
 					totp = '';
 					password = '';
-				}}>Retour</button
+				}}>{m.common_back()}</button
 			>
 		{/if}
 	</form>

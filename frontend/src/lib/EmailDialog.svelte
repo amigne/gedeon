@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Envoi de documents par e-mail (F-42) : sélection de la liste, fiche ou dossier.
-	import { api, errorMessage, formatSize } from './api';
+	import { api, errorMessage } from './api';
+	import { formatSize, m } from './i18n';
 
 	interface Props {
 		/** Documents à envoyer (exclusif avec `folderId`). */
@@ -42,7 +43,7 @@
 		if (busy) return;
 		error = '';
 		if (recipients.length > MAX_RECIPIENTS) {
-			error = `${MAX_RECIPIENTS} destinataires au plus.`;
+			error = m.email_too_many({ max: MAX_RECIPIENTS });
 			return;
 		}
 		busy = true;
@@ -73,39 +74,42 @@
 	}}
 >
 	{#if sent}
-		<h2 id="email-title">E-mail envoyé</h2>
+		<h2 id="email-title">{m.email_sent_title()}</h2>
 		<p>
-			{sent.files} fichier{sent.files > 1 ? 's' : ''} ({formatSize(sent.bytes)}) envoyé{sent.files > 1 ? 's' : ''} à
-			{sent.recipients.join(', ')}.
+			{m.email_sent({
+				n: sent.files,
+				size: formatSize(sent.bytes),
+				recipients: sent.recipients.join(', ')
+			})}
 		</p>
 		<div class="actions">
 			<!-- svelte-ignore a11y_autofocus -->
-			<button autofocus onclick={close}>Fermer</button>
+			<button autofocus onclick={close}>{m.common_close()}</button>
 		</div>
 	{:else}
 		<form onsubmit={send}>
-			<h2 id="email-title">Envoyer par e-mail</h2>
+			<h2 id="email-title">{m.email_title()}</h2>
 			<p class="muted">
-				{folderId ? 'Documents du dossier' : count > 1 ? `${count} documents` : '1 document'}, en pièces jointes.
+				{folderId ? m.email_attached_folder() : m.email_attached_count({ n: count })}
 			</p>
 			<label
-				>Destinataires (une adresse par ligne ou séparées par des virgules, {MAX_RECIPIENTS} au plus)
+				>{m.email_recipients({ max: MAX_RECIPIENTS })}
 				<!-- svelte-ignore a11y_autofocus -->
-				<textarea rows="2" bind:value={to} required autofocus placeholder="nom@exemple.ch"></textarea>
+				<textarea rows="2" bind:value={to} required autofocus placeholder={m.email_recipient_placeholder()}></textarea>
 			</label>
-			<label>Objet <input bind:value={subject} required maxlength="200" /></label>
-			<label>Message <textarea rows="4" bind:value={message} maxlength="10000"></textarea></label>
+			<label>{m.email_subject()} <input bind:value={subject} required maxlength="200" /></label>
+			<label>{m.email_message()} <textarea rows="4" bind:value={message} maxlength="10000"></textarea></label>
 			<fieldset>
-				<legend>Fichiers</legend>
-				<label class="inline"><input type="radio" bind:group={version} value="original" /> Originaux</label>
+				<legend>{m.email_files()}</legend>
+				<label class="inline"><input type="radio" bind:group={version} value="original" /> {m.email_originals()}</label>
 				<label class="inline"
-					><input type="radio" bind:group={version} value="ocr" /> PDF avec texte (OCR) lorsqu’il existe</label
+					><input type="radio" bind:group={version} value="ocr" /> {m.email_ocr_pdf()}</label
 				>
 			</fieldset>
 			{#if error}<p class="error">{error}</p>{/if}
 			<div class="actions">
-				<button type="button" class="secondary" onclick={close}>Annuler</button>
-				<button disabled={busy || recipients.length === 0}>{busy ? 'Envoi…' : 'Envoyer'}</button>
+				<button type="button" class="secondary" onclick={close}>{m.common_cancel()}</button>
+				<button disabled={busy || recipients.length === 0}>{busy ? m.email_sending() : m.email_send()}</button>
 			</div>
 		</form>
 	{/if}

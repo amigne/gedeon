@@ -2,6 +2,7 @@
 	// QR de paiement d'une QR-facture (issue #107) : le code d'origine en grand, à
 	// scanner avec l'appli bancaire, et les données à contrôler avant de payer.
 	import { formatIban, type QrBill } from './api';
+	import { m } from './i18n';
 
 	interface Props {
 		documentId: string;
@@ -29,27 +30,25 @@
 		close();
 	}}
 >
-	<h2 id="qr-pay-title">QR de paiement</h2>
+	<h2 id="qr-pay-title">{m.qrpay_title()}</h2>
 	<p class="muted small">
-		Scannez ce code avec l’appli de votre banque. Le paiement se vérifie et se signe dans l’appli ; Gedeon n’envoie
-		rien à la banque.
+		{m.qrpay_help()}
 	</p>
 	<p class="caution small">
-		<strong>Gedeon n’a pas vérifié le compte du créancier.</strong> Ces données viennent de la facture elle-même : avant
-		de payer, comparez le compte à celui d’une facture précédente ou demandez-le au créancier par un canal connu.
+		<strong>{m.qrpay_unverified()}</strong> {m.qrpay_caution()}
 	</p>
-	<img class="code" src="/api/v1/documents/{documentId}/qr-bill" alt="QR-code de paiement de la facture" />
+	<img class="code" src="/api/v1/documents/{documentId}/qr-bill" alt={m.qrpay_alt()} />
 	<dl>
-		<dt>Créancier</dt>
+		<dt>{m.qrpay_creditor()}</dt>
 		<dd>{bill.creditor.name}</dd>
-		<dt>Compte</dt>
+		<dt>{m.qrpay_account()}</dt>
 		<dd><code>{formatIban(bill.iban)}</code></dd>
-		<dt>Montant</dt>
-		<dd>{bill.amount ? `${bill.currency} ${bill.amount}` : `libre (${bill.currency}), à saisir dans l’appli`}</dd>
-		{#if bill.reference}<dt>Référence</dt><dd><code>{bill.reference}</code></dd>{/if}
+		<dt>{m.qrpay_amount()}</dt>
+		<dd>{bill.amount ? `${bill.currency} ${bill.amount}` : m.qrpay_open_amount({ currency: bill.currency })}</dd>
+		{#if bill.reference}<dt>{m.qrpay_reference()}</dt><dd><code>{bill.reference}</code></dd>{/if}
 	</dl>
 	<div class="actions">
-		<button onclick={close}>Fermer</button>
+		<button onclick={close}>{m.common_close()}</button>
 	</div>
 </dialog>
 

@@ -5,7 +5,10 @@
 		Dropzone,
 		errorMessage,
 		formatDay,
+		formatNumber,
+		m,
 		query,
+		Rich,
 		saved,
 		session,
 		statusLabels,
@@ -57,13 +60,13 @@
 				state: { last_ok_at: string | null; last_error: string | null };
 			}>('/backups')
 			.then((b) => {
-				if (!b.configured) backupWarning = 'Les sauvegardes ne sont pas configurées.';
-				else if (b.state.last_error) backupWarning = `La dernière sauvegarde a échoué : ${b.state.last_error}`;
+				if (!b.configured) backupWarning = m.home_backup_unconfigured();
+				else if (b.state.last_error) backupWarning = m.home_backup_failed({ error: b.state.last_error });
 				else if (
 					b.schedule &&
 					(!b.state.last_ok_at || Date.now() - new Date(b.state.last_ok_at).getTime() > 2 * 86400_000)
 				)
-					backupWarning = 'Aucune sauvegarde réussie depuis plus de deux jours.';
+					backupWarning = m.home_backup_stale();
 				else backupWarning = '';
 			})
 			.catch(() => {});
@@ -109,30 +112,32 @@
 	<title>Gedeon</title>
 </svelte:head>
 
-<h1>Bonjour {session.user?.display_name}</h1>
+<h1>{m.home_greeting({ name: session.user?.display_name ?? '' })}</h1>
 
 <form class="search" role="search" onsubmit={submitSearch}>
 	<input
 		type="search"
-		placeholder="Rechercher un document…"
-		aria-label="Rechercher un document"
+		placeholder={m.home_search_placeholder()}
+		aria-label={m.home_search_label()}
 		bind:value={search}
 	/>
-	<button>Rechercher</button>
+	<button>{m.common_search()}</button>
 </form>
 
 {#if backupWarning}
 	<p class="card backup-warning">
-		{backupWarning} <a href="/parametres">Paramètres › Sauvegardes</a>
+		{backupWarning} <a href="/parametres">{m.home_backup_settings()}</a>
 	</p>
 {/if}
 
 {#if semantic?.enabled && semantic.done < semantic.documents}
 	<p class="muted small">
-		Recherche par le sens : {semantic.done.toLocaleString('fr-CH')} documents pris en compte sur
-		{semantic.documents.toLocaleString('fr-CH')}
-		{#if semantic.state === 'error'}<span class="error">(modèle indisponible)</span>{/if}.
-		<a href="/parametres">Détails</a>
+		{m.home_semantic_progress({
+			done: formatNumber(semantic.done),
+			total: formatNumber(semantic.documents)
+		})}
+		{#if semantic.state === 'error'}<span class="error">{m.home_semantic_unavailable()}</span>{/if}.
+		<a href="/parametres">{m.home_details()}</a>
 	</p>
 {/if}
 
@@ -164,23 +169,22 @@
 
 {#if stats && stats.queued + stats.running > 0}
 	<p class="muted">
-		Traitement en cours : {stats.queued + stats.running} document{stats.queued + stats.running > 1 ? 's' : ''}
-		en file (OCR, extraction).
+		{m.home_processing({ n: stats.queued + stats.running })}
 	</p>
 {/if}
 {#if jobError}<p class="error">{jobError}</p>{/if}
 {#if failed.length}
 	<div class="card failed">
-		<h2>Traitements en échec</h2>
+		<h2>{m.home_failed_jobs()}</h2>
 		<table>
 			<tbody>
 				{#each failed as j (j.id)}
 					<tr>
 						<td>
-							{#if j.document_id}<a href="/documents/{j.document_id}">{j.title ?? 'Document'}</a>{/if}
+							{#if j.document_id}<a href="/documents/{j.document_id}">{j.title ?? m.common_document()}</a>{/if}
 							<div class="muted small">{j.last_error}</div>
 						</td>
-						<td><button class="secondary small" onclick={() => retry(j.id)}>Relancer</button></td>
+						<td><button class="secondary small" onclick={() => retry(j.id)}>{m.home_retry()}</button></td>
 					</tr>
 				{/each}
 			</tbody>
@@ -191,10 +195,10 @@
 <DeadlinesCard />
 
 <div class="card">
-	<h2>Derniers documents ajoutés</h2>
+	<h2>{m.home_recent()}</h2>
 	{#await recent then p}
 		{#if p.items.length === 0}
-			<p class="muted">Aucun document. <a href="/documents">Déposer des fichiers</a></p>
+			<p class="muted"><Rich text={m.home_no_documents()} links={['/documents']} /></p>
 		{:else}
 			<table>
 				<tbody>
@@ -203,7 +207,7 @@
 							<td class="thumb-col"><Thumb id={d.id} fileId={d.thumbnail_file_id} small /></td>
 							<td><a href="/documents/{d.id}">{d.title}</a></td>
 							<td class="muted">{statusLabels[d.status]}</td>
-							<td class="nowrap" title="Date du document">{formatDay(d.document_date) || '—'}</td>
+							<td class="nowrap" title={m.home_document_date()}>{formatDay(d.document_date) || '—'}</td>
 						</tr>
 					{/each}
 				</tbody>

@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Envoi d'e-mails : serveur SMTP et e-mail de test (administrateurs).
-	import { api, errorMessage, formatDate } from './api';
+	import { api, errorMessage } from './api';
+	import { formatDate, m } from './i18n';
 
 	type TlsMode = 'implicit' | 'starttls';
 	interface Settings {
@@ -76,7 +77,7 @@
 			const body: Record<string, unknown> = { ...form, port: Number(form.port), max_total_mb: Number(form.max_total_mb) };
 			if (!form.password) delete body.password;
 			fill(await api.put<Settings>('/settings/smtp', body));
-			notice = 'Réglages enregistrés.';
+			notice = m.mail_saved();
 		} catch (e) {
 			error = errorMessage(e);
 		} finally {
@@ -90,7 +91,7 @@
 		busy = true;
 		try {
 			const r = await api.post<{ recipients: string[] }>('/settings/smtp/test', testTo.trim() ? { to: testTo.trim() } : {});
-			notice = `E-mail de test envoyé à ${r.recipients.join(', ')}.`;
+			notice = m.mail_test_sent({ recipients: r.recipients.join(', ') });
 		} catch (e) {
 			error = errorMessage(e);
 		} finally {
@@ -104,40 +105,37 @@
 
 {#if data}
 	<form class="card" onsubmit={save}>
-		<h2>Serveur d’envoi (SMTP)</h2>
+		<h2>{m.mail_server_title()}</h2>
 		<p class="muted small">
-			Sert à l’envoi de documents par e-mail et aux alertes des administrateurs (sauvegarde en échec, source en
-			défaut), envoyées à l’adresse e-mail de leur compte. La connexion est toujours chiffrée.
+			{m.mail_server_help()}
 		</p>
 		<div class="grid2">
-			<label>Serveur <input bind:value={form.host} required maxlength="253" placeholder="smtp.exemple.ch" /></label>
-			<label>Port <input type="number" min="1" max="65535" bind:value={form.port} required /></label>
+			<label>{m.mail_server()} <input bind:value={form.host} required maxlength="253" placeholder={m.mail_host_placeholder()} /></label>
+			<label>{m.mail_port()} <input type="number" min="1" max="65535" bind:value={form.port} required /></label>
 		</div>
 		<fieldset>
-			<legend>Chiffrement</legend>
+			<legend>{m.mail_encryption()}</legend>
 			<label class="inline"
-				><input type="radio" name="tls" checked={form.tls === 'implicit'} onchange={() => setTls('implicit')} /> TLS dès
-				la connexion (port 465)</label
+				><input type="radio" name="tls" checked={form.tls === 'implicit'} onchange={() => setTls('implicit')} /> {m.mail_tls_implicit()}</label
 			>
 			<label class="inline"
-				><input type="radio" name="tls" checked={form.tls === 'starttls'} onchange={() => setTls('starttls')} /> STARTTLS
-				obligatoire (port 587)</label
+				><input type="radio" name="tls" checked={form.tls === 'starttls'} onchange={() => setTls('starttls')} /> {m.mail_tls_starttls()}</label
 			>
 		</fieldset>
 		<div class="grid2">
 			<label
-				>Adresse de l’expéditeur
-				<input type="email" bind:value={form.from_address} required maxlength="254" placeholder="ged@exemple.ch" />
+				>{m.mail_from_address()}
+				<input type="email" bind:value={form.from_address} required maxlength="254" placeholder={m.mail_from_placeholder()} />
 			</label>
-			<label>Nom affiché <input bind:value={form.from_name} maxlength="100" placeholder="Gedeon" /></label>
+			<label>{m.mail_from_name()} <input bind:value={form.from_name} maxlength="100" placeholder="Gedeon" /></label>
 		</div>
 		<div class="grid2">
 			<label
-				>Identifiant (vide : sans authentification)
+				>{m.mail_username()}
 				<input bind:value={form.username} maxlength="200" autocomplete="off" />
 			</label>
 			<label
-				>Mot de passe {keepPassword ? '(laisser vide pour le conserver)' : ''}
+				>{m.common_password()} {keepPassword ? m.mail_password_keep() : ''}
 				<input
 					type="password"
 					bind:value={form.password}
@@ -145,38 +143,37 @@
 					disabled={!form.username}
 					maxlength="1000"
 					autocomplete="new-password"
-					placeholder={keepPassword ? '••••••••' : 'mot de passe d’application conseillé'}
+					placeholder={keepPassword ? '••••••••' : m.mail_password_placeholder()}
 				/>
 			</label>
 		</div>
 		<label
-			>Taille maximale d’un envoi (Mo, pièces jointes avant encodage)
+			>{m.mail_max_size()}
 			<input type="number" min="1" max="50" bind:value={form.max_total_mb} required />
 		</label>
 		<p class="muted small">
-			Les pièces jointes grossissent d’environ un tiers en transit : 15 Mo donnent un message d’environ 20 Mo, ce
-			que la plupart des serveurs acceptent. Le mot de passe est chiffré et n’est jamais réaffiché.
-			{#if data.updated_at}Dernière modification : {formatDate(data.updated_at)}.{/if}
+			{m.mail_size_help()}
+			{#if data.updated_at}{m.mail_updated({ date: formatDate(data.updated_at) })}{/if}
 		</p>
 		<div class="row">
-			<button disabled={busy}>Enregistrer</button>
+			<button disabled={busy}>{m.common_save()}</button>
 		</div>
 	</form>
 
 	<div class="card">
-		<h2>E-mail de test</h2>
+		<h2>{m.mail_test_title()}</h2>
 		{#if !data.configured}
-			<p class="muted">Enregistrez d’abord le serveur et l’adresse de l’expéditeur.</p>
+			<p class="muted">{m.mail_test_unconfigured()}</p>
 		{:else}
 			<div class="row">
 				<input
 					type="email"
 					bind:value={testTo}
 					maxlength="254"
-					placeholder="Destinataire (vide : l’adresse de votre compte)"
-					aria-label="Destinataire de l’e-mail de test"
+					placeholder={m.mail_test_placeholder()}
+					aria-label={m.mail_test_recipient()}
 				/>
-				<button class="secondary" disabled={busy} onclick={test}>Envoyer un e-mail de test</button>
+				<button class="secondary" disabled={busy} onclick={test}>{m.mail_test_send()}</button>
 			</div>
 		{/if}
 	</div>

@@ -83,6 +83,8 @@ jobs:
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+      # Aucun texte d'interface en dur, catalogues français et anglais complets.
+      - run: pnpm run lint:texts
       - run: pnpm run check
       - run: pnpm run build
       - run: pnpm audit --prod

@@ -74,6 +74,9 @@ pub struct User {
     pub totp_pending_at: Option<DateTime<Utc>>,
     #[sqlx(default)]
     pub totp_pending_failures: i32,
+    /// Langue de l'interface ; `None` : celle du navigateur.
+    #[sqlx(default)]
+    pub language: Option<String>,
     pub password_changed_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -114,6 +117,7 @@ pub struct UserView {
     pub totp_enabled: bool,
     pub disabled: bool,
     pub locked: bool,
+    pub language: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -128,6 +132,7 @@ impl From<&User> for UserView {
             totp_enabled: u.totp_secret.is_some(),
             disabled: u.disabled,
             locked: u.locked_until.is_some_and(|t| t > Utc::now()),
+            language: u.language.clone(),
             created_at: u.created_at,
         }
     }
@@ -352,6 +357,33 @@ pub async fn update(pool: &PgPool, id: Uuid, upd: UserUpdate) -> Result<User> {
     .await?;
     tx.commit().await?;
     Ok(user)
+}
+
+/// Langue de l'interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    Fr,
+    En,
+}
+
+impl Language {
+    fn as_str(self) -> &'static str {
+        match self {
+            Language::Fr => "fr",
+            Language::En => "en",
+        }
+    }
+}
+
+/// Enregistre la langue de l'interface ; `None` revient à celle du navigateur.
+pub async fn set_language(pool: &PgPool, id: Uuid, language: Option<Language>) -> Result<()> {
+    sqlx::query("UPDATE users SET language = $2 WHERE id = $1")
+        .bind(id)
+        .bind(language.map(Language::as_str))
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Remplace le mot de passe et lève un éventuel verrouillage.

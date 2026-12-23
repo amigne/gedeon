@@ -17,6 +17,7 @@
 		formatDay,
 		highlight,
 		listQuery,
+		m,
 		matches,
 		narrows,
 		query,
@@ -88,19 +89,19 @@
 	} as const;
 	type SortColumn = keyof typeof SORTS;
 	const SORT_LABELS: Record<string, string> = {
-		relevance: 'Pertinence',
-		date: 'Date du document, récente',
-		date_asc: 'Date du document, ancienne',
-		added: 'Ajout récent',
-		added_asc: 'Ajout ancien',
-		title: 'Titre, A → Z',
-		title_desc: 'Titre, Z → A',
-		category: 'Catégorie, A → Z',
-		category_desc: 'Catégorie, Z → A',
-		correspondent: 'Correspondant, A → Z',
-		correspondent_desc: 'Correspondant, Z → A',
-		deleted: 'Suppression récente',
-		deleted_asc: 'Suppression ancienne'
+		relevance: m.docs_sort_relevance(),
+		date: m.docs_sort_date(),
+		date_asc: m.docs_sort_date_asc(),
+		added: m.docs_sort_added(),
+		added_asc: m.docs_sort_added_asc(),
+		title: m.docs_sort_title(),
+		title_desc: m.docs_sort_title_desc(),
+		category: m.docs_sort_category(),
+		category_desc: m.docs_sort_category_desc(),
+		correspondent: m.docs_sort_correspondent(),
+		correspondent_desc: m.docs_sort_correspondent_desc(),
+		deleted: m.docs_sort_deleted(),
+		deleted_asc: m.docs_sort_deleted_asc()
 	};
 	// Défaut du serveur : pertinence avec une recherche, suppression dans la corbeille,
 	// date du document sinon.
@@ -178,10 +179,10 @@
 	});
 	async function saveSearch() {
 		const name = await askText({
-			title: 'Enregistrer la recherche',
-			message: 'Elle sera épinglée dans le menu et sur l’accueil ; ses résultats se mettent à jour d’eux-mêmes.',
-			input: { label: 'Nom', maxlength: 100, placeholder: 'ex. Déclaration 2025' },
-			confirmLabel: 'Enregistrer'
+			title: m.docs_save_search_title(),
+			message: m.docs_save_search_message(),
+			input: { label: m.common_name(), maxlength: 100, placeholder: m.docs_save_search_placeholder() },
+			confirmLabel: m.common_save()
 		});
 		if (!name) return;
 		try {
@@ -192,9 +193,9 @@
 	}
 	async function removeSearch(s: (typeof saved.items)[number]) {
 		const ok = await ask({
-			title: 'Supprimer la recherche ?',
-			message: `La recherche « ${s.name} » sera supprimée. Les documents ne sont pas touchés.`,
-			confirmLabel: 'Supprimer',
+			title: m.docs_delete_search_title(),
+			message: m.docs_delete_search_message({ name: s.name }),
+			confirmLabel: m.common_delete(),
 			danger: true
 		});
 		if (ok) await saved.remove(s).catch((e) => (error = errorMessage(e)));
@@ -202,15 +203,15 @@
 
 	async function emptyTrash() {
 		const ok = await ask({
-			title: 'Vider la corbeille ?',
-			message: `Les ${textTotal} document(s) de la corbeille et leurs fichiers seront supprimés définitivement. Cette action est irréversible.`,
-			confirmLabel: 'Vider la corbeille',
+			title: m.docs_empty_trash_title(),
+			message: m.docs_empty_trash_message({ n: textTotal }),
+			confirmLabel: m.docs_empty_trash(),
 			danger: true
 		});
 		if (!ok) return;
 		try {
 			const r = await api.post<{ purged: number }>('/documents/trash/empty', {});
-			notice = `${r.purged} document(s) supprimé(s) définitivement.`;
+			notice = m.docs_trash_emptied({ n: r.purged });
 			await load();
 		} catch (e) {
 			error = errorMessage(e);
@@ -531,9 +532,9 @@
 		if (docs.length < 2) return;
 		const [target, ...sources] = docs;
 		const ok = await ask({
-			title: `Fusionner ${docs.length} documents ?`,
-			message: `Tous les fichiers seront réunis dans « ${target.title} » (le premier de la liste), avec les étiquettes, dossiers et notes des autres. Les ${sources.length} autre${sources.length > 1 ? 's' : ''} document${sources.length > 1 ? 's' : ''} seront supprimés.`,
-			confirmLabel: 'Fusionner',
+			title: m.docs_merge_title({ n: docs.length }),
+			message: m.docs_merge_message({ n: sources.length, title: target.title }),
+			confirmLabel: m.docs_merge(),
 			danger: true
 		});
 		if (!ok) return;
@@ -551,29 +552,29 @@
 	}
 
 	const tabs = [
-		{ label: 'Tous', status: '', trash: false },
+		{ label: m.docs_all(), status: '', trash: false },
 		{ label: statusLabels.unconfirmed, status: 'unconfirmed', trash: false },
 		{ label: statusLabels.auto, status: 'auto', trash: false },
 		{ label: statusLabels.sample, status: 'sample', trash: false },
 		{ label: statusLabels.confirmed, status: 'confirmed', trash: false },
-		{ label: 'Corbeille', status: '', trash: true }
+		{ label: m.docs_tab_trash(), status: '', trash: true }
 	];
 </script>
 
 <svelte:head>
-	<title>Documents · Gedeon</title>
+	<title>{m.common_page_title({ page: m.common_documents() })}</title>
 </svelte:head>
 
 <div class="toolbar">
-	<h1>Documents</h1>
+	<h1>{m.common_documents()}</h1>
 	<form class="row search" onsubmit={submitSearch}>
 		<input
 			type="search"
-			placeholder="Rechercher (contenu, titre, correspondant…)"
-			title={'Mots, "expression exacte", -mot à exclure, mot1 OR mot2'}
+			placeholder={m.docs_search_placeholder()}
+			title={m.docs_search_syntax()}
 			bind:value={search}
 		/>
-		<button class="secondary">Rechercher</button>
+		<button class="secondary">{m.common_search()}</button>
 	</form>
 </div>
 
@@ -590,9 +591,11 @@
 
 {#if done === 'unconfirmed' || done === 'sample'}
 	<p class="success">
-		{done === 'unconfirmed' ? 'Plus aucun document non confirmé' : 'Plus aucun document à contrôler'}{textTotal
-			? ` (hors documents passés : ${textTotal} restant${textTotal > 1 ? 's' : ''})`
-			: ''}.
+		{#if done === 'unconfirmed'}{textTotal
+				? m.docs_done_unconfirmed_skipped({ n: textTotal })
+				: m.docs_done_unconfirmed()}{:else}{textTotal
+				? m.docs_done_sample_skipped({ n: textTotal })
+				: m.docs_done_sample()}{/if}
 	</p>
 {/if}
 
@@ -604,20 +607,20 @@
 				<button
 					type="button"
 					class="icon"
-					title={s.pinned ? 'Retirer du menu' : 'Épingler dans le menu'}
-					aria-label={s.pinned ? `Retirer « ${s.name} » du menu` : `Épingler « ${s.name} » dans le menu`}
+					title={s.pinned ? m.docs_unpin() : m.docs_pin()}
+					aria-label={s.pinned ? m.docs_unpin_named({ name: s.name }) : m.docs_pin_named({ name: s.name })}
 					onclick={() => saved.update(s, { pinned: !s.pinned })}>{s.pinned ? '★' : '☆'}</button
 				>
-				<button type="button" class="icon" aria-label="Supprimer « {s.name} »" onclick={() => removeSearch(s)}
+				<button type="button" class="icon" aria-label={m.docs_delete_named({ name: s.name })} onclick={() => removeSearch(s)}
 					>×</button
 				>
 			</span>
 		{/each}
 		{#if hasFilters && !saved.items.some((s) => s.query === currentQuery)}
-			<button class="secondary small" onclick={saveSearch}>Enregistrer cette recherche</button>
+			<button class="secondary small" onclick={saveSearch}>{m.docs_save_this_search()}</button>
 		{/if}
 		{#if hasFilters}
-			<a class="small" href="/documents">Effacer les filtres</a>
+			<a class="small" href="/documents">{m.docs_clear_filters()}</a>
 		{/if}
 	</div>
 {/if}
@@ -633,49 +636,49 @@
 
 <div class="row filters">
 	{#if isAdmin && filters.trash && textTotal}
-		<button class="danger" onclick={emptyTrash}>Vider la corbeille</button>
+		<button class="danger" onclick={emptyTrash}>{m.docs_empty_trash()}</button>
 	{/if}
 	{#if canWrite && queue.isQueueMode(filters.status) && !filters.trash && textTotal}
 		<button onclick={() => startQueue(filters.status as queue.QueueMode)}
-			>{filters.status === 'unconfirmed' ? 'Classer un par un' : 'Contrôler un par un'}</button
+			>{filters.status === 'unconfirmed' ? m.docs_file_one_by_one() : m.docs_check_one_by_one()}</button
 		>
 	{/if}
 	<select
-		aria-label="Catégorie"
+		aria-label={m.common_category()}
 		value={filters.category_id}
 		onchange={(e) => setFilter({ category_id: e.currentTarget.value })}
 	>
-		<option value="">Toutes les catégories</option>
+		<option value="">{m.docs_all_categories()}</option>
 		{#each catalog.categories as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
 	</select>
 	<select
-		aria-label="Correspondant"
+		aria-label={m.common_correspondent()}
 		value={filters.correspondent_id}
 		onchange={(e) => setFilter({ correspondent_id: e.currentTarget.value })}
 	>
-		<option value="">Tous les correspondants</option>
+		<option value="">{m.docs_all_correspondents()}</option>
 		{#each catalog.correspondents as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
 	</select>
 	<select
-		aria-label="Étiquette"
+		aria-label={m.common_tag()}
 		value=""
 		onchange={(e) => {
 			if (e.currentTarget.value) toggleTag(e.currentTarget.value);
 			e.currentTarget.value = '';
 		}}
 	>
-		<option value="">{selectedTags.length ? 'Ajouter une étiquette…' : 'Toutes les étiquettes'}</option>
+		<option value="">{selectedTags.length ? m.docs_add_tag_prompt() : m.docs_all_tags()}</option>
 		{#each catalog.tags.filter((t) => !selectedTags.includes(t.id)) as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
 	</select>
 	{#each selectedTags as tid (tid)}
 		{@const t = catalog.tag(tid)}
 		<span class="tag" style:--tag={t?.color}
 			>{t?.name ?? '…'}
-			<button type="button" aria-label="Retirer {t?.name}" onclick={() => toggleTag(tid)}>×</button></span
+			<button type="button" aria-label={m.docs_remove_named({ name: t?.name ?? '' })} onclick={() => toggleTag(tid)}>×</button></span
 		>
 	{/each}
 	<select
-		aria-label="Tri"
+		aria-label={m.docs_sort_label()}
 		value={sort === defaultSort ? '' : sort}
 		onchange={(e) => setFilter({ sort: e.currentTarget.value })}
 	>
@@ -685,16 +688,16 @@
 	{#if filters.q && semanticAvail}
 		<label
 			class="inline semantic"
-			title="Trouve aussi les documents proches par le sens, sans les mots cherchés. Décochée : plein texte seul."
+			title={m.docs_semantic_help()}
 			><input
 				type="checkbox"
 				checked={filters.semantic !== 'false'}
 				onchange={(e) => setFilter({ semantic: e.currentTarget.checked ? '' : 'false' })}
-			/>Par le sens</label
+			/>{m.docs_semantic()}</label
 		>
 	{/if}
 	<button class="secondary small" aria-expanded={advancedOpen} onclick={() => (advancedOpen = !advancedOpen)}
-		>Plus de filtres{advancedCount ? ` (${advancedCount})` : ''}</button
+		>{m.docs_more_filters()}{advancedCount ? ` (${advancedCount})` : ''}</button
 	>
 </div>
 
@@ -702,63 +705,63 @@
 	<div class="card advanced">
 		<div class="grid-adv">
 			<label
-				>Dossier
+				>{m.docs_folder()}
 				<select value={filters.folder_id} onchange={(e) => setFilter({ folder_id: e.currentTarget.value })}>
-					<option value="">Tous</option>
+					<option value="">{m.docs_all()}</option>
 					{#each folders as f (f.id)}<option value={f.id}>{f.title}</option>{/each}
 				</select>
 			</label>
 			<fieldset>
-				<legend>Date du document</legend>
+				<legend>{m.docs_document_date()}</legend>
 				<div class="row nowrap">
 					<input
 						type="date"
-						aria-label="Du"
+						aria-label={m.docs_from()}
 						value={filters.date_from}
 						onchange={(e) => setFilter({ date_from: e.currentTarget.value })}
 					/>
-					<span>au</span>
+					<span>{m.docs_to_word()}</span>
 					<input
 						type="date"
-						aria-label="Au"
+						aria-label={m.docs_to()}
 						value={filters.date_to}
 						onchange={(e) => setFilter({ date_to: e.currentTarget.value })}
 					/>
 				</div>
 			</fieldset>
 			<fieldset>
-				<legend>Date d’ajout</legend>
+				<legend>{m.docs_added_date()}</legend>
 				<div class="row nowrap">
 					<input
 						type="date"
-						aria-label="Du"
+						aria-label={m.docs_from()}
 						value={filters.added_from}
 						onchange={(e) => setFilter({ added_from: e.currentTarget.value })}
 					/>
-					<span>au</span>
+					<span>{m.docs_to_word()}</span>
 					<input
 						type="date"
-						aria-label="Au"
+						aria-label={m.docs_to()}
 						value={filters.added_to}
 						onchange={(e) => setFilter({ added_to: e.currentTarget.value })}
 					/>
 				</div>
 			</fieldset>
 			<fieldset>
-				<legend>Échéance</legend>
+				<legend>{m.docs_deadline()}</legend>
 				<div class="row nowrap">
-					<span>avant le</span>
+					<span>{m.docs_before()}</span>
 					<input
 						type="date"
-						aria-label="Échéance avant le"
-						title="Échéance non traitée à cette date au plus tard (reports compris)"
+						aria-label={m.docs_deadline_before()}
+						title={m.docs_deadline_help()}
 						value={filters.deadline_before}
 						onchange={(e) => setFilter({ deadline_before: e.currentTarget.value })}
 					/>
 				</div>
 			</fieldset>
 			<fieldset>
-				<legend>Lecture et IA</legend>
+				<legend>{m.docs_reading_ai()}</legend>
 				<label class="row nowrap"
 					><input
 						type="checkbox"
@@ -771,24 +774,24 @@
 						type="checkbox"
 						checked={filters.doubtful}
 						onchange={(e) => setFilter({ doubtful: e.currentTarget.checked })}
-					/> Lecture douteuse</label
+					/> {m.docs_doubtful()}</label
 				>
 				<label class="row nowrap"
 					><input
 						type="checkbox"
 						checked={filters.ai_failed}
 						onchange={(e) => setFilter({ ai_failed: e.currentTarget.checked })}
-					/> Échec de l’IA</label
+					/> {m.docs_ai_failed()}</label
 				>
 			</fieldset>
 		</div>
 		<form class="row field-filter" onsubmit={applyField}>
-			<select aria-label="Champ" bind:value={fieldDraft.id}>
-				<option value="">Champ personnalisé…</option>
+			<select aria-label={m.common_custom_field()} bind:value={fieldDraft.id}>
+				<option value="">{m.docs_custom_field_prompt()}</option>
 				{#each catalog.fields as f (f.id)}<option value={f.id}>{f.name}</option>{/each}
 			</select>
 			{#if fieldDraft.id}
-				<select aria-label="Comparaison" bind:value={fieldDraft.op}>
+				<select aria-label={m.docs_comparison()} bind:value={fieldDraft.op}>
 					<option value="eq">=</option>
 					{#if draftField?.kind !== 'select' && draftField?.kind !== 'boolean'}
 						<option value="gt">&gt;</option>
@@ -796,31 +799,31 @@
 						<option value="lt">&lt;</option>
 						<option value="lte">≤</option>
 					{/if}
-					{#if draftField?.kind === 'text'}<option value="contains">contient</option>{/if}
+					{#if draftField?.kind === 'text'}<option value="contains">{m.docs_contains()}</option>{/if}
 				</select>
 				{#if draftField?.kind === 'select'}
-					<select aria-label="Valeur" bind:value={fieldDraft.value}>
+					<select aria-label={m.docs_value()} bind:value={fieldDraft.value}>
 						{#each draftField.options.choices ?? [] as c (c)}<option value={c}>{c}</option>{/each}
 					</select>
 				{:else if draftField?.kind === 'boolean'}
-					<select aria-label="Valeur" bind:value={fieldDraft.value}>
-						<option value="true">Oui</option>
-						<option value="false">Non</option>
+					<select aria-label={m.docs_value()} bind:value={fieldDraft.value}>
+						<option value="true">{m.common_yes()}</option>
+						<option value="false">{m.common_no()}</option>
 					</select>
 				{:else if draftField?.kind === 'date'}
-					<input type="date" aria-label="Valeur" bind:value={fieldDraft.value} />
+					<input type="date" aria-label={m.docs_value()} bind:value={fieldDraft.value} />
 				{:else}
 					<input
-						aria-label="Valeur"
+						aria-label={m.docs_value()}
 						inputmode={draftField?.kind === 'number' || draftField?.kind === 'monetary' ? 'decimal' : 'text'}
 						bind:value={fieldDraft.value}
 					/>
 				{/if}
 			{/if}
-			<button class="secondary small">Appliquer</button>
+			<button class="secondary small">{m.docs_apply()}</button>
 			{#if filters.field_id}
 				<button type="button" class="secondary small" onclick={() => setFilter({ field_id: '', field_op: '', field_value: '' })}
-					>Retirer</button
+					>{m.common_remove()}</button
 				>
 			{/if}
 		</form>
@@ -830,13 +833,13 @@
 {#if bulkReport}
 	<div class="card report">
 		<p class={bulkReport.errors.length ? '' : 'success'}>
-			{bulkReport.updated} document{bulkReport.updated > 1 ? 's' : ''} modifié{bulkReport.updated > 1 ? 's' : ''}.
-			{#if bulkReport.errors.length}Les documents refusés restent sélectionnés :{/if}
+			{m.docs_modified({ n: bulkReport.updated })}
+			{#if bulkReport.errors.length}{m.docs_refused_selected()}{/if}
 		</p>
 		{#each bulkReport.errors as e (e.id)}
 			<p class="error"><a href="/documents/{e.id}">{e.title}</a> : {e.message}</p>
 		{/each}
-		<button class="secondary small" onclick={() => (bulkReport = null)}>Fermer</button>
+		<button class="secondary small" onclick={() => (bulkReport = null)}>{m.common_close()}</button>
 	</div>
 {/if}
 
@@ -847,54 +850,54 @@
 {#if selectable && selected.size}
 	<div class="card bulk">
 		<div class="row">
-			<strong>{selected.size} sélectionné{selected.size > 1 ? 's' : ''}</strong>
-			<button class="secondary small" onclick={() => selected.clear()}>Désélectionner</button>
+			<strong>{m.docs_selected({ n: selected.size })}</strong>
+			<button class="secondary small" onclick={() => selected.clear()}>{m.docs_deselect()}</button>
 			{#if selected.size <= MAX_ZIP}
-				<a class="button secondary small" href={zipUrl} download>Télécharger (ZIP)</a>
-				<a class="button secondary small" href="{zipUrl}&version=ocr" download title="PDF avec texte sélectionnable lorsqu’il existe"
-					>ZIP des PDF OCR</a
+				<a class="button secondary small" href={zipUrl} download>{m.docs_download_zip()}</a>
+				<a class="button secondary small" href="{zipUrl}&version=ocr" download title={m.docs_ocr_help()}
+					>{m.docs_ocr_zip()}</a
 				>
 			{:else}
-				<span class="muted">Téléchargement : {MAX_ZIP} documents au plus.</span>
+				<span class="muted">{m.docs_download_limit({ n: MAX_ZIP })}</span>
 			{/if}
 			{#if selected.size <= MAX_EMAIL}
-				<button class="secondary small" onclick={() => (emailIds = [...selected])}>Envoyer par e-mail…</button>
+				<button class="secondary small" onclick={() => (emailIds = [...selected])}>{m.docs_send_email()}</button>
 			{/if}
 			{#if canWrite && selected.size > 1}
-				<button class="secondary small" disabled={bulkBusy} onclick={mergeSelected}>Fusionner…</button>
+				<button class="secondary small" disabled={bulkBusy} onclick={mergeSelected}>{m.docs_merge_button()}</button>
 			{/if}
 		</div>
 		{#if canWrite}
 		<div class="row">
-			<select aria-label="Catégorie" bind:value={bulk.category}>
-				<option value={NO_CHANGE}>Catégorie : inchangée</option>
-				<option value={NONE}>Catégorie : aucune</option>
+			<select aria-label={m.common_category()} bind:value={bulk.category}>
+				<option value={NO_CHANGE}>{m.docs_category_unchanged()}</option>
+				<option value={NONE}>{m.docs_category_none()}</option>
 				{#each catalog.categories as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
 			</select>
-			<select aria-label="Correspondant" bind:value={bulk.correspondent}>
-				<option value={NO_CHANGE}>Correspondant : inchangé</option>
-				<option value={NONE}>Correspondant : aucun</option>
+			<select aria-label={m.common_correspondent()} bind:value={bulk.correspondent}>
+				<option value={NO_CHANGE}>{m.docs_correspondent_unchanged()}</option>
+				<option value={NONE}>{m.docs_correspondent_none()}</option>
 				{#each catalog.correspondents as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
 			</select>
-			<select aria-label="Ajouter une étiquette" bind:value={bulk.addTag}>
-				<option value="">Ajouter une étiquette…</option>
+			<select aria-label={m.docs_add_tag()} bind:value={bulk.addTag}>
+				<option value="">{m.docs_add_tag_prompt()}</option>
 				{#each catalog.tags as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
 			</select>
-			<select aria-label="Retirer une étiquette" bind:value={bulk.removeTag}>
-				<option value="">Retirer une étiquette…</option>
+			<select aria-label={m.docs_remove_tag()} bind:value={bulk.removeTag}>
+				<option value="">{m.docs_remove_tag_prompt()}</option>
 				{#each catalog.tags as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
 			</select>
-			<select aria-label="État" bind:value={bulk.status}>
-				<option value="">État : inchangé</option>
-				<option value="confirm">Valider</option>
+			<select aria-label={m.common_status()} bind:value={bulk.status}>
+				<option value="">{m.docs_status_unchanged()}</option>
+				<option value="confirm">{m.common_validate()}</option>
 			</select>
 			{#if folders.length}
-				<select aria-label="Dossier" bind:value={bulk.folder}>
-					<option value="">Ajouter à un dossier…</option>
+				<select aria-label={m.docs_folder()} bind:value={bulk.folder}>
+					<option value="">{m.docs_add_to_folder()}</option>
 					{#each folders as f (f.id)}<option value={f.id}>{f.title}</option>{/each}
 				</select>
 			{/if}
-			<button disabled={bulkBusy || bulkEmpty} onclick={applyBulk}>Appliquer</button>
+			<button disabled={bulkBusy || bulkEmpty} onclick={applyBulk}>{m.docs_apply()}</button>
 		</div>
 		{/if}
 	</div>
@@ -906,11 +909,13 @@
 <div class="card table-wrap">
 	<p class="muted count">
 		{#if loading}
-			Chargement…
+			{m.common_loading()}
 		{:else}
-			{textTotal} document{textTotal > 1 ? 's' : ''}{#if meaningTotal}
-				+ {meaningTotal} par le sens{#if !textDone}, à la suite{/if}{/if}{#if meaningPending}
-				· recherche par le sens…{/if}
+			{m.common_document_count({ n: textTotal })}{#if meaningTotal}
+				{textDone
+					? m.docs_meaning_count({ n: meaningTotal })
+					: m.docs_meaning_count_after({ n: meaningTotal })}{/if}{#if meaningPending}
+				{m.docs_meaning_pending()}{/if}
 		{/if}
 	</p>
 	{#if items.length}
@@ -919,7 +924,7 @@
 				<tr>
 					{#if selectable}
 						<th class="check-col"
-							><input type="checkbox" aria-label="Tout sélectionner" checked={allSelected} onchange={toggleAll} /></th
+							><input type="checkbox" aria-label={m.docs_select_all()} checked={allSelected} onchange={toggleAll} /></th
 						>
 					{/if}
 					<th class="thumb-col"></th>
@@ -931,15 +936,15 @@
 							></th
 						>
 					{/snippet}
-					{@render sortable('title', 'Titre')}
-					{@render sortable('date', 'Date')}
-					{@render sortable('category', 'Catégorie')}
-					{@render sortable('correspondent', 'Correspondant')}
-					<th>Étiquettes</th>
+					{@render sortable('title', m.common_title())}
+					{@render sortable('date', m.common_date())}
+					{@render sortable('category', m.common_category())}
+					{@render sortable('correspondent', m.common_correspondent())}
+					<th>{m.common_tags()}</th>
 					{#if filters.trash}
-						{@render sortable('deleted', 'Supprimé le')}
+						{@render sortable('deleted', m.docs_deleted_on())}
 					{:else}
-						{@render sortable('added', 'Ajouté le', true)}
+						{@render sortable('added', m.docs_added_on(), true)}
 					{/if}
 				</tr>
 			</thead>
@@ -950,7 +955,7 @@
 							<td class="check-col"
 								><input
 									type="checkbox"
-									aria-label="Sélectionner {d.title}"
+									aria-label={m.docs_select_named({ title: d.title })}
 									checked={selected.has(d.id)}
 									onchange={(e) => (e.currentTarget.checked ? selected.add(d.id) : selected.delete(d.id))}
 								/></td
@@ -961,11 +966,11 @@
 						</td>
 						<td>
 							<a href="/documents/{d.id}">{d.title}</a>
-							{#if d.processing_pending}<span class="badge">Traitement…</span>{/if}
+							{#if d.processing_pending}<span class="badge">{m.docs_processing()}</span>{/if}
 							{#if d.status !== 'confirmed'}<span class="badge" class:sample={d.status === 'sample'}
 									>{statusLabels[d.status]}</span
 								>{/if}
-							{#if d.file_count > 1}<span class="muted"> · {d.file_count} fichiers</span>{/if}
+							{#if d.file_count > 1}<span class="muted"> · {m.docs_file_count({ n: d.file_count })}</span>{/if}
 							{#if d.snippet?.trim()}
 								<p class="snippet">
 									{#each highlight(d.snippet) as part, i (i)}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}
@@ -994,7 +999,7 @@
 		</table>
 	{/if}
 	{#if more}
-		<p class="muted more" bind:this={sentinel}>Chargement de la suite…</p>
+		<p class="muted more" bind:this={sentinel}>{m.docs_loading_more()}</p>
 	{/if}
 </div>
 

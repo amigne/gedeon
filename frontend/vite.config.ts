@@ -1,3 +1,4 @@
+import { paraglideVitePlugin } from '@inlang/paraglide-js';
 import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig, type Plugin } from 'vite';
@@ -38,6 +39,14 @@ function strictCspRoot(): Plugin {
 export default defineConfig({
 	plugins: [
 		strictCspRoot(),
+		// Messages de l'interface (messages/*.json), compilés en fonctions typées. La langue
+		// active est choisie par src/lib/i18n.ts.
+		paraglideVitePlugin({
+			project: './project.inlang',
+			outdir: './src/lib/paraglide',
+			strategy: ['baseLocale'],
+			emitTsDeclarations: true
+		}),
 		sveltekit({
 			compilerOptions: {
 				runes: ({ filename }) =>

@@ -16,6 +16,13 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   docker compose exec -T db psql -U gedeon -d gedeon -c "INSERT INTO jobs (kind, document_id, priority) SELECT 'process_document', id, 100 FROM documents WHERE deleted_at IS NULL AND jsonb_typeof(extracted->'qr_bill') = 'null' AND gedeon_unaccent(content) ~* 'section paiement|zahlteil|payment part|sezione pagamento' ON CONFLICT DO NOTHING"
   ```
 
+### Ajouté
+
+- Interface en anglais, en plus du français. La langue suit celle du navigateur ; chacun
+  peut en choisir une autre dans « Mon compte ». Les dates, nombres et montants suivent la
+  langue, au format suisse. Les e-mails envoyés par Gedeon et les messages d'erreur du
+  serveur restent en français (issue #138).
+
 ### Corrigé
 
 - QR-factures numérisées : un code net que Gedeon ne trouvait pas, ou dont il relevait mal

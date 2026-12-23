@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Fiche : échéances du document, traitées ou reportées (F-50).
-	import { api, daysUntil, dueLabel, errorMessage, formatDate, formatDay, type Deadline } from './api';
+	import { api, daysUntil, dueLabel, errorMessage, type Deadline } from './api';
+	import { formatDate, formatDay, m } from './i18n';
 
 	interface Props {
 		documentId: string;
@@ -42,32 +43,32 @@
 
 {#if items.length || error}
 	<section class="card deadlines">
-		<h2>Échéances</h2>
+		<h2>{m.doc_deadlines_title()}</h2>
 		{#if error}<p class="error">{error}</p>{/if}
 		<ul>
 			{#each items as d (d.field_id)}
 				<li>
 					<div>
-						<strong>{d.field_name}</strong> : {formatDay(d.effective_date)}
+						<strong>{d.field_name}</strong>{m.doc_deadlines_date({ date: formatDay(d.effective_date) })}
 						{#if d.done_at}
-							<span class="badge">traitée le {formatDate(d.done_at)}</span>
+							<span class="badge">{m.doc_deadlines_done_on({ date: formatDate(d.done_at) })}</span>
 						{:else}
 							<span class:late={daysUntil(d.effective_date) < 0}
 								>({dueLabel(d.effective_date)})</span
 							>
 						{/if}
-						{#if d.postponed_to}<span class="muted">reportée, prévue le {formatDay(d.due_date)}</span>{/if}
-						<span class="muted small">· rappel {d.remind_days} jour{d.remind_days > 1 ? 's' : ''} avant</span>
+						{#if d.postponed_to}<span class="muted">{m.doc_deadlines_postponed({ date: formatDay(d.due_date) })}</span>{/if}
+						<span class="muted small">· {m.doc_deadlines_reminder({ n: d.remind_days })}</span>
 					</div>
 					{#if canWrite}
 						<div class="row">
 							{#if d.done_at || d.postponed_to}
 								<button class="secondary small" onclick={() => act(d, { action: 'reopen' })}
-									>{d.done_at ? 'Rouvrir' : 'Annuler le report'}</button
+									>{d.done_at ? m.doc_deadlines_reopen() : m.doc_deadlines_undo_postpone()}</button
 								>
 							{/if}
 							{#if !d.done_at}
-								<button class="secondary small" onclick={() => act(d, { action: 'done' })}>Marquer traitée</button>
+								<button class="secondary small" onclick={() => act(d, { action: 'done' })}>{m.doc_deadlines_mark_done()}</button>
 								{#if postponing === d.field_id}
 									<form
 										class="row"
@@ -76,9 +77,9 @@
 											act(d, { action: 'postpone', to: newDate });
 										}}
 									>
-										<input type="date" aria-label="Reporter au" bind:value={newDate} required />
-										<button class="small">Reporter</button>
-										<button type="button" class="secondary small" onclick={() => (postponing = null)}>Annuler</button>
+										<input type="date" aria-label={m.doc_deadlines_postpone_to()} bind:value={newDate} required />
+										<button class="small">{m.doc_deadlines_postpone()}</button>
+										<button type="button" class="secondary small" onclick={() => (postponing = null)}>{m.common_cancel()}</button>
 									</form>
 								{:else}
 									<button
@@ -86,7 +87,7 @@
 										onclick={() => {
 											postponing = d.field_id;
 											newDate = '';
-										}}>Reporter…</button
+										}}>{m.doc_deadlines_postpone_open()}</button
 									>
 								{/if}
 							{/if}

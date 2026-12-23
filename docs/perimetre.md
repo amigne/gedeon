@@ -278,7 +278,7 @@ Outil **séparé** (`gedeon-migrate-mayan`), livré dans le même dépôt, **ent
 
 ### 9.4 Interface
 
-- En français ; textes externalisés pour permettre d'autres langues ultérieurement.
+- En français (langue de référence) et en anglais (issue #138). Textes dans `frontend/messages/*.json`, compilés par Paraglide ; `pnpm run lint:texts` refuse un texte en dur ou une traduction manquante. Langue : préférence du compte, sinon celle du navigateur, sinon le français. Formats suisses dans les deux langues. E-mails et messages d'erreur du serveur : en français seulement pour l'instant.
 - Thèmes clair et sombre.
 
 ## 10. Architecture technique

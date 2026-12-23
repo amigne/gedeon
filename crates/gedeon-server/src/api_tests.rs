@@ -3657,6 +3657,7 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
         ("POST", "/email".into(), false),
         ("POST", format!("/deadlines/{id}/{other}"), true),
         ("PUT", "/account/reminders".into(), false),
+        ("PUT", "/auth/language".into(), false),
         ("POST", "/sources".into(), true),
         ("PUT", format!("/sources/{id}"), true),
         ("DELETE", format!("/sources/{id}"), true),
@@ -10082,4 +10083,37 @@ async fn tri_par_colonne_dans_les_deux_sens(pool: PgPool) {
         order(&mut a, "?trash=true&sort=deleted_asc").await,
         [avis, note, bail]
     );
+}
+
+/// Langue de l'interface (#138) : propre à chaque compte, `null` pour celle du navigateur.
+#[sqlx::test(migrations = "../../migrations")]
+async fn langue_de_l_interface(pool: PgPool) {
+    user(&pool, "lea", Role::Reader).await;
+    user(&pool, "marc", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("lea", PASSWORD, None).await;
+    let me = |r: Reply| r.body["user"]["language"].clone();
+    assert_eq!(me(c.get("/auth/me").await), Value::Null);
+
+    for language in [json!("en"), json!("fr"), Value::Null, json!("en")] {
+        let r = c
+            .send(
+                "PUT",
+                "/auth/language",
+                Some(json!({ "language": language })),
+                true,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        assert_eq!(me(c.get("/auth/me").await), language);
+    }
+    for body in [json!({ "language": "de" }), json!({})] {
+        let r = c.send("PUT", "/auth/language", Some(body), true).await;
+        assert!(r.status.is_client_error());
+    }
+    assert_eq!(me(c.get("/auth/me").await), "en");
+
+    let mut other = Client::new(&pool);
+    other.login("marc", PASSWORD, None).await;
+    assert_eq!(me(other.get("/auth/me").await), Value::Null);
 }

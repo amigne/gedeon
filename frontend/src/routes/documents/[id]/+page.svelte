@@ -10,8 +10,11 @@
 		errorMessage,
 		formatDate,
 		formatDay,
+		formatDollars,
 		formatIban,
+		formatNumber,
 		formatSize,
+		m,
 		query,
 		queue,
 		session,
@@ -40,15 +43,15 @@
 
 	// Mode « classement enchaîné » (?file=unconfirmed) ou « contrôle » (?file=sample).
 	let mode = $derived.by(() => {
-		const m = page.url.searchParams.get('file');
-		return queue.isQueueMode(m) ? m : null;
+		const value = page.url.searchParams.get('file');
+		return queue.isQueueMode(value) ? value : null;
 	});
 	let remaining = $state<number | null>(null);
 	$effect(() => {
-		const m = mode;
+		const current = mode;
 		void id;
 		remaining = null;
-		if (m) queue.next(m).then((r) => (remaining = r.remaining)).catch(() => {});
+		if (current) queue.next(current).then((r) => (remaining = r.remaining)).catch(() => {});
 	});
 
 	async function goNext(skipCurrent: boolean) {
@@ -129,10 +132,10 @@
 		if (field === 'correspondent') return catalog.correspondent(String(v))?.name ?? '?';
 		if (field === 'date') return formatDay(String(v));
 		if (field === 'tag') return (fid && catalog.tag(fid)?.name) || '?';
-		if (typeof v === 'boolean') return v ? 'Oui' : 'Non';
+		if (typeof v === 'boolean') return v ? m.common_yes() : m.common_no();
 		return String(v);
 	}
-	const percent = (score: number) => `${Math.round(score * 100)} %`;
+	const percent = (score: number) => m.doc_percent({ n: formatNumber(Math.round(score * 100)) });
 	const sourcesOf = (o: Option) => o.sources.map((x) => texts.sources[x] ?? x).join(' + ');
 	/** Le candidat est la valeur actuelle du formulaire. */
 	function isCurrent(field: Candidate['field'], fid: string | undefined, o: Option): boolean {
@@ -206,7 +209,7 @@
 					else fill(d);
 				} else if (dirty) {
 					doc = d;
-					notice = 'Traitement terminé : de nouvelles suggestions sont disponibles.';
+					notice = m.doc_processing_done();
 				} else {
 					fill(d);
 				}
@@ -218,7 +221,7 @@
 	});
 
 	async function reprocess() {
-		await act(api.post(`/documents/${id}/reprocess`), 'Traitement relancé.');
+		await act(api.post(`/documents/${id}/reprocess`), m.doc_processing_restarted());
 	}
 
 	$effect(() => {
@@ -298,7 +301,7 @@
 				})
 			);
 			if (confirm) fill(await api.post<DocumentDetail>(`/documents/${id}/confirm`));
-			notice = confirm ? 'Document validé.' : 'Modifications enregistrées.';
+			notice = confirm ? m.doc_confirmed() : m.doc_changes_saved();
 			catalog.load(true);
 			return true;
 		} catch (e) {
@@ -311,7 +314,7 @@
 
 	/** Renvoyer à classer : le document repasse « non confirmé », ses valeurs restent. */
 	async function unconfirm() {
-		await act(api.post(`/documents/${id}/unconfirm`), 'Document renvoyé à classer.');
+		await act(api.post(`/documents/${id}/unconfirm`), m.doc_returned());
 	}
 
 	function submit(e: SubmitEvent) {
@@ -321,9 +324,9 @@
 
 	// --- Origine (références externes) ---
 	function originGroups(refs: { system: string; external_id: string }[] | undefined): [string, string[]][] {
-		const m = new Map<string, string[]>();
-		for (const r of refs ?? []) m.set(r.system, [...(m.get(r.system) ?? []), r.external_id]);
-		return [...m];
+		const bySystem = new Map<string, string[]>();
+		for (const r of refs ?? []) bySystem.set(r.system, [...(bySystem.get(r.system) ?? []), r.external_id]);
+		return [...bySystem];
 	}
 	// --- Classification par l'IA (F-60) ---
 	let ai = $state<AiStatus | null>(null);
@@ -343,10 +346,10 @@
 			const d = await api.get<DocumentDetail>(`/documents/${id}`);
 			if (dirty) {
 				doc = d;
-				notice = 'Proposition de l’IA reçue : enregistrez ou annulez vos modifications pour la voir.';
+				notice = m.doc_ai_received_dirty();
 			} else {
 				fill(d);
-				notice = `Proposition de l’IA reçue (coût estimé ${(r.cost_micros / 1e6).toFixed(4)} $) : vérifiez les champs marqués avant d’enregistrer.`;
+				notice = m.doc_ai_received({ cost: formatDollars(r.cost_micros, 4) });
 			}
 		} catch (e) {
 			error = errorMessage(e);
@@ -378,16 +381,16 @@
 
 	async function detach(fid: string, name: string) {
 		const ok = await ask({
-			title: 'Détacher le fichier ?',
-			message: `« ${name} » deviendra un document à part, à classer séparément.`,
-			confirmLabel: 'Détacher'
+			title: m.doc_detach_title(),
+			message: m.doc_detach_message({ name }),
+			confirmLabel: m.doc_detach()
 		});
 		if (!ok) return;
 		error = '';
 		try {
 			const d = await api.post<DocumentDetail>(`/documents/${id}/files/${fid}/detach`);
 			await load();
-			notice = `Fichier détaché : nouveau document « ${d.title} ».`;
+			notice = m.doc_detached({ title: d.title });
 		} catch (e) {
 			error = errorMessage(e);
 		}
@@ -410,15 +413,15 @@
 	}
 	async function mergeWith(other: DocumentPage['items'][number]) {
 		const ok = await ask({
-			title: 'Fusionner les documents ?',
-			message: `Les fichiers, étiquettes, dossiers et notes de « ${other.title} » seront réunis dans ce document, puis « ${other.title} » sera supprimé. Sa catégorie et ses champs ne sont pas repris.`,
-			confirmLabel: 'Fusionner',
+			title: m.doc_merge_title(),
+			message: m.doc_merge_message({ title: other.title }),
+			confirmLabel: m.doc_merge(),
 			danger: true
 		});
 		if (!ok) return;
 		mergeSearch = '';
 		mergeResults = [];
-		await act(api.post(`/documents/${id}/merge`, { source_ids: [other.id] }), `« ${other.title} » a été fusionné dans ce document.`);
+		await act(api.post(`/documents/${id}/merge`, { source_ids: [other.id] }), m.doc_merged({ title: other.title }));
 	}
 
 	// --- Étiquettes ---
@@ -465,9 +468,9 @@
 	// --- Correspondant créé à la volée ---
 	async function newCorrespondent() {
 		const name = await askText({
-			title: 'Nouveau correspondant',
-			input: { label: 'Nom', maxlength: 200, placeholder: 'ex. Banque Cantonale' },
-			confirmLabel: 'Créer'
+			title: m.doc_new_correspondent(),
+			input: { label: m.common_name(), maxlength: 200, placeholder: m.doc_correspondent_placeholder() },
+			confirmLabel: m.common_create()
 		});
 		if (!name) return;
 		try {
@@ -489,8 +492,8 @@
 			const r = await api.upload<UploadResult>(`/documents/${id}/files`, fd);
 			if (r.documents[0]) fill(r.documents[0]);
 			const problems = [
-				...r.duplicates.map((d) => `${d.name} : déjà présent dans « ${d.title} »`),
-				...r.rejected.map((x) => `${x.name} : ${x.reason}`)
+				...r.duplicates.map((d) => m.doc_duplicate({ name: d.name, title: d.title })),
+				...r.rejected.map((x) => m.doc_rejected_file({ name: x.name, reason: x.reason }))
 			];
 			error = problems.join(' · ');
 		} catch (e) {
@@ -502,18 +505,18 @@
 
 	async function removeFile(fid: string, name: string) {
 		const ok = await ask({
-			title: 'Retirer le fichier ?',
-			message: `« ${name} » sera retiré de ce document et placé dans la corbeille, comme un document à part.`,
-			confirmLabel: 'Retirer',
+			title: m.doc_remove_file_title(),
+			message: m.doc_remove_file_message({ name }),
+			confirmLabel: m.common_remove(),
 			danger: true
 		});
 		if (!ok) return;
-		await act(api.delete(`/documents/${id}/files/${fid}`), 'Fichier retiré et placé dans la corbeille.');
+		await act(api.delete(`/documents/${id}/files/${fid}`), m.doc_file_removed());
 	}
 
 	/** Titre d'après le modèle, même si le titre en place a été saisi (issue #91). */
 	function generateTitle() {
-		act(api.post(`/documents/${id}/title/generate`, {}), 'Titre calculé d’après le modèle.');
+		act(api.post(`/documents/${id}/title/generate`, {}), m.doc_title_generated());
 	}
 
 	async function act(p: Promise<unknown>, text: string) {
@@ -530,19 +533,19 @@
 	// --- Corbeille ---
 	async function trash() {
 		const ok = await ask({
-			title: 'Mettre à la corbeille ?',
-			message: `Le document pourra être restauré pendant la durée de conservation de la corbeille.`,
-			confirmLabel: 'Mettre à la corbeille',
+			title: m.doc_trash_title(),
+			message: m.doc_trash_message(),
+			confirmLabel: m.doc_trash(),
 			danger: true
 		});
 		if (!ok) return;
-		await act(api.delete(`/documents/${id}`), 'Document mis à la corbeille.');
+		await act(api.delete(`/documents/${id}`), m.doc_trashed());
 	}
 	async function purge() {
 		const ok = await ask({
-			title: 'Supprimer définitivement ?',
-			message: 'Le document et ses fichiers seront effacés. Cette action est irréversible.',
-			confirmLabel: 'Supprimer définitivement',
+			title: m.doc_purge_title(),
+			message: m.doc_purge_message(),
+			confirmLabel: m.doc_purge(),
 			danger: true
 		});
 		if (!ok) return;
@@ -580,7 +583,7 @@
 		if (!folderChoice) return;
 		await act(
 			api.post(`/folders/${folderChoice}/documents`, { document_ids: [id] }),
-			'Document ajouté au dossier.'
+			m.doc_added_to_folder()
 		);
 		folderChoice = '';
 	}
@@ -604,28 +607,32 @@
 	async function addLink(other: string) {
 		linkSearch = '';
 		linkResults = [];
-		await act(api.post(`/documents/${id}/links`, { document_id: other }), 'Lien ajouté.');
+		await act(api.post(`/documents/${id}/links`, { document_id: other }), m.doc_link_added());
 	}
 </script>
 
 <svelte:head>
-	<title>{doc?.title ?? 'Document'} · Gedeon</title>
+	<title>{m.common_page_title({ page: doc?.title ?? m.common_document() })}</title>
 </svelte:head>
 
 <svelte:window onkeydown={queueKey} />
 
 {#if mode}
 	<div class="card queue-bar row">
-		<strong>{mode === 'unconfirmed' ? 'Classement' : 'Contrôle'}</strong>
+		<strong>{mode === 'unconfirmed' ? m.doc_mode_filing() : m.doc_mode_check()}</strong>
 		<span class="muted"
-			>{remaining === null ? '' : `${remaining} document${remaining > 1 ? 's' : ''} ${mode === 'unconfirmed' ? 'non confirmé' + (remaining > 1 ? 's' : '') : 'à contrôler'}`}</span
+			>{remaining === null
+					? ''
+					: mode === 'unconfirmed'
+						? m.doc_queue_unconfirmed({ n: remaining })
+						: m.doc_queue_sample({ n: remaining })}</span
 		>
 		<span class="spacer"></span>
-		<button class="secondary small" onclick={() => goNext(true)}>Passer</button>
-		<a href="/documents?status={mode}">Quitter</a>
+		<button class="secondary small" onclick={() => goNext(true)}>{m.doc_skip()}</button>
+		<a href="/documents?status={mode}">{m.doc_quit()}</a>
 	</div>
 {:else}
-	<p><a href={backUrl}>← Documents</a></p>
+	<p><a href={backUrl}>{m.doc_back()}</a></p>
 {/if}
 
 {#if error}<p class="error">{error}</p>{/if}
@@ -634,14 +641,14 @@
 {#if doc}
 	{#if doc.deleted_at}
 		<div class="card warn row">
-			<span>Ce document est dans la corbeille depuis le {formatDate(doc.deleted_at)}.</span>
+			<span>{m.doc_in_trash_since({ date: formatDate(doc.deleted_at) })}</span>
 			{#if canWrite}
-				<button class="small" onclick={() => act(api.post(`/documents/${id}/restore`), 'Document restauré.')}
-					>Restaurer</button
+				<button class="small" onclick={() => act(api.post(`/documents/${id}/restore`), m.doc_restored())}
+					>{m.doc_restore()}</button
 				>
 			{/if}
 			{#if isAdmin}
-				<button class="danger small" onclick={purge}>Supprimer définitivement</button>
+				<button class="danger small" onclick={purge}>{m.doc_purge()}</button>
 			{/if}
 		</div>
 	{/if}
@@ -673,36 +680,36 @@
 				{#if preview?.kind === 'frame'}
 					<iframe src={preview.url} title={file.original_name}></iframe>
 				{:else if preview?.kind === 'img'}
-					<a href={preview.url} target="_blank" rel="noopener" title="Ouvrir en taille réelle"
+					<a href={preview.url} target="_blank" rel="noopener" title={m.doc_full_size()}
 						><img src={preview.url} alt={file.original_name} /></a
 					>
 				{:else if preview?.kind === 'thumb'}
 					<img class="reduced" src={preview.url} alt={file.original_name} />
-					<p class="muted small">Aperçu réduit : ce format ne s’affiche pas dans le navigateur. Téléchargez l’original pour le voir en entier.</p>
+					<p class="muted small">{m.doc_preview_reduced()}</p>
 				{:else if doc.processing === 'pending'}
-					<p class="muted">Aperçu en préparation…</p>
+					<p class="muted">{m.doc_preview_preparing()}</p>
 				{:else}
-					<p class="muted">Aperçu indisponible pour ce type de fichier.</p>
+					<p class="muted">{m.doc_preview_unavailable()}</p>
 				{/if}
 				<div class="row file-actions">
 					{#if preview && preview.kind !== 'thumb'}
-						<a href={preview.url} target="_blank" rel="noopener">Ouvrir dans un onglet</a>
+						<a href={preview.url} target="_blank" rel="noopener">{m.doc_open_tab()}</a>
 					{/if}
-					<a href="{fileUrl}?download=true">Télécharger l’original</a>
+					<a href="{fileUrl}?download=true">{m.doc_download_original()}</a>
 					{#if file.ocr_name}
 						<a href="{fileUrl}?version=ocr&download=true"
-							>{file.mime_type === 'text/plain' ? 'Télécharger la version PDF' : 'Télécharger la version OCR (PDF)'}</a
+							>{file.mime_type === 'text/plain' ? m.doc_download_pdf() : m.doc_download_ocr()}</a
 						>
 					{/if}
 					{#if doc.files.length > 1}
-						<a href={zipUrl} download>Tous les fichiers (ZIP)</a>
+						<a href={zipUrl} download>{m.doc_all_files_zip()}</a>
 					{/if}
 					{#if !doc.deleted_at}
-						<button class="secondary small" onclick={() => (emailOpen = true)}>Envoyer par e-mail…</button>
+						<button class="secondary small" onclick={() => (emailOpen = true)}>{m.doc_send_email()}</button>
 					{/if}
 					<span class="muted"
 						>{file.original_name} · {formatSize(file.size)}{file.page_count
-							? ` · ${file.page_count} page${file.page_count > 1 ? 's' : ''}`
+							? ` · ${m.doc_page_count({ n: file.page_count })}`
 							: ''}</span
 					>
 				</div>
@@ -710,54 +717,49 @@
 		</section>
 		<!-- Sous l'aperçu, pour l'avoir sous la main au moment de payer (issue #116). -->
 		{#if qr?.payload}
-			<button class="qr-pay" onclick={() => (qrOpen = true)}>Afficher le QR de paiement</button>
+			<button class="qr-pay" onclick={() => (qrOpen = true)}>{m.doc_show_payment_qr()}</button>
 		{/if}
 		</div>
 
 		<section class="meta">
 			{#if doc.processing === 'pending'}
-				<div class="card info">Traitement en cours (texte, OCR, suggestions)… La fiche se met à jour d’elle-même.</div>
+				<div class="card info">{m.doc_processing()}</div>
 			{:else if doc.processing === 'failed'}
 				<div class="card warn">
-					<p>Le traitement a échoué :</p>
+					<p>{m.doc_processing_failed()}</p>
 					<ul>
 						{#each doc.files.filter((f) => f.process_error) as f (f.id)}
-							<li><strong>{f.original_name}</strong> : {f.process_error}</li>
+							<li><strong>{f.original_name}</strong>{m.doc_after_name({ detail: f.process_error ?? '' })}</li>
 						{/each}
 					</ul>
-					{#if canWrite}<button class="secondary small" onclick={reprocess}>Relancer le traitement</button>{/if}
+					{#if canWrite}<button class="secondary small" onclick={reprocess}>{m.doc_reprocess()}</button>{/if}
 				</div>
 			{/if}
 			{#if !readonly && canSplit && doc.status !== 'confirmed' && doc.split_after.length}
 				<div class="card info row">
-					<span
-						>Ce fichier semble réunir plusieurs documents : découpage proposé après la page
-						{doc.split_after.join(', ')} (proposition de l’IA).</span
-					>
+					<span>{m.doc_split_proposed({ pages: doc.split_after.join(', ') })}</span>
 					<button
 						class="secondary small"
 						onclick={() => {
 							splitCuts = doc?.split_after ?? [];
 							splitting = true;
-						}}>Voir le découpage…</button
+						}}>{m.doc_view_split()}</button
 					>
 				</div>
 			{/if}
 			{#if doc.ai_pending && doc.processing !== 'pending'}
 				<div class="card info">
-					En attente de l’IA : l’état du document sera calculé après sa proposition. Si le plafond mensuel est
-					atteint, le document est repris dès qu’il se libère.
+					{m.doc_ai_pending()}
 				</div>
 			{/if}
 			{#if doc.ai_error && canWrite}
 				<div class="card warn">
 					<p>
-						<strong>Proposition de l’IA impossible</strong> : {doc.ai_error}. À classer à la main.
+						<strong>{m.doc_ai_failed()}</strong>{m.doc_ai_failed_detail({ error: doc.ai_error })}
 					</p>
 					{#if doc.status === 'confirmed'}
 						<p class="small">
-							Vérifiez le classement puis enregistrez : l’échec est alors considéré comme traité. Pour redemander une
-							proposition, renvoyez d’abord le document à classer.
+							{m.doc_ai_failed_confirmed()}
 						</p>
 					{:else if ai?.enabled && !readonly}
 						<button
@@ -765,7 +767,7 @@
 							class="secondary small"
 							onclick={aiSuggest}
 							disabled={aiBusy || doc.processing === 'pending'}
-							>{aiBusy ? 'Proposition en cours…' : 'Proposer un classement par l’IA'}</button
+							>{aiBusy ? m.doc_ai_running() : m.doc_ai_suggest()}</button
 						>
 					{/if}
 				</div>
@@ -779,22 +781,22 @@
 			</div>
 			<form class="card" onsubmit={submit}>
 				<label
-					>Titre
+					>{m.common_title()}
 					<input bind:value={form.title} required maxlength="300" disabled={readonly} />
 				</label>
 				{#if doc.title_proposal && !doc.deleted_at}
 					<p class="muted small title-hint">
-						Titre selon le modèle : « {doc.title_proposal} »{#if doc.status === 'unconfirmed' && ['file', 'generated'].includes(doc.title_source)}&nbsp;(appliqué à la confirmation){/if}
+						{m.doc_title_proposal({ title: doc.title_proposal })}{#if doc.status === 'unconfirmed' && ['file', 'generated'].includes(doc.title_source)}&nbsp;{m.doc_applied_on_confirm()}{/if}
 						{#if canWrite}
-							<button type="button" class="secondary small" onclick={generateTitle}>Appliquer ce titre</button>
+							<button type="button" class="secondary small" onclick={generateTitle}>{m.doc_apply_title()}</button>
 						{/if}
 					</p>
 				{:else if doc.title_source === 'generated'}
-					<p class="muted small title-hint">Titre calculé d’après le modèle.</p>
+					<p class="muted small title-hint">{m.doc_title_generated()}</p>
 				{/if}
 				<div class="grid2">
 					<label
-						>Catégorie
+						>{m.common_category()}
 						<select bind:value={form.category_id} disabled={readonly}>
 							<option value="">—</option>
 							{#each catalog.categories as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
@@ -802,20 +804,20 @@
 						{@render cands('category')}
 					</label>
 					<label
-						>Date du document
+						>{m.doc_date()}
 						<input type="date" bind:value={form.document_date} disabled={readonly} />
 						{@render cands('date')}
 					</label>
 				</div>
 				<label
-					>Correspondant
+					>{m.common_correspondent()}
 					<div class="row nowrap">
 						<select bind:value={form.correspondent_id} disabled={readonly}>
 							<option value="">—</option>
 							{#each catalog.correspondents as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
 						</select>
 						{#if !readonly}
-							<button type="button" class="secondary small" onclick={newCorrespondent}>Nouveau</button>
+							<button type="button" class="secondary small" onclick={newCorrespondent}>{m.doc_new()}</button>
 						{/if}
 					</div>
 					{@render cands('correspondent')}
@@ -834,8 +836,8 @@
 								{:else if field.kind === 'boolean'}
 									<select bind:value={form.fields[field.id]} disabled={readonly}>
 										<option value={null}>—</option>
-										<option value={true}>Oui</option>
-										<option value={false}>Non</option>
+										<option value={true}>{m.common_yes()}</option>
+										<option value={false}>{m.common_no()}</option>
 									</select>
 								{:else if field.kind === 'date'}
 									<input type="date" bind:value={form.fields[field.id]} disabled={readonly} />
@@ -858,7 +860,7 @@
 				{/if}
 
 				<div class="field-block">
-					<span class="label">Étiquettes</span>
+					<span class="label">{m.common_tags()}</span>
 					<div class="row tags">
 						{#each form.tag_ids as tid (tid)}
 							{@const t = catalog.tag(tid)}
@@ -868,7 +870,7 @@
 									{#if !readonly}
 										<button
 											type="button"
-											aria-label="Retirer {t.name}"
+											aria-label={m.doc_remove_tag({ name: t.name })}
 											onclick={() => (form.tag_ids = form.tag_ids.filter((x) => x !== tid))}>×</button
 										>
 									{/if}
@@ -893,7 +895,7 @@
 					{#if !readonly}
 						<div class="suggest">
 							<input
-								placeholder="Ajouter une étiquette (Entrée pour créer)"
+								placeholder={m.doc_tag_placeholder()}
 								bind:value={tagInput}
 								onkeydown={tagKey}
 							/>
@@ -909,14 +911,14 @@
 				</div>
 
 				<label
-					>Notes
+					>{m.doc_notes()}
 					<textarea rows="3" bind:value={form.notes} disabled={readonly}></textarea>
 				</label>
 
 				{#if !readonly}
 					<div class="row">
 						{#if mode}
-							<button type="button" disabled={saving} onclick={fileAndNext} title="Ctrl+Entrée"
+							<button type="button" disabled={saving} onclick={fileAndNext} title={m.doc_shortcut_validate()}
 								>{texts.actions.validateNext}</button
 							>
 							<button class="secondary" disabled={saving}>{texts.actions.save}</button>
@@ -974,35 +976,33 @@
 
 			{#if qr}
 				<div class="card">
-					<h2>QR-facture</h2>
+					<h2>{m.doc_qr_bill()}</h2>
 					<dl class="qr">
-						<dt>Créancier</dt>
+						<dt>{m.doc_qr_creditor()}</dt>
 						<dd>{qr.creditor.name}<br /><span class="muted">{qr.creditor.address.join(', ')}</span></dd>
-						<dt>Compte</dt>
+						<dt>{m.doc_qr_account()}</dt>
 						<dd><code>{formatIban(qr.iban)}</code></dd>
-						<dt>Montant</dt>
-						<dd>{qr.amount ? `${qr.currency} ${qr.amount}` : 'libre'}</dd>
-						{#if qr.reference}<dt>Référence</dt><dd><code>{qr.reference}</code></dd>{/if}
-						{#if qr.message}<dt>Communication</dt><dd>{qr.message}</dd>{/if}
-						{#if qr.debtor}<dt>Payable par</dt><dd>{qr.debtor.name}</dd>{/if}
+						<dt>{m.doc_qr_amount()}</dt>
+						<dd>{qr.amount ? `${qr.currency} ${qr.amount}` : m.doc_qr_open_amount()}</dd>
+						{#if qr.reference}<dt>{m.doc_qr_reference()}</dt><dd><code>{qr.reference}</code></dd>{/if}
+						{#if qr.message}<dt>{m.doc_qr_message()}</dt><dd>{qr.message}</dd>{/if}
+						{#if qr.debtor}<dt>{m.doc_qr_payable_by()}</dt><dd>{qr.debtor.name}</dd>{/if}
 					</dl>
 					{#if qr.payload_rejected}
 						<p class="muted small">
-							Pas de QR de paiement : le code de cette facture n’est pas conforme (montant, IBAN ou caractères). Contrôlez-le
-							sur le document avant de payer.
+							{m.doc_qr_rejected()}
 						</p>
 					{:else if !qr.payload}
 						<p class="muted small">
-							Relancez le traitement du document pour afficher le QR de paiement (facture lue par une version antérieure).
+							{m.doc_qr_reprocess()}
 						</p>
 					{/if}
 				</div>
 			{:else if doc.extracted?.qr_unread && doc.processing !== 'pending'}
 				<div class="card">
-					<h2>QR-facture</h2>
+					<h2>{m.doc_qr_bill()}</h2>
 					<p class="muted small">
-						Section de paiement repérée, mais son QR-code n’a pas pu être lu : ni données de paiement, ni QR de paiement. Contrôlez
-						le montant et le créancier, et payez avec le document d’origine.
+						{m.doc_qr_unread()}
 					</p>
 				</div>
 			{/if}
@@ -1013,39 +1013,41 @@
 
 			{#if doc.content}
 				<details class="card text">
-					<summary>Texte extrait ({doc.content.length.toLocaleString('fr-CH')} caractères)</summary>
+					<summary
+						>{m.doc_extracted_text({ n: doc.content.length, count: formatNumber(doc.content.length) })}</summary
+					>
 					<pre>{doc.content}</pre>
 				</details>
 			{/if}
 
 			<div class="card">
-				<h2>Fichiers</h2>
+				<h2>{m.doc_files()}</h2>
 				<ul class="plain">
 					{#each doc.files as f, i (f.id)}
 						<li class="row">
 							<span>{i + 1}. {f.original_name}</span>
 							<span class="muted">{formatSize(f.size)}</span>
 							{#if f.ocr_name}<span class="badge">{f.mime_type === 'text/plain' ? 'PDF' : 'OCR'}</span>{/if}
-							{#if f.process_error}<span class="badge err" title={f.process_error}>erreur</span>{/if}
+							{#if f.process_error}<span class="badge err" title={f.process_error}>{m.doc_error_badge()}</span>{/if}
 							{#if !readonly && doc.files.length > 1}
-								<button class="secondary small" onclick={() => detach(f.id, f.original_name)}>Détacher</button>
-								<button class="danger small" onclick={() => removeFile(f.id, f.original_name)}>Retirer</button>
+								<button class="secondary small" onclick={() => detach(f.id, f.original_name)}>{m.doc_detach()}</button>
+								<button class="danger small" onclick={() => removeFile(f.id, f.original_name)}>{m.common_remove()}</button>
 							{/if}
 						</li>
 					{/each}
 				</ul>
 				{#if !readonly}
-					<button class="secondary small" onclick={() => fileInput?.click()}>Ajouter des fichiers</button>
+					<button class="secondary small" onclick={() => fileInput?.click()}>{m.doc_add_files()}</button>
 					<button class="secondary small" onclick={reprocess} disabled={doc.processing === 'pending'}
-						>Relancer le traitement</button
+						>{m.doc_reprocess()}</button
 					>
 					{#if ai?.enabled && doc.status !== 'confirmed'}
 						<button
 							class="secondary small"
 							onclick={aiSuggest}
 							disabled={aiBusy || doc.processing === 'pending'}
-							title="Le texte lu du document (tronqué) est envoyé à {ai.provider}, jamais le fichier."
-							>{aiBusy ? 'Proposition en cours…' : 'Proposer un classement par l’IA'}</button
+							title={m.doc_ai_privacy({ provider: ai.provider })}
+							>{aiBusy ? m.doc_ai_running() : m.doc_ai_suggest()}</button
 						>
 					{/if}
 					{#if canSplit}
@@ -1055,13 +1057,13 @@
 								splitCuts = [];
 								splitting = true;
 							}}
-							disabled={doc.processing === 'pending'}>Découper…</button
+							disabled={doc.processing === 'pending'}>{m.doc_split()}</button
 						>
 					{/if}
 					<input bind:this={fileInput} type="file" multiple hidden onchange={(e) => addFiles(e.currentTarget.files)} />
 					<div class="suggest merge">
 						<input
-							placeholder="Fusionner avec un autre document (titre)…"
+							placeholder={m.doc_merge_placeholder()}
 							bind:value={mergeSearch}
 							oninput={searchMerge}
 						/>
@@ -1077,7 +1079,7 @@
 			</div>
 
 			<div class="card">
-				<h2>Dossiers</h2>
+				<h2>{m.common_folders()}</h2>
 				{#if doc.folders.length}
 					<ul class="plain">
 						{#each doc.folders as f (f.id)}
@@ -1086,29 +1088,29 @@
 								<details class="folder" ontoggle={(e) => toggleFolder(e, f.id)}>
 									<summary class="row">
 										<span class="folder-title">{f.title}</span>
-										<a href="/dossiers/{f.id}" class="small">Ouvrir le dossier</a>
+										<a href="/dossiers/{f.id}" class="small">{m.doc_open_folder()}</a>
 										{#if !readonly}
 											<button
 												class="secondary small"
 												onclick={(e) => {
 													e.preventDefault();
-													act(api.delete(`/folders/${f.id}/documents/${id}`), 'Retiré du dossier.');
-												}}>Retirer</button
+													act(api.delete(`/folders/${f.id}/documents/${id}`), m.doc_removed_from_folder());
+												}}>{m.common_remove()}</button
 											>
 										{/if}
 									</summary>
 									{#if content === 'loading' || content === undefined}
-										<p class="muted small">Chargement…</p>
+										<p class="muted small">{m.common_loading()}</p>
 									{:else if content === 'error'}
-										<p class="error small">Impossible de charger le dossier.</p>
+										<p class="error small">{m.doc_folder_load_failed()}</p>
 									{:else if content.length <= 1}
-										<p class="muted small">Aucun autre document dans ce dossier.</p>
+										<p class="muted small">{m.doc_folder_empty()}</p>
 									{:else}
 										<ol class="folder-docs">
 											{#each content as d (d.id)}
 												<li class:current={d.id === id}>
 													{#if d.id === id}
-														<strong>{d.title}</strong> <span class="muted small">(ce document)</span>
+														<strong>{d.title}</strong> <span class="muted small">{m.doc_this_document()}</span>
 													{:else}
 														<a href={mode ? queue.queueUrl(mode, d.id) : `/documents/${d.id}`}>{d.title}</a>
 													{/if}
@@ -1123,30 +1125,30 @@
 						{/each}
 					</ul>
 				{:else}
-					<p class="muted">Dans aucun dossier.</p>
+					<p class="muted">{m.doc_no_folder()}</p>
 				{/if}
 				{#if !readonly && folders.length}
 					<div class="row nowrap">
-						<select bind:value={folderChoice} aria-label="Dossier">
-							<option value="">Ajouter à un dossier…</option>
+						<select bind:value={folderChoice} aria-label={m.doc_folder()}>
+							<option value="">{m.doc_add_to_folder()}</option>
 							{#each folders.filter((f) => !doc?.folders.some((x) => x.id === f.id)) as f (f.id)}
 								<option value={f.id}>{f.title}</option>
 							{/each}
 						</select>
-						<button class="secondary small" disabled={!folderChoice} onclick={addToFolder}>Ajouter</button>
+						<button class="secondary small" disabled={!folderChoice} onclick={addToFolder}>{m.common_add()}</button>
 					</div>
 				{/if}
 			</div>
 
 			{#if doc.shipment.length}
 				<div class="card">
-					<h2>Même envoi</h2>
-					<p class="muted small">Documents reçus ou expédiés avec celui-ci, quels que soient leurs dossiers.</p>
+					<h2>{m.doc_shipment()}</h2>
+					<p class="muted small">{m.doc_shipment_help()}</p>
 					<ul class="plain">
-						{#each doc.shipment as m (m.id)}
+						{#each doc.shipment as s (s.id)}
 							<li>
-								<a href={mode ? queue.queueUrl(mode, m.id) : `/documents/${m.id}`}>{m.title}</a>
-								{#if m.document_date}<span class="muted small"> · {formatDay(m.document_date)}</span>{/if}
+								<a href={mode ? queue.queueUrl(mode, s.id) : `/documents/${s.id}`}>{s.title}</a>
+								{#if s.document_date}<span class="muted small"> · {formatDay(s.document_date)}</span>{/if}
 							</li>
 						{/each}
 					</ul>
@@ -1154,15 +1156,15 @@
 						<button
 							type="button"
 							class="secondary small"
-							onclick={() => act(api.delete(`/documents/${id}/shipment`), 'Retiré de l’envoi.')}
-							>Retirer ce document de l’envoi</button
+							onclick={() => act(api.delete(`/documents/${id}/shipment`), m.doc_removed_from_shipment())}
+							>{m.doc_leave_shipment()}</button
 						>
 					{/if}
 				</div>
 			{/if}
 
 			<div class="card">
-				<h2>Documents liés</h2>
+				<h2>{m.doc_linked()}</h2>
 				{#if doc.links.length}
 					<ul class="plain">
 						{#each doc.links as l (l.document_id)}
@@ -1172,19 +1174,19 @@
 								{#if !readonly}
 									<button
 										class="secondary small"
-										onclick={() => act(api.delete(`/documents/${id}/links/${l.document_id}`), 'Lien retiré.')}
-										>Retirer</button
+										onclick={() => act(api.delete(`/documents/${id}/links/${l.document_id}`), m.doc_link_removed())}
+										>{m.common_remove()}</button
 									>
 								{/if}
 							</li>
 						{/each}
 					</ul>
 				{:else}
-					<p class="muted">Aucun lien.</p>
+					<p class="muted">{m.doc_no_link()}</p>
 				{/if}
 				{#if !readonly}
 					<div class="suggest">
-						<input placeholder="Lier à un document (titre)…" bind:value={linkSearch} oninput={searchLinks} />
+						<input placeholder={m.doc_link_placeholder()} bind:value={linkSearch} oninput={searchLinks} />
 						{#if linkResults.length}
 							<ul>
 								{#each linkResults as d (d.id)}
@@ -1197,19 +1199,23 @@
 			</div>
 
 			<p class="muted small">
-				Ajouté le {formatDate(doc.created_at)} · modifié le {formatDate(doc.updated_at)} · source : {doc.source}
+				{m.doc_meta({
+					created: formatDate(doc.created_at),
+					updated: formatDate(doc.updated_at),
+					source: doc.source
+				})}
 				{#each originGroups(doc.external_refs) as [system, ids] (system)}
-					· {system === 'mayan' ? 'Mayan' : system} n° {ids.join(', ')}
+					· {m.doc_origin({ system: system === 'mayan' ? 'Mayan' /* texte-ok */ : system, ids: ids.join(', ') })}
 				{/each}
 			</p>
 			{#if canWrite && !doc.deleted_at}
-				<button class="danger" onclick={trash}>Mettre à la corbeille</button>
+				<button class="danger" onclick={trash}>{m.doc_trash()}</button>
 			{/if}
 		</section>
 	</div>
 	{/if}
 {:else if !error}
-	<p class="muted">Chargement…</p>
+	<p class="muted">{m.common_loading()}</p>
 {/if}
 
 {#snippet cands(field: Candidate['field'], fid?: string)}

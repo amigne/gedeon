@@ -791,3 +791,48 @@ test('QR-facture : code de paiement identique, sous l’aperçu (issues #115 et 
 	await expect(unread).toBeVisible({ timeout: 90_000 });
 	await expect(pay).toHaveCount(0);
 });
+
+test('langue : navigateur, préférence du compte et formats (issue #138)', async ({ page, browser }) => {
+	// Navigateur en anglais, sans préférence : écran de connexion et interface en anglais.
+	const context = await browser.newContext({ locale: 'en-GB', timezoneId: 'Europe/Zurich' });
+	const en = await context.newPage();
+	await en.goto('/connexion');
+	await expect(en.locator('html')).toHaveAttribute('lang', 'en');
+	await en.getByLabel('Username').fill(ADMIN);
+	await en.getByLabel('Password').fill(PASSWORD);
+	await en.getByRole('button', { name: 'Sign in' }).click();
+	await expect(en.getByRole('button', { name: 'Sign out' })).toBeVisible();
+	for (const path of ['/', '/documents', '/dossiers', '/parametres', '/admin/utilisateurs', '/admin/journal', '/compte']) {
+		await en.goto(path);
+		await expect(en.getByRole('heading', { level: 1 })).toBeVisible();
+		// Mots français qu'aucune traduction ne contient.
+		expect(await en.locator('body').innerText()).not.toMatch(
+			/Enregistrer|Supprimer|Rechercher|Étiquette|Catégorie|Dossiers|Déconnexion|Aucun/
+		);
+	}
+
+	// La préférence du compte l'emporte sur le navigateur, et survit au rechargement.
+	const language = en.getByLabel(/^(Language|Langue)/);
+	await language.selectOption('fr');
+	await expect(en.locator('html')).toHaveAttribute('lang', 'fr');
+	await expect(en.getByRole('heading', { level: 1 })).toHaveText('Mon compte');
+	await en.reload();
+	await expect(en.getByRole('heading', { level: 1 })).toHaveText('Mon compte');
+
+	// Appliquée aussi sur un autre appareil du même compte.
+	await language.selectOption('en');
+	await expect(en.locator('html')).toHaveAttribute('lang', 'en');
+	await page.goto('/connexion');
+	await page.getByLabel('Identifiant').fill(ADMIN);
+	await page.getByLabel('Mot de passe').fill(PASSWORD);
+	await page.getByRole('button', { name: 'Se connecter' }).click();
+	await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+
+	// Sans préférence : retour à la langue de chaque navigateur.
+	await language.selectOption('');
+	await expect(language).toHaveValue('');
+	await expect(en.locator('html')).toHaveAttribute('lang', 'en');
+	await page.reload();
+	await expect(page.getByRole('button', { name: 'Déconnexion' })).toBeVisible();
+	await context.close();
+});

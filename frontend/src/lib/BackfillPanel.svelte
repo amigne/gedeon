@@ -1,6 +1,8 @@
 <script lang="ts">
 	// Reproposer par lots (F-62, F-64) : aperçu, lancement, suivi, annulation (administrateurs).
-	import { api, errorMessage, formatDate } from './api';
+	import { api, errorMessage } from './api';
+	import { formatDate, formatDollars, m } from './i18n';
+	import Rich from './Rich.svelte';
 
 	let { onchange }: { onchange?: () => void } = $props();
 
@@ -53,19 +55,18 @@
 	let busy = $state(false);
 
 	const active = $derived(current && ['running', 'paused', 'canceling'].includes(current.status));
-	const dollars = (micros: number) => `${(micros / 1e6).toFixed(micros > 0 && micros < 10000 ? 4 : 2)} $`;
 	const statusLabel: Record<Backfill['status'], string> = {
-		running: 'en cours',
-		paused: 'en pause',
-		canceling: 'annulation en cours',
-		canceled: 'annulée',
-		done: 'terminée'
+		running: m.backfill_status_running(),
+		paused: m.backfill_status_paused(),
+		canceling: m.backfill_status_canceling(),
+		canceled: m.backfill_status_canceled(),
+		done: m.backfill_status_done()
 	};
 	const batchLabel: Record<string, string> = {
-		preparing: 'en préparation',
-		submitted: 'chez le fournisseur',
-		ended: 'terminé, résultats à relever',
-		collected: 'relevé'
+		preparing: m.backfill_batch_preparing(),
+		submitted: m.backfill_batch_submitted(),
+		ended: m.backfill_batch_ended(),
+		collected: m.backfill_batch_collected()
 	};
 
 	function body(): { filters: Filters } {
@@ -125,49 +126,66 @@
 </script>
 
 <div class="card">
-	<h2>Reproposer par lots</h2>
+	<h2>{m.backfill_heading()}</h2>
 	<p class="muted small">
-		Documents non confirmés ayant du texte (fonds migré compris), jamais les documents confirmés. Chaque proposition
-		devient des valeurs candidates de l’IA, comme pour un nouveau document, et l’état du document est recalculé. Lots de
-		100 documents, à moitié prix, traités en général en moins d’une heure, au plus en 24 heures.
+		{m.backfill_intro()}
 	</p>
 	{#if error}<p class="error">{error}</p>{/if}
 
 	{#if current}
 		<p>
-			<strong>Dernière reprise : {statusLabel[current.status]}</strong> (lancée le {formatDate(current.created_at)}).
-			{current.progress.done ?? 0} proposition(s) sur {current.total} document(s) ;
-			{current.progress.pending ?? 0} en attente, {current.progress.submitted ?? 0} chez le fournisseur,
-			{current.progress.failed ?? 0} en échec{current.progress.skipped ? `, ${current.progress.skipped} ignoré(s)` : ''}.
-			Coût : {dollars(current.cost_micros)}.
+			<Rich
+				text={m.backfill_last_run({
+					status: statusLabel[current.status],
+					date: formatDate(current.created_at)
+				})}
+			/>
+			{(current.progress.skipped ? m.backfill_progress_skipped : m.backfill_progress)({
+				done: current.progress.done ?? 0,
+				total: current.total,
+				pending: current.progress.pending ?? 0,
+				submitted: current.progress.submitted ?? 0,
+				failed: current.progress.failed ?? 0,
+				skipped: current.progress.skipped ?? 0
+			})}
+			{m.backfill_cost({ cost: formatDollars(current.cost_micros) })}
 		</p>
 		<progress max={current.total || 1} value={(current.progress.done ?? 0) + (current.progress.failed ?? 0)}></progress>
 		{#if current.message}<p class="card warning">{current.message}</p>{/if}
 		{#if active}
 			<div class="row">
 				{#if current.status === 'paused'}
-					<button disabled={busy} onclick={() => act('/ai/backfill/resume')}>Reprendre</button>
+					<button disabled={busy} onclick={() => act('/ai/backfill/resume')}>{m.backfill_resume()}</button>
 				{/if}
 				{#if current.status !== 'canceling'}
-					<button class="secondary" disabled={busy} onclick={() => act('/ai/backfill/cancel')}>Annuler la reprise</button>
+					<button class="secondary" disabled={busy} onclick={() => act('/ai/backfill/cancel')}>{m.backfill_cancel()}</button
+					>
 				{/if}
-				{#if current.progress.failed}<a href="/documents?ai_failed=true">Voir les échecs</a>{/if}
+				{#if current.progress.failed}<a href="/documents?ai_failed=true">{m.backfill_see_failures()}</a>{/if}
 			</div>
 		{:else if current.progress.failed}
 			<p class="row">
-				<a href="/documents?ai_failed=true">Voir les {current.progress.failed} échec(s), à classer à la main</a>
+				<a href="/documents?ai_failed=true">{m.backfill_see_failures_manual({ count: current.progress.failed })}</a
+				>
 			</p>
 		{/if}
 		{#if current.batches.length}
 			<details>
-				<summary>Lots ({current.batches.length})</summary>
+				<summary>{m.backfill_batches({ count: current.batches.length })}</summary>
 				<ul>
 					{#each current.batches as b (b.id)}
 						<li>
-							{formatDate(b.created_at)} : {b.requests} requête(s), {batchLabel[b.status] ?? b.status}
-							{#if b.counts}({b.counts.succeeded ?? 0} réussie(s), {b.counts.errored ?? 0} en erreur, {b.counts
-									.expired ?? 0} expirée(s)){/if}
-							{#if b.status === 'collected'}, {dollars(b.cost_micros)}{/if}
+							{m.backfill_batch_line({
+								date: formatDate(b.created_at),
+								count: b.requests,
+								status: batchLabel[b.status] ?? b.status
+							})}
+							{#if b.counts}{m.backfill_batch_counts({
+									succeeded: b.counts.succeeded ?? 0,
+									errored: b.counts.errored ?? 0,
+									expired: b.counts.expired ?? 0
+								})}{/if}
+							{#if b.status === 'collected'}, {formatDollars(b.cost_micros)}{/if}
 						</li>
 					{/each}
 				</ul>
@@ -176,29 +194,37 @@
 	{/if}
 
 	{#if !active}
-		<h3>Nouvelle reprise</h3>
+		<h3>{m.backfill_new_run()}</h3>
 		<div class="grid2">
-			<label class="inline"><input type="checkbox" bind:checked={filters.without_category} /> Sans catégorie seulement</label>
+			<label class="inline"><input type="checkbox" bind:checked={filters.without_category} /> {m.backfill_without_category()}</label>
 			<label class="inline"
-				><input type="checkbox" bind:checked={filters.without_correspondent} /> Sans correspondant seulement</label
+				><input type="checkbox" bind:checked={filters.without_correspondent} /> {m.backfill_without_correspondent()}</label
 			>
-			<label>Date du document à partir du <input type="date" bind:value={filters.date_from} /></label>
-			<label>jusqu’au <input type="date" bind:value={filters.date_to} /></label>
+			<label>{m.backfill_date_from()} <input type="date" bind:value={filters.date_from} /></label>
+			<label>{m.backfill_date_to()} <input type="date" bind:value={filters.date_to} /></label>
 		</div>
 		<label class="inline"
-			><input type="checkbox" bind:checked={filters.include_proposed} /> Reprendre aussi les documents déjà proposés</label
+			><input type="checkbox" bind:checked={filters.include_proposed} /> {m.backfill_include_proposed()}</label
 		>
 		<div class="row">
-			<button class="secondary" disabled={busy} onclick={estimate}>Estimer</button>
+			<button class="secondary" disabled={busy} onclick={estimate}>{m.backfill_estimate()}</button>
 		</div>
 		{#if preview}
 			<p>
-				{preview.documents} document(s), {preview.batches} lot(s), avec {preview.provider} ({preview.model}). Coût probable :
-				{dollars(preview.estimated_cost_micros)} ; au plus {dollars(preview.max_cost_micros)} (tarif des lots, moitié prix).
-				Le coût maximal de chaque lot est réservé sur le plafond mensuel ; s’il ne le permet pas, la reprise se met en pause.
+				{m.backfill_preview({
+					documents: preview.documents,
+					batches: preview.batches,
+					provider: preview.provider,
+					model: preview.model
+				})}
+				{m.backfill_preview_cost({
+					estimated: formatDollars(preview.estimated_cost_micros),
+					maximum: formatDollars(preview.max_cost_micros)
+				})}
+				{m.backfill_preview_limit()}
 			</p>
 			<button disabled={busy || preview.documents === 0} onclick={() => act('/ai/backfill', body())}
-				>Lancer la reprise</button
+				>{m.backfill_start()}</button
 			>
 		{/if}
 	{/if}

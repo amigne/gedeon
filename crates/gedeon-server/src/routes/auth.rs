@@ -3,9 +3,9 @@
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use gedeon_core::accounts::{self, Login, UserView};
+use gedeon_core::accounts::{self, Language, Login, UserView};
 use gedeon_core::audit::{self, Actor};
 use gedeon_core::sessions;
 use qrcode::QrCode;
@@ -26,6 +26,7 @@ pub fn router() -> Router<AppState> {
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/me", get(me))
+        .route("/language", put(set_language))
         .route("/password", post(change_password))
         .route("/sessions", get(list_sessions))
         .route("/sessions/{id}", delete(close_session))
@@ -220,6 +221,23 @@ async fn me(auth: Auth) -> Json<MeResponse> {
         user: UserView::from(&auth.user),
         csrf_token: auth.session.csrf_token,
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LanguageChange {
+    /// `null` : langue du navigateur. Champ obligatoire (d'où `deserialize_with`).
+    #[serde(deserialize_with = "Option::deserialize")]
+    language: Option<Language>,
+}
+
+async fn set_language(
+    State(state): State<AppState>,
+    auth: Auth,
+    Json(req): Json<LanguageChange>,
+) -> ApiResult<StatusCode> {
+    accounts::set_language(&state.pool, auth.user.id, req.language).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

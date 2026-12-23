@@ -1,0 +1,1374 @@
+{
+	"$schema": "https://inlang.com/schema/inlang-message-format",
+	"common_save": "Save",
+	"common_cancel": "Cancel",
+	"common_delete": "Delete",
+	"common_edit": "Edit",
+	"common_add": "Add",
+	"common_create": "Create",
+	"common_close": "Close",
+	"common_validate": "Confirm",
+	"common_remove": "Remove",
+	"common_search": "Search",
+	"common_back": "Back",
+	"common_activate": "Turn on",
+	"common_deactivate": "Turn off",
+	"common_loading": "Loading…",
+	"common_yes": "Yes",
+	"common_no": "No",
+	"common_error_generic": "Something went wrong.",
+	"common_saved_setting": "Setting saved.",
+	"common_name": "Name",
+	"common_date": "Date",
+	"common_title": "Title",
+	"common_status": "Status",
+	"common_category": "Category",
+	"common_correspondent": "Correspondent",
+	"common_tag": "Tag",
+	"common_tags": "Tags",
+	"common_custom_field": "Field",
+	"common_document": "Document",
+	"common_documents": "Documents",
+	"common_folders": "Folders",
+	"common_password": "Password",
+	"common_page_title": "{page} — Gedeon",
+	"common_document_count": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document",
+				"p=*": "{n} documents"
+			}
+		}
+	],
+	"size_bytes": "{n} B",
+	"size_kilobytes": "{n} KB",
+	"size_megabytes": "{n} MB",
+	"status_unconfirmed": "Unconfirmed",
+	"status_auto": "Auto-confirmed",
+	"status_sample": "To check",
+	"status_confirmed": "Confirmed",
+	"ai_pending": "Waiting for the AI",
+	"ai_pending_help": "The document’s status will be worked out after the AI’s suggestion. If the monthly limit is reached, the document is picked up again as soon as budget frees up.",
+	"source_human": "manual entry",
+	"source_import": "import",
+	"source_gedeon": "Gedeon",
+	"source_ai": "AI",
+	"method_rule": "rule",
+	"method_qr": "QR-bill",
+	"method_name": "recognised name",
+	"method_date": "date in the text",
+	"method_similar": "similar documents",
+	"method_habit": "usual category",
+	"method_arrival": "arrival source",
+	"method_migration": "migration",
+	"method_confirm": "confirmation",
+	"method_edit": "manual entry",
+	"method_high": "high level",
+	"method_medium": "medium level",
+	"method_low": "low level",
+	"candidates_none": "none",
+	"candidates_retained_hint": "Selected value",
+	"candidates_choose_hint": "Choose this value",
+	"candidates_create_and_choose": "Create and choose",
+	"candidates_new_correspondent": "“{name}” (new)",
+	"candidates_proposed_tags": "Suggested:",
+	"candidates_add_tag_hint": "Add this tag",
+	"candidates_blocking": "To check before auto-confirmation:",
+	"candidates_history": "Suggestion history ({n})",
+	"candidates_history_empty": "No replaced suggestions.",
+	"candidates_value": "Value",
+	"candidates_source": "Source",
+	"candidates_confidence": "Confidence",
+	"candidates_proposed": "Suggested",
+	"candidates_replaced": "Replaced",
+	"action_validate_next": "Confirm and next",
+	"action_return_to_file": "Send back for filing",
+	"action_validate_selection": "Confirm selection",
+	"list_missing_required": "Missing required fields",
+	"list_to_check": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} randomly picked document is waiting for your check.",
+				"p=*": "{n} randomly picked documents are waiting for your check."
+			}
+		}
+	],
+	"list_start_check": "Check",
+	"field_kind_text": "Text",
+	"field_kind_number": "Number",
+	"field_kind_monetary": "Amount",
+	"field_kind_date": "Date",
+	"field_kind_select": "Choice list",
+	"field_kind_boolean": "Yes / no",
+	"rule_kind_keyword": "Keyword",
+	"rule_kind_regex": "Regular expression",
+	"rule_kind_iban": "IBAN",
+	"role_admin": "Administrator",
+	"role_editor": "Editor",
+	"role_reader": "Reader",
+	"due_today": "today",
+	"due_tomorrow": "tomorrow",
+	"due_yesterday": "yesterday",
+	"due_in": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "in {n} day",
+				"p=*": "in {n} days"
+			}
+		}
+	],
+	"due_overdue": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} day overdue",
+				"p=*": "{n} days overdue"
+			}
+		}
+	],
+	"nav_settings": "Settings",
+	"nav_users": "Users",
+	"nav_audit": "Audit log",
+	"nav_logout": "Sign out",
+	"nav_saved_search": "Saved search",
+	"nav_changelog": "Changelog",
+	"nav_source_code": "Source code",
+	"nav_licence": "Licence",
+	"login_title": "Sign in",
+	"login_failed": "Could not sign in.",
+	"login_username": "Username",
+	"login_enter_code": "Enter the code shown by your authenticator app.",
+	"login_code": "6-digit code",
+	"login_submit": "Sign in",
+	"account_title": "My account",
+	"account_language": "Language",
+	"account_language_help": "Interface language. E-mails and some server messages remain in French.",
+	"account_language_browser": "Same as the browser",
+	"account_reminders": "Deadline reminders",
+	"account_reminders_help": "E-mail summary of upcoming deadlines, sent around 7 a.m. Each deadline is only mentioned once.",
+	"account_no_email": "Your account has no e-mail address: no reminders will be sent to you.",
+	"account_frequency": "Frequency",
+	"account_daily": "Every day",
+	"account_weekly": "Every week (Monday, deadlines of the next seven days)",
+	"account_never": "Never",
+	"account_password_mismatch": "The two entries do not match.",
+	"account_password_changed": "Password changed. Other devices have been signed out.",
+	"account_password_current": "Current password",
+	"account_password_new": "New password",
+	"account_password_min": "(at least 12 characters)",
+	"account_password_confirm": "Confirm new password",
+	"account_password_submit": "Change password",
+	"account_totp": "Two-factor authentication",
+	"account_totp_on": "Two-factor authentication is on.",
+	"account_totp_off": "Two-factor authentication is off.",
+	"account_totp_active": "On: a code is asked for at every sign-in.",
+	"account_totp_code_label": "Two-factor authentication code",
+	"account_totp_scan": "Scan this code with your authenticator app (Aegis, 2FAS, Google Authenticator…):",
+	"account_totp_key": "Or enter the key:",
+	"account_totp_recommended": "Recommended: protects the account even if the password is found out.",
+	"account_totp_configure": "Set up",
+	"account_sessions": "Open sessions",
+	"account_device": "Device",
+	"account_address": "Address",
+	"account_last_seen": "Last activity",
+	"account_this_session": "this session",
+	"settings_categories": "Categories",
+	"settings_fields": "Fields",
+	"settings_correspondents": "Correspondents",
+	"settings_rules": "Rules",
+	"settings_tab_sources": "Sources",
+	"settings_tab_backups": "Backups",
+	"settings_tab_mail": "E-mail",
+	"settings_tab_semantic": "Semantic search",
+	"settings_tab_classification": "Automatic filing",
+	"settings_tab_ai": "AI classification",
+	"settings_tab_rendering": "Generated pages",
+	"settings_rule_saved": "Rule saved. It applies to documents processed from now on; for unconfirmed documents, re-apply the rules.",
+	"settings_rule_delete_title": "Delete the rule “{name}”?",
+	"settings_rule_deleted": "Rule deleted.",
+	"settings_reapply_done": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "Rules re-applied in the background to {n} unconfirmed document.",
+				"p=*": "Rules re-applied in the background to {n} unconfirmed documents."
+			}
+		}
+	],
+	"settings_docs_concerned": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document affected.",
+				"p=*": "{n} documents affected."
+			}
+		}
+	],
+	"settings_delete_title": "Delete “{name}”?",
+	"settings_category_saved": "Category saved.",
+	"settings_field_saved": "Field saved.",
+	"settings_correspondent_saved": "Correspondent saved.",
+	"settings_correspondents_merge_title": "Merge the correspondents?",
+	"settings_correspondents_merge_message": "“{name}” will be merged into “{target}”: its documents will be moved there and its name will become an alias.",
+	"settings_merge": "Merge",
+	"settings_correspondents_merged": "Correspondents merged.",
+	"settings_tag_saved": "Tag saved.",
+	"settings_tags_merge_title": "Merge the tags?",
+	"settings_tags_merge_message": "Documents tagged “{name}” will get “{target}”, then “{name}” will be deleted.",
+	"settings_tags_merged": "Tags merged.",
+	"settings_title": "Filing settings",
+	"settings_categories_intro": "The category says *what* a document is (invoice, contract…). Each document has only one; it determines which fields are offered.",
+	"settings_description": "Description (optional)",
+	"settings_description_help": "What the category covers, especially compared with a similar one (for example: “general communication not addressed to anyone by name, such as a school circular”). Sent to the AI with the catalogue; 300 characters at most, on one line.",
+	"settings_offered_fields": "Fields offered",
+	"settings_required_to_file": "required to file",
+	"settings_remind_before": "reminder",
+	"settings_remind_after": "days before (empty: the field’s setting)",
+	"settings_category_new": "New category",
+	"settings_category_deleted": "Category deleted.",
+	"settings_category_delete_detail": "They will become “uncategorised”.",
+	"settings_fields_intro": "Custom fields add information to a document (amount, contract number, deadline…). They are linked to categories.",
+	"settings_type": "Type",
+	"settings_choices": "Choices (one per line)",
+	"settings_currency": "Currency",
+	"settings_deadline_option": "Deadline: appears under “Upcoming deadlines” and triggers an e-mail reminder",
+	"settings_reminder_days": "Reminder (days before the date)",
+	"settings_field_new": "New field",
+	"settings_field_deadline": "· deadline, reminder {n} d before",
+	"settings_field_deleted": "Field deleted.",
+	"settings_field_delete_detail": "All values of this field will be removed from the documents.",
+	"settings_correspondents_intro": "The correspondent is the sender or recipient of a document. Aliases (variants of the name) are used for automatic filing. A QR-bill creditor missing from the list is created automatically: review it, then save it to remove the mark.",
+	"settings_aliases_lines": "Aliases (one per line)",
+	"settings_notes": "Notes",
+	"settings_merge_into": "Merge into",
+	"settings_merge_into_option": "Merge into…",
+	"settings_correspondent_new": "New correspondent",
+	"settings_auto_only": "Only those created automatically ({n})",
+	"settings_aliases": "Aliases",
+	"settings_auto_created_help": "Created by Gedeon (QR-bill or AI); the mark disappears once the correspondent is edited.",
+	"settings_auto_created": "created automatically",
+	"settings_correspondent_deleted": "Correspondent deleted.",
+	"settings_no_correspondent": "No correspondents.",
+	"settings_rules_intro": "Rules suggest a category, a correspondent or tags when a document is processed, with a confidence level. A changed rule only applies to documents processed from then on, unless an administrator re-applies it to unconfirmed documents. Correspondents are also recognised by their name and aliases, without any rule.",
+	"settings_pattern_keyword": "Word or phrase (ignoring accents and capitals)",
+	"settings_pattern_regex": "Regular expression (case-insensitive)",
+	"settings_pattern_iban": "Creditor’s IBAN (QR-bill or text)",
+	"settings_suggested_category": "Suggested category",
+	"settings_suggested_correspondent": "Suggested correspondent",
+	"settings_suggested_tags": "Suggested tags",
+	"settings_confidence_percent": "Confidence (%)",
+	"settings_confidence_help": "Score of the values suggested by the rule: 75% by default. At 85% or more, they can be enough for auto-confirmation.",
+	"settings_rule_enabled": "Enabled",
+	"settings_rule_new": "New rule",
+	"settings_reapply_preview": "Re-apply the rules to unconfirmed documents…",
+	"settings_reapply_summary": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} unconfirmed document: Gedeon’s suggestions for it will be recalculated in the background. Confirmed documents do not change.",
+				"p=*": "{n} unconfirmed documents: Gedeon’s suggestions for them will be recalculated in the background. Confirmed documents do not change."
+			}
+		}
+	],
+	"settings_reapply": "Re-apply",
+	"settings_condition": "Condition",
+	"settings_suggests": "Suggests",
+	"settings_confidence": "Confidence",
+	"settings_rule_inactive": "{name} (disabled)",
+	"settings_label_colon": "{label}:",
+	"settings_percent": "{n}%",
+	"settings_no_rule": "No rules.",
+	"settings_tags_intro": "Tags are free-form and can be combined. A prefix followed by “:” creates a tag family (e.g. `Tax:2025`, `Person:Marie`).",
+	"settings_color": "Colour",
+	"settings_tag_technical": "Technical tag (origin of an import, for example): ignored by the auto-confirmation safeguard",
+	"settings_tag_new": "New tag",
+	"settings_filter": "Filter…",
+	"settings_no_family": "No family",
+	"settings_tag_technical_hint": "Technical tag: ignored by the safeguard",
+	"settings_edit_named": "Edit {name}",
+	"settings_delete_named": "Delete {name}",
+	"settings_tag_deleted": "Tag deleted.",
+	"settings_no_tag": "No tags.",
+	"users_created": "Account “{name}” created.",
+	"users_role_changed": "Role of {name} changed.",
+	"users_enabled": "Account {name} re-enabled.",
+	"users_disabled": "Account {name} disabled.",
+	"users_password_title": "New password for {name}",
+	"users_password_message": "Their sessions will be closed. Give them this password through a secure channel.",
+	"users_password_label": "Password (at least 12 characters)",
+	"users_password_reset": "Reset",
+	"users_password_done": "Password reset.",
+	"users_totp_title": "Turn off two-factor authentication?",
+	"users_totp_message": "{name} will be able to sign in with just their password until it is turned on again.",
+	"users_new": "New account",
+	"users_display_name": "Display name",
+	"users_email": "E-mail",
+	"users_optional": "(optional)",
+	"users_role": "Role",
+	"users_initial_password": "Initial password",
+	"users_account": "Account",
+	"users_actions": "Actions",
+	"users_badge_disabled": "disabled",
+	"users_badge_locked": "locked",
+	"users_badge_totp": "2FA",
+	"users_unlocked": "Account unlocked.",
+	"users_unlock": "Unlock",
+	"users_totp_remove": "Remove 2FA",
+	"users_enable": "Re-enable",
+	"users_disable": "Disable",
+	"audit_login": "Sign-in",
+	"audit_login_failed": "Failed sign-in",
+	"audit_logout": "Sign-out",
+	"audit_password_changed": "Password changed",
+	"audit_session_closed": "Session closed",
+	"audit_totp_enabled": "2FA turned on",
+	"audit_totp_disabled": "2FA turned off",
+	"audit_user_created": "Account created",
+	"audit_user_updated": "Account changed",
+	"audit_password_reset": "Password reset",
+	"audit_user_unlocked": "Account unlocked",
+	"audit_totp_reset": "2FA removed",
+	"audit_title": "Audit log",
+	"audit_account": "Account",
+	"audit_action": "Action",
+	"audit_target": "Target",
+	"audit_older": "Older",
+	"rendering_saved": "Format saved.",
+	"rendering_title": "Format of generated pages",
+	"rendering_intro": "Gedeon creates a PDF itself for text files (`.txt`, `.md`): preview, thumbnail, archive and sending by e-mail. Original files and scanned documents are not affected.",
+	"rendering_format": "Format",
+	"rendering_a4": "A4 (210 × 297 mm)",
+	"rendering_letter": "Letter (8.5 × 11 in)",
+	"rendering_next": "Applies to future renderings. A document already processed keeps its format until its processing is run again.",
+	"docs_sort_relevance": "Relevance",
+	"docs_sort_date": "Document date, newest",
+	"docs_sort_date_asc": "Document date, oldest",
+	"docs_sort_added": "Recently added",
+	"docs_sort_added_asc": "Added longest ago",
+	"docs_sort_title": "Title, A → Z",
+	"docs_sort_title_desc": "Title, Z → A",
+	"docs_sort_category": "Category, A → Z",
+	"docs_sort_category_desc": "Category, Z → A",
+	"docs_sort_correspondent": "Correspondent, A → Z",
+	"docs_sort_correspondent_desc": "Correspondent, Z → A",
+	"docs_sort_deleted": "Recently deleted",
+	"docs_sort_deleted_asc": "Deleted longest ago",
+	"docs_save_search_title": "Save search",
+	"docs_save_search_message": "It will be pinned to the menu and the home page; its results update by themselves.",
+	"docs_save_search_placeholder": "e.g. Tax return 2025",
+	"docs_delete_search_title": "Delete the search?",
+	"docs_delete_search_message": "The search “{name}” will be deleted. Documents are not affected.",
+	"docs_empty_trash_title": "Empty the trash?",
+	"docs_empty_trash_message": "The {n} document(s) in the trash and their files will be permanently deleted. This cannot be undone.",
+	"docs_empty_trash": "Empty trash",
+	"docs_trash_emptied": "{n} document(s) permanently deleted.",
+	"docs_merge_title": "Merge {n} documents?",
+	"docs_merge_message": [
+		{
+			"declarations": [
+				"input n",
+				"input title",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "All files will be combined into “{title}” (the first in the list), with the tags, folders and notes of the other. The other document will be deleted.",
+				"p=*": "All files will be combined into “{title}” (the first in the list), with the tags, folders and notes of the others. The {n} other documents will be deleted."
+			}
+		}
+	],
+	"docs_merge": "Merge",
+	"docs_all": "All",
+	"docs_tab_trash": "Trash",
+	"docs_search_placeholder": "Search (content, title, correspondent…)",
+	"docs_search_syntax": "Words, \"exact phrase\", -word to exclude, word1 OR word2",
+	"docs_done_unconfirmed": "No more unconfirmed documents.",
+	"docs_done_sample": "No more documents to check.",
+	"docs_done_unconfirmed_skipped": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "No more unconfirmed documents (apart from skipped ones: {n} left).",
+				"p=*": "No more unconfirmed documents (apart from skipped ones: {n} left)."
+			}
+		}
+	],
+	"docs_done_sample_skipped": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "No more documents to check (apart from skipped ones: {n} left).",
+				"p=*": "No more documents to check (apart from skipped ones: {n} left)."
+			}
+		}
+	],
+	"docs_unpin": "Remove from menu",
+	"docs_pin": "Pin to menu",
+	"docs_unpin_named": "Remove “{name}” from the menu",
+	"docs_pin_named": "Pin “{name}” to the menu",
+	"docs_delete_named": "Delete “{name}”",
+	"docs_save_this_search": "Save this search",
+	"docs_clear_filters": "Clear filters",
+	"docs_file_one_by_one": "File one by one",
+	"docs_check_one_by_one": "Check one by one",
+	"docs_all_categories": "All categories",
+	"docs_all_correspondents": "All correspondents",
+	"docs_all_tags": "All tags",
+	"docs_add_tag_prompt": "Add a tag…",
+	"docs_add_tag": "Add a tag",
+	"docs_remove_tag": "Remove a tag",
+	"docs_remove_tag_prompt": "Remove a tag…",
+	"docs_remove_named": "Remove {name}",
+	"docs_sort_label": "Sort",
+	"docs_semantic_help": "Also finds documents close in meaning, without the words searched for. Unticked: full text only.",
+	"docs_semantic": "By meaning",
+	"docs_more_filters": "More filters",
+	"docs_folder": "Folder",
+	"docs_document_date": "Document date",
+	"docs_added_date": "Date added",
+	"docs_from": "From",
+	"docs_to": "To",
+	"docs_to_word": "to",
+	"docs_deadline": "Deadline",
+	"docs_before": "before",
+	"docs_deadline_before": "Deadline before",
+	"docs_deadline_help": "Deadline not dealt with, due by this date at the latest (including postponements)",
+	"docs_reading_ai": "Reading and AI",
+	"docs_doubtful": "Doubtful reading",
+	"docs_ai_failed": "AI failed",
+	"docs_custom_field_prompt": "Custom field…",
+	"docs_comparison": "Comparison",
+	"docs_contains": "contains",
+	"docs_value": "Value",
+	"docs_apply": "Apply",
+	"docs_modified": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document changed.",
+				"p=*": "{n} documents changed."
+			}
+		}
+	],
+	"docs_refused_selected": "Rejected documents remain selected:",
+	"docs_selected": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} selected",
+				"p=*": "{n} selected"
+			}
+		}
+	],
+	"docs_deselect": "Deselect",
+	"docs_download_zip": "Download (ZIP)",
+	"docs_ocr_help": "PDF with selectable text where available",
+	"docs_ocr_zip": "ZIP of OCR PDFs",
+	"docs_download_limit": "Download: {n} documents at most.",
+	"docs_send_email": "Send by e-mail…",
+	"docs_merge_button": "Merge…",
+	"docs_category_unchanged": "Category: unchanged",
+	"docs_category_none": "Category: none",
+	"docs_correspondent_unchanged": "Correspondent: unchanged",
+	"docs_correspondent_none": "Correspondent: none",
+	"docs_status_unchanged": "Status: unchanged",
+	"docs_add_to_folder": "Add to a folder…",
+	"docs_meaning_count": "+ {n} by meaning",
+	"docs_meaning_count_after": "+ {n} by meaning, listed after",
+	"docs_meaning_pending": "· semantic search…",
+	"docs_select_all": "Select all",
+	"docs_deleted_on": "Deleted on",
+	"docs_added_on": "Added on",
+	"docs_select_named": "Select {title}",
+	"docs_processing": "Processing…",
+	"docs_file_count": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} file",
+				"p=*": "{n} files"
+			}
+		}
+	],
+	"docs_loading_more": "Loading more…",
+	"home_backup_unconfigured": "Backups are not configured.",
+	"home_backup_failed": "The last backup failed: {error}",
+	"home_backup_stale": "No successful backup for more than two days.",
+	"home_greeting": "Hello {name}",
+	"home_search_placeholder": "Search for a document…",
+	"home_search_label": "Search for a document",
+	"home_backup_settings": "Settings › Backups",
+	"home_semantic_progress": "Semantic search: {done} of {total} documents processed",
+	"home_semantic_unavailable": "(model unavailable)",
+	"home_details": "Details",
+	"home_processing": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "Processing: {n} document queued (OCR, extraction).",
+				"p=*": "Processing: {n} documents queued (OCR, extraction)."
+			}
+		}
+	],
+	"home_failed_jobs": "Failed processing",
+	"home_retry": "Retry",
+	"home_recent": "Recently added documents",
+	"home_no_documents": "No documents. [Upload files](0)",
+	"home_document_date": "Document date",
+	"deadlines_card_title": "Upcoming deadlines",
+	"deadlines_card_period": "Period",
+	"deadlines_card_days": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} day",
+				"p=*": "{n} days"
+			}
+		}
+	],
+	"deadlines_card_quarter": "3 months",
+	"deadlines_card_year": "1 year",
+	"deadlines_card_empty": "No deadlines in this period.",
+	"deadlines_card_late": "overdue",
+	"deadlines_card_postponed": "{field} (postponed)",
+	"deadlines_card_footer": "Overdue: last 30 days. [View in list](0)",
+	"folders_search_placeholder": "Search…",
+	"folders_new": "New folder",
+	"folders_intro": "A folder groups documents that belong together: a shipment, an insurance claim, a major purchase… A document can be in several folders.",
+	"folders_notes": "Notes",
+	"folders_empty": "No folders.",
+	"folders_saved": "Folder saved.",
+	"folders_delete_title": "Delete this folder?",
+	"folders_delete_message": "The documents it contains are kept.",
+	"folders_folder": "Folder",
+	"folders_download_zip": "Download folder (ZIP)",
+	"folders_ocr_help": "PDF with selectable text where available",
+	"folders_ocr_zip": "ZIP of OCR PDFs",
+	"folders_send_email": "Send by e-mail…",
+	"folders_add_hint": "Add documents from their page (“Folders” section).",
+	"classif_intro": "Each value of a document is chosen from its candidate values (entered, arrival sources, Gedeon, AI). A document whose required values are all certain is auto-confirmed; a random share is marked “to check” to measure the real error rate.",
+	"classif_template_saved": "Template saved.",
+	"classif_auto_title_disabled": "Automatic title turned off.",
+	"classif_apply_title": "Apply the template to existing documents?",
+	"classif_apply_message": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document whose title is still the file name (or already generated) will get a title from the template, in the background. Entered or imported titles are left as they are. Every change is recorded in the audit log.",
+				"p=*": "{n} documents whose title is still the file name (or already generated) will get a title from the template, in the background. Entered or imported titles are left as they are. Every change is recorded in the audit log."
+			}
+		}
+	],
+	"classif_apply": "Apply",
+	"classif_queued": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document queued.",
+				"p=*": "{n} documents queued."
+			}
+		}
+	],
+	"classif_settings_saved": "Settings saved.",
+	"classif_resume_title": "Resume auto-confirmation?",
+	"classif_resume_message": "Documents that meet the conditions are auto-confirmed again. The sample tiers and the safeguard count restart from zero: the next documents are all checked, and past errors no longer count (they remain in the “all time” measurements). The action is recorded in the audit log.",
+	"classif_resume": "Resume",
+	"classif_resumed": "Auto-confirmation resumed.",
+	"classif_deleted_field": "Deleted field",
+	"classif_level_high": "high",
+	"classif_level_medium": "medium",
+	"classif_level_low": "low",
+	"classif_percent": "{value}%",
+	"classif_tier_all": "all documents ({drawn} of {total})",
+	"classif_tier_mid": "{rate}% of documents ({drawn} of {total})",
+	"classif_tier_permanent": "{rate}% of documents, permanently",
+	"classif_suspended_since": "**Auto-confirmation suspended** since {date}:",
+	"classif_suspended_reason": "{errors} errors in {checks} checks for the field “{field}” ({rate}, threshold {threshold}%).",
+	"classif_suspended_too_many": "too many errors among the latest checks.",
+	"classif_suspended_effect": "Auto-confirmed documents are waiting for a person to confirm them; those to check remain so.",
+	"classif_resume_auto": "Resume auto-confirmation",
+	"classif_held": "**Auto-confirmation on hold**: {done} of {needed} “to check” documents confirmed since it was last turned on. Until then, a document that is not drawn for checking stays unconfirmed; it will be re-evaluated automatically once these checks are confirmed.",
+	"classif_documents_to_check": "Documents to check",
+	"classif_auto_confirm_heading": "Auto-confirmation",
+	"classif_auto_confirm_label": "Auto-confirm documents whose required values are certain",
+	"classif_threshold": "Threshold (%)",
+	"classif_gap": "Lead over the second value (points)",
+	"classif_confidences_heading": "Source confidence",
+	"classif_conf_arrival": "Tag from the arrival source (%)",
+	"classif_conf_qr": "QR-bill (%)",
+	"classif_conf_import": "Import and migration (%)",
+	"classif_conf_text": "Gedeon: name, date, similar documents, habit (%)",
+	"classif_confidences_help": "A value entered or confirmed by a person is always 100% and final. The confidence of a rule is set on the rule itself. A change applies to the candidates of unconfirmed documents, then the status is recalculated.",
+	"classif_ai_levels_heading": "AI levels",
+	"classif_ai_high": "High (%)",
+	"classif_ai_medium": "Medium (%)",
+	"classif_ai_low": "Low (%)",
+	"classif_sample_heading": "“To check” sample",
+	"classif_sample_full": "All documents up to (checks)",
+	"classif_sample_mid_rate": "Then a share of (%)",
+	"classif_sample_mid_until": "up to (checks)",
+	"classif_sample_rate": "After that, permanently (%)",
+	"classif_guard_errors": "Safeguard: errors tolerated (%)",
+	"classif_guard_help": "The tiers and the safeguard count restart from zero each time auto-confirmation is turned on or resumed. Until the first checks (20, or fewer if the first tier is shorter) are confirmed, no document outside the sample is auto-confirmed: the documents held back are re-evaluated afterwards. The safeguard covers the category, the correspondent and the date, field by field, over the last 100 checks: above the tolerated errors, and from 20 checks, auto-confirmation is suspended and the administrators are notified. Tags and category fields are measured without suspending; a value left empty and then filled in is counted separately, and a technical or deleted tag is not measured.",
+	"classif_title_heading": "Automatic title",
+	"classif_title_help": "Once the values of a document are settled (auto-confirmation or confirmation), its title is generated from the template, then regenerated if the category, correspondent or date are corrected. Only a title taken from the file name, or already generated, is replaced: an entered or imported title stays. Variables: `\\{correspondant\\}`, `\\{catégorie\\}`, `\\{date\\}`; a variable with no value disappears along with its separator. Empty template: feature turned off.",
+	"classif_template": "Template",
+	"classif_date_format": "Date format",
+	"classif_date_format_help": "Date: `JJ` day, `MM` month, `MMMM` month in words, `AAAA` or `AA` year.",
+	"classif_save_template": "Save template",
+	"classif_suggest_template": "Suggest a template",
+	"classif_apply_existing": "Apply to existing documents ({count})",
+	"classif_measures_heading": "Measurements",
+	"classif_current_tier": "Current tier: {tier}.",
+	"classif_checks_total": "Confirmed checks: {checks}, of which {errors} with at least one correction ({rate}).",
+	"classif_checks_recent": "Since the last restart ({date}), over the last {checks}: {rate} with an error on a decisive field.",
+	"classif_pending": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "To check: {n} document.",
+				"p=*": "To check: {n} documents."
+			}
+		}
+	],
+	"classif_guard_heading": "Safeguard (since the last restart)",
+	"classif_checks": "Checks",
+	"classif_errors": "Errors",
+	"classif_missing": "Missing",
+	"classif_rate": "Rate",
+	"classif_decisive": "(decisive)",
+	"classif_decisive_minimum": "(decisive, {checks} of {min} checks minimum)",
+	"classif_all_time": "All time",
+	"classif_ai_level": "AI level",
+	"classif_values": "Values",
+	"classif_no_checks": "No confirmed checks yet.",
+	"ai_settings_invalid_budget": "Invalid monthly limit.",
+	"ai_settings_saved": "Settings saved.",
+	"ai_settings_reset_title": "Reset this month’s counter?",
+	"ai_settings_reset_message": "The limit starts again from zero for this month: new calls are possible and documents waiting for the AI are processed, in order of arrival. The actual spending stays in the history; the action is recorded in the audit log.",
+	"ai_settings_reset": "Reset",
+	"ai_settings_reset_done": "This month’s counter has been reset.",
+	"ai_settings_test_ok": "Connection successful: the key and the model are accepted.",
+	"ai_settings_intro": "After each new document is read (OCR), the AI suggests its category, correspondent, date, fields, tags and any split points, with a confidence level for each. Its suggestions are candidate values, like those of Gedeon and the arrival sources; the chosen value applies to the document, but only a person confirms it. The document’s status is calculated after the AI has replied.",
+	"ai_settings_capped": "**Monthly limit reached.** No more suggestions until the 1st of next month, unless you raise the limit below or reset this month’s counter. New documents stay “waiting for the AI” and will be processed in order of arrival.",
+	"ai_settings_provider": "Provider",
+	"ai_settings_enable": "Suggest AI filing for new documents",
+	"ai_settings_provider_soon": "{name} (coming soon)",
+	"ai_settings_model": "Model",
+	"ai_settings_model_option": "{label}: {input} / {output} per million tokens",
+	"ai_settings_key": "API key",
+	"ai_settings_key_keep": "API key (leave empty to keep it)",
+	"ai_settings_key_clear": "Delete the saved key",
+	"ai_settings_budget": "Monthly spending limit (dollars)",
+	"ai_settings_max_chars": "Maximum text sent per document (characters)",
+	"ai_settings_cost_help": "Estimated cost: about {cost} per document of this size; the limit is never exceeded (the maximum cost of a call is set aside before sending). Once it is reached, there are no more calls until the next month; an e-mail notifies the administrators. Entering 0 suspends all calls.",
+	"ai_settings_instructions": "Additional instructions (optional)",
+	"ai_settings_instructions_placeholder": "E.g. health insurance statements go in “Health”.",
+	"ai_settings_other_uses": "Other uses",
+	"ai_settings_reread_label": "AI re-read of pages (on request, one document at a time)",
+	"ai_settings_reread_help": "On the page of a badly read document, an editor can have selected pages re-read. **Exception: the image of these pages is sent to the provider** (1568 pixels at most, without the file’s metadata), never automatically.",
+	"ai_settings_backfill_label": "Suggest again in batches for unconfirmed documents (half price)",
+	"ai_settings_backfill_help": "Suggests filing for unconfirmed documents (migrated archive included), in batches processed by the provider within a few hours. Only the text is sent, as for new documents. Start it below, once enabled.",
+	"ai_settings_data_help": "What is sent for a suggestion: the text read from the document (truncated), its title and the list of your categories, fields, correspondents and tags. Never the file. The key is encrypted and is never shown again. Technical settings: effort “{effort}”, {tokens} response tokens at most.",
+	"ai_settings_last_change": "Last changed: {date}.",
+	"ai_settings_test": "Test connection",
+	"ai_settings_usage_heading": "Usage",
+	"ai_settings_this_month": "This month: {spent} of {budget}",
+	"ai_settings_reset_counter": "Reset this month’s counter",
+	"ai_settings_reset_info": "Counter reset on {date} ({amount} already spent that month, counted in the history).",
+	"ai_settings_month": "Month",
+	"ai_settings_calls": "Calls",
+	"ai_settings_failures": "Failures",
+	"ai_settings_input_tokens": "Input tokens",
+	"ai_settings_cache_tokens": "of which cache (written / read)",
+	"ai_settings_output_tokens": "Output tokens",
+	"ai_settings_estimated_cost": "Estimated cost",
+	"ai_settings_month_capped": "{month} (limit reached)",
+	"ai_settings_cost_note": "Cost calculated from the provider’s public prices; the provider’s invoice is authoritative.",
+	"ai_settings_no_calls": "No calls yet.",
+	"backfill_status_running": "in progress",
+	"backfill_status_paused": "paused",
+	"backfill_status_canceling": "cancelling",
+	"backfill_status_canceled": "cancelled",
+	"backfill_status_done": "completed",
+	"backfill_batch_preparing": "being prepared",
+	"backfill_batch_submitted": "with the provider",
+	"backfill_batch_ended": "ended, results to collect",
+	"backfill_batch_collected": "collected",
+	"backfill_heading": "Suggest again in batches",
+	"backfill_intro": "Unconfirmed documents that have text (migrated archive included), never confirmed documents. Each suggestion becomes AI candidate values, as for a new document, and the document’s status is recalculated. Batches of 100 documents, at half price, usually processed in under an hour, 24 hours at most.",
+	"backfill_last_run": "**Last backfill: {status}** (started on {date}).",
+	"backfill_progress": "{done} suggestion(s) for {total} document(s); {pending} waiting, {submitted} with the provider, {failed} failed.",
+	"backfill_progress_skipped": "{done} suggestion(s) for {total} document(s); {pending} waiting, {submitted} with the provider, {failed} failed, {skipped} skipped.",
+	"backfill_cost": "Cost: {cost}.",
+	"backfill_resume": "Resume",
+	"backfill_cancel": "Cancel backfill",
+	"backfill_see_failures": "View failures",
+	"backfill_see_failures_manual": "View the {count} failure(s), to file by hand",
+	"backfill_batches": "Batches ({count})",
+	"backfill_batch_line": "{date}: {count} request(s), {status}",
+	"backfill_batch_counts": "({succeeded} succeeded, {errored} with errors, {expired} expired)",
+	"backfill_new_run": "New backfill",
+	"backfill_without_category": "Without a category only",
+	"backfill_without_correspondent": "Without a correspondent only",
+	"backfill_date_from": "Document date from",
+	"backfill_date_to": "to",
+	"backfill_include_proposed": "Also include documents that already have suggestions",
+	"backfill_estimate": "Estimate",
+	"backfill_preview": "{documents} document(s), {batches} batch(es), with {provider} ({model}).",
+	"backfill_preview_cost": "Likely cost: {estimated}; at most {maximum} (batch rate, half price).",
+	"backfill_preview_limit": "The maximum cost of each batch is set aside from the monthly limit; if the limit does not allow it, the backfill pauses.",
+	"backfill_start": "Start backfill",
+	"semantic_state_missing": "not downloaded yet",
+	"semantic_state_downloading": "downloading (about 250 MB)",
+	"semantic_state_ready": "ready",
+	"semantic_state_error": "unavailable",
+	"semantic_intro": "Semantic search also finds documents that do not contain the words you search for (“power bill” finds an electricity invoice). It adds to full-text search without replacing it. The model runs on this server: no text leaves the machine.",
+	"semantic_disabled": "**Turned off.** To turn it on, add `enabled = true` to the `[semantic]` section of the configuration (or `GEDEON_SEMANTIC__ENABLED=true`), then restart the server and the worker. The model is downloaded once (about 250 MB) and uses about 400 MB of memory in the worker.",
+	"semantic_model": "Model",
+	"semantic_state_after_model": ": {state}",
+	"semantic_waiting_worker": "waiting for the worker",
+	"semantic_since": "(since {date})",
+	"semantic_progress": "{done} of {total} processed ({percent}%)",
+	"semantic_failed": "{count} failed (retried the next day, or as soon as the text changes)",
+	"semantic_slow": "The worker processes documents when it has nothing more urgent to do (about 2 seconds per page of text on two processors). Recent documents go first; those not yet processed can still be found by full-text search.",
+	"sources_saved": "Source saved.",
+	"sources_run_requested_notice": "Check of “{name}” requested: it will run within a few seconds.",
+	"sources_delete_title": "Delete the source?",
+	"sources_delete_message": "The source “{name}” will no longer be checked. Documents already imported are kept.",
+	"sources_summary_folder": "Folder {path}",
+	"sources_every_seconds": "every {n} s",
+	"sources_every_minutes": "every {n} min",
+	"sources_every_hours": "every {n} h",
+	"sources_count_imported": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} imported",
+				"p=*": "{n} imported"
+			}
+		}
+	],
+	"sources_count_duplicates": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} duplicate",
+				"p=*": "{n} duplicates"
+			}
+		}
+	],
+	"sources_count_rejected": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} rejected",
+				"p=*": "{n} rejected"
+			}
+		}
+	],
+	"sources_count_ignored": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} ignored",
+				"p=*": "{n} ignored"
+			}
+		}
+	],
+	"sources_nothing_new": "nothing new",
+	"sources_intro": "Sources automatically add documents to “To file”. A **watched folder** is a subfolder of the root set in the configuration (`sources.watch_root`, `/inbox` in Docker), fed for example by a scanner’s FTP. A **mailbox** is checked over encrypted IMAP (TLS): only attachments from allowed senders are imported.",
+	"sources_edit_title": "Edit source",
+	"sources_new_folder": "New watched folder",
+	"sources_new_mailbox": "New mailbox",
+	"sources_name_placeholder": "e.g. Office scanner",
+	"sources_interval": "Check interval (minutes)",
+	"sources_path": "Subfolder (relative to the watched folders root)",
+	"sources_path_placeholder": "e.g. scanner",
+	"sources_folder_help": "A file is imported once it has been fully written, then removed from the folder. Duplicates go to `doublons/`, rejected files to `erreurs/`, with a `.erreur.txt` file explaining why.",
+	"sources_imap_server": "IMAP server",
+	"sources_host_placeholder": "imap.example.ch",
+	"sources_port": "Port (TLS)",
+	"sources_password_keep": "(leave empty to keep it)",
+	"sources_password_placeholder": "app password recommended",
+	"sources_mailbox": "Folder to check",
+	"sources_senders": "Allowed senders (one per line: full address or `@domain.ch`)",
+	"sources_senders_placeholder": "scanner@example.ch\n@my-bank.ch",
+	"sources_after": "After import",
+	"sources_after_move": "Move the message",
+	"sources_after_mark_read": "Mark as read",
+	"sources_after_delete": "Delete the message",
+	"sources_move_to": "Destination folder",
+	"sources_trusted_server": "Trusted server (optional)",
+	"sources_trusted_placeholder": "e.g. mx.example.ch",
+	"sources_trusted_help": "The identifier your mail server writes at the start of the `Authentication-Results` header, e.g. `mx.example.ch`. Recommended: only this server’s verdict (SPF, DKIM, DMARC) is then taken into account. Empty: the message’s first header is authoritative.",
+	"sources_require_auth": "Require a sender authenticated by the receiving server",
+	"sources_require_auth_help": "Recommended. Only messages authenticated for their sender’s domain (DMARC, or aligned SPF or DKIM) are imported. Untick if a legitimate sender is rejected as “not authenticated”: only explicit failures are then rejected, and the list of allowed senders remains the only protection against a forged address.",
+	"sources_keep_body": "Also keep the message text (text file attached to the document)",
+	"sources_unread_help": "Only unread messages are checked. Those from senders who are not allowed are marked as read and reported below, never imported. The password is encrypted and never shown again.",
+	"sources_tags": "Tags added to incoming documents",
+	"sources_active": "Active",
+	"sources_badge_folder": "Folder",
+	"sources_badge_email": "E-mail",
+	"sources_inactive": "inactive",
+	"sources_run_pending": "Check requested…",
+	"sources_run_now": "Check now",
+	"sources_last_failed": "Last check failed ({date}): {error}",
+	"sources_last_ok": "Last check on {date}: {report}.",
+	"sources_never_run": "Not checked yet.",
+	"sources_details": "Details ({n})",
+	"sources_empty": "No sources.",
+	"mail_saved": "Settings saved.",
+	"mail_test_sent": "Test e-mail sent to {recipients}.",
+	"mail_server_title": "Outgoing server (SMTP)",
+	"mail_server_help": "Used to send documents by e-mail and for administrator alerts (failed backup, failing source), sent to the e-mail address of their account. The connection is always encrypted.",
+	"mail_server": "Server",
+	"mail_host_placeholder": "smtp.example.ch",
+	"mail_port": "Port",
+	"mail_encryption": "Encryption",
+	"mail_tls_implicit": "TLS from the start of the connection (port 465)",
+	"mail_tls_starttls": "STARTTLS required (port 587)",
+	"mail_from_address": "Sender address",
+	"mail_from_placeholder": "ged@example.ch",
+	"mail_from_name": "Display name",
+	"mail_username": "Username (empty: no authentication)",
+	"mail_password_keep": "(leave empty to keep it)",
+	"mail_password_placeholder": "app password recommended",
+	"mail_max_size": "Maximum size of one e-mail (MB, attachments before encoding)",
+	"mail_size_help": "Attachments grow by about a third in transit: 15 MB gives a message of about 20 MB, which most servers accept. The password is encrypted and never shown again.",
+	"mail_updated": "Last changed: {date}.",
+	"mail_test_title": "Test e-mail",
+	"mail_test_unconfigured": "Save the server and sender address first.",
+	"mail_test_placeholder": "Recipient (empty: your account’s address)",
+	"mail_test_recipient": "Test e-mail recipient",
+	"mail_test_send": "Send a test e-mail",
+	"backup_requested": "Backup requested: it starts in less than a minute.",
+	"backup_title": "Backups",
+	"backup_no_key": "No backups: no age public key is configured (`backup.recipients`).",
+	"backup_daily_at": "Every day at {time}",
+	"backup_not_scheduled": "No backup scheduled (`backup.time`)",
+	"backup_encrypted": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "encrypted for {n} age key",
+				"p=*": "encrypted for {n} age keys"
+			}
+		}
+	],
+	"backup_kept": "kept: {daily} daily, {weekly} weekly, {monthly} monthly",
+	"backup_folder": "Folder:",
+	"backup_folder_note": "(to be copied off the server, for example with rclone).",
+	"backup_last_ok": "Last success",
+	"backup_never": "never",
+	"backup_last_failure": "Last failure",
+	"backup_failure": "{date}: {error}",
+	"backup_stale": "No successful backup for more than two days.",
+	"backup_pending": "Backup pending…",
+	"backup_now": "Back up now",
+	"backup_archives": "Available archives",
+	"backup_unreadable": "The backup folder cannot be read by the web server.",
+	"backup_no_archive": "No archives.",
+	"backup_restore": "Restoring: `gedeon restore --identity <private key> <archive>` in a fresh installation (see docs/sauvegarde.md). The private key must never be on this server.",
+	"reread_percent": "{n}%",
+	"reread_requested": "Re-read requested: the new text will appear here for you to confirm.",
+	"reread_applied": "Re-read text applied: search and classification now use it.",
+	"reread_reverted": "Tesseract text restored.",
+	"reread_title": "Text reading",
+	"reread_doubtful_badge": "doubtful reading",
+	"reread_doubtful": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "One page seems badly read (estimated without AI: share of plausible words).",
+				"p=*": "{n} pages seem badly read (estimated without AI: share of plausible words)."
+			}
+		}
+	],
+	"reread_running": "AI re-read in progress…",
+	"reread_failed": "Re-read without a result: {error}",
+	"reread_review_title": "Re-read text, to confirm",
+	"reread_review_help": "Compare with the text read by Tesseract; only ticked pages will replace that text (search, classification). The PDF is not changed. Cost: {cost}.",
+	"reread_missing": "Missing from the AI response: page(s) {pages}. Not re-read, so the Tesseract text is kept; run another re-read if needed.",
+	"reread_page_missing": "Page {n}: missing from the response, not re-read",
+	"reread_page": "Page {n}",
+	"reread_no_text": "(no text)",
+	"reread_by_ai": "Re-read by AI",
+	"reread_not_in_response": "(missing from the response)",
+	"reread_apply": "Apply the re-read text",
+	"reread_discard": "Discard",
+	"reread_open": "Have AI re-read…",
+	"reread_choose_help": "Choose the pages ({max} at most). Nothing is sent without your confirmation.",
+	"reread_choose_doubtful": "Choose the doubtful pages",
+	"reread_no_image": "No image for this file",
+	"reread_done_badge": "re-read",
+	"reread_leaving": "**Images of {n} page(s) will leave your instance** to be read by {provider} ({model}): {size} in total, without the file’s metadata. The text read from the document and your filing catalogue are sent too.",
+	"reread_cost": "Likely cost: {estimated}; at most {max} (reserved from the monthly limit).",
+	"reread_page_notes": "Page {n}: {notes}",
+	"reread_notes_separator": "; ",
+	"reread_warnings_separator": "; ",
+	"reread_send": "Send for re-reading",
+	"reread_ask_pages": "Have AI re-read {n} page(s)",
+	"reread_ask_no_page": "Have AI re-read page(s)",
+	"reread_pages_done": "Re-read pages: {pages}.",
+	"reread_revert": "Revert to the Tesseract text",
+	"email_too_many": "{max} recipients at most.",
+	"email_sent_title": "E-mail sent",
+	"email_sent": [
+		{
+			"declarations": [
+				"input n",
+				"input size",
+				"input recipients",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} file ({size}) sent to {recipients}.",
+				"p=*": "{n} files ({size}) sent to {recipients}."
+			}
+		}
+	],
+	"email_title": "Send by e-mail",
+	"email_attached_folder": "Documents in the folder, as attachments.",
+	"email_attached_count": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document, as an attachment.",
+				"p=*": "{n} documents, as attachments."
+			}
+		}
+	],
+	"email_recipients": "Recipients (one address per line or separated by commas, {max} at most)",
+	"email_recipient_placeholder": "name@example.ch",
+	"email_subject": "Subject",
+	"email_message": "Message",
+	"email_files": "Files",
+	"email_originals": "Originals",
+	"email_ocr_pdf": "PDF with text (OCR) when available",
+	"email_sending": "Sending…",
+	"email_send": "Send",
+	"qrpay_title": "Payment QR code",
+	"qrpay_help": "Scan this code with your bank’s app. You check and sign the payment in the app; Gedeon sends nothing to the bank.",
+	"qrpay_unverified": "Gedeon has not checked the creditor’s account.",
+	"qrpay_caution": "These details come from the bill itself: before paying, compare the account with that on an earlier bill, or ask the creditor for it through a channel you know.",
+	"qrpay_alt": "Payment QR code of the bill",
+	"qrpay_creditor": "Creditor",
+	"qrpay_account": "Account",
+	"qrpay_amount": "Amount",
+	"qrpay_open_amount": "open ({currency}), to be entered in the app",
+	"qrpay_reference": "Reference",
+	"doc_deadlines_title": "Deadlines",
+	"doc_deadlines_date": ": {date}",
+	"doc_deadlines_done_on": "done on {date}",
+	"doc_deadlines_postponed": "postponed, originally due {date}",
+	"doc_deadlines_reminder": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "reminder {n} day before",
+				"p=*": "reminder {n} days before"
+			}
+		}
+	],
+	"doc_deadlines_reopen": "Reopen",
+	"doc_deadlines_undo_postpone": "Cancel postponement",
+	"doc_deadlines_mark_done": "Mark as done",
+	"doc_deadlines_postpone_to": "Postpone to",
+	"doc_deadlines_postpone": "Postpone",
+	"doc_deadlines_postpone_open": "Postpone…",
+	"doc_percent": "{n}%",
+	"doc_processing_done": "Processing finished: new suggestions are available.",
+	"doc_processing_restarted": "Processing restarted.",
+	"doc_confirmed": "Document confirmed.",
+	"doc_changes_saved": "Changes saved.",
+	"doc_returned": "Document sent back to be filed.",
+	"doc_ai_received_dirty": "AI suggestion received: save or discard your changes to see it.",
+	"doc_ai_received": "AI suggestion received (estimated cost {cost}): check the marked fields before saving.",
+	"doc_detach_title": "Detach the file?",
+	"doc_detach_message": "“{name}” will become a separate document, to be filed on its own.",
+	"doc_detach": "Detach",
+	"doc_detached": "File detached: new document “{title}”.",
+	"doc_merge_title": "Merge the documents?",
+	"doc_merge_message": "The files, tags, folders and notes of “{title}” will be moved into this document, then “{title}” will be deleted. Its category and fields are not carried over.",
+	"doc_merge": "Merge",
+	"doc_merged": "“{title}” has been merged into this document.",
+	"doc_new_correspondent": "New correspondent",
+	"doc_correspondent_placeholder": "e.g. Cantonal Bank",
+	"doc_duplicate": "{name}: already in “{title}”",
+	"doc_rejected_file": "{name}: {reason}",
+	"doc_remove_file_title": "Remove the file?",
+	"doc_remove_file_message": "“{name}” will be removed from this document and moved to the trash as a separate document.",
+	"doc_file_removed": "File removed and moved to the trash.",
+	"doc_title_generated": "Title generated from the template.",
+	"doc_trash_title": "Move to trash?",
+	"doc_trash_message": "The document can be restored for as long as the trash keeps it.",
+	"doc_trash": "Move to trash",
+	"doc_trashed": "Document moved to the trash.",
+	"doc_purge_title": "Delete permanently?",
+	"doc_purge_message": "The document and its files will be erased. This cannot be undone.",
+	"doc_purge": "Delete permanently",
+	"doc_added_to_folder": "Document added to the folder.",
+	"doc_link_added": "Link added.",
+	"doc_mode_filing": "Filing",
+	"doc_mode_check": "Check",
+	"doc_queue_unconfirmed": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} unconfirmed document",
+				"p=*": "{n} unconfirmed documents"
+			}
+		}
+	],
+	"doc_queue_sample": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document to check",
+				"p=*": "{n} documents to check"
+			}
+		}
+	],
+	"doc_skip": "Skip",
+	"doc_quit": "Exit",
+	"doc_back": "← Documents",
+	"doc_in_trash_since": "This document has been in the trash since {date}.",
+	"doc_restored": "Document restored.",
+	"doc_restore": "Restore",
+	"doc_full_size": "Open at full size",
+	"doc_preview_reduced": "Reduced preview: the browser cannot display this format. Download the original to see all of it.",
+	"doc_preview_preparing": "Preparing preview…",
+	"doc_preview_unavailable": "No preview for this file type.",
+	"doc_open_tab": "Open in a tab",
+	"doc_download_original": "Download the original",
+	"doc_download_pdf": "Download the PDF version",
+	"doc_download_ocr": "Download the OCR version (PDF)",
+	"doc_all_files_zip": "All files (ZIP)",
+	"doc_send_email": "Send by e-mail…",
+	"doc_page_count": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} page",
+				"p=*": "{n} pages"
+			}
+		}
+	],
+	"doc_show_payment_qr": "Show the payment QR code",
+	"doc_processing": "Processing (text, OCR, suggestions)… This page updates by itself.",
+	"doc_processing_failed": "Processing failed:",
+	"doc_after_name": ": {detail}",
+	"doc_reprocess": "Run processing again",
+	"doc_split_proposed": "This file seems to contain several documents: a split is suggested after page {pages} (AI suggestion).",
+	"doc_view_split": "View the split…",
+	"doc_ai_pending": "Waiting for the AI: the document status will be worked out after its suggestion. If the monthly limit is reached, the document is picked up again as soon as there is room.",
+	"doc_ai_failed": "No AI suggestion possible",
+	"doc_ai_failed_detail": ": {error}. To be filed by hand.",
+	"doc_ai_failed_confirmed": "Check the filing, then save: the failure is then considered dealt with. To ask for another suggestion, first send the document back to be filed.",
+	"doc_ai_running": "Asking for a suggestion…",
+	"doc_ai_suggest": "Get an AI filing suggestion",
+	"doc_title_proposal": "Title from the template: “{title}”",
+	"doc_applied_on_confirm": "(applied on confirmation)",
+	"doc_apply_title": "Apply this title",
+	"doc_date": "Document date",
+	"doc_new": "New",
+	"doc_remove_tag": "Remove {name}",
+	"doc_tag_placeholder": "Add a tag (Enter to create)",
+	"doc_notes": "Notes",
+	"doc_shortcut_validate": "Ctrl+Enter",
+	"doc_qr_bill": "QR-bill",
+	"doc_qr_creditor": "Creditor",
+	"doc_qr_account": "Account",
+	"doc_qr_amount": "Amount",
+	"doc_qr_open_amount": "open",
+	"doc_qr_reference": "Reference",
+	"doc_qr_message": "Message",
+	"doc_qr_payable_by": "Payable by",
+	"doc_qr_rejected": "No payment QR code: the code on this bill is not valid (amount, IBAN or characters). Check it on the document before paying.",
+	"doc_qr_reprocess": "Run processing on the document again to show the payment QR code (the bill was read by an earlier version).",
+	"doc_qr_unread": "A payment part was found, but its QR code could not be read: no payment data and no payment QR code. Check the amount and the creditor, and pay using the original document.",
+	"doc_extracted_text": [
+		{
+			"declarations": [
+				"input n",
+				"input count",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "Extracted text ({count} character)",
+				"p=*": "Extracted text ({count} characters)"
+			}
+		}
+	],
+	"doc_files": "Files",
+	"doc_error_badge": "error",
+	"doc_add_files": "Add files",
+	"doc_ai_privacy": "The text read from the document (truncated) is sent to {provider}, never the file.",
+	"doc_split": "Split…",
+	"doc_merge_placeholder": "Merge with another document (title)…",
+	"doc_open_folder": "Open the folder",
+	"doc_removed_from_folder": "Removed from the folder.",
+	"doc_folder_load_failed": "Could not load the folder.",
+	"doc_folder_empty": "No other document in this folder.",
+	"doc_this_document": "(this document)",
+	"doc_no_folder": "Not in any folder.",
+	"doc_folder": "Folder",
+	"doc_add_to_folder": "Add to a folder…",
+	"doc_shipment": "Same shipment",
+	"doc_shipment_help": "Documents received or sent with this one, whatever their folders.",
+	"doc_removed_from_shipment": "Removed from the shipment.",
+	"doc_leave_shipment": "Remove this document from the shipment",
+	"doc_linked": "Linked documents",
+	"doc_link_removed": "Link removed.",
+	"doc_no_link": "No links.",
+	"doc_link_placeholder": "Link to a document (title)…",
+	"doc_meta": "Added {created} · modified {updated} · source: {source}",
+	"doc_origin": "{system} no. {ids}",
+	"split_page": "p. {a}",
+	"split_page_range": "pp. {a}–{b}",
+	"split_title": "Split the document",
+	"split_help": "Click between two pages to add a cut (✂). Each part will become a separate document; the original goes to the trash. The parts form a shipment: each document page shows the others in the same shipment.",
+	"split_page_alt": "Page {n}",
+	"split_remove_cut_after": "Remove the cut after page {n}",
+	"split_cut_after": "Cut after page {n}",
+	"split_remove_cut": "Remove the cut",
+	"split_cut_here": "Cut here",
+	"split_summary": [
+		{
+			"declarations": [
+				"input n",
+				"input parts",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document: {parts}",
+				"p=*": "{n} documents: {parts}"
+			}
+		}
+	],
+	"split_busy": "Splitting…",
+	"split_submit": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "Split into {n} document",
+				"p=*": "Split into {n} documents"
+			}
+		}
+	],
+	"dropzone_label": "Drop files",
+	"dropzone_uploading": "Uploading…",
+	"dropzone_drop_or": "Drag files here or",
+	"dropzone_choose": "choose them",
+	"dropzone_formats": "PDF, photos (JPEG, PNG, HEIC…), TIFF, TXT, DOCX, ODT",
+	"dropzone_single": "Combine all files into one document",
+	"dropzone_added": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document added.",
+				"p=*": "{n} documents added."
+			}
+		}
+	],
+	"dropzone_file_now": "File now",
+	"dropzone_see_unconfirmed": "View unconfirmed documents",
+	"dropzone_exists": "already exists:",
+	"dropzone_in_trash": "(in the trash)",
+	"dropzone_after_name": ": {reason}"
+}
