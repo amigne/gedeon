@@ -55,14 +55,7 @@ mod tests {
     #[test]
     fn image_couverte_de_reperes() {
         // Des milliers de carrés d'angle, sans code : examen borné, rien de lu.
-        let ring = |a: u32| a == 0 || a == 6;
-        let img = image::GrayImage::from_fn(960, 960, |x, y| {
-            let (x, y) = (x / 3 % 8, y / 3 % 8);
-            let dark = x < 7
-                && y < 7
-                && (ring(x) || ring(y) || (2..5).contains(&x) && (2..5).contains(&y));
-            image::Luma([if dark { 0 } else { 255 }])
-        });
+        let img = crate::qrguard::tests::covered(960, 3);
         assert!(find(img, |g| g.decode().ok()).is_none());
         // Trop petite pour contenir un code.
         assert!(find(image::GrayImage::new(1, 1), |g| g.decode().ok()).is_none());

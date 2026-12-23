@@ -29,6 +29,7 @@ pub mod plaintext;
 pub mod processing;
 pub mod qrbill;
 pub mod qrdraw;
+mod qrguard;
 mod qrlocate;
 pub mod quality;
 pub mod rebuild;

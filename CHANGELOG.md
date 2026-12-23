@@ -29,6 +29,12 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Un très long texte fait de mots tous différents ne fait plus échouer l'indexation du
   document : seul son début est cherchable (issue #132).
 
+### Sécurité
+
+- QR-factures : une image piégée, couverte de repères de QR-code, ne bloque plus le
+  traitement des documents. La lecture du code s'arrête après quelques secondes par page
+  (issue #139).
+
 ## [0.0.5] - 2026-12-23
 
 ### Remarques de mise à jour

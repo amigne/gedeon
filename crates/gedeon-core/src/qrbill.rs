@@ -9,8 +9,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::qrdraw::{self, Drawing, Symbol};
-use crate::qrlocate;
 use crate::text::fold;
+use crate::{qrguard, qrlocate};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Party {
@@ -217,16 +217,13 @@ pub fn decode_image(path: &Path) -> Option<QrBill> {
 }
 
 /// Cherche une QR-facture avec `rqrr`, puis avec `rxing` s'il n'en rend aucune
-/// (issue #136).
+/// (issue #136). Les deux lectures sont bornées en temps (issue #139).
 pub fn decode_luma(img: image::GrayImage) -> Option<QrBill> {
-    let mut prepared = rqrr::PreparedImage::prepare(img.clone());
-    let found = prepared.detect_grids().iter().find_map(read_grid);
-    drop(prepared);
-    found.or_else(|| qrlocate::find(img, read_grid))
+    qrguard::find(img.clone(), read_grid).or_else(|| qrlocate::find(img, read_grid))
 }
 
 /// QR-facture d'un code repéré, avec son dessin si le contenu permet de payer.
-fn read_grid<G: rqrr::BitGrid>(g: &rqrr::Grid<G>) -> Option<QrBill> {
+fn read_grid(g: &rqrr::Grid<rqrr::SimpleGrid>) -> Option<QrBill> {
     let (meta, content) = g.decode().ok()?;
     let mut bill = parse(&content)?;
     if bill.payload.is_some() {
