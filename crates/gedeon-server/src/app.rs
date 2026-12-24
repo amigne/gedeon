@@ -111,6 +111,7 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         .merge(routes::ai::router())
         .merge(routes::deadlines::router())
         .fallback(api_not_found)
+        .layer(axum::middleware::from_fn(to_completion))
         // Les réponses de l'API contiennent des données personnelles : jamais en cache.
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
@@ -166,6 +167,29 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         "same-origin",
     ))
     .layer(TraceLayer::new_for_http())
+}
+
+/// Mène à son terme une requête de modification, même si le client coupe la connexion ou
+/// si le délai de réponse est dépassé : un e-mail parti est toujours journalisé et compté,
+/// un dossier de travail toujours supprimé (issues #143 et #144). Une lecture, elle, peut
+/// être abandonnée.
+async fn to_completion(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::Method;
+    use axum::response::IntoResponse;
+    use tracing::Instrument;
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        return next.run(req).await;
+    }
+    match tokio::spawn(next.run(req).in_current_span()).await {
+        Ok(res) => res,
+        Err(e) => {
+            tracing::error!(erreur = %e, "requête interrompue");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 fn security_header(name: HeaderName, value: &str) -> SetResponseHeaderLayer<HeaderValue> {
