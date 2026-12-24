@@ -788,6 +788,12 @@ pub async fn merge_correspondents(
     .bind(target)
     .execute(&mut *tx)
     .await?;
+    // Règles de classement : elles proposent désormais la cible (issue #153).
+    sqlx::query("UPDATE rules SET correspondent_id = $2 WHERE correspondent_id = $1")
+        .bind(source)
+        .bind(target)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM correspondents WHERE id = $1")
         .bind(source)
         .execute(&mut *tx)
