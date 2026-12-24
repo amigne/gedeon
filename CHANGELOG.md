@@ -53,6 +53,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Changement de mot de passe : le mot de passe et la fermeture des sessions sont
   enregistrés ensemble. Une connexion en cours avec l'ancien mot de passe est refusée
   (issue #165).
+- CI : l'audit des dépendances de l'interface porte sur toutes les dépendances ; il n'en
+  contrôlait aucune (issue #184).
 
 ## [0.0.6] - 2026-12-24
 
