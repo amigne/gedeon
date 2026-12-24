@@ -822,106 +822,6 @@ async fn unlink(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Exemple fictif conforme aux directives SIX.
-    const QR_SAMPLE: &str = "SPC\r\n0200\r\n1\r\nCH44 3199 9123 0008 8901 2\r\nS\r\nRobert Schneider AG\r\nRue du Lac\r\n1268\r\n2501\r\nBiel\r\nCH\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n1949.75\r\nCHF\r\nS\r\nPia-Maria Rutschmann-Schnyder\r\nGrosse Marktgasse\r\n28\r\n9400\r\nRorschach\r\nCH\r\nQRR\r\n210000000003139471430009017\r\nOrdre du 15.10.2020\r\nEPD\r\n//S1/10/1234/11/201021/30/102673386/32/7.7/40/0:30\r\n";
-
-    /// Rastérise le SVG produit par `payment_svg` (modules, puis carrés de la croix).
-    fn rasterize(svg: &str, scale: u32) -> image::GrayImage {
-        let attr = |tag: &str, name: &str| -> f64 {
-            let start = tag.find(&format!(" {name}=\"")).unwrap() + name.len() + 3;
-            tag[start..start + tag[start..].find('"').unwrap()]
-                .parse()
-                .unwrap()
-        };
-        let size = svg.split("viewBox=\"0 0 ").nth(1).unwrap();
-        let size: u32 = size[..size.find(' ').unwrap()].parse().unwrap();
-        let mut img = image::GrayImage::from_pixel(size * scale, size * scale, image::Luma([255]));
-        let mut fill = |x: f64, y: f64, w: f64, h: f64, v: u8| {
-            let s = f64::from(scale);
-            for py in (y * s).round() as u32..((y + h) * s).round() as u32 {
-                for px in (x * s).round() as u32..((x + w) * s).round() as u32 {
-                    img.put_pixel(px, py, image::Luma([v]));
-                }
-            }
-        };
-        let path = svg.split(" d=\"").nth(1).unwrap();
-        for m in path[..path.find('"').unwrap()].split('M').skip(1) {
-            let xy = m.trim_end_matches("h1v1h-1z");
-            let (x, y) = xy.split_once(' ').unwrap();
-            fill(x.parse().unwrap(), y.parse().unwrap(), 1.0, 1.0, 0);
-        }
-        for tag in svg.split("<rect").skip(2) {
-            let v = if tag.contains("#000") { 0 } else { 255 };
-            fill(
-                attr(tag, "x"),
-                attr(tag, "y"),
-                attr(tag, "width"),
-                attr(tag, "height"),
-                v,
-            );
-        }
-        img
-    }
-
-    #[test]
-    fn qr_de_paiement_identique_a_la_facture() {
-        let read = gedeon_core::qrbill::parse(QR_SAMPLE).unwrap();
-        let svg = payment_svg(&gedeon_core::qrbill::payment_symbol(&read).unwrap());
-        assert_eq!(
-            svg.matches("<rect").count(),
-            5,
-            "fond, croix (2 carrés, 2 barres)"
-        );
-        let bill = gedeon_core::qrbill::decode_luma(rasterize(&svg, 6))
-            .expect("le code redessiné, croix comprise, se lit");
-        assert_eq!(bill.payload.as_deref(), Some(QR_SAMPLE));
-        assert_eq!(bill.creditor.name, "Robert Schneider AG");
-        // Code d'un autre émetteur (plus grand, autre masque, autre découpage), lu sur une
-        // image avec sa croix : redessiné à l'identique (issue #115).
-        let v = qrcode::Version::Normal(15);
-        let mut bits = qrcode::bits::Bits::new(v);
-        bits.push_byte_data(QR_SAMPLE.as_bytes()).unwrap();
-        bits.push_terminator(qrcode::EcLevel::M).unwrap();
-        let other = qrcode::QrCode::with_bits(bits, qrcode::EcLevel::M).unwrap();
-        let original = payment_svg(&gedeon_core::qrdraw::Symbol {
-            width: other.width(),
-            dark: other
-                .to_colors()
-                .iter()
-                .map(|c| *c == qrcode::Color::Dark)
-                .collect(),
-        });
-        assert_ne!(original, svg);
-        let bill = gedeon_core::qrbill::decode_luma(rasterize(&original, 6)).unwrap();
-        assert!(bill.drawing.is_some());
-        let again = payment_svg(&gedeon_core::qrbill::payment_symbol(&bill).unwrap());
-        assert!(again == original, "même dessin, module pour module");
-    }
-
-    #[test]
-    fn nom_de_fichier_encode() {
-        let h = disposition("inline", "01-Été \"x\".pdf");
-        let s = h.to_str().unwrap();
-        assert!(s.starts_with("inline; filename=\"01-_t_ _x_.pdf\""), "{s}");
-        assert!(
-            s.contains("filename*=UTF-8''01-%C3%89t%C3%A9%20%22x%22.pdf"),
-            "{s}"
-        );
-        // Retours à la ligne et points-virgules : neutralisés (pas d'injection d'en-tête).
-        let h = disposition("attachment", "a\r\nSet-Cookie: x=1; b.pdf");
-        let s = h.to_str().unwrap();
-        assert!(!s.contains('\r') && !s.contains('\n'), "{s}");
-        assert!(
-            s.starts_with("attachment; filename=\"a__Set-Cookie_ x_1_ b.pdf\""),
-            "{s}"
-        );
-    }
-}
-
 // --- Téléchargement groupé ----------------------------------------------------
 
 /// Nombre maximal de documents dans une sélection passée par l'URL.
@@ -1040,4 +940,104 @@ pub(crate) async fn serve_archive(
     );
     file_security_headers(h, false);
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exemple fictif conforme aux directives SIX.
+    const QR_SAMPLE: &str = "SPC\r\n0200\r\n1\r\nCH44 3199 9123 0008 8901 2\r\nS\r\nRobert Schneider AG\r\nRue du Lac\r\n1268\r\n2501\r\nBiel\r\nCH\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n1949.75\r\nCHF\r\nS\r\nPia-Maria Rutschmann-Schnyder\r\nGrosse Marktgasse\r\n28\r\n9400\r\nRorschach\r\nCH\r\nQRR\r\n210000000003139471430009017\r\nOrdre du 15.10.2020\r\nEPD\r\n//S1/10/1234/11/201021/30/102673386/32/7.7/40/0:30\r\n";
+
+    /// Rastérise le SVG produit par `payment_svg` (modules, puis carrés de la croix).
+    fn rasterize(svg: &str, scale: u32) -> image::GrayImage {
+        let attr = |tag: &str, name: &str| -> f64 {
+            let start = tag.find(&format!(" {name}=\"")).unwrap() + name.len() + 3;
+            tag[start..start + tag[start..].find('"').unwrap()]
+                .parse()
+                .unwrap()
+        };
+        let size = svg.split("viewBox=\"0 0 ").nth(1).unwrap();
+        let size: u32 = size[..size.find(' ').unwrap()].parse().unwrap();
+        let mut img = image::GrayImage::from_pixel(size * scale, size * scale, image::Luma([255]));
+        let mut fill = |x: f64, y: f64, w: f64, h: f64, v: u8| {
+            let s = f64::from(scale);
+            for py in (y * s).round() as u32..((y + h) * s).round() as u32 {
+                for px in (x * s).round() as u32..((x + w) * s).round() as u32 {
+                    img.put_pixel(px, py, image::Luma([v]));
+                }
+            }
+        };
+        let path = svg.split(" d=\"").nth(1).unwrap();
+        for m in path[..path.find('"').unwrap()].split('M').skip(1) {
+            let xy = m.trim_end_matches("h1v1h-1z");
+            let (x, y) = xy.split_once(' ').unwrap();
+            fill(x.parse().unwrap(), y.parse().unwrap(), 1.0, 1.0, 0);
+        }
+        for tag in svg.split("<rect").skip(2) {
+            let v = if tag.contains("#000") { 0 } else { 255 };
+            fill(
+                attr(tag, "x"),
+                attr(tag, "y"),
+                attr(tag, "width"),
+                attr(tag, "height"),
+                v,
+            );
+        }
+        img
+    }
+
+    #[test]
+    fn qr_de_paiement_identique_a_la_facture() {
+        let read = gedeon_core::qrbill::parse(QR_SAMPLE).unwrap();
+        let svg = payment_svg(&gedeon_core::qrbill::payment_symbol(&read).unwrap());
+        assert_eq!(
+            svg.matches("<rect").count(),
+            5,
+            "fond, croix (2 carrés, 2 barres)"
+        );
+        let bill = gedeon_core::qrbill::decode_luma(rasterize(&svg, 6))
+            .expect("le code redessiné, croix comprise, se lit");
+        assert_eq!(bill.payload.as_deref(), Some(QR_SAMPLE));
+        assert_eq!(bill.creditor.name, "Robert Schneider AG");
+        // Code d'un autre émetteur (plus grand, autre masque, autre découpage), lu sur une
+        // image avec sa croix : redessiné à l'identique (issue #115).
+        let v = qrcode::Version::Normal(15);
+        let mut bits = qrcode::bits::Bits::new(v);
+        bits.push_byte_data(QR_SAMPLE.as_bytes()).unwrap();
+        bits.push_terminator(qrcode::EcLevel::M).unwrap();
+        let other = qrcode::QrCode::with_bits(bits, qrcode::EcLevel::M).unwrap();
+        let original = payment_svg(&gedeon_core::qrdraw::Symbol {
+            width: other.width(),
+            dark: other
+                .to_colors()
+                .iter()
+                .map(|c| *c == qrcode::Color::Dark)
+                .collect(),
+        });
+        assert_ne!(original, svg);
+        let bill = gedeon_core::qrbill::decode_luma(rasterize(&original, 6)).unwrap();
+        assert!(bill.drawing.is_some());
+        let again = payment_svg(&gedeon_core::qrbill::payment_symbol(&bill).unwrap());
+        assert!(again == original, "même dessin, module pour module");
+    }
+
+    #[test]
+    fn nom_de_fichier_encode() {
+        let h = disposition("inline", "01-Été \"x\".pdf");
+        let s = h.to_str().unwrap();
+        assert!(s.starts_with("inline; filename=\"01-_t_ _x_.pdf\""), "{s}");
+        assert!(
+            s.contains("filename*=UTF-8''01-%C3%89t%C3%A9%20%22x%22.pdf"),
+            "{s}"
+        );
+        // Retours à la ligne et points-virgules : neutralisés (pas d'injection d'en-tête).
+        let h = disposition("attachment", "a\r\nSet-Cookie: x=1; b.pdf");
+        let s = h.to_str().unwrap();
+        assert!(!s.contains('\r') && !s.contains('\n'), "{s}");
+        assert!(
+            s.starts_with("attachment; filename=\"a__Set-Cookie_ x_1_ b.pdf\""),
+            "{s}"
+        );
+    }
 }
