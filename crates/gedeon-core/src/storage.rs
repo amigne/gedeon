@@ -287,19 +287,27 @@ impl Storage {
         Ok(())
     }
 
-    /// Écrit `metadata.json` de façon atomique (fichier temporaire puis renommage).
+    /// Écrit `metadata.json` de façon atomique (fichier temporaire puis renommage). Le nom
+    /// temporaire est propre à chaque écriture : le serveur et le worker peuvent écrire en
+    /// même temps (issue #179).
     pub async fn write_metadata(&self, rel_dir: &str, metadata: &serde_json::Value) -> Result<()> {
         let dir = self.document_dir(rel_dir)?;
         fs::create_dir_all(&dir).await?;
-        let tmp = dir.join(".metadata.json.tmp");
-        let mut f = fs::File::create(&tmp).await?;
         let bytes = serde_json::to_vec_pretty(metadata)
             .map_err(|e| Error::Validation(format!("métadonnées : {e}")))?;
-        f.write_all(&bytes).await?;
-        f.sync_all().await?;
-        drop(f);
-        fs::rename(&tmp, dir.join("metadata.json")).await?;
-        Ok(())
+        let tmp = dir.join(format!(".metadata.json.{}.tmp", Uuid::now_v7()));
+        let written = async {
+            let mut f = fs::File::create(&tmp).await?;
+            f.write_all(&bytes).await?;
+            f.sync_all().await?;
+            drop(f);
+            fs::rename(&tmp, dir.join("metadata.json")).await
+        }
+        .await;
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp).await;
+        }
+        Ok(written?)
     }
 
     pub async fn remove_file(&self, rel_dir: &str, stored_name: &str) -> Result<()> {
@@ -714,6 +722,32 @@ mod tests {
         );
         s.remove_document_dir("2026/12/abc").await.unwrap();
         assert!(!dir.path().join("documents/2026/12/abc").exists());
+    }
+
+    /// Écritures simultanées de `metadata.json` : toutes réussissent, le fichier est
+    /// entier et rien ne reste à côté (issue #179).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn metadata_ecrit_en_parallele() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::new(dir.path());
+        s.init().await.unwrap();
+        let tasks: Vec<_> = (0..40)
+            .map(|i| {
+                let s = s.clone();
+                tokio::spawn(async move {
+                    let v = serde_json::json!({ "n": i, "texte": "x".repeat(20_000) });
+                    s.write_metadata("2026/12/abc", &v).await
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        let doc = dir.path().join("documents/2026/12/abc");
+        let v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(doc.join("metadata.json")).unwrap()).unwrap();
+        assert_eq!(v["texte"].as_str().unwrap().len(), 20_000);
+        assert_eq!(std::fs::read_dir(&doc).unwrap().count(), 1);
     }
 
     #[tokio::test]

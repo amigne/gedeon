@@ -2704,7 +2704,29 @@ pub async fn refresh_content(pool: &PgPool, storage: &Storage, id: Uuid) -> Resu
     sync_metadata(pool, storage, id).await
 }
 
+/// Une écriture de `metadata.json` à la fois par processus : chacune tient une connexion
+/// (verrou) et en demande une autre ; plusieurs de front épuiseraient la réserve.
+static METADATA_WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// Met à jour l'index de recherche et `metadata.json`. Les écritures d'un même document se
+/// suivent, serveur et worker compris : la dernière décrit bien l'état enregistré
+/// (issue #179).
 pub async fn sync_metadata(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    let _turn = METADATA_WRITES
+        .acquire()
+        .await
+        .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+    let mut lock = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('metadata:' || $1::text, 0))")
+        .bind(id)
+        .execute(&mut *lock)
+        .await?;
+    write_metadata(pool, storage, id).await?;
+    lock.commit().await?;
+    Ok(())
+}
+
+async fn write_metadata(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
     let rel: String = sqlx::query_scalar("SELECT storage_path FROM documents WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
