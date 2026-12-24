@@ -138,7 +138,9 @@
 	 * Affiche `d` sans perdre la saisie en cours : chaque champ modifié et pas encore
 	 * enregistré est gardé, les autres prennent la valeur du serveur.
 	 */
-	function refresh(d: DocumentDetail) {
+	function refresh(d: DocumentDetail, saved = false) {
+		// Relecture pendant l'enregistrement : la réponse de celui-ci suffit (issue #230).
+		if (saving && !saved) return;
 		if (!dirty) return fill(d);
 		const base = JSON.parse(baseline) as ReturnType<typeof formOf>;
 		const mine = $state.snapshot(form) as ReturnType<typeof formOf>;
@@ -148,7 +150,7 @@
 		for (const k of ['title', 'category_id', 'correspondent_id', 'document_date'] as const)
 			if (mine[k] !== base[k]) form[k] = mine[k];
 		// Notes complétées par le serveur (fusion) : la suite s'ajoute à la saisie.
-		if (mine.notes !== base.notes)
+		if (mine.notes !== base.notes && mine.notes !== d.notes)
 			form.notes = d.notes.startsWith(base.notes.trimEnd())
 				? mine.notes + d.notes.slice(base.notes.trimEnd().length)
 				: mine.notes;
@@ -339,8 +341,8 @@
 					fields
 				});
 			baseline = sent;
-			refresh(saved);
-			if (confirm) refresh(await api.post<DocumentDetail>(`/documents/${id}/confirm`));
+			refresh(saved, true);
+			if (confirm) refresh(await api.post<DocumentDetail>(`/documents/${id}/confirm`), true);
 			notice = confirm ? m.doc_confirmed() : m.doc_changes_saved();
 			catalog.load(true);
 			return true;
@@ -495,6 +497,8 @@
 	function tagKey(e: KeyboardEvent) {
 		if (e.key === 'Enter') {
 			e.preventDefault();
+			// Ctrl+Entrée : ajout de l'étiquette seulement, pas « Valider et suivant » (issue #235).
+			e.stopPropagation();
 			if (tagSuggestions.length === 1) addTag(tagSuggestions[0]);
 			else createTag();
 		}
@@ -810,7 +814,7 @@
 			<div class="state row">
 				<span class="badge state-{doc.status}">{statusLabels[doc.status]}</span>
 				{#if doc.ai_pending}<span class="badge" title={texts.aiPendingHelp}>{texts.aiPending}</span>{/if}
-				{#if doc.status === 'unconfirmed' && blocking.length && !doc.deleted_at}
+				{#if (doc.status === 'unconfirmed' || doc.status === 'sample') && blocking.length && !doc.deleted_at}
 					<span class="muted small">{texts.candidates.blocking} {blocking.join(', ')}</span>
 				{/if}
 			</div>
