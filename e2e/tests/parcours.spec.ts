@@ -83,8 +83,13 @@ test('dépôt, traitement, classement, recherche, téléchargement, corbeille et
 	const title = `facture ${word}`;
 	await login(page, ADMIN, PASSWORD);
 
-	// Dépôt depuis l'accueil.
+	// Dépôt depuis l'accueil : le sélecteur natif est caché, le bouton l'ouvre.
 	await page.goto('/');
+	await expect(page.getByRole('button', { name: 'choisissez-les' })).toBeVisible();
+	await expect(page.locator('input[type="file"]')).toBeHidden();
+	const chooser = page.waitForEvent('filechooser');
+	await page.getByRole('button', { name: 'choisissez-les' }).click();
+	await chooser;
 	await page.locator('input[type="file"]').setInputFiles({
 		name: `${title}.pdf`,
 		mimeType: 'application/pdf',
@@ -248,7 +253,10 @@ test('envoi par e-mail : réglages SMTP et boîte d’envoi', async ({ page }) =
 	await page.getByRole('button', { name: 'E-mail', exact: true }).click();
 	await page.getByLabel('Serveur', { exact: true }).fill('127.0.0.1');
 	await page.getByLabel('Port', { exact: true }).fill('9');
-	await page.getByLabel('STARTTLS obligatoire (port 587)').check();
+	const starttls = page.getByLabel('STARTTLS obligatoire (port 587)');
+	await starttls.check();
+	// Bouton radio à côté de son texte, pas étiré sur toute la largeur.
+	expect((await starttls.boundingBox())!.width).toBeLessThan(30);
 	await expect(page.getByLabel('Port', { exact: true })).toHaveValue('9');
 	await page.getByLabel('Adresse de l’expéditeur').fill('ged@example.org');
 	await page.getByRole('button', { name: 'Enregistrer' }).click();

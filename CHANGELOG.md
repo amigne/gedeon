@@ -35,6 +35,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   mots des milliers de fois (issue #132).
 - Un très long texte fait de mots tous différents ne fait plus échouer l'indexation du
   document : seul son début est cherchable (issue #132).
+- Le sélecteur de fichier du navigateur ne s'affiche plus sous la zone de dépôt ni sur la
+  fiche, en double du bouton. Les choix du chiffrement (réglages de l'e-mail) et des
+  fichiers à envoyer sont alignés avec leur texte.
 
 ### Sécurité
 
