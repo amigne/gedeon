@@ -46,6 +46,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   rapport de relève (issue #170).
 - Boîte IMAP : cent messages en erreur permanente n'empêchent plus de relever les suivants
   (issue #201).
+- Alerte de source : un message ou un fichier en erreur a sa propre alerte. Il ne masque
+  plus une vraie panne de la source survenue ensuite (issue #204).
 
 ## [0.0.6] - 2026-12-24
 

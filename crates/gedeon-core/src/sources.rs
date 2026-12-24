@@ -105,6 +105,7 @@ pub struct Source {
     pub run_requested: bool,
     pub last_run_at: Option<DateTime<Utc>>,
     pub last_ok_at: Option<DateTime<Utc>>,
+    /// Panne de la source, sinon première erreur propre à un fichier ou un message.
     pub last_error: Option<String>,
     pub last_report: Value,
     pub created_at: DateTime<Utc>,
@@ -339,7 +340,8 @@ const DUE: &str = "enabled AND (run_requested OR last_run_at IS NULL
      OR last_run_at + make_interval(secs => interval_secs) <= now())";
 
 const SELECT: &str = "SELECT id, kind, name, enabled, settings, secret, tag_ids, interval_secs,
-    run_requested, last_run_at, last_ok_at, last_error, last_report, created_at,
+    run_requested, last_run_at, last_ok_at,
+    coalesce(last_error, item_error) AS last_error, last_report, created_at,
     trusted_authserv_id, require_authenticated_sender FROM sources";
 
 fn finish(mut s: Source) -> Source {
@@ -716,8 +718,12 @@ impl Runner {
                     );
                 }
                 sqlx::query(
-                    "UPDATE sources SET last_report = $2, last_error = $3,
-                            last_ok_at = CASE WHEN $3::text IS NULL THEN now() ELSE last_ok_at END
+                    // Un élément en échec n'est pas une panne : la relève, elle, a réussi. Les
+                    // deux sont suivis à part, chacun avec son alerte (issue #204).
+                    "UPDATE sources SET last_report = $2, last_error = NULL, last_ok_at = now(),
+                            item_error = $3,
+                            item_error_since = CASE WHEN $3::text IS NOT NULL
+                                               THEN coalesce(item_error_since, now()) END
                      WHERE id = $1",
                 )
                 .bind(src.id)
