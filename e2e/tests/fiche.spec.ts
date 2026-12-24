@@ -90,6 +90,7 @@ test('fiche : saisie gardée, réponses en retard ignorées ; corbeille filtrée
 	});
 	await page.getByRole('button', { name: 'Valider et suivant' }).click();
 	await expect(page.getByRole('button', { name: 'Passer' })).toBeDisabled();
+	await page.keyboard.press('Control+Enter'); // enregistrement en cours : sans effet
 	await follow(page, `/documents/${ids[1]}`);
 	await expect(title).toHaveValue(second);
 	const confirmed = page.waitForResponse((r) => r.url().endsWith('/confirm'));
@@ -98,6 +99,24 @@ test('fiche : saisie gardée, réponses en retard ignorées ; corbeille filtrée
 	expect(confirms).toEqual([ids[0]]);
 	expect((await get(ids[1])).status).not.toBe('confirmed');
 	await expect(page).toHaveURL(new RegExp(ids[1]));
+
+	// Saisie pendant l'enregistrement : gardée, sans être annoncée comme enregistrée.
+	await page.unroute(`**/api/v1/documents/${ids[0]}`);
+	let answer = () => {};
+	const pending = new Promise<void>((r) => (answer = r));
+	await page.route(`**/api/v1/documents/${ids[1]}`, async (route) => {
+		if (route.request().method() === 'PATCH') await pending;
+		await route.continue();
+	});
+	await page.goto(`/documents/${ids[1]}`);
+	await expect(title).toHaveValue(second);
+	await title.fill('Première version');
+	await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
+	await title.fill('Deuxième version');
+	answer();
+	await expect(page.getByRole('heading', { name: 'Première version' })).toBeVisible();
+	await expect(title).toHaveValue('Deuxième version');
+	expect((await get(ids[1])).title).toBe('Première version');
 
 	// Corbeille filtrée : le nombre annoncé est celui de toute la corbeille.
 	for (const id of ids) await page.request.delete(`/api/v1/documents/${id}`, { headers });

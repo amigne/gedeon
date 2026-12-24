@@ -34,6 +34,7 @@
 		type UploadResult,
 		EmailDialog,
 		QrPayDialog,
+		dialog,
 		DocumentDeadlines,
 		RereadPanel
 	} from '#lib';
@@ -68,11 +69,15 @@
 	}
 
 	async function fileAndNext() {
-		if ((await save(true)) && alive) await goNext(false);
+		// Saisie faite pendant l'enregistrement : on reste, elle n'est pas perdue (issue #200).
+		if ((await save(true)) && alive && !dirty) await goNext(false);
 	}
 
 	function queueKey(e: KeyboardEvent) {
 		if (mode && !readonly && (e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+			// Touche maintenue, enregistrement en cours, document pas encore affiché ou boîte
+			// ouverte : rien (issue #198).
+			if (e.repeat || saving || !doc || splitting || emailOpen || qrOpen || dialog.current) return;
 			e.preventDefault();
 			fileAndNext();
 		}
@@ -120,7 +125,13 @@
 			catalog.load(true);
 		form = formOf(d);
 		if (!d.files.some((f) => f.id === selectedFile)) selectedFile = d.files[0]?.id ?? null;
-		baseline = JSON.stringify(form);
+		baseline = keyOf(form);
+	}
+
+	/** Contenu du formulaire, à comparer ; un champ vide vaut un champ absent. */
+	function keyOf(f: typeof form): string {
+		const filled = Object.entries(f.fields).filter(([, v]) => v !== null && v !== undefined && v !== '');
+		return JSON.stringify({ ...f, fields: Object.fromEntries(filled) });
 	}
 
 	/**
@@ -132,12 +143,15 @@
 		const base = JSON.parse(baseline) as ReturnType<typeof formOf>;
 		const mine = $state.snapshot(form) as ReturnType<typeof formOf>;
 		fill(d);
-		const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+		const key = (v: unknown) => JSON.stringify(v === '' ? null : (v ?? null));
+		const same = (a: unknown, b: unknown) => key(a) === key(b);
 		for (const k of ['title', 'category_id', 'correspondent_id', 'document_date'] as const)
 			if (mine[k] !== base[k]) form[k] = mine[k];
 		// Notes complétées par le serveur (fusion) : la suite s'ajoute à la saisie.
 		if (mine.notes !== base.notes)
-			form.notes = d.notes.startsWith(base.notes) ? mine.notes + d.notes.slice(base.notes.length) : mine.notes;
+			form.notes = d.notes.startsWith(base.notes.trimEnd())
+				? mine.notes + d.notes.slice(base.notes.trimEnd().length)
+				: mine.notes;
 		form.tag_ids = [
 			...form.tag_ids.filter((t) => mine.tag_ids.includes(t) || !base.tag_ids.includes(t)),
 			...mine.tag_ids.filter((t) => !base.tag_ids.includes(t) && !form.tag_ids.includes(t))
@@ -147,8 +161,8 @@
 
 	// --- Valeurs candidates (F-64) : la valeur retenue est déjà celle du document ;
 	// les autres candidats se choisissent d'un clic, l'enregistrement les rend finals. ---
-	let baseline = '';
-	let dirty = $derived(doc !== null && JSON.stringify(form) !== baseline);
+	let baseline = $state('');
+	let dirty = $derived(doc !== null && keyOf(form) !== baseline);
 	type FieldView = DocumentDetail['candidates']['fields'][number];
 	type Option = FieldView['options'][number];
 	function viewOf(field: Candidate['field'], fid?: string): FieldView | undefined {
@@ -295,6 +309,13 @@
 		return list;
 	});
 
+	/** Choix d'une liste, avec la valeur du document si elle n'en fait plus partie. */
+	function choicesOf(field: Field): string[] {
+		const choices = field.options.choices ?? [];
+		const v = doc?.fields.find((f) => f.field_id === field.id)?.value;
+		return typeof v === 'string' && v && !choices.includes(v) ? [v, ...choices] : choices;
+	}
+
 	/** Enregistre ; avec `confirm`, valide ensuite le document (valeurs finales, « confirmé »). */
 	async function save(confirm = false): Promise<boolean> {
 		saving = true;
@@ -306,8 +327,9 @@
 				const v = form.fields[field.id];
 				fields[field.id] = v === '' || v === undefined ? null : v;
 			}
-			fill(
-				await api.patch<DocumentDetail>(`/documents/${id}`, {
+			// Ce qui est saisi avant la réponse est gardé (issue #200).
+			const sent = keyOf(form);
+			const saved = await api.patch<DocumentDetail>(`/documents/${id}`, {
 					title: form.title,
 					category_id: form.category_id || null,
 					correspondent_id: form.correspondent_id || null,
@@ -315,9 +337,10 @@
 					notes: form.notes,
 					tag_ids: form.tag_ids,
 					fields
-				})
-			);
-			if (confirm) fill(await api.post<DocumentDetail>(`/documents/${id}/confirm`));
+				});
+			baseline = sent;
+			refresh(saved);
+			if (confirm) refresh(await api.post<DocumentDetail>(`/documents/${id}/confirm`));
 			notice = confirm ? m.doc_confirmed() : m.doc_changes_saved();
 			catalog.load(true);
 			return true;
@@ -843,7 +866,7 @@
 								{#if field.kind === 'select'}
 									<select bind:value={form.fields[field.id]} disabled={readonly}>
 										<option value={null}>—</option>
-										{#each field.options.choices ?? [] as c (c)}<option value={c}>{c}</option>{/each}
+										{#each choicesOf(field) as c (c)}<option value={c}>{c}</option>{/each}
 									</select>
 								{:else if field.kind === 'boolean'}
 									<select bind:value={form.fields[field.id]} disabled={readonly}>
