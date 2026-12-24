@@ -168,6 +168,18 @@ async fn confirm_password(state: &AppState, auth: &Auth, password: &str) -> ApiR
         state.login_limiter.forgive(auth.client.ip);
         return Ok(());
     }
+    Err(secret_failure(state, auth, "wrong_password", "mot de passe incorrect").await?)
+}
+
+/// Compte un secret faux (mot de passe actuel, code de double authentification) pour la
+/// session et la ferme au [`sessions::MAX_PASSWORD_FAILURES`]e ; retourne l'erreur à
+/// renvoyer.
+async fn secret_failure(
+    state: &AppState,
+    auth: &Auth,
+    code: &'static str,
+    message: &'static str,
+) -> ApiResult<ApiError> {
     if sessions::password_failure(&state.pool, auth.session.id).await? {
         audit::record(
             &state.pool,
@@ -177,17 +189,13 @@ async fn confirm_password(state: &AppState, auth: &Auth, password: &str) -> ApiR
             json!({ "failures": sessions::MAX_PASSWORD_FAILURES }),
         )
         .await?;
-        return Err(ApiError::new(
+        return Ok(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
-            "trop de mots de passe incorrects : la session est fermée, reconnectez-vous",
+            "trop de mots de passe ou de codes incorrects : la session est fermée, reconnectez-vous",
         ));
     }
-    Err(ApiError::new(
-        StatusCode::FORBIDDEN,
-        "wrong_password",
-        "mot de passe incorrect",
-    ))
+    Ok(ApiError::new(StatusCode::FORBIDDEN, code, message))
 }
 
 async fn logout(State(state): State<AppState>, auth: Auth) -> ApiResult<Response> {
@@ -398,14 +406,32 @@ async fn totp_disable(
     auth: Auth,
     Json(req): Json<TotpDisable>,
 ) -> ApiResult<Response> {
-    confirm_password(&state, &auth, &req.password).await?;
+    // Le mot de passe seul ne rend pas l'essai au limiteur : un code faux compte autant
+    // qu'un mot de passe faux (issue #141).
+    rate_limit(&state, &auth.client)?;
+    if !accounts::check_password(&auth.user, &req.password).await? {
+        return Err(
+            secret_failure(&state, &auth, "wrong_password", "mot de passe incorrect").await?,
+        );
+    }
     if !accounts::check_totp(&state.pool, &state.secrets, &auth.user, &req.code).await? {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
+        audit::record(
+            &state.pool,
+            &auth.actor(),
+            "auth.totp_disable_failed",
+            None,
+            json!({}),
+        )
+        .await?;
+        return Err(secret_failure(
+            &state,
+            &auth,
             "invalid_totp",
             "code de double authentification incorrect",
-        ));
+        )
+        .await?);
     }
+    state.login_limiter.forgive(auth.client.ip);
     accounts::disable_totp(&state.pool, auth.user.id).await?;
     audit::record(
         &state.pool,
