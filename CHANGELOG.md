@@ -59,6 +59,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   CI n'y a pas réussi (issue #228).
 - Guide de l'utilisateur : publié dans le wiki à chaque version, même s'il n'a pas changé
   (issue #238).
+- Recherche : les mots répétés sont aussi retirés quand elle commence ou finit par « or »
+  (issue #191).
 
 ## [0.0.6] - 2026-12-24
 

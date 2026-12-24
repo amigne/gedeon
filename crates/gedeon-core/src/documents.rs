@@ -779,11 +779,17 @@ fn dedupe_terms(q: &str) -> String {
         })
         .filter(|t| !t.is_empty())
         .collect();
-    // « OR » sépare des groupes de termes, tous exigés dans un groupe.
-    let groups: Vec<&[&str]> = terms.split(|t| t.eq_ignore_ascii_case("or")).collect();
-    if groups.iter().any(|g| g.is_empty()) {
-        // « or » en début ou en fin est un mot, pas un opérateur.
-        return q.to_owned();
+    // « OR » sépare des groupes de termes, tous exigés dans un groupe. Comme pour
+    // PostgreSQL, c'est un simple mot là où un terme est attendu (en début de recherche ou
+    // après un autre « or ») et en fin de recherche (issue #191).
+    let mut groups: Vec<Vec<&str>> = vec![Vec::new()];
+    for (i, term) in terms.iter().enumerate() {
+        let expected = groups.last().is_none_or(Vec::is_empty);
+        if term.eq_ignore_ascii_case("or") && !expected && i + 1 < terms.len() {
+            groups.push(Vec::new());
+        } else if let Some(group) = groups.last_mut() {
+            group.push(term);
+        }
     }
     let mut seen_groups = HashSet::new();
     groups
@@ -2896,8 +2902,13 @@ mod tests {
             ("\"le bail\" bail \"Le bail\"", "\"le bail\" bail"),
             // « OR » : répétitions retirées dans chaque groupe, puis entre les groupes.
             ("a b a or c c OR b a", "a b OR c"),
-            ("or bail bail", "or bail bail"),
-            ("bail bail or", "bail bail or"),
+            // « or » en tête, en fin ou après un autre « or » : un mot (#191).
+            ("or bail bail", "or bail"),
+            ("bail bail or", "bail or"),
+            ("or or bail bail", "or OR bail"),
+            ("bail or or loyer loyer", "bail OR or loyer"),
+            ("or", "or"),
+            ("", ""),
             ("\"a or a\" b", "\"a or a\" b"),
         ] {
             assert_eq!(dedupe_terms(q), expected, "{q}");
