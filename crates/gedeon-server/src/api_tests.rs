@@ -9638,6 +9638,98 @@ async fn i85_retenue_avant_controle_du_premier_palier(pool: PgPool) {
     assert_eq!(s["held"], false);
 }
 
+/// Issues #196 et #197 : catégorie d'un document à contrôler corrigée alors qu'un champ
+/// obligatoire manque, l'erreur reste comptée ; choix de liste renommé, le document qui le
+/// porte s'enregistre toujours.
+#[sqlx::test(migrations = "../../migrations")]
+async fn controle_corrige_et_choix_renomme(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let mut a = Client::with_storage(&pool, dir.path());
+    a.login("admin", PASSWORD, None).await;
+    let k = uuid::Uuid::now_v7();
+    sqlx::query("INSERT INTO correspondents (id, name) VALUES ($1, 'Garage')")
+        .bind(k)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let field = |choices: Value| json!({ "name": "État", "kind": "select", "options": { "choices": choices } });
+    let f = a
+        .post("/fields", field(json!(["payée", "ouverte"])))
+        .await
+        .body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cat = a
+        .post(
+            "/categories",
+            json!({ "name": "Note", "fields": [{ "field_id": f, "required": true }] }),
+        )
+        .await
+        .body["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = a
+        .send(
+            "PUT",
+            "/settings/classification",
+            Some(
+                json!({ "auto_confirm": true, "threshold": 85, "gap": 30, "sample_full": 2,
+                         "sample_mid_until": 0, "sample_rate": 0, "guard_errors": 0 }),
+            ),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let id = document_sur(&mut a, &pool, dir.path(), 0, k).await;
+    let url = format!("/documents/{id}");
+    assert_eq!(a.get(&url).await.body["status"], "sample");
+
+    let r = a
+        .send("PATCH", &url, Some(json!({ "category_id": cat })), true)
+        .await;
+    assert_eq!(r.body["status"], "sample", "{}", r.body);
+    let r = a.send("POST", &format!("{url}/confirm"), None, true).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let mut fields = serde_json::Map::new();
+    fields.insert(f.clone(), json!("payée"));
+    let r = a
+        .send("PATCH", &url, Some(json!({ "fields": fields })), true)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = a.send("POST", &format!("{url}/confirm"), None, true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let s = a.get("/settings/classification/stats").await.body;
+    assert_eq!((&s["checks"], &s["errors"]), (&json!(1), &json!(1)));
+
+    // Choix renommé : l'ancienne valeur, inchangée, est acceptée ; ailleurs, refusée.
+    let r = a
+        .send(
+            "PUT",
+            &format!("/fields/{f}"),
+            Some(field(json!(["Payée", "ouverte"]))),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let body = json!({ "title": "Nouveau titre", "fields": fields });
+    let r = a.send("PATCH", &url, Some(body), true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["title"], "Nouveau titre");
+    let other = document_sur(&mut a, &pool, dir.path(), 1, k).await;
+    let r = a
+        .send(
+            "PATCH",
+            &format!("/documents/{other}"),
+            Some(json!({ "fields": fields })),
+            true,
+        )
+        .await;
+    assert!(r.status.is_client_error(), "{}", r.body);
+}
+
 /// F-64 : confiances des sources réglables, appliquées aux documents non confirmés.
 #[sqlx::test(migrations = "../../migrations")]
 async fn f64_confiances_des_sources(pool: PgPool) {

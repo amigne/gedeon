@@ -965,6 +965,13 @@ pub async fn recompute(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()>
     let snap = crate::sampling::measure(&cands, &s, &all_fields);
     // Suspension par le garde-fou : un document à contrôler le reste (issue #95).
     let keep_sample = s.auto_confirm && s.suspended_at.is_some() && eligible;
+    // Valeur mesurée corrigée par un humain : le contrôle reste ouvert, même si un champ
+    // obligatoire manque maintenant, sinon l'erreur ne serait pas comptée (issue #196).
+    let keep_sample = keep_sample
+        || (status == Status::Sample
+            && s.auto_confirm
+            && !returned
+            && crate::sampling::corrected(&mut tx, id, &snap).await?);
     let new_status = match (auto, status) {
         (false, Status::Sample) if keep_sample => Status::Sample,
         (false, _) => Status::Unconfirmed,

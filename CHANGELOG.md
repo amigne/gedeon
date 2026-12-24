@@ -43,10 +43,14 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   fichiers à envoyer sont alignés avec leur texte.
 - « Vider la corbeille » annonce le nombre réel de documents effacés, même quand la liste
   est filtrée (issue #140).
+- Modification en lot avec « Valider » : seuls les documents cochés au départ sont
+  confirmés (issue #199).
 - Fiche : ajouter à un dossier, lier un document ou ajouter un fichier n'efface plus les
   modifications non enregistrées (issue #159). Une réponse en retard n'affiche plus un
   document à la place d'un autre (issue #160), et « Valider et suivant » suivi de
-  « Passer » ne confirme plus le document suivant (issue #161). L'outil de découpage se
+  « Passer » ne confirme plus le document suivant (issue #161). Ctrl+Entrée maintenu, ou
+  derrière une boîte ouverte, ne valide plus rien (issue #198). Ce qui est saisi pendant
+  l'enregistrement est gardé (issue #200). L'outil de découpage se
   ferme en changeant de document (issue #188).
 - Fusion, détachement et découpage : aucun fichier n'est perdu s'il ne passe plus les
   contrôles actuels (issue #142), et les pages relues par l'IA sont conservées
@@ -68,7 +72,10 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Fusion de correspondants : les règles de classement suivent (issue #153). Fusion
   d'étiquettes : un refus de l'étiquette fusionnée ne retire plus l'autre (issue #155).
 - Garde-fou de l'auto-confirmation : une fusion ou un recalcul ne compte plus comme une
-  erreur (issue #154).
+  erreur (issue #154), et une catégorie corrigée à la main est toujours comptée
+  (issue #196).
+- Un document garde une valeur de liste renommée ou retirée du champ, et s'enregistre
+  normalement (issue #197).
 - Renommer ou fusionner un élément utilisé par plus de 50 documents répond tout de suite ;
   le worker met les documents à jour ensuite (issue #158).
 - IA : une réponse coupée n'est plus prise pour une réponse vide, ce qui pouvait faire

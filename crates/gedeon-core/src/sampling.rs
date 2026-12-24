@@ -284,6 +284,22 @@ pub async fn replace_tag(db: &mut PgConnection, from: Uuid, to: Uuid) -> Result<
     Ok(())
 }
 
+/// Un champ décisif du contrôle ouvert a-t-il été fixé par un humain depuis le tirage ?
+pub async fn corrected(db: &mut PgConnection, id: Uuid, snap: &Snapshot) -> Result<bool> {
+    let human: Vec<&str> = DECISIVE
+        .into_iter()
+        .filter(|f| !snap.0.contains_key(&(*f, None)))
+        .collect();
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sample_controls c JOIN sample_fields f ON f.control_id = c.id
+                        WHERE c.document_id = $1 AND c.checked_at IS NULL AND f.field = ANY($2))",
+    )
+    .bind(id)
+    .bind(human)
+    .fetch_one(&mut *db)
+    .await?)
+}
+
 /// Le document n'est plus à contrôler (il ne serait plus auto-confirmé) : contrôle
 /// ouvert abandonné.
 pub async fn drop_open(db: &mut PgConnection, id: Uuid) -> Result<()> {

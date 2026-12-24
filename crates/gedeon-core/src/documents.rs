@@ -172,7 +172,8 @@ macro_rules! summary_columns {
        (SELECT f.id FROM document_files f WHERE f.document_id = d.id AND f.has_thumbnail
         ORDER BY f.position LIMIT 1) AS thumbnail_file_id,
        EXISTS (SELECT 1 FROM jobs j WHERE j.document_id = d.id
-               AND j.status IN ('queued', 'running')) AS processing_pending"
+               AND j.status IN ('queued', 'running')
+               AND j.kind <> 'sync_metadata') AS processing_pending"
     };
 }
 const SUMMARY_SELECT: &str = concat!(summary_columns!(), "\nFROM documents d");
@@ -1833,6 +1834,11 @@ pub async fn update(
             .map(|f| (f.field_id, &f.value))
             .collect();
         for (field_id, raw) in new_values {
+            // Inchangée : gardée telle quelle, même si un choix de liste a été renommé ou
+            // retiré depuis (issue #197).
+            if values.get(field_id).copied() == Some(raw) {
+                continue;
+            }
             let field = all_fields
                 .get(field_id)
                 .ok_or_else(|| Error::Validation("champ personnalisé inconnu".into()))?;
@@ -2217,19 +2223,15 @@ pub async fn restore(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
     if n == 0 {
         return Err(Error::NotFound);
     }
-    let unprocessed: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM document_files
-                        WHERE document_id = $1 AND processed_at IS NULL)",
+    // Toujours le traitement complet : il saute les fichiers déjà lus et refait la
+    // proposition de l'IA si elle a été manquée.
+    jobs::enqueue(
+        &mut *tx,
+        jobs::PROCESS_DOCUMENT,
+        id,
+        jobs::PRIORITY_INTERACTIVE,
     )
-    .bind(id)
-    .fetch_one(&mut *tx)
     .await?;
-    let kind = if unprocessed {
-        jobs::PROCESS_DOCUMENT
-    } else {
-        jobs::RECOMPUTE
-    };
-    jobs::enqueue(&mut *tx, kind, id, jobs::PRIORITY_INTERACTIVE).await?;
     tx.commit().await?;
     sync_metadata(pool, storage, id).await
 }
