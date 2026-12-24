@@ -1757,6 +1757,61 @@ pub struct Update {
     pub fields: Option<HashMap<Uuid, Value>>,
     /// Remplace l'ensemble des étiquettes.
     pub tag_ids: Option<Vec<Uuid>>,
+    /// Étiquettes à ajouter ou à retirer, sans toucher aux autres.
+    #[serde(default)]
+    pub add_tag_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub remove_tag_ids: Vec<Uuid>,
+}
+
+/// Valeurs d'un document lues sous verrou : jusqu'à la fin de la transaction, aucune
+/// autre modification ne peut s'intercaler (issue #167).
+#[derive(sqlx::FromRow)]
+struct Locked {
+    title: String,
+    title_source: String,
+    notes: String,
+    status: Status,
+    deleted_at: Option<DateTime<Utc>>,
+    category_id: Option<Uuid>,
+    correspondent_id: Option<Uuid>,
+    document_date: Option<NaiveDate>,
+    #[sqlx(skip)]
+    tag_ids: Vec<Uuid>,
+    #[sqlx(skip)]
+    fields: Vec<(Uuid, Value)>,
+}
+
+impl Locked {
+    async fn read(db: &mut sqlx::PgConnection, id: Uuid) -> Result<Self> {
+        let mut d = sqlx::query_as::<_, Self>(
+            "SELECT title, title_source, notes, status, deleted_at, category_id,
+                    correspondent_id, document_date
+             FROM documents WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or(Error::NotFound)?;
+        if d.deleted_at.is_some() {
+            return Err(Error::Validation(
+                "le document est dans la corbeille".into(),
+            ));
+        }
+        // Requêtes distinctes, après l'obtention du verrou : elles voient ce qu'a
+        // enregistré la modification attendue.
+        d.tag_ids = sqlx::query_scalar("SELECT tag_id FROM document_tags WHERE document_id = $1")
+            .bind(id)
+            .fetch_all(&mut *db)
+            .await?;
+        d.fields = sqlx::query_as(
+            "SELECT field_id, value FROM document_field_values WHERE document_id = $1",
+        )
+        .bind(id)
+        .fetch_all(&mut *db)
+        .await?;
+        Ok(d)
+    }
 }
 
 fn not_in_trash(d: &Detail) -> Result<()> {
@@ -1785,20 +1840,29 @@ pub async fn update(
     actor: &crate::audit::Actor,
 ) -> Result<Detail> {
     use crate::candidates::{self, Key, Val};
-    let current = get(pool, id).await?;
-    not_in_trash(&current)?;
-    let title = match &upd.title {
+    let new_title = match &upd.title {
         Some(t) => {
             let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
             if t.is_empty() || t.chars().count() > 300 {
                 return Err(Error::Validation("titre : 1 à 300 caractères".into()));
             }
-            t
+            Some(t)
         }
-        None => current.summary.title.clone(),
+        None => None,
     };
+    let all_fields: HashMap<Uuid, Field> = match &upd.fields {
+        Some(_) => catalog::list_fields(pool)
+            .await?
+            .into_iter()
+            .map(|f| (f.id, f))
+            .collect(),
+        None => HashMap::new(),
+    };
+    let mut tx = pool.begin().await?;
+    let current = Locked::read(&mut tx, id).await?;
+    let title = new_title.unwrap_or_else(|| current.title.clone());
     // Titre modifié par un humain : il n'est plus remplacé par le modèle (issue #91).
-    let title_source = if title == current.summary.title {
+    let title_source = if title == current.title {
         current.title_source.clone()
     } else {
         crate::titles::Source::User.as_str().to_owned()
@@ -1808,31 +1872,22 @@ pub async fn update(
     // Valeurs modifiées : candidats humains.
     let mut human: Vec<(Key, Val)> = Vec::new();
     if let Some(c) = upd.category_id
-        && c != current.summary.category_id
+        && c != current.category_id
     {
         human.push((Key::Category, c.map_or(Val::None, Val::Id)));
     }
     if let Some(c) = upd.correspondent_id
-        && c != current.summary.correspondent_id
+        && c != current.correspondent_id
     {
         human.push((Key::Correspondent, c.map_or(Val::None, Val::Id)));
     }
     if let Some(d) = upd.document_date
-        && d != current.summary.document_date
+        && d != current.document_date
     {
         human.push((Key::Date, d.map_or(Val::None, Val::Date)));
     }
     if let Some(new_values) = &upd.fields {
-        let all_fields: HashMap<Uuid, Field> = catalog::list_fields(pool)
-            .await?
-            .into_iter()
-            .map(|f| (f.id, f))
-            .collect();
-        let values: HashMap<Uuid, &Value> = current
-            .fields
-            .iter()
-            .map(|f| (f.field_id, &f.value))
-            .collect();
+        let values: HashMap<Uuid, &Value> = current.fields.iter().map(|(f, v)| (*f, v)).collect();
         for (field_id, raw) in new_values {
             let field = all_fields
                 .get(field_id)
@@ -1856,19 +1911,31 @@ pub async fn update(
     }
     if let Some(tags) = &upd.tag_ids {
         for t in tags {
-            if !current.summary.tag_ids.contains(t) {
+            if !current.tag_ids.contains(t) {
                 human.push((Key::Tag(*t), Val::Tag(true)));
             }
         }
-        for t in &current.summary.tag_ids {
+        for t in &current.tag_ids {
             if !tags.contains(t) {
                 human.push((Key::Tag(*t), Val::Tag(false)));
             }
         }
     }
 
-    let confirmed = current.summary.status == Status::Confirmed;
-    let mut tx = pool.begin().await?;
+    for t in &upd.add_tag_ids {
+        let known = current.tag_ids.contains(t) || human.iter().any(|(k, _)| *k == Key::Tag(*t));
+        if !known && !upd.remove_tag_ids.contains(t) {
+            human.push((Key::Tag(*t), Val::Tag(true)));
+        }
+    }
+    for t in &upd.remove_tag_ids {
+        human.retain(|(k, _)| *k != Key::Tag(*t));
+        if current.tag_ids.contains(t) {
+            human.push((Key::Tag(*t), Val::Tag(false)));
+        }
+    }
+
+    let confirmed = current.status == Status::Confirmed;
     sqlx::query(
         "UPDATE documents SET title = $2, notes = $3, title_source = $4, updated_at = now()
          WHERE id = $1",
@@ -1978,26 +2045,22 @@ async fn write_human(
 
 /// Champs obligatoires manquants pour confirmer : catégorie, puis champs
 /// obligatoires de la catégorie.
-async fn check_confirmable(pool: &PgPool, d: &Detail) -> Result<()> {
-    let Some(cat_id) = d.summary.category_id else {
+async fn check_confirmable(db: &mut sqlx::PgConnection, d: &Locked) -> Result<()> {
+    let Some(category) = d.category_id else {
         return Err(Error::Validation(
             "un document confirmé doit avoir une catégorie".into(),
         ));
     };
-    let category = catalog::get_category(pool, cat_id)
-        .await
-        .map_err(|_| Error::Validation("catégorie inconnue".into()))?;
-    let all_fields: HashMap<Uuid, Field> = catalog::list_fields(pool)
-        .await?
-        .into_iter()
-        .map(|f| (f.id, f))
-        .collect();
-    let missing: Vec<&str> = category
-        .fields
-        .iter()
-        .filter(|cf| cf.required && !d.fields.iter().any(|v| v.field_id == cf.field_id))
-        .filter_map(|cf| all_fields.get(&cf.field_id).map(|f| f.name.as_str()))
-        .collect();
+    let present: Vec<Uuid> = d.fields.iter().map(|(f, _)| *f).collect();
+    let missing: Vec<String> = sqlx::query_scalar(
+        "SELECT f.name FROM category_fields cf JOIN custom_fields f ON f.id = cf.field_id
+         WHERE cf.category_id = $1 AND cf.required AND NOT (cf.field_id = ANY($2))
+         ORDER BY cf.position",
+    )
+    .bind(category)
+    .bind(&present)
+    .fetch_all(db)
+    .await?;
     if !missing.is_empty() {
         return Err(Error::Validation(format!(
             "champs obligatoires manquants : {}",
@@ -2017,46 +2080,27 @@ pub async fn confirm(
     actor: &crate::audit::Actor,
 ) -> Result<Status> {
     use crate::candidates::{self, Key, Val};
-    let d = get(pool, id).await?;
-    not_in_trash(&d)?;
-    if d.summary.status == Status::Confirmed {
-        return Ok(Status::Confirmed);
-    }
-    check_confirmable(pool, &d).await?;
     let mut tx = pool.begin().await?;
-    let status: Status =
-        sqlx::query_scalar("SELECT status FROM documents WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let d = Locked::read(&mut tx, id).await?;
+    let status = d.status;
     if status == Status::Confirmed {
         return Ok(status);
     }
+    check_confirmable(&mut tx, &d).await?;
     let active = candidates::active(&mut tx, id).await?;
     let mut finals: Vec<(Key, Val)> = vec![
-        (
-            Key::Category,
-            d.summary.category_id.map_or(Val::None, Val::Id),
-        ),
+        (Key::Category, d.category_id.map_or(Val::None, Val::Id)),
         (
             Key::Correspondent,
-            d.summary.correspondent_id.map_or(Val::None, Val::Id),
+            d.correspondent_id.map_or(Val::None, Val::Id),
         ),
-        (
-            Key::Date,
-            d.summary.document_date.map_or(Val::None, Val::Date),
-        ),
+        (Key::Date, d.document_date.map_or(Val::None, Val::Date)),
     ];
-    finals.extend(
-        d.summary
-            .tag_ids
-            .iter()
-            .map(|t| (Key::Tag(*t), Val::Tag(true))),
-    );
+    finals.extend(d.tag_ids.iter().map(|t| (Key::Tag(*t), Val::Tag(true))));
     finals.extend(
         d.fields
             .iter()
-            .map(|f| (Key::Custom(f.field_id), Val::Json(f.value.clone()))),
+            .map(|(f, v)| (Key::Custom(*f), Val::Json(v.clone()))),
     );
     // Valeur déjà fixée par un humain : gardée telle quelle.
     finals.retain(|(k, v)| {
@@ -2096,15 +2140,11 @@ pub async fn confirm(
     // Document à contrôler : valeurs automatiques comparées aux valeurs confirmées.
     if status == Status::Sample {
         let finals = crate::sampling::Finals {
-            category: d.summary.category_id,
-            correspondent: d.summary.correspondent_id,
-            date: d.summary.document_date,
-            tags: d.summary.tag_ids.clone(),
-            fields: d
-                .fields
-                .iter()
-                .map(|f| (f.field_id, f.value.clone()))
-                .collect(),
+            category: d.category_id,
+            correspondent: d.correspondent_id,
+            date: d.document_date,
+            tags: d.tag_ids.clone(),
+            fields: d.fields.iter().cloned().collect(),
         };
         crate::sampling::checked(pool, id, &finals, actor).await?;
     }

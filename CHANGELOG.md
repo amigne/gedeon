@@ -11,6 +11,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Suppression définitive : si elle échoue, le document reste dans la corbeille avec ses
   fichiers. Des fichiers impossibles à effacer ne restent plus parmi les documents ; le
   worker réessaie toutes les heures (issue #166).
+- Modification simultanée d'une fiche : enregistrer ou valider n'annule plus ce qu'une
+  autre personne ou le traitement vient de modifier. La fiche n'envoie que les champs
+  changés (issue #167).
 
 ## [0.0.6] - 2026-12-24
 
