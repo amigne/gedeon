@@ -2238,25 +2238,77 @@ pub async fn restore(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
 }
 
 /// Supprime définitivement un document de la corbeille (base et fichiers).
+///
+/// Le dossier est d'abord écarté dans `tmp/`, puis effacé une fois la suppression
+/// enregistrée : en cas d'échec avant, le document reste dans la corbeille avec ses
+/// fichiers ; après, rien ne reste parmi les documents et [`sweep_purged`] efface le
+/// reliquat (issue #166).
 pub async fn purge(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let rel: String = sqlx::query_scalar(
+        "SELECT storage_path FROM documents WHERE id = $1 AND deleted_at IS NOT NULL FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::NotFound)?;
     let file_ids: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM document_files WHERE document_id = $1")
             .bind(id)
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await?;
-    let rel: Option<String> = sqlx::query_scalar(
-        "DELETE FROM documents WHERE id = $1 AND deleted_at IS NOT NULL RETURNING storage_path",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    let rel = rel.ok_or(Error::NotFound)?;
+    sqlx::query("DELETE FROM documents WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    storage.set_aside(id, &rel).await?;
+    if let Err(e) = tx.commit().await {
+        // Issue inconnue si la connexion a été coupée : seule la base fait foi.
+        if let Err(e) = settle_purged(pool, storage, id).await {
+            tracing::warn!(document = %id, erreur = %e, "purge interrompue, reprise plus tard");
+        }
+        return Err(e.into());
+    }
     for f in file_ids {
         storage.remove_thumbnail(f).await;
     }
-    storage.remove_document_dir(&rel).await?;
+    if let Err(e) = storage.remove_set_aside(id).await {
+        tracing::warn!(document = %id, erreur = %e, "fichiers d'un document supprimé effacés plus tard");
+    }
     // Envoi réduit à un seul document : dissous.
     crate::shipments::cleanup(pool, storage).await
+}
+
+/// Termine une suppression interrompue : dossier remis en place si le document existe
+/// encore, effacé sinon. Une purge en cours garde le document verrouillé : attendue.
+async fn settle_purged(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let rel: Option<String> =
+        sqlx::query_scalar("SELECT storage_path FROM documents WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match rel {
+        Some(rel) => storage.put_back(id, &rel).await?,
+        None => storage.remove_set_aside(id).await?,
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Reprend les suppressions définitives interrompues (arrêt brutal, fichier impossible à
+/// effacer). Retourne le nombre de dossiers réglés ; un échec n'arrête pas les autres.
+pub async fn sweep_purged(pool: &PgPool, storage: &Storage) -> Result<u64> {
+    let mut settled = 0;
+    for id in storage.list_set_aside().await? {
+        match settle_purged(pool, storage, id).await {
+            Ok(()) => settled += 1,
+            Err(e) => {
+                tracing::warn!(document = %id, erreur = %e, "suppression de fichiers en échec");
+            }
+        }
+    }
+    Ok(settled)
 }
 
 /// Supprime immédiatement un document et ses fichiers (après une fusion, par exemple).

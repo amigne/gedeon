@@ -623,6 +623,11 @@ async fn maintain(
     if let Err(e) = gedeon_core::accounts::purge_known_devices(pool).await {
         tracing::error!(erreur = %e, "purge des appareils connus");
     }
+    match documents::sweep_purged(pool, storage).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(dossiers = n, "suppressions interrompues terminées"),
+        Err(e) => tracing::error!(erreur = %e, "suppressions interrompues"),
+    }
     match documents::purge_expired(pool, storage, config.storage.trash_days).await {
         Ok(0) => {}
         Ok(n) => tracing::info!(documents = n, "corbeille : documents expirés supprimés"),
