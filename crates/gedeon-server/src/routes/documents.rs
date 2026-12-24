@@ -679,23 +679,28 @@ async fn page_thumbnail(
     }
     let cached = s.storage.page_thumbnail_path(file.id, page);
     if !tokio::fs::try_exists(&cached).await.unwrap_or(false) {
-        let _slot = s
+        let slot = s
             .render_slots
-            .acquire()
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|_| gedeon_core::Error::NotFound)?;
         if !tokio::fs::try_exists(&cached).await.unwrap_or(false) {
-            let work = s.storage.work_dir().await?;
-            let made = s
-                .tools
-                .page_thumbnail(&work, &path, page as usize, 300)
-                .await;
-            let stored = match made {
-                Ok(jpg) => s.storage.put_page_thumbnail(file.id, page, &jpg).await,
-                Err(e) => Err(e),
-            };
-            s.storage.remove_work_dir(&work).await;
-            stored?;
+            // Tâche à part : le dossier de travail est supprimé même si le client part.
+            let (storage, tools, id) = (s.storage.clone(), s.tools.clone(), file.id);
+            tokio::spawn(async move {
+                let _slot = slot;
+                let work = storage.work_dir().await?;
+                let made = tools.page_thumbnail(&work, &path, page as usize, 300).await;
+                let stored = match made {
+                    Ok(jpg) => storage.put_page_thumbnail(id, page, &jpg).await,
+                    Err(e) => Err(e),
+                };
+                storage.remove_work_dir(&work).await;
+                stored
+            })
+            .await
+            .map_err(gedeon_core::Error::from)??;
         }
     }
     let bytes = tokio::fs::read(&cached)
@@ -986,20 +991,30 @@ pub(crate) async fn serve_archive(
     name: &str,
     folder: Option<Uuid>,
 ) -> ApiResult<Response> {
+    // Tâche à part, qui garde la place : si le client part, l'archive se termine, puis son
+    // dossier est supprimé (issue #143).
     let built = {
-        let _slot = s
+        let slot = s
             .render_slots
-            .acquire()
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|_| gedeon_core::Error::NotFound)?;
-        archive::build(&s.pool, &s.storage, ids, version).await?
+        let (pool, storage, ids) = (s.pool.clone(), s.storage.clone(), ids.to_vec());
+        tokio::spawn(async move {
+            let _slot = slot;
+            archive::build(&pool, &storage, &ids, version).await
+        })
+        .await
+        .map_err(gedeon_core::Error::from)??
     };
     let opened = tokio::fs::File::open(&built.path).await;
     let size = match &opened {
         Ok(f) => f.metadata().await.map(|m| m.len()),
         Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
     };
-    s.storage.remove_work_dir(&built.work_dir).await;
+    let (documents, entries) = (built.documents, built.entries);
+    drop(built);
     let handle = opened.map_err(gedeon_core::Error::from)?;
     let size = size.map_err(gedeon_core::Error::from)?;
     audit::record(
@@ -1008,8 +1023,8 @@ pub(crate) async fn serve_archive(
         "documents.archive",
         folder.map(|f| f.to_string()).as_deref(),
         json!({
-            "documents": built.documents,
-            "files": built.entries,
+            "documents": documents,
+            "files": entries,
             "version": if version == archive::Version::Ocr { "ocr" } else { "original" },
         }),
     )
