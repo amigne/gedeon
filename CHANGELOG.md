@@ -16,6 +16,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   changés (issue #167).
 - Lancer une commande `gedeon` pendant un dépôt ne fait plus échouer celui-ci. Les
   téléversements abandonnés sont supprimés par le worker après 24 heures (issue #173).
+- Fusion, détachement et découpage : un fichier abîmé sur le disque est refusé au lieu
+  d'être copié avec une nouvelle empreinte (issue #215).
 
 ## [0.0.6] - 2026-12-24
 

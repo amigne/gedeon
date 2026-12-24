@@ -10394,6 +10394,12 @@ async fn copies_de_fichiers_sans_perte_et_restauration(pool: PgPool) {
     .unwrap();
     let old = b"ancien\x00\x01\x02";
     std::fs::write(dir.path().join("documents").join(path).join(stored), old).unwrap();
+    sqlx::query("UPDATE document_files SET sha256 = sha256($2) WHERE document_id = $1::uuid")
+        .bind(&ids[1])
+        .bind(old.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
     let m = c
         .post(
             &format!("/documents/{}/merge", ids[0]),
@@ -10922,4 +10928,65 @@ async fn modifications_simultanees_d_une_fiche(pool: PgPool) {
     let mut want = vec![tags[1].as_str(), tags[2].as_str()];
     want.sort_unstable();
     assert_eq!(got, want);
+}
+
+/// Fichier abîmé sur le disque : ni fusionné, ni détaché, ni découpé (issue #215).
+#[sqlx::test(migrations = "../../migrations")]
+async fn fichier_abime_jamais_copie(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let r = c
+        .upload("/documents", &[("a.pdf", PDF), ("b.png", PNG)], &[])
+        .await;
+    let ids: Vec<String> = (0..2)
+        .map(|i| r.body["documents"][i]["id"].as_str().unwrap().to_owned())
+        .collect();
+    let two = c
+        .upload(
+            "/documents",
+            &[("c.txt", b"un"), ("d.txt", b"deux")],
+            &[("mode", "single")],
+        )
+        .await;
+    let two = &two.body["documents"][0];
+    assert_eq!(two["files"].as_array().unwrap().len(), 2, "{two}");
+    for name in ["01-a.pdf", "01-c.txt"] {
+        let path = files_on_disk(dir.path())
+            .into_iter()
+            .find(|f| f.ends_with(name))
+            .unwrap();
+        std::fs::write(dir.path().join(path), b"%PDF-1.4 abime").unwrap();
+    }
+    let before = files_on_disk(dir.path());
+    let calls = [
+        (
+            format!("/documents/{}/merge", ids[1]),
+            json!({ "source_ids": [ids[0]] }),
+        ),
+        (
+            format!("/documents/{}/split", ids[0]),
+            json!({ "after_pages": [1] }),
+        ),
+        (
+            format!(
+                "/documents/{}/files/{}/detach",
+                two["id"].as_str().unwrap(),
+                two["files"][0]["id"].as_str().unwrap()
+            ),
+            json!({}),
+        ),
+    ];
+    for (path, body) in calls {
+        let r = c.post(&path, body).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{path} : {}", r.body);
+        assert!(
+            r.body["message"].as_str().unwrap().contains("empreinte"),
+            "{}",
+            r.body
+        );
+    }
+    assert_eq!(files_on_disk(dir.path()), before);
+    assert_eq!(c.get("/documents").await.body["total"], 3);
 }

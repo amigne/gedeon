@@ -236,6 +236,21 @@ impl Storage {
         self.stage_file(input, u64::MAX).await
     }
 
+    /// Empreinte SHA-256 d'un fichier enregistré.
+    pub async fn sha256(&self, path: &Path) -> Result<[u8; 32]> {
+        use tokio::io::AsyncReadExt;
+        let mut input = fs::File::open(path).await?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = input.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(hasher.finalize().into());
+            }
+            hasher.update(&buf[..n]);
+        }
+    }
+
     /// Copie dans la zone de dépôt depuis un fichier déjà ouvert (dossier surveillé :
     /// ouvert sans suivre de lien, puis contrôlé), dans la limite de `limit` octets.
     pub async fn stage_file(&self, input: std::fs::File, limit: u64) -> Result<StagedFile> {
