@@ -2415,6 +2415,25 @@ pub async fn purge(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
     crate::shipments::cleanup(pool, storage).await
 }
 
+/// Efface un document tout juste créé par une opération qui n'a pas abouti. À la
+/// différence de [`purge`], il n'est pas dans la corbeille.
+pub(crate) async fn discard_created(pool: &PgPool, storage: &Storage, id: Uuid) {
+    let discarded = async {
+        let mut tx = pool.begin().await?;
+        let deleted = delete_locked(&mut tx, storage, id).await?;
+        tx.commit().await?;
+        Ok::<_, Error>(deleted)
+    }
+    .await;
+    match discarded {
+        Ok(d) => d.finish(storage).await,
+        Err(e) => {
+            tracing::warn!(document = %id, erreur = %e, "copie d'une opération annulée non effacée");
+            undo_delete(pool, storage, id).await;
+        }
+    }
+}
+
 /// Document supprimé dans une transaction, dossier écarté : [`Self::finish`] une fois la
 /// transaction validée, [`undo_delete`] si elle est annulée.
 pub(crate) struct Deleted {

@@ -11823,3 +11823,66 @@ async fn mot_de_passe_et_sessions_changes_ensemble(pool: PgPool) {
     assert_eq!(table_count(&pool, "sessions").await, 0);
     assert_eq!(a.login("alice", new, None).await.status, StatusCode::OK);
 }
+
+/// Détachement en échec : la copie ne reste pas comme un document de plus, sauf si elle est
+/// devenue le seul exemplaire du fichier (#176).
+#[sqlx::test(migrations = "../../migrations")]
+async fn detachement_en_echec_sans_copie(pool: PgPool) {
+    use gedeon_core::organize;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let r = c
+        .upload(
+            "/documents",
+            &[("a.pdf", PDF), ("b.png", PNG)],
+            &[("mode", "single")],
+        )
+        .await;
+    let doc = &r.body["documents"][0];
+    let id: uuid::Uuid = doc["id"].as_str().unwrap().parse().unwrap();
+    let file: uuid::Uuid = doc["files"][1]["id"].as_str().unwrap().parse().unwrap();
+    let before = files_on_disk(dir.path());
+
+    // Retrait du fichier d'origine refusé par la base.
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'retrait refusé' USING ERRCODE = '22000'; END $$;
+         CREATE TRIGGER refuse BEFORE DELETE ON document_files
+           FOR EACH ROW WHEN (OLD.id = '{file}') EXECUTE FUNCTION refuse();"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        organize::detach_file(&pool, &storage, id, file, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(table_count(&pool, "documents").await, 1);
+    assert_eq!(files_on_disk(dir.path()), before);
+
+    // Échec après le retrait (remise en file du document d'origine) : copie gardée.
+    sqlx::raw_sql(&format!(
+        "DROP TRIGGER refuse ON document_files;
+         DELETE FROM jobs;
+         CREATE TRIGGER refuse BEFORE INSERT ON jobs
+           FOR EACH ROW WHEN (NEW.document_id = '{id}') EXECUTE FUNCTION refuse();"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        organize::detach_file(&pool, &storage, id, file, None)
+            .await
+            .is_err()
+    );
+    let files: Vec<i64> =
+        sqlx::query_scalar("SELECT count(*) FROM document_files GROUP BY document_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(files, [1, 1]);
+}

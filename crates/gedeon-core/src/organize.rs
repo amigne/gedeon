@@ -247,13 +247,29 @@ pub async fn detach_file(
     .await?;
     if let Err(e) = documents::remove_file(pool, storage, id, file_id).await {
         // Retrait refusé (retrait simultané d'un autre fichier, dernier fichier) : la
-        // copie ne doit pas rester comme un document de plus.
-        let _ = documents::purge(pool, storage, new_id).await;
+        // copie ne doit pas rester comme un document de plus (issue #176). Mais si le
+        // fichier a quitté le document avant l'erreur, elle est le seul exemplaire.
+        let refused = matches!(e, Error::Validation(_));
+        if refused || still_there(pool, id, file_id).await {
+            documents::discard_created(pool, storage, new_id).await;
+        }
         return Err(e);
     }
     // Reçu avec le document d'origine : même envoi.
     shipments::join(pool, storage, id, &[new_id]).await?;
     Ok(new_id)
+}
+
+/// Le fichier est-il toujours dans ce document ? Non, si la base ne répond pas.
+async fn still_there(pool: &PgPool, id: Uuid, file_id: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM document_files WHERE id = $1 AND document_id = $2)",
+    )
+    .bind(file_id)
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false)
 }
 
 /// Retire un fichier d'un document sans l'effacer (issue #65) : il devient un
