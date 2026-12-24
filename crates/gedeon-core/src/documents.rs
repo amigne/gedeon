@@ -2126,17 +2126,34 @@ pub async fn trash(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
     sync_metadata(pool, storage, id).await
 }
 
+/// Sort un document de la corbeille. Le worker ignore les documents supprimés : le
+/// traitement (ou, s'il est fait, le recalcul) est remis en file (issue #156).
 pub async fn restore(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
     let n = sqlx::query(
         "UPDATE documents SET deleted_at = NULL WHERE id = $1 AND deleted_at IS NOT NULL",
     )
     .bind(id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     if n == 0 {
         return Err(Error::NotFound);
     }
+    let unprocessed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM document_files
+                        WHERE document_id = $1 AND processed_at IS NULL)",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let kind = if unprocessed {
+        jobs::PROCESS_DOCUMENT
+    } else {
+        jobs::RECOMPUTE
+    };
+    jobs::enqueue(&mut *tx, kind, id, jobs::PRIORITY_INTERACTIVE).await?;
+    tx.commit().await?;
     sync_metadata(pool, storage, id).await
 }
 
