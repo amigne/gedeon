@@ -1006,6 +1006,8 @@
 	"backup_now": "Sauvegarder maintenant",
 	"backup_archives": "Archives présentes",
 	"backup_unreadable": "Le dossier des sauvegardes n’est pas lisible par le serveur web.",
+	"backup_incomplete": "incomplète",
+	"backup_incomplete_n": "incomplète, fichiers manquants : {n}",
 	"backup_no_archive": "Aucune archive.",
 	"backup_restore": "Restauration : `gedeon restore --identity <clé privée> <archive>` dans une installation neuve (voir docs/sauvegarde.md). La clé privée ne doit jamais être sur ce serveur.",
 	"reread_percent": "{n} %",

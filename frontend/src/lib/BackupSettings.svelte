@@ -20,7 +20,13 @@
 			last_archive: string | null;
 			last_size: number | null;
 		};
-		archives: { name: string; size: number; created_at: string }[];
+		archives: {
+			name: string;
+			size: number;
+			created_at: string;
+			incomplete: boolean;
+			missing_files: number | null;
+		}[];
 		archives_unavailable: boolean;
 	}
 
@@ -119,7 +125,16 @@
 					{#each data.archives as a (a.name)}
 						<tr>
 							<td>{formatDate(a.created_at)}</td>
-							<td><code>{a.name}</code></td>
+							<td>
+								<code>{a.name}</code>
+								{#if a.incomplete}
+									<span class="warn-text small">
+										{a.missing_files == null
+											? m.backup_incomplete()
+											: m.backup_incomplete_n({ n: a.missing_files })}
+									</span>
+								{/if}
+							</td>
 							<td class="nowrap">{formatSize(a.size)}</td>
 						</tr>
 					{/each}

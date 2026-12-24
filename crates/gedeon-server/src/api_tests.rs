@@ -11263,3 +11263,81 @@ async fn ancienne_version_ocr_supprimee_apres_enregistrement(pool: PgPool) {
     assert_eq!(name().await.as_deref(), Some("01-note.ocr.pdf"));
     assert!(!old.exists());
 }
+
+/// Archives incomplètes : affichées, la moins abîmée gardée avec la dernière, toutes
+/// supprimées au retour à la normale (#231).
+#[sqlx::test(migrations = "../../migrations")]
+async fn archives_incompletes_listees_puis_supprimees(pool: PgPool) {
+    use gedeon_core::{backup, storage::Storage};
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let backups = root.path().join("backups");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&backups).unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let config = backup_config(
+        &data,
+        &backups,
+        &backup::generate_key().public_key,
+        &gedeon_core::crypto::SecretBox::generate_base64(),
+    );
+    let mut state = test_state_with_storage(pool.clone(), &data);
+    state.backup = std::sync::Arc::new(config.backup.clone());
+    let mut c = Client::with_state(state);
+    c.login("admin", PASSWORD, None).await;
+    c.upload("/documents", &[("lettre.pdf", PDF)], &[]).await;
+    let storage = Storage::new(&data);
+    let pdf = files_on_disk(&data)
+        .into_iter()
+        .find(|f| f.ends_with(".pdf"))
+        .unwrap();
+    let away = root.path().join("ailleurs.pdf");
+    std::fs::rename(data.join(&pdf), &away).unwrap();
+
+    // Déjà présentes : une plus abîmée, et une à qui il manque autant que la prochaine.
+    let worse = "gedeon-20260101-030000-incomplete-7.tar.zst.age";
+    let same = "gedeon-20260102-030000-incomplete-1.tar.zst.age";
+    let good = "gedeon-20251231-030000.tar.zst.age";
+    for n in [worse, same, good] {
+        std::fs::write(backups.join(n), "x").unwrap();
+    }
+    let run = || backup::create(&pool, &storage, &config, None, "test");
+    run().await.err().unwrap();
+    let kept = files_on_disk(&backups);
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(kept.iter().any(|n| n == good));
+    let last = kept.iter().find(|n| *n != good).unwrap().clone();
+    assert!(last.ends_with("-incomplete-1.tar.zst.age"), "{last}");
+
+    // Une meilleure archive n'est pas remplacée par une pire : les deux restent. Celle de
+    // la 0.0.6, au nombre inconnu, est tenue pour la meilleure.
+    std::fs::remove_file(backups.join(&last)).unwrap();
+    let old = "gedeon-20260103-030000-incomplete.tar.zst.age";
+    std::fs::write(backups.join(old), "x").unwrap();
+    std::fs::write(backups.join(worse), "x").unwrap();
+    run().await.err().unwrap();
+    let body = c.get("/backups").await.body;
+    let shown: Vec<(&str, bool, Option<i64>)> = body["archives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            (
+                a["name"].as_str().unwrap(),
+                a["incomplete"].as_bool().unwrap(),
+                a["missing_files"].as_i64(),
+            )
+        })
+        .collect();
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    assert_eq!((shown[0].1, shown[0].2), (true, Some(1)));
+    assert_eq!(shown[1], (old, true, None));
+    assert_eq!(shown[2], (good, false, None));
+
+    // Fichier revenu : la sauvegarde réussit, les archives incomplètes disparaissent.
+    std::fs::rename(&away, data.join(&pdf)).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    run().await.unwrap();
+    let all = backup::list_all(&backups).await.unwrap();
+    assert!(all.iter().all(|a| !a.incomplete), "{all:?}");
+}
