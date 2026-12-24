@@ -315,37 +315,103 @@ pub async fn merge(
         docs.push(d);
     }
 
-    // 1. Copie des fichiers dans la cible.
-    let mut incoming = Vec::new();
+    // Copies préparées hors verrou (des centaines de Mo peut-être), puis contrôlées.
+    let mut merged = Vec::with_capacity(docs.len());
     for d in &docs {
+        let mut copies = Vec::with_capacity(d.files.len());
         for f in &d.files {
-            incoming.push(Incoming::copy_of(pool, storage, &d.storage_path, f).await?);
+            copies.push(Incoming::copy_of(pool, storage, &d.storage_path, f).await?);
         }
+        merged.push((d.summary.id, copies));
     }
-    documents::add_files(pool, storage, target, incoming, true).await?;
 
-    // 2. Étiquettes, dossiers et notes. Les étiquettes reprises deviennent des
-    //    valeurs finales de la cible (fusion demandée par un humain, F-64).
+    // Tout ou rien : fichiers, étiquettes, dossiers, notes et suppression des sources.
+    let rel_dir = target_doc.storage_path.as_str();
+    let mut placed = Vec::new();
+    let mut deleted = Vec::new();
     let mut tx = pool.begin().await?;
+    let done = merge_locked(
+        &mut tx,
+        storage,
+        (target, rel_dir),
+        merged,
+        &mut placed,
+        &mut deleted,
+    )
+    .await;
+    let done = match done {
+        Ok(()) => tx.commit().await.map_err(Error::from),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    };
+    if let Err(e) = done {
+        for id in sources {
+            documents::undo_delete(pool, storage, *id).await;
+        }
+        documents::discard_placed(pool, storage, target, rel_dir, &placed).await;
+        return Err(e);
+    }
+    for d in deleted {
+        d.finish(storage).await;
+    }
+    // Envois réduits à un seul document : dissous.
+    shipments::cleanup(pool, storage).await?;
+    documents::sync_metadata(pool, storage, target).await?;
+    documents::get(pool, target).await
+}
+
+/// Fusion proprement dite. Les documents sont verrouillés, puis relus : ce qui a été
+/// modifié depuis le début de la demande est pris en compte, ou la fait refuser (#211).
+async fn merge_locked(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    storage: &Storage,
+    (target, rel_dir): (Uuid, &str),
+    merged: Vec<(Uuid, Vec<Incoming>)>,
+    placed: &mut Vec<String>,
+    deleted: &mut Vec<documents::Deleted>,
+) -> Result<()> {
+    let sources: Vec<Uuid> = merged.iter().map(|(id, _)| *id).collect();
+    // Toujours dans le même ordre : deux fusions croisées ne se bloquent pas.
+    sqlx::query("SELECT 1 FROM documents WHERE id = $1 OR id = ANY($2) ORDER BY id FOR UPDATE")
+        .bind(target)
+        .bind(&sources)
+        .execute(&mut **tx)
+        .await?;
+    let target_doc = documents::Locked::read(tx, target).await?;
+    let mut docs = Vec::with_capacity(sources.len());
+    for (id, copies) in merged {
+        let d = documents::Locked::read(tx, id).await?;
+        documents::append_copies(
+            tx,
+            storage,
+            (target, rel_dir),
+            (id, &d.title),
+            copies,
+            placed,
+        )
+        .await?;
+        docs.push(d);
+    }
+
+    // Les étiquettes reprises deviennent des valeurs finales de la cible (fusion demandée
+    // par un humain, F-64).
     let mut merged_tags: Vec<(crate::candidates::Key, crate::candidates::Val)> = Vec::new();
-    for d in &docs {
-        for t in &d.summary.tag_ids {
-            let key = crate::candidates::Key::Tag(*t);
-            if !target_doc.summary.tag_ids.contains(t)
-                && !merged_tags.iter().any(|(k, _)| *k == key)
-            {
-                merged_tags.push((key, crate::candidates::Val::Tag(true)));
-            }
+    for t in docs.iter().flat_map(|d| &d.tag_ids) {
+        let key = crate::candidates::Key::Tag(*t);
+        if !target_doc.tag_ids.contains(t) && !merged_tags.iter().any(|(k, _)| *k == key) {
+            merged_tags.push((key, crate::candidates::Val::Tag(true)));
         }
     }
-    crate::candidates::add_human(&mut tx, target, &merged_tags, None, "merge").await?;
+    crate::candidates::add_human(tx, target, &merged_tags, None, "merge").await?;
     sqlx::query(
         "INSERT INTO document_tags (document_id, tag_id)
          SELECT $1, tag_id FROM document_tags WHERE document_id = ANY($2) ON CONFLICT DO NOTHING",
     )
     .bind(target)
-    .bind(sources)
-    .execute(&mut *tx)
+    .bind(&sources)
+    .execute(&mut **tx)
     .await?;
     sqlx::query(
         "INSERT INTO folder_documents (folder_id, document_id, position)
@@ -353,14 +419,14 @@ pub async fn merge(
          ON CONFLICT DO NOTHING",
     )
     .bind(target)
-    .bind(sources)
-    .execute(&mut *tx)
+    .bind(&sources)
+    .execute(&mut **tx)
     .await?;
     // Identifiants d'origine (migration) et liens libres des sources : repris par la cible.
     sqlx::query("UPDATE document_external_refs SET document_id = $1 WHERE document_id = ANY($2)")
         .bind(target)
-        .bind(sources)
-        .execute(&mut *tx)
+        .bind(&sources)
+        .execute(&mut **tx)
         .await?;
     sqlx::query(
         "INSERT INTO document_links (a_id, b_id, note)
@@ -372,13 +438,13 @@ pub async fn merge(
          ON CONFLICT (a_id, b_id) DO NOTHING",
     )
     .bind(target)
-    .bind(sources)
-    .execute(&mut *tx)
+    .bind(&sources)
+    .execute(&mut **tx)
     .await?;
     let extra: Vec<String> = docs
         .iter()
         .filter(|d| !d.notes.trim().is_empty())
-        .map(|d| format!("[{}] {}", d.summary.title, d.notes.trim()))
+        .map(|d| format!("[{}] {}", d.title, d.notes.trim()))
         .collect();
     if !extra.is_empty() {
         let notes = [target_doc.notes.trim().to_owned()]
@@ -390,17 +456,14 @@ pub async fn merge(
         sqlx::query("UPDATE documents SET notes = $2 WHERE id = $1")
             .bind(target)
             .bind(notes)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
-    tx.commit().await?;
-
-    // 3. Suppression des sources (leurs fichiers sont désormais dans la cible).
-    for s in sources {
-        documents::delete_now(pool, storage, *s).await?;
+    // Leurs fichiers sont désormais dans la cible.
+    for s in &sources {
+        deleted.push(documents::delete_locked(tx, storage, *s).await?);
     }
-    documents::sync_metadata(pool, storage, target).await?;
-    documents::get(pool, target).await
+    Ok(())
 }
 
 // --- Modification en lot -------------------------------------------------------------

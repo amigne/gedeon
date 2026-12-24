@@ -1260,6 +1260,8 @@ pub struct Incoming {
     /// Texte déjà extrait ou importé, et pages relues par l'IA, à reporter sur la copie.
     text: String,
     reread: Value,
+    /// Fichier enregistré dont celui-ci est la copie.
+    from: Option<Uuid>,
 }
 
 /// Type d'un fichier enregistré.
@@ -1279,6 +1281,7 @@ impl Incoming {
             kind: None,
             text: String::new(),
             reread: serde_json::json!({}),
+            from: None,
         }
     }
 
@@ -1321,6 +1324,7 @@ impl Incoming {
             }),
             text,
             reread,
+            from: Some(file.id),
         })
     }
 }
@@ -1611,9 +1615,7 @@ pub async fn add_files(
     if !accepted.is_empty() {
         let mut placed = Vec::new();
         if let Err(e) = append(pool, storage, &doc, accepted, &mut placed).await {
-            for name in placed {
-                storage.remove_file(&doc.storage_path, &name).await?;
-            }
+            discard_placed(pool, storage, id, &doc.storage_path, &placed).await;
             return Err(e);
         }
         sync_metadata(pool, storage, id).await?;
@@ -1634,36 +1636,108 @@ async fn append(
     let id = doc.summary.id;
     let mut tx = pool.begin().await?;
     Locked::read(&mut tx, id).await?;
+    append_locked(&mut tx, storage, id, &doc.storage_path, files, placed).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Ajoute les fichiers à un document déjà verrouillé et demande son traitement.
+async fn append_locked(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    storage: &Storage,
+    id: Uuid,
+    rel_dir: &str,
+    files: Vec<Accepted>,
+    placed: &mut Vec<String>,
+) -> Result<()> {
     let next: i32 = sqlx::query_scalar(
         "SELECT coalesce(max(position) + 1, 0) FROM document_files WHERE document_id = $1",
     )
     .bind(id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     let first = usize::try_from(next).unwrap_or(0);
-    attach(
-        &mut tx,
-        storage,
-        id,
-        &doc.storage_path,
-        first,
-        files,
-        placed,
-    )
-    .await?;
+    attach(tx, storage, id, rel_dir, first, files, placed).await?;
     sqlx::query("UPDATE documents SET updated_at = now() WHERE id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     jobs::enqueue(
-        &mut *tx,
+        &mut **tx,
         jobs::PROCESS_DOCUMENT,
         id,
         jobs::PRIORITY_INTERACTIVE,
     )
+    .await
+}
+
+/// Ajoute à `target` les copies des fichiers de `source`, tous deux verrouillés. Refusé si
+/// les fichiers de `source` ne sont plus ceux qui ont été copiés : il va être supprimé, un
+/// fichier ajouté entre-temps serait perdu (issue #211).
+pub(crate) async fn append_copies(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    storage: &Storage,
+    (target, rel_dir): (Uuid, &str),
+    (source, title): (Uuid, &str),
+    copies: Vec<Incoming>,
+    placed: &mut Vec<String>,
+) -> Result<()> {
+    // Verrouillés aussi : une relecture appliquée au même moment attend.
+    let now: Vec<(Uuid, String, Value)> = sqlx::query_as(
+        "SELECT id, text_content, reread FROM document_files WHERE document_id = $1
+         ORDER BY position FOR UPDATE",
+    )
+    .bind(source)
+    .fetch_all(&mut **tx)
     .await?;
-    tx.commit().await?;
-    Ok(())
+    let same =
+        now.len() == copies.len() && now.iter().zip(&copies).all(|(f, c)| c.from == Some(f.0));
+    if !same {
+        return Err(Error::Conflict(format!(
+            "les fichiers de « {title} » ont changé pendant la fusion : rien n'a été modifié, \
+             recommencez"
+        )));
+    }
+    let files = copies
+        .into_iter()
+        .zip(now)
+        .filter_map(|(c, (_, text, reread))| {
+            Some(Accepted {
+                original_name: c.original_name,
+                staged: c.staged,
+                kind: c.kind?,
+                text,
+                reread,
+            })
+        })
+        .collect();
+    append_locked(tx, storage, target, rel_dir, files, placed).await
+}
+
+/// Retire du disque des fichiers placés par une opération annulée. Ceux que la base
+/// connaît sont gardés (validation dont la réponse s'est perdue) ; sans réponse de la
+/// base, tous le sont.
+pub(crate) async fn discard_placed(
+    pool: &PgPool,
+    storage: &Storage,
+    id: Uuid,
+    rel_dir: &str,
+    placed: &[String],
+) {
+    let known: std::result::Result<Vec<String>, _> =
+        sqlx::query_scalar("SELECT stored_name FROM document_files WHERE document_id = $1")
+            .bind(id)
+            .fetch_all(pool)
+            .await;
+    let Ok(known) = known else {
+        tracing::warn!(document = %id, "fichiers d'une opération annulée laissés sur le disque");
+        return;
+    };
+    for name in placed.iter().filter(|n| !known.contains(n)) {
+        if let Err(e) = storage.remove_file(rel_dir, name).await {
+            tracing::warn!(document = %id, fichier = %name, erreur = %e, "fichier non retiré");
+        }
+    }
 }
 
 /// Retire un fichier d'un document (au moins un fichier doit rester).
@@ -1798,23 +1872,23 @@ pub struct Update {
 /// Valeurs d'un document lues sous verrou : jusqu'à la fin de la transaction, aucune
 /// autre modification ne peut s'intercaler (issue #167).
 #[derive(sqlx::FromRow)]
-struct Locked {
-    title: String,
+pub(crate) struct Locked {
+    pub title: String,
     title_source: String,
-    notes: String,
+    pub notes: String,
     status: Status,
     deleted_at: Option<DateTime<Utc>>,
     category_id: Option<Uuid>,
     correspondent_id: Option<Uuid>,
     document_date: Option<NaiveDate>,
     #[sqlx(skip)]
-    tag_ids: Vec<Uuid>,
+    pub tag_ids: Vec<Uuid>,
     #[sqlx(skip)]
     fields: Vec<(Uuid, Value)>,
 }
 
 impl Locked {
-    async fn read(db: &mut sqlx::PgConnection, id: Uuid) -> Result<Self> {
+    pub async fn read(db: &mut sqlx::PgConnection, id: Uuid) -> Result<Self> {
         let mut d = sqlx::query_as::<_, Self>(
             "SELECT title, title_source, notes, status, deleted_at, category_id,
                     correspondent_id, document_date
@@ -2316,38 +2390,69 @@ pub async fn restore(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
 /// reliquat (issue #166).
 pub async fn purge(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let rel: String = sqlx::query_scalar(
-        "SELECT storage_path FROM documents WHERE id = $1 AND deleted_at IS NOT NULL FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(Error::NotFound)?;
+    let trashed: bool =
+        sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM documents WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(false);
+    if !trashed {
+        return Err(Error::NotFound);
+    }
+    let purged = delete_locked(&mut tx, storage, id).await?;
+    if let Err(e) = tx.commit().await {
+        undo_delete(pool, storage, id).await;
+        return Err(e.into());
+    }
+    purged.finish(storage).await;
+    // Envoi réduit à un seul document : dissous.
+    crate::shipments::cleanup(pool, storage).await
+}
+
+/// Document supprimé dans une transaction, dossier écarté : [`Self::finish`] une fois la
+/// transaction validée, [`undo_delete`] si elle est annulée.
+pub(crate) struct Deleted {
+    id: Uuid,
+    file_ids: Vec<Uuid>,
+}
+
+/// Supprime un document verrouillé et écarte son dossier.
+pub(crate) async fn delete_locked(
+    db: &mut sqlx::PgConnection,
+    storage: &Storage,
+    id: Uuid,
+) -> Result<Deleted> {
     let file_ids: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM document_files WHERE document_id = $1")
             .bind(id)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut *db)
             .await?;
-    sqlx::query("DELETE FROM documents WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    let rel: String =
+        sqlx::query_scalar("DELETE FROM documents WHERE id = $1 RETURNING storage_path")
+            .bind(id)
+            .fetch_optional(&mut *db)
+            .await?
+            .ok_or(Error::NotFound)?;
     storage.set_aside(id, &rel).await?;
-    if let Err(e) = tx.commit().await {
-        // Issue inconnue si la connexion a été coupée : seule la base fait foi.
-        if let Err(e) = settle_purged(pool, storage, id).await {
-            tracing::warn!(document = %id, erreur = %e, "purge interrompue, reprise plus tard");
+    Ok(Deleted { id, file_ids })
+}
+
+impl Deleted {
+    pub async fn finish(self, storage: &Storage) {
+        for f in self.file_ids {
+            storage.remove_thumbnail(f).await;
         }
-        return Err(e.into());
+        if let Err(e) = storage.remove_set_aside(self.id).await {
+            tracing::warn!(document = %self.id, erreur = %e, "fichiers d'un document supprimé effacés plus tard");
+        }
     }
-    for f in file_ids {
-        storage.remove_thumbnail(f).await;
+}
+
+/// Suppression annulée, ou validation sans réponse : seule la base fait foi.
+pub(crate) async fn undo_delete(pool: &PgPool, storage: &Storage, id: Uuid) {
+    if let Err(e) = settle_purged(pool, storage, id).await {
+        tracing::warn!(document = %id, erreur = %e, "suppression interrompue, reprise plus tard");
     }
-    if let Err(e) = storage.remove_set_aside(id).await {
-        tracing::warn!(document = %id, erreur = %e, "fichiers d'un document supprimé effacés plus tard");
-    }
-    // Envoi réduit à un seul document : dissous.
-    crate::shipments::cleanup(pool, storage).await
 }
 
 /// Termine une suppression interrompue : dossier remis en place si le document existe
@@ -2380,15 +2485,6 @@ pub async fn sweep_purged(pool: &PgPool, storage: &Storage) -> Result<u64> {
         }
     }
     Ok(settled)
-}
-
-/// Supprime immédiatement un document et ses fichiers (après une fusion, par exemple).
-pub async fn delete_now(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
-    sqlx::query("UPDATE documents SET deleted_at = coalesce(deleted_at, now()) WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
-    purge(pool, storage, id).await
 }
 
 /// Vide la corbeille : purge tous les documents qui s'y trouvent. Un document restauré
