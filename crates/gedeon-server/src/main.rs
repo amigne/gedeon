@@ -142,22 +142,7 @@ async fn main() -> anyhow::Result<()> {
             let report = backup::create(&pool, &storage, &config, Some(&cli.config), VERSION)
                 .await
                 .context("sauvegarde")?;
-            println!(
-                "Sauvegarde créée : {} ({} octets, {} documents, {} fichiers).",
-                report.archive.display(),
-                report.size,
-                report.documents,
-                report.files_archived
-            );
-            if report.files_vanished > 0 {
-                println!(
-                    "{} fichiers ont disparu pendant la sauvegarde (purge simultanée).",
-                    report.files_vanished
-                );
-            }
-            for name in report.pruned {
-                println!("Rétention : {name} supprimée.");
-            }
+            print!("{}", cli::backup_summary(&report));
             Ok(())
         }
         Command::Rebuild => {
@@ -360,15 +345,8 @@ async fn worker(config: Config, pool: sqlx::PgPool, config_file: PathBuf) -> any
                 match backup::run_if_due(&pool, &storage, &config, Some(&config_file), VERSION)
                     .await
                 {
-                    Ok(Some(r)) => tracing::info!(
-                        archive = %r.archive.display(),
-                        octets = r.size,
-                        documents = r.documents,
-                        supprimees = r.pruned.len(),
-                        sha256 = %r.sha256,
-                        "sauvegarde terminée"
-                    ),
-                    Ok(None) => {}
+                    // Archive et empreinte : journalisées par `backup::create`.
+                    Ok(_) => {}
                     Err(e) => tracing::error!(erreur = %e, "échec de la sauvegarde"),
                 }
                 tokio::time::sleep(Duration::from_secs(30)).await;
