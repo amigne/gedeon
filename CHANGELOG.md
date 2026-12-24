@@ -41,9 +41,47 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Le sélecteur de fichier du navigateur ne s'affiche plus sous la zone de dépôt ni sur la
   fiche, en double du bouton. Les choix du chiffrement (réglages de l'e-mail) et des
   fichiers à envoyer sont alignés avec leur texte.
+- « Vider la corbeille » annonce le nombre réel de documents effacés, même quand la liste
+  est filtrée (issue #140).
+- Fiche : ajouter à un dossier, lier un document ou ajouter un fichier n'efface plus les
+  modifications non enregistrées (issue #159). Une réponse en retard n'affiche plus un
+  document à la place d'un autre (issue #160), et « Valider et suivant » suivi de
+  « Passer » ne confirme plus le document suivant (issue #161). L'outil de découpage se
+  ferme en changeant de document (issue #188).
+- Fusion, détachement et découpage : aucun fichier n'est perdu s'il ne passe plus les
+  contrôles actuels (issue #142), et les pages relues par l'IA sont conservées
+  (issue #157).
+- Un document restauré de la corbeille avant d'avoir été traité l'est maintenant
+  (issue #156).
+- Dossier surveillé : un fichier modifié ou remplacé pendant son import reste en place
+  (issue #147). Un fichier ou un message en erreur ne bloque plus les suivants ; la source
+  est signalée en erreur (issue #150).
+- IMAP, « Supprimer le message » : un message qui n'a pas été entièrement importé est
+  marqué lu et laissé dans la boîte (issue #146).
+- Sauvegarde : elle échoue, avec alerte, si des fichiers de documents manquent sur le
+  disque ; l'archive est gardée et les précédentes ne sont pas supprimées (issue #148).
+- Restauration : `--key-out` et `--config-out` sont vérifiés avant l'import (issue #149).
+- Fusion de correspondants : les règles de classement suivent (issue #153). Fusion
+  d'étiquettes : un refus de l'étiquette fusionnée ne retire plus l'autre (issue #155).
+- Garde-fou de l'auto-confirmation : une fusion ou un recalcul ne compte plus comme une
+  erreur (issue #154).
+- Renommer ou fusionner un élément utilisé par plus de 50 documents répond tout de suite ;
+  le worker met les documents à jour ensuite (issue #158).
+- IA : une réponse coupée n'est plus prise pour une réponse vide, ce qui pouvait faire
+  payer un lot deux fois (issue #145). Une réponse inutilisable ne bloque plus une reprise
+  par lots (issue #151).
 
 ### Sécurité
 
+- Désactivation de la double authentification : un code faux compte comme un mot de passe
+  faux (session fermée au cinquième) et est journalisé (issue #141).
+- Une modification va à son terme même si le navigateur coupe la connexion : un e-mail
+  envoyé est toujours journalisé et compté (issue #144). Une archive ZIP abandonnée ne
+  reste plus sur le disque (issue #143).
+- Reprise par lots : un document confirmé depuis le lancement n'est plus envoyé au
+  fournisseur d'IA (issue #152).
+- La sortie des outils de lecture de PDF est plafonnée en mémoire : un PDF piégé ne peut
+  plus faire arrêter le worker (issue #189).
 - QR-factures : une image piégée, couverte de repères de QR-code, ne bloque plus le
   traitement des documents. La lecture du code s'arrête après quelques secondes par page
   (issue #139).

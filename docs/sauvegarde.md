@@ -111,6 +111,11 @@ En cas d'échec, l'erreur est affichée dans Paramètres › Sauvegardes, signal
 des administrateurs et écrite dans les journaux du worker. La notification par e-mail
 viendra avec la configuration SMTP.
 
+Si des fichiers de documents enregistrés en base sont absents du disque (volume non monté,
+fichiers effacés à la main), la sauvegarde est **en échec** : l'archive est gardée, mais
+aucune plus ancienne n'est supprimée tant que le problème dure. Le message donne le nombre
+de fichiers manquants et un exemple.
+
 ### Fichiers temporaires
 
 Pendant une sauvegarde, la base est d'abord exportée en clair dans un dossier de travail,
