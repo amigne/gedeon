@@ -157,6 +157,22 @@ pub async fn clean_partial(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Renomme une archive incomplète : hors rétention, elle ne prend jamais la place d'une
+/// bonne archive. Seule la dernière est gardée.
+async fn set_incomplete(dir: &Path, name: &str) -> Result<String> {
+    const SUFFIX: &str = "-incomplete.tar.zst.age";
+    let new = name.replace(".tar.zst.age", SUFFIX);
+    tokio::fs::rename(dir.join(name), dir.join(&new)).await?;
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    while let Some(e) = entries.next_entry().await? {
+        let old = e.file_name().to_string_lossy().into_owned();
+        if old.starts_with("gedeon-") && old.ends_with(SUFFIX) && old != new {
+            tokio::fs::remove_file(e.path()).await?;
+        }
+    }
+    Ok(new)
+}
+
 /// Archives du dossier, de la plus récente à la plus ancienne.
 pub async fn list(dir: &Path) -> Result<Vec<ArchiveInfo>> {
     let mut out = Vec::new();
@@ -344,8 +360,8 @@ struct Written {
 }
 
 /// Crée une sauvegarde puis applique la rétention. Si des fichiers de documents manquent
-/// sur le disque, l'archive est gardée mais la sauvegarde est en échec, et aucune archive
-/// plus ancienne n'est supprimée (issue #148).
+/// sur le disque, la sauvegarde est en échec : l'archive est gardée à part et aucune bonne
+/// archive n'est supprimée (issue #148).
 pub async fn create(
     pool: &PgPool,
     storage: &Storage,
@@ -409,6 +425,7 @@ pub async fn create(
             let mut lost: Vec<&String> = written.missing.intersection(&now).collect();
             lost.sort();
             if let Some(first) = lost.first() {
+                let name = set_incomplete(dir, &name).await?;
                 return Err(Error::Processing(format!(
                     "sauvegarde incomplète : {} fichier(s) de documents absents du disque \
                      (par exemple {first}). L'archive {name} est gardée, les précédentes \

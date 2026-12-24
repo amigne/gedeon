@@ -592,6 +592,11 @@ pub async fn restore(
     ensure_empty(pool, data_dir).await?;
     ensure_free(opts.key_out.as_ref())?;
     ensure_free(opts.config_out.as_ref())?;
+    if opts.key_out.is_some() && opts.key_out == opts.config_out {
+        return Err(invalid(
+            "--key-out et --config-out désignent le même fichier".to_owned(),
+        ));
+    }
     // Écriture essayée maintenant : après la validation de l'import, il serait trop tard
     // (issue #149).
     for out in [&opts.key_out, &opts.config_out].into_iter().flatten() {
