@@ -48,6 +48,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   (issue #201).
 - Alerte de source : un message ou un fichier en erreur a sa propre alerte. Il ne masque
   plus une vraie panne de la source survenue ensuite (issue #204).
+- `gedeon user reset-totp` ferme les sessions du compte, comme la réinitialisation depuis
+  l'interface (issue #162).
 
 ## [0.0.6] - 2026-12-24
 

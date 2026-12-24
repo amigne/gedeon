@@ -153,7 +153,7 @@ pub async fn run_user(pool: &PgPool, cmd: UserCommand) -> anyhow::Result<()> {
         }
         UserCommand::ResetTotp { username } => {
             let user = find(pool, &username).await?;
-            accounts::disable_totp(pool, user.id).await?;
+            accounts::reset_totp(pool, user.id).await?;
             audit::record(
                 pool,
                 &actor,
@@ -163,7 +163,7 @@ pub async fn run_user(pool: &PgPool, cmd: UserCommand) -> anyhow::Result<()> {
             )
             .await?;
             println!(
-                "Double authentification de « {} » désactivée.",
+                "Double authentification de « {} » désactivée ; sessions fermées.",
                 user.username
             );
         }

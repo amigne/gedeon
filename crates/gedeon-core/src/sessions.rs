@@ -179,12 +179,16 @@ pub async fn delete_owned(pool: &PgPool, id: Uuid, user_id: Uuid) -> Result<bool
 }
 
 /// Ferme toutes les sessions d'un compte, sauf éventuellement `except`.
-pub async fn delete_for_user(pool: &PgPool, user_id: Uuid, except: Option<Uuid>) -> Result<u64> {
+pub async fn delete_for_user<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    user_id: Uuid,
+    except: Option<Uuid>,
+) -> Result<u64> {
     Ok(
         sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND id IS DISTINCT FROM $2")
             .bind(user_id)
             .bind(except)
-            .execute(pool)
+            .execute(db)
             .await?
             .rows_affected(),
     )

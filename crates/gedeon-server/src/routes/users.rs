@@ -145,9 +145,8 @@ async fn reset_totp(
 ) -> ApiResult<StatusCode> {
     not_self(&auth, id)?;
     let user = accounts::get(&state.pool, id).await?;
-    accounts::disable_totp(&state.pool, id).await?;
-    // Sessions de l'utilisateur fermées, comme après un changement de mot de passe.
-    sessions::delete_for_user(&state.pool, id, None).await?;
+    // Ferme aussi ses sessions, comme après un changement de mot de passe.
+    accounts::reset_totp(&state.pool, id).await?;
     audit::record(
         &state.pool,
         &auth.actor(),

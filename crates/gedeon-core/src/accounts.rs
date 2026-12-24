@@ -909,14 +909,25 @@ async fn abandon_totp(pool: &PgPool, user_id: Uuid) -> Result<()> {
     Ok(())
 }
 
-pub async fn disable_totp(pool: &PgPool, user_id: Uuid) -> Result<()> {
+/// Retire la double authentification, à la demande de l'utilisateur lui-même.
+pub async fn disable_totp(db: impl sqlx::PgExecutor<'_>, user_id: Uuid) -> Result<()> {
     sqlx::query(
         "UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = NULL,
          updated_at = now() WHERE id = $1",
     )
     .bind(user_id)
-    .execute(pool)
+    .execute(db)
     .await?;
+    Ok(())
+}
+
+/// Retire la double authentification d'un compte et ferme toutes ses sessions, par un
+/// administrateur (interface ou ligne de commande, issue #162).
+pub async fn reset_totp(pool: &PgPool, user_id: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    disable_totp(&mut *tx, user_id).await?;
+    crate::sessions::delete_for_user(&mut *tx, user_id, None).await?;
+    tx.commit().await?;
     Ok(())
 }
 
