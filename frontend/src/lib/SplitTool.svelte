@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Outil de découpage (F-21) : un clic entre deux pages pose (ou retire) une coupure.
 	import { api, errorMessage, type SplitResult } from './api';
+	import { m } from './i18n';
 
 	let {
 		documentId,
@@ -44,7 +45,7 @@
 		cuts = cuts.includes(after) ? cuts.filter((c) => c !== after) : [...cuts, after];
 	}
 
-	const range = ([a, b]: [number, number]) => (a === b ? `p. ${a}` : `p. ${a}–${b}`);
+	const range = ([a, b]: [number, number]) => (a === b ? m.split_page({ a }) : m.split_page_range({ a, b }));
 
 	async function submit() {
 		busy = true;
@@ -62,18 +63,17 @@
 
 <div class="card split">
 	<div class="toolbar">
-		<h2>Découper le document</h2>
-		<button class="secondary small" onclick={oncancel} disabled={busy}>Annuler</button>
+		<h2>{m.split_title()}</h2>
+		<button class="secondary small" onclick={oncancel} disabled={busy}>{m.common_cancel()}</button>
 	</div>
 	<p class="muted">
-		Cliquez entre deux pages pour poser une coupure (✂). Chaque morceau deviendra un document distinct ; l’original
-		ira à la corbeille. Les morceaux forment un envoi : chaque fiche montre les autres documents du même envoi.
+		{m.split_help()}
 	</p>
 	<div class="pages">
 		{#each { length: pages } as _, i (i)}
 			{@const n = i + 1}
 			<figure class="page" class:start={n === 1 || cuts.includes(n - 1)}>
-				<img src="/api/v1/documents/{documentId}/files/{fileId}/pages/{n}" alt="Page {n}" loading="lazy" />
+				<img src="/api/v1/documents/{documentId}/files/{fileId}/pages/{n}" alt={m.split_page_alt({ n })} loading="lazy" />
 				<figcaption>{n}</figcaption>
 			</figure>
 			{#if n < pages}
@@ -82,8 +82,8 @@
 					class="gap"
 					class:cut={cuts.includes(n)}
 					aria-pressed={cuts.includes(n)}
-					aria-label={cuts.includes(n) ? `Retirer la coupure après la page ${n}` : `Couper après la page ${n}`}
-					title={cuts.includes(n) ? 'Retirer la coupure' : 'Couper ici'}
+					aria-label={cuts.includes(n) ? m.split_remove_cut_after({ n }) : m.split_cut_after({ n })}
+					title={cuts.includes(n) ? m.split_remove_cut() : m.split_cut_here()}
 					onclick={() => toggle(n)}><span>✂</span></button
 				>
 			{/if}
@@ -91,13 +91,11 @@
 	</div>
 	{#if error}<p class="error">{error}</p>{/if}
 	<div class="row">
-		<span
-			>{parts.length} document{parts.length > 1 ? 's' : ''} : {parts.map(range).join(' · ')}</span
-		>
+		<span>{m.split_summary({ n: parts.length, parts: parts.map(range).join(' · ') })}</span>
 	</div>
 	<div class="row">
 		<button onclick={submit} disabled={busy || cuts.length === 0}
-			>{busy ? 'Découpage…' : `Découper en ${parts.length} documents`}</button
+			>{busy ? m.split_busy() : m.split_submit({ n: parts.length })}</button
 		>
 	</div>
 </div>

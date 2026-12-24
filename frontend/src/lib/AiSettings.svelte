@@ -1,7 +1,9 @@
 <script lang="ts">
 	// Classification par l'IA (F-60) : fournisseur, clé, plafonds, test et consommation (administrateurs).
-	import { api, errorMessage, formatDate } from './api';
+	import { api, errorMessage } from './api';
 	import { ask } from './dialog.svelte';
+	import { formatDate, formatDollars, formatNumber, m, region } from './i18n';
+	import Rich from './Rich.svelte';
 	import BackfillPanel from './BackfillPanel.svelte';
 
 	type Provider = 'anthropic' | 'mistral' | 'openai' | 'openai_compatible';
@@ -98,13 +100,20 @@
 		loadUsage();
 	});
 
-	const dollars = (micros: number) => `${(micros / 1e6).toFixed(micros > 0 && micros < 10000 ? 4 : 2)} $`;
-	const n = (v: number) => v.toLocaleString('fr-CH');
-	const monthLabel = (m: string) => {
-		const [y, mo] = m.split('-').map(Number);
-		return new Date(y, mo - 1, 1).toLocaleDateString('fr-CH', { month: 'long', year: 'numeric' });
+	/** Tarif d'un modèle, en dollars, sans décimales superflues. */
+	const price = (v: number) =>
+		formatNumber(v, {
+			style: 'currency',
+			currency: 'USD',
+			currencyDisplay: 'narrowSymbol',
+			minimumFractionDigits: 0,
+			maximumFractionDigits: 4
+		});
+	const monthLabel = (month: string) => {
+		const [y, mo] = month.split('-').map(Number);
+		return new Date(y, mo - 1, 1).toLocaleDateString(region, { month: 'long', year: 'numeric' });
 	};
-	let model = $derived(data?.models.find((m) => m.id === form.model));
+	let model = $derived(data?.models.find((x) => x.id === form.model));
 	// Ordre de grandeur pour un document de la taille maximale (environ 3,5 caractères par token).
 	let perDoc = $derived(
 		model ? ((form.max_chars / 3.5 + 3000) * model.input + 600 * model.output) / 1e6 : 0
@@ -116,7 +125,7 @@
 		notice = '';
 		const cents = Math.round(Number(form.budget.replace(',', '.')) * 100);
 		if (!Number.isFinite(cents) || cents < 0) {
-			error = 'Plafond mensuel invalide.';
+			error = m.ai_settings_invalid_budget();
 			return;
 		}
 		busy = true;
@@ -134,7 +143,7 @@
 			if (form.api_key.trim()) body.api_key = form.api_key.trim();
 			if (form.clear_key) body.clear_key = true;
 			fill(await api.put<Settings>('/settings/ai', body));
-			notice = 'Réglages enregistrés.';
+			notice = m.ai_settings_saved();
 			loadUsage();
 		} catch (e) {
 			error = errorMessage(e);
@@ -146,17 +155,16 @@
 	/** Remise à zéro du compteur du mois : la dépense réelle reste dans l'historique. */
 	async function resetMonth() {
 		const ok = await ask({
-			title: 'Remettre à zéro le compteur du mois ?',
-			message:
-				'Le plafond repart de zéro pour ce mois-ci : de nouveaux appels sont possibles et les documents en attente de l’IA sont repris, dans l’ordre d’arrivée. La dépense réelle reste dans l’historique ; l’action est inscrite au journal.',
-			confirmLabel: 'Remettre à zéro'
+			title: m.ai_settings_reset_title(),
+			message: m.ai_settings_reset_message(),
+			confirmLabel: m.ai_settings_reset()
 		});
 		if (!ok) return;
 		error = '';
 		notice = '';
 		try {
 			usage = await api.post<Usage>('/settings/ai/usage/reset', {});
-			notice = 'Compteur du mois remis à zéro.';
+			notice = m.ai_settings_reset_done();
 		} catch (e) {
 			error = errorMessage(e);
 		}
@@ -168,7 +176,7 @@
 		busy = true;
 		try {
 			await api.post('/settings/ai/test', {});
-			notice = 'Connexion réussie : la clé et le modèle sont acceptés.';
+			notice = m.ai_settings_test_ok();
 		} catch (e) {
 			error = errorMessage(e);
 		} finally {
@@ -177,113 +185,103 @@
 	}
 </script>
 
-<p class="muted">
-	Après la lecture de chaque nouveau document (OCR), l’IA propose sa catégorie, son correspondant, sa date, ses
-	champs, ses étiquettes et d’éventuels points de découpage, avec un niveau de confiance pour chacun. Ses propositions
-	sont des valeurs candidates, comme celles de Gedeon et des sources d’arrivée ; la valeur retenue s’applique au
-	document, mais seul un humain le confirme. L’état du document est calculé après sa réponse.
-</p>
+<p class="muted">{m.ai_settings_intro()}</p>
 {#if error}<p class="error">{error}</p>{/if}
 {#if notice}<p class="success">{notice}</p>{/if}
 
 {#if usage?.capped}
 	<p class="card warning">
-		<strong>Plafond mensuel atteint.</strong> Plus aucune proposition jusqu’au 1er du mois prochain, sauf si vous relevez
-		le plafond ci-dessous ou remettez le compteur du mois à zéro. Les nouveaux documents restent « en attente de l’IA »
-		et seront repris dans l’ordre d’arrivée.
+		<Rich text={m.ai_settings_capped()} />
 	</p>
 {/if}
 
 {#if data}
 	<form class="card" onsubmit={save}>
-		<h2>Fournisseur</h2>
+		<h2>{m.ai_settings_provider()}</h2>
 		<label class="inline"
-			><input type="checkbox" bind:checked={form.enabled} /> Proposer un classement par l’IA pour les nouveaux documents</label
+			><input type="checkbox" bind:checked={form.enabled} /> {m.ai_settings_enable()}</label
 		>
 		<div class="grid2">
 			<label
-				>Fournisseur
+				>{m.ai_settings_provider()}
 				<select bind:value={form.provider}>
 					{#each data.providers as p (p.id)}
-						<option value={p.id} disabled={!p.available}>{p.label}{p.available ? '' : ' (bientôt)'}</option>
+						<option value={p.id} disabled={!p.available}>{p.available ? p.label : m.ai_settings_provider_soon({ name: p.label })}</option>
 					{/each}
 				</select>
 			</label>
 			<label
-				>Modèle
+				>{m.ai_settings_model()}
 				<select bind:value={form.model}>
-					{#each data.models as m (m.id)}
-						<option value={m.id}>{m.label} : {m.input} $ / {m.output} $ par million de tokens</option>
+					{#each data.models as x (x.id)}
+						<option value={x.id}
+							>{m.ai_settings_model_option({
+								label: x.label,
+								input: price(x.input),
+								output: price(x.output)
+							})}</option
+						>
 					{/each}
 				</select>
 			</label>
 		</div>
 		<label
-			>Clé d’API {data.has_key ? '(laisser vide pour la conserver)' : ''}
+			>{data.has_key ? m.ai_settings_key_keep() : m.ai_settings_key()}
 			<input
 				type="password"
 				bind:value={form.api_key}
 				maxlength="500"
 				autocomplete="off"
 				disabled={form.clear_key}
-				placeholder={data.has_key ? '••••••••' : 'sk-ant-…'}
+				placeholder={data.has_key ? '••••••••' : 'sk-ant-…' /* texte-ok : forme d'une clé */}
 			/>
 		</label>
 		{#if data.has_key}
-			<label class="inline"><input type="checkbox" bind:checked={form.clear_key} /> Effacer la clé enregistrée</label>
+			<label class="inline"><input type="checkbox" bind:checked={form.clear_key} /> {m.ai_settings_key_clear()}</label>
 		{/if}
 		<div class="grid2">
 			<label
-				>Plafond de dépense mensuel (dollars)
+				>{m.ai_settings_budget()}
 				<input bind:value={form.budget} inputmode="decimal" required />
 			</label>
 			<label
-				>Texte envoyé au plus par document (caractères)
+				>{m.ai_settings_max_chars()}
 				<input type="number" min="1000" max="100000" step="1000" bind:value={form.max_chars} required />
 			</label>
 		</div>
 		<p class="muted small">
-			Coût estimé : environ {perDoc.toFixed(4)} $ par document de cette taille ; le plafond n’est jamais dépassé (le
-			coût maximal d’un appel est réservé avant l’envoi). Une fois atteint, plus aucun appel jusqu’au mois suivant ; un
-			e-mail prévient les administrateurs. Mettre 0 suspend tous les appels.
+			{m.ai_settings_cost_help({ cost: formatDollars(perDoc * 1e6, 4) })}
 		</p>
 		<label
-			>Consignes supplémentaires (facultatif)
+			>{m.ai_settings_instructions()}
 			<textarea
 				bind:value={form.instructions}
 				maxlength="500"
 				rows="3"
-				placeholder="Ex. : les décomptes de caisse maladie vont dans « Santé »."
+				placeholder={m.ai_settings_instructions_placeholder()}
 			></textarea>
 		</label>
-		<h2>Autres usages</h2>
+		<h2>{m.ai_settings_other_uses()}</h2>
 		<label class="inline"
-			><input type="checkbox" bind:checked={form.reread_enabled} /> Relecture des pages par l’IA (sur demande, document par
-			document)</label
+			><input type="checkbox" bind:checked={form.reread_enabled} /> {m.ai_settings_reread_label()}</label
 		>
 		<p class="muted small">
-			Sur la fiche d’un document mal lu, un éditeur peut faire relire les pages qu’il choisit. <strong
-				>Exception : l’image de ces pages est envoyée au fournisseur</strong
-			> (1568 pixels au plus, sans les métadonnées du fichier), jamais automatiquement.
+			<Rich text={m.ai_settings_reread_help()} />
 		</p>
 		<label class="inline"
-			><input type="checkbox" bind:checked={form.backfill_enabled} /> Reproposer par lots les documents non confirmés (moitié
-			prix)</label
+			><input type="checkbox" bind:checked={form.backfill_enabled} /> {m.ai_settings_backfill_label()}</label
 		>
 		<p class="muted small">
-			Propose un classement pour les documents non confirmés (fonds migré compris), en lots traités par le fournisseur en
-			quelques heures. Seul le texte part, comme pour les nouveaux documents. Lancement ci-dessous, une fois activée.
+			{m.ai_settings_backfill_help()}
 		</p>
 		<p class="muted small">
-			Ce qui est envoyé pour une proposition : le texte lu du document (tronqué), son titre et la liste de vos catégories,
-			champs, correspondants et étiquettes. Jamais le fichier. La clé est chiffrée et n’est jamais réaffichée. Réglages
-			techniques : effort « {data.effort} », {n(data.max_tokens)} tokens de réponse au plus.
-			{#if data.updated_at}Dernière modification : {formatDate(data.updated_at)}.{/if}
+			{m.ai_settings_data_help({ effort: data.effort, tokens: formatNumber(data.max_tokens) })}
+			{#if data.updated_at}{m.ai_settings_last_change({ date: formatDate(data.updated_at) })}{/if}
 		</p>
 		<div class="row">
-			<button disabled={busy}>Enregistrer</button>
+			<button disabled={busy}>{m.common_save()}</button>
 			<button type="button" class="secondary" disabled={busy || !data.has_key} onclick={test}
-				>Tester la connexion</button
+				>{m.ai_settings_test()}</button
 			>
 		</div>
 	</form>
@@ -293,51 +291,59 @@
 	{/if}
 
 	<div class="card table-wrap">
-		<h2>Consommation</h2>
+		<h2>{m.ai_settings_usage_heading()}</h2>
 		{#if usage}
 			<p>
-				Ce mois-ci : {dollars(usage.spent_micros)} sur {dollars(usage.budget_micros)}
+				{m.ai_settings_this_month({
+					spent: formatDollars(usage.spent_micros),
+					budget: formatDollars(usage.budget_micros)
+				})}
 				<progress max={usage.budget_micros || 1} value={Math.min(usage.spent_micros, usage.budget_micros)}></progress>
-				<button type="button" class="secondary small" onclick={resetMonth}>Remettre à zéro le compteur du mois</button>
+				<button type="button" class="secondary small" onclick={resetMonth}>{m.ai_settings_reset_counter()}</button
+				>
 			</p>
 			{#if usage.months[0]?.month === usage.month && usage.months[0].reset_at}
 				<p class="muted small">
-					Compteur remis à zéro le {formatDate(usage.months[0].reset_at)} ({dollars(usage.months[0].reset_micros)} déjà
-					dépensés ce mois-là, comptés dans l’historique).
+					{m.ai_settings_reset_info({
+						date: formatDate(usage.months[0].reset_at),
+						amount: formatDollars(usage.months[0].reset_micros)
+					})}
 				</p>
 			{/if}
 			{#if usage.months.length}
 				<table>
 					<thead>
 						<tr>
-							<th>Mois</th>
-							<th class="num">Appels</th>
-							<th class="num">Échecs</th>
-							<th class="num">Tokens d’entrée</th>
-							<th class="num">dont cache (écrit / lu)</th>
-							<th class="num">Tokens de sortie</th>
-							<th class="num">Coût estimé</th>
+							<th>{m.ai_settings_month()}</th>
+							<th class="num">{m.ai_settings_calls()}</th>
+							<th class="num">{m.ai_settings_failures()}</th>
+							<th class="num">{m.ai_settings_input_tokens()}</th>
+							<th class="num">{m.ai_settings_cache_tokens()}</th>
+							<th class="num">{m.ai_settings_output_tokens()}</th>
+							<th class="num">{m.ai_settings_estimated_cost()}</th>
 						</tr>
 					</thead>
 					<tbody>
-						{#each usage.months as m (m.month)}
+						{#each usage.months as u (u.month)}
 							<tr>
-								<td>{monthLabel(m.month)}{m.capped_at ? ' (plafond atteint)' : ''}</td>
-								<td class="num">{n(m.calls)}</td>
-								<td class="num">{n(m.failures)}</td>
-								<td class="num">{n(m.input_tokens + m.cache_write_tokens + m.cache_read_tokens)}</td>
-								<td class="num">{n(m.cache_write_tokens)} / {n(m.cache_read_tokens)}</td>
-								<td class="num">{n(m.output_tokens)}</td>
-								<td class="num">{dollars(m.cost_micros)}</td>
+								<td>{u.capped_at
+										? m.ai_settings_month_capped({ month: monthLabel(u.month) })
+										: monthLabel(u.month)}</td>
+								<td class="num">{formatNumber(u.calls)}</td>
+								<td class="num">{formatNumber(u.failures)}</td>
+								<td class="num">{formatNumber(u.input_tokens + u.cache_write_tokens + u.cache_read_tokens)}</td>
+								<td class="num">{formatNumber(u.cache_write_tokens)} / {formatNumber(u.cache_read_tokens)}</td>
+								<td class="num">{formatNumber(u.output_tokens)}</td>
+								<td class="num">{formatDollars(u.cost_micros)}</td>
 							</tr>
 						{/each}
 					</tbody>
 				</table>
 				<p class="muted small">
-					Coût calculé d’après les tarifs publics du fournisseur ; la facture du fournisseur fait foi.
+					{m.ai_settings_cost_note()}
 				</p>
 			{:else}
-				<p class="muted">Aucun appel pour l’instant.</p>
+				<p class="muted">{m.ai_settings_no_calls()}</p>
 			{/if}
 		{/if}
 	</div>

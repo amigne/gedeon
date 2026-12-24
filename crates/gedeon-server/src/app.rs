@@ -111,6 +111,7 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         .merge(routes::ai::router())
         .merge(routes::deadlines::router())
         .fallback(api_not_found)
+        .layer(axum::middleware::from_fn(to_completion))
         // Les réponses de l'API contiennent des données personnelles : jamais en cache.
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
@@ -166,6 +167,29 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         "same-origin",
     ))
     .layer(TraceLayer::new_for_http())
+}
+
+/// Mène à son terme une requête de modification, même si le client coupe la connexion ou
+/// si le délai de réponse est dépassé : un e-mail parti est toujours journalisé et compté,
+/// un dossier de travail toujours supprimé (issues #143 et #144). Une lecture, elle, peut
+/// être abandonnée.
+async fn to_completion(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::Method;
+    use axum::response::IntoResponse;
+    use tracing::Instrument;
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        return next.run(req).await;
+    }
+    match tokio::spawn(next.run(req).in_current_span()).await {
+        Ok(res) => res,
+        Err(e) => {
+            tracing::error!(erreur = %e, "requête interrompue");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 fn security_header(name: HeaderName, value: &str) -> SetResponseHeaderLayer<HeaderValue> {
@@ -253,6 +277,34 @@ pub mod tests {
         app.oneshot(Request::get(path).body(Body::empty()).unwrap())
             .await
             .unwrap()
+    }
+
+    /// Client parti : une modification va jusqu'au bout, une lecture s'arrête (#144).
+    #[tokio::test]
+    async fn modification_menee_a_son_terme() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt;
+        let done = Arc::new(AtomicUsize::new(0));
+        let d = done.clone();
+        let slow = move || async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            d.fetch_add(1, Ordering::SeqCst);
+        };
+        let app = Router::new()
+            .route("/", get(slow.clone()).post(slow))
+            .layer(axum::middleware::from_fn(to_completion));
+        for method in ["GET", "POST"] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri("/")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let cut =
+                tokio::time::timeout(Duration::from_millis(20), app.clone().oneshot(req)).await;
+            assert!(cut.is_err());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(done.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

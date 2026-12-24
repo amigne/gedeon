@@ -1,6 +1,8 @@
 <script lang="ts">
 	// Format des pages des PDF produits par Gedeon (administrateurs).
 	import { api, errorMessage } from './api';
+	import { m } from './i18n';
+	import Rich from './Rich.svelte';
 
 	interface Settings {
 		page_format: 'a4' | 'letter';
@@ -30,7 +32,7 @@
 		error = notice = '';
 		try {
 			fill(await api.put<Settings>('/settings/rendering', { page_format: format }));
-			notice = 'Format enregistré.';
+			notice = m.rendering_saved();
 		} catch (e) {
 			error = errorMessage(e);
 		} finally {
@@ -44,25 +46,22 @@
 
 {#if data}
 	<form class="card" onsubmit={save}>
-		<h2>Format des pages générées</h2>
+		<h2>{m.rendering_title()}</h2>
 		<p class="muted small">
-			Gedeon produit lui-même un PDF pour les fichiers texte (<code>.txt</code>, <code>.md</code>) : aperçu,
-			vignette, archive et envoi par e-mail. Les fichiers originaux et les documents numérisés ne sont pas
-			concernés.
+			<Rich text={m.rendering_intro()} />
 		</p>
 		<label
-			>Format
+			>{m.rendering_format()}
 			<select bind:value={format}>
-				<option value="a4">A4 (210 × 297 mm)</option>
-				<option value="letter">Letter (8,5 × 11 pouces)</option>
+				<option value="a4">{m.rendering_a4()}</option>
+				<option value="letter">{m.rendering_letter()}</option>
 			</select>
 		</label>
 		<p class="muted small">
-			S’applique aux prochains rendus. Un document déjà traité garde son format jusqu’à ce que son traitement soit
-			relancé.
+			{m.rendering_next()}
 		</p>
 		<div class="row">
-			<button disabled={busy || format === data.page_format}>Enregistrer</button>
+			<button disabled={busy || format === data.page_format}>{m.common_save()}</button>
 		</div>
 	</form>
 {/if}

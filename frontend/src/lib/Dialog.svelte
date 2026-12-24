@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { dialog } from './dialog.svelte';
+	import { m } from './i18n';
 
 	let el = $state<HTMLDialogElement>();
 	let value = $state('');
@@ -65,10 +66,10 @@
 			{/if}
 			<div class="actions">
 				<button type="button" class="secondary" onclick={() => dialog.close(null)}
-					>{c.cancelLabel ?? 'Annuler'}</button
+					>{c.cancelLabel ?? m.common_cancel()}</button
 				>
 				<!-- svelte-ignore a11y_autofocus -->
-				<button class:danger={c.danger} autofocus={!c.input}>{c.confirmLabel ?? 'Valider'}</button>
+				<button class:danger={c.danger} autofocus={!c.input}>{c.confirmLabel ?? m.common_validate()}</button>
 			</div>
 		</form>
 	{/if}

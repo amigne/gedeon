@@ -1,8 +1,10 @@
 <script lang="ts">
 	// Sources automatiques (F-02, F-03) : dossiers surveillés et boîtes IMAP.
-	import { api, errorMessage, formatDate } from './api';
+	import { api, errorMessage } from './api';
 	import { catalog } from './catalog.svelte';
 	import { ask } from './dialog.svelte';
+	import { formatDate, m } from './i18n';
+	import Rich from './Rich.svelte';
 
 	type Kind = 'folder' | 'imap';
 	type After = 'move' | 'delete' | 'mark_read';
@@ -124,7 +126,7 @@
 			if (f.id) await api.put(`/sources/${f.id}`, body);
 			else await api.post('/sources', body);
 			edit = null;
-			notice = 'Source enregistrée.';
+			notice = m.sources_saved();
 			await load();
 		} catch (err) {
 			error = errorMessage(err);
@@ -134,7 +136,7 @@
 	async function runNow(s: Source) {
 		try {
 			await api.post(`/sources/${s.id}/run`);
-			notice = `Relève de « ${s.name} » demandée : elle a lieu dans les secondes qui suivent.`;
+			notice = m.sources_run_requested_notice({ name: s.name });
 			await load();
 		} catch (e) {
 			error = errorMessage(e);
@@ -143,9 +145,9 @@
 
 	async function remove(s: Source) {
 		const ok = await ask({
-			title: 'Supprimer la source ?',
-			message: `La source « ${s.name} » ne sera plus relevée. Les documents déjà importés sont conservés.`,
-			confirmLabel: 'Supprimer',
+			title: m.sources_delete_title(),
+			message: m.sources_delete_message({ name: s.name }),
+			confirmLabel: m.common_delete(),
 			danger: true
 		});
 		if (!ok) return;
@@ -158,28 +160,27 @@
 	}
 
 	function summary(s: Source): string {
-		if (s.kind === 'folder') return `Dossier ${String(s.settings.path ?? '')}`;
+		if (s.kind === 'folder') return m.sources_summary_folder({ path: String(s.settings.path ?? '') });
 		return `${String(s.settings.username ?? '')} @ ${String(s.settings.host ?? '')} · ${String(s.settings.mailbox ?? '')}`;
 	}
 	function every(secs: number): string {
-		return secs < 120 ? `${secs} s` : secs < 7200 ? `${Math.round(secs / 60)} min` : `${Math.round(secs / 3600)} h`;
+		if (secs < 120) return m.sources_every_seconds({ n: secs });
+		if (secs < 7200) return m.sources_every_minutes({ n: Math.round(secs / 60) });
+		return m.sources_every_hours({ n: Math.round(secs / 3600) });
 	}
 	function counts(r: Source['last_report']): string {
 		const parts = [
-			r.imported ? `${r.imported} importé${r.imported > 1 ? 's' : ''}` : '',
-			r.duplicates ? `${r.duplicates} doublon${r.duplicates > 1 ? 's' : ''}` : '',
-			r.rejected ? `${r.rejected} refusé${r.rejected > 1 ? 's' : ''}` : '',
-			r.ignored ? `${r.ignored} ignoré${r.ignored > 1 ? 's' : ''}` : ''
+			r.imported ? m.sources_count_imported({ n: r.imported }) : '',
+			r.duplicates ? m.sources_count_duplicates({ n: r.duplicates }) : '',
+			r.rejected ? m.sources_count_rejected({ n: r.rejected }) : '',
+			r.ignored ? m.sources_count_ignored({ n: r.ignored }) : ''
 		].filter(Boolean);
-		return parts.length ? parts.join(', ') : 'rien de nouveau';
+		return parts.length ? parts.join(', ') : m.sources_nothing_new();
 	}
 </script>
 
 <p class="muted">
-	Les sources déposent automatiquement les documents dans « À classer ». Un <strong>dossier surveillé</strong> est
-	un sous-dossier de la racine prévue dans la configuration (<code>sources.watch_root</code>, <code>/inbox</code>
-	dans Docker), alimenté par exemple par le FTP d’un scanner. Une <strong>boîte e-mail</strong> est relevée en
-	IMAP chiffré (TLS) : seules les pièces jointes des expéditeurs autorisés sont importées.
+	<Rich text={m.sources_intro()} />
 </p>
 
 {#if error}<p class="error">{error}</p>{/if}
@@ -187,110 +188,102 @@
 
 {#if edit}
 	<form class="card" onsubmit={save}>
-		<h2>{edit.id ? 'Modifier la source' : edit.kind === 'folder' ? 'Nouveau dossier surveillé' : 'Nouvelle boîte e-mail'}</h2>
+		<h2>{edit.id ? m.sources_edit_title() : edit.kind === 'folder' ? m.sources_new_folder() : m.sources_new_mailbox()}</h2>
 		<div class="grid2">
-			<label>Nom <input bind:value={edit.name} required maxlength="100" placeholder="ex. Scanner du bureau" /></label>
+			<label>{m.common_name()} <input bind:value={edit.name} required maxlength="100" placeholder={m.sources_name_placeholder()} /></label>
 			<label
-				>Relève toutes les (minutes)
+				>{m.sources_interval()}
 				<input type="number" min="0.5" max="1440" step="0.5" bind:value={edit.interval_min} required />
 			</label>
 		</div>
 		{#if edit.kind === 'folder'}
 			<label
-				>Sous-dossier (relatif à la racine des dossiers surveillés)
-				<input bind:value={edit.path} required maxlength="200" placeholder="ex. scanner" />
+				>{m.sources_path()}
+				<input bind:value={edit.path} required maxlength="200" placeholder={m.sources_path_placeholder()} />
 			</label>
 			<p class="muted small">
-				Un fichier est importé une fois complètement écrit, puis retiré du dossier. Les doublons vont dans
-				<code>doublons/</code>, les fichiers refusés dans <code>erreurs/</code>, avec un fichier
-				<code>.erreur.txt</code> expliquant pourquoi.
+				<Rich text={m.sources_folder_help()} />
 			</p>
 		{:else}
 			<div class="grid2">
-				<label>Serveur IMAP <input bind:value={edit.host} required maxlength="253" placeholder="imap.exemple.ch" /></label>
-				<label>Port (TLS) <input type="number" min="1" max="65535" bind:value={edit.port} required /></label>
+				<label>{m.sources_imap_server()} <input bind:value={edit.host} required maxlength="253" placeholder={m.sources_host_placeholder()} /></label>
+				<label>{m.sources_port()} <input type="number" min="1" max="65535" bind:value={edit.port} required /></label>
 			</div>
 			<div class="grid2">
-				<label>Identifiant <input bind:value={edit.username} required maxlength="200" autocomplete="off" /></label>
+				<label>{m.login_username()} <input bind:value={edit.username} required maxlength="200" autocomplete="off" /></label>
 				<label
-					>Mot de passe {edit.has_password ? '(laisser vide pour le conserver)' : ''}
+					>{m.common_password()} {edit.has_password ? m.sources_password_keep() : ''}
 					<input
 						type="password"
 						bind:value={edit.password}
 						required={!edit.has_password}
 						maxlength="1000"
 						autocomplete="new-password"
-						placeholder={edit.has_password ? '••••••••' : 'mot de passe d’application conseillé'}
+						placeholder={edit.has_password ? '••••••••' : m.sources_password_placeholder()}
 					/>
 				</label>
 			</div>
-			<label>Dossier relevé <input bind:value={edit.mailbox} required maxlength="200" /></label>
+			<label>{m.sources_mailbox()} <input bind:value={edit.mailbox} required maxlength="200" /></label>
 			<label
-				>Expéditeurs autorisés (un par ligne : adresse complète ou <code>@domaine.ch</code>)
-				<textarea rows="3" bind:value={edit.senders} required placeholder="scanner@exemple.ch&#10;@ma-banque.ch"></textarea>
+				>
+				<Rich text={m.sources_senders()} />
+				<textarea rows="3" bind:value={edit.senders} required placeholder={m.sources_senders_placeholder()}></textarea>
 			</label>
 			<div class="grid2">
 				<label
-					>Après import
+					>{m.sources_after()}
 					<select bind:value={edit.after}>
-						<option value="move">Déplacer le message</option>
-						<option value="mark_read">Marquer comme lu</option>
-						<option value="delete">Supprimer le message</option>
+						<option value="move">{m.sources_after_move()}</option>
+						<option value="mark_read">{m.sources_after_mark_read()}</option>
+						<option value="delete">{m.sources_after_delete()}</option>
 					</select>
 				</label>
 				{#if edit.after === 'move'}
-					<label>Dossier de destination <input bind:value={edit.move_to} required maxlength="200" /></label>
+					<label>{m.sources_move_to()} <input bind:value={edit.move_to} required maxlength="200" /></label>
 				{/if}
 			</div>
 			<label
-				>Serveur de confiance (facultatif)
+				>{m.sources_trusted_server()}
 				<input
 					bind:value={edit.trusted_authserv_id}
 					maxlength="253"
 					autocomplete="off"
 					spellcheck="false"
-					placeholder="ex. mx.exemple.ch"
+					placeholder={m.sources_trusted_placeholder()}
 				/>
 			</label>
 			<p class="muted small">
-				Identifiant écrit par votre serveur de messagerie au début de l’en-tête <code>Authentication-Results</code>,
-				par ex. <code>mx.exemple.ch</code>. Recommandé : seul le verdict de ce serveur (SPF, DKIM, DMARC) est alors
-				pris en compte. Vide : le premier en-tête du message fait foi.
+				<Rich text={m.sources_trusted_help()} />
 			</p>
 			<label class="inline">
-				<input type="checkbox" bind:checked={edit.require_authenticated_sender} /> Exiger un expéditeur authentifié
-				par le serveur de réception
+				<input type="checkbox" bind:checked={edit.require_authenticated_sender} /> {m.sources_require_auth()}
 			</label>
 			<p class="muted small">
-				Recommandé. Seuls les messages authentifiés pour le domaine de leur expéditeur (DMARC, ou SPF ou DKIM
-				alignés) sont importés. Décochez si un expéditeur légitime est refusé comme « non authentifié » : seuls les
-				échecs explicites sont alors refusés, et la liste des expéditeurs autorisés reste la seule protection contre
-				une adresse falsifiée.
+				{m.sources_require_auth_help()}
 			</p>
 			<label class="inline">
-				<input type="checkbox" bind:checked={edit.keep_body} /> Conserver aussi le texte du message (fichier texte joint au document)
+				<input type="checkbox" bind:checked={edit.keep_body} /> {m.sources_keep_body()}
 			</label>
 			<p class="muted small">
-				Seuls les messages non lus sont relevés. Ceux d’expéditeurs non autorisés sont marqués comme lus et
-				signalés ci-dessous, jamais importés. Le mot de passe est chiffré et n’est jamais réaffiché.
+				{m.sources_unread_help()}
 			</p>
 		{/if}
 		<label
-			>Étiquettes posées sur les documents reçus
+			>{m.sources_tags()}
 			<select multiple bind:value={edit.tag_ids} size="4">
 				{#each catalog.tags as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
 			</select>
 		</label>
-		<label class="inline"><input type="checkbox" bind:checked={edit.enabled} /> Active</label>
+		<label class="inline"><input type="checkbox" bind:checked={edit.enabled} /> {m.sources_active()}</label>
 		<div class="row">
-			<button>Enregistrer</button>
-			<button type="button" class="secondary" onclick={() => (edit = null)}>Annuler</button>
+			<button>{m.common_save()}</button>
+			<button type="button" class="secondary" onclick={() => (edit = null)}>{m.common_cancel()}</button>
 		</div>
 	</form>
 {:else}
 	<div class="row">
-		<button onclick={() => open(undefined, 'folder')}>Nouveau dossier surveillé</button>
-		<button class="secondary" onclick={() => open(undefined, 'imap')}>Nouvelle boîte e-mail</button>
+		<button onclick={() => open(undefined, 'folder')}>{m.sources_new_folder()}</button>
+		<button class="secondary" onclick={() => open(undefined, 'imap')}>{m.sources_new_mailbox()}</button>
 	</div>
 {/if}
 
@@ -298,26 +291,26 @@
 	<div class="card source" class:disabled={!s.enabled}>
 		<div class="row head">
 			<strong>{s.name}</strong>
-			<span class="badge">{s.kind === 'folder' ? 'Dossier' : 'E-mail'}</span>
-			{#if !s.enabled}<span class="badge">inactive</span>{/if}
-			<span class="muted">{summary(s)} · toutes les {every(s.interval_secs)}</span>
+			<span class="badge">{s.kind === 'folder' ? m.sources_badge_folder() : m.sources_badge_email()}</span>
+			{#if !s.enabled}<span class="badge">{m.sources_inactive()}</span>{/if}
+			<span class="muted">{summary(s)} · {every(s.interval_secs)}</span>
 			<span class="spacer"></span>
 			<button class="secondary small" disabled={!s.enabled || s.run_requested} onclick={() => runNow(s)}
-				>{s.run_requested ? 'Relève demandée…' : 'Relever maintenant'}</button
+				>{s.run_requested ? m.sources_run_pending() : m.sources_run_now()}</button
 			>
-			<button class="secondary small" onclick={() => open(s)}>Modifier</button>
-			<button class="danger small" onclick={() => remove(s)}>Supprimer</button>
+			<button class="secondary small" onclick={() => open(s)}>{m.common_edit()}</button>
+			<button class="danger small" onclick={() => remove(s)}>{m.common_delete()}</button>
 		</div>
 		{#if s.last_error}
-			<p class="error small">Dernière relève en échec ({s.last_run_at ? formatDate(s.last_run_at) : "?"}) : {s.last_error}</p>
+			<p class="error small">{m.sources_last_failed({ date: s.last_run_at ? formatDate(s.last_run_at) : '?', error: s.last_error })}</p>
 		{:else if s.last_ok_at}
-			<p class="small">Dernière relève le {formatDate(s.last_ok_at)} : {counts(s.last_report)}.</p>
+			<p class="small">{m.sources_last_ok({ date: formatDate(s.last_ok_at), report: counts(s.last_report) })}</p>
 		{:else}
-			<p class="muted small">Pas encore relevée.</p>
+			<p class="muted small">{m.sources_never_run()}</p>
 		{/if}
 		{#if s.last_report.events?.length}
 			<details>
-				<summary class="small">Détail ({s.last_report.events.length})</summary>
+				<summary class="small">{m.sources_details({ n: s.last_report.events.length })}</summary>
 				<ul class="small">
 					{#each s.last_report.events as ev, i (i)}<li>{ev}</li>{/each}
 				</ul>
@@ -325,7 +318,7 @@
 		{/if}
 	</div>
 {:else}
-	{#if !edit}<p class="muted">Aucune source.</p>{/if}
+	{#if !edit}<p class="muted">{m.sources_empty()}</p>{/if}
 {/each}
 
 <style>

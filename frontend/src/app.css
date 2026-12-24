@@ -37,6 +37,11 @@
 	box-sizing: border-box;
 }
 
+/* L'attribut hidden l'emporte sur les règles display ci-dessous (sélecteurs de fichier). */
+[hidden] {
+	display: none !important;
+}
+
 body {
 	margin: 0;
 	background: var(--bg);
@@ -202,7 +207,8 @@ textarea:focus {
 	outline-offset: 1px;
 }
 
-input[type='checkbox'] {
+input[type='checkbox'],
+input[type='radio'] {
 	display: inline-block;
 	width: auto;
 	margin: 0 0.35rem 0 0;

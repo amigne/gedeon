@@ -255,7 +255,22 @@ impl Anthropic {
             };
             let status = resp.status();
             let wait = retry_after(resp.headers());
-            let text = resp.text().await.unwrap_or_default();
+            let text = match resp.text().await {
+                Ok(t) => t,
+                // Réponse coupée : traitée comme une absence de réponse, jamais comme une
+                // réponse vide (issue #145).
+                Err(e) if status.is_success() => {
+                    last = "réponse interrompue".into();
+                    tracing::warn!(essai = attempt, erreur = %e.without_url(), "API Anthropic");
+                    if !replayable {
+                        return Err(Failure::Uncertain(format!(
+                            "{last} : l'appel a pu être traité et facturé"
+                        )));
+                    }
+                    continue;
+                }
+                Err(_) => String::new(),
+            };
             if status.is_success() {
                 return Ok(text);
             }
@@ -332,7 +347,8 @@ impl Anthropic {
                 None,
             )
             .await?;
-        batch_info(&text)
+        // Accepté, mais description illisible : le lot existe peut-être.
+        batch_info(&text).map_err(|f| Failure::Uncertain(f.message().to_owned()))
     }
 
     /// Lots les plus récents du compte (pour retrouver un lot créé dont la réponse
@@ -393,10 +409,12 @@ impl Anthropic {
     }
 
     /// Résultats d'un lot terminé, dans un ordre quelconque : `(custom_id, résultat)`.
+    /// Erreur s'il y en a moins que `expected` : un lot n'est clos que lu en entier.
     pub(super) async fn batch_results(
         &self,
         key: &str,
         id: &str,
+        expected: u64,
     ) -> Result<Vec<(String, BatchResult)>, Failure> {
         if !valid_batch_id(id) {
             return Err(Failure::Rejected("identifiant de lot invalide".into()));
@@ -410,6 +428,12 @@ impl Anthropic {
                 None,
             )
             .await?;
+        let lines = text.lines().filter(|l| !l.trim().is_empty()).count() as u64;
+        if lines < expected {
+            return Err(Failure::Unavailable(format!(
+                "résultats incomplets ({lines} sur {expected})"
+            )));
+        }
         Ok(parse_results(&text))
     }
 
@@ -534,6 +558,42 @@ mod tests {
         assert!(matches!(parse(cut).unwrap().outcome, Outcome::MaxTokens));
 
         assert!(matches!(parse("<html>"), Err(Failure::Malformed(None, _))));
+    }
+
+    /// Réponse 200 coupée en cours de corps : jamais prise pour une réponse vide (#145).
+    #[tokio::test]
+    async fn reponse_coupee() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 500\r\n\r\n{\"id\":")
+                    .await;
+            }
+        });
+        let cfg = crate::config::AiConfig {
+            anthropic_url: url,
+            timeout_secs: 10,
+        };
+        let ai = crate::ai::Ai::new(crate::crypto::SecretBox::from_bytes([7; 32]), &cfg)
+            .unwrap()
+            .with_retry_base(Duration::from_millis(1));
+        let send = |m: Method, path: &'static str| {
+            let c = &ai.anthropic;
+            async move { c.send("clé", m, path, None, None).await }
+        };
+        assert!(matches!(
+            send(Method::POST, "/v1/messages").await,
+            Err(Failure::Uncertain(_))
+        ));
+        assert!(matches!(
+            send(Method::GET, "/v1/messages/batches/x/results").await,
+            Err(Failure::Unavailable(_))
+        ));
     }
 
     #[test]

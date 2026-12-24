@@ -5,6 +5,9 @@
 		catalog,
 		errorMessage,
 		fieldKindLabels,
+		formatNumber,
+		m,
+		Rich,
 		type Category,
 		type CategoryField,
 		type Correspondent,
@@ -38,20 +41,20 @@
 		| 'ai'
 		| 'rendering';
 	let tabs = $derived<[Tab, string][]>([
-		['categories', 'Catégories'],
-		['fields', 'Champs'],
-		['correspondents', 'Correspondants'],
-		['tags', 'Étiquettes'],
-		['rules', 'Règles'],
+		['categories', m.settings_categories()],
+		['fields', m.settings_fields()],
+		['correspondents', m.settings_correspondents()],
+		['tags', m.common_tags()],
+		['rules', m.settings_rules()],
 		...(session.user?.role === 'admin'
 			? ([
-					['sources', 'Sources'],
-					['backups', 'Sauvegardes'],
-					['mail', 'E-mail'],
-					['semantic', 'Recherche par le sens'],
-					['classification', 'Classement automatique'],
-					['ai', 'Classification par l’IA'],
-					['rendering', 'Pages générées']
+					['sources', m.settings_tab_sources()],
+					['backups', m.settings_tab_backups()],
+					['mail', m.settings_tab_mail()],
+					['semantic', m.settings_tab_semantic()],
+					['classification', m.settings_tab_classification()],
+					['ai', m.settings_tab_ai()],
+					['rendering', m.settings_tab_rendering()]
 				] as [Tab, string][])
 			: [])
 	]);
@@ -115,7 +118,7 @@
 		};
 		const ok = await run(
 			ruleEdit.id ? api.put(`/rules/${ruleEdit.id}`, body) : api.post('/rules', body),
-			'Règle enregistrée. Elle s’applique aux prochains documents traités ; pour les documents non confirmés, réappliquez les règles.'
+			m.settings_rule_saved()
 		);
 		if (ok) {
 			ruleEdit = null;
@@ -123,8 +126,8 @@
 		}
 	}
 	async function removeRule(r: Rule) {
-		const ok = await ask({ title: `Supprimer la règle « ${r.name} » ?`, confirmLabel: 'Supprimer', danger: true });
-		if (ok && (await run(api.delete(`/rules/${r.id}`), 'Règle supprimée.'))) loadRules();
+		const ok = await ask({ title: m.settings_rule_delete_title({ name: r.name }), confirmLabel: m.common_delete(), danger: true });
+		if (ok && (await run(api.delete(`/rules/${r.id}`), m.settings_rule_deleted()))) loadRules();
 	}
 	// Réappliquer les règles aux documents non confirmés : aperçu, puis tâche de fond.
 	let reapplyCount = $state<number | null>(null);
@@ -140,10 +143,7 @@
 	async function reapply() {
 		const n = reapplyCount;
 		reapplyCount = null;
-		await run(
-			api.post('/rules/reapply'),
-			`Règles réappliquées en tâche de fond à ${n} document${n === 1 ? '' : 's'} non confirmé${n === 1 ? '' : 's'}.`
-		);
+		await run(api.post('/rules/reapply'), m.settings_reapply_done({ n: n ?? 0 }));
 	}
 	let onlyAuto = $state(false);
 
@@ -178,11 +178,11 @@
 
 	/** Confirme puis exécute une suppression. */
 	async function remove(name: string, count: number, path: string, done: string, detail = '') {
-		const docs = count ? `${count} document${count > 1 ? 's' : ''} concerné${count > 1 ? 's' : ''}. ` : '';
+		const docs = count ? m.settings_docs_concerned({ n: count }) : '';
 		const ok = await ask({
-			title: `Supprimer « ${name} » ?`,
-			message: (docs + detail).trim() || undefined,
-			confirmLabel: 'Supprimer',
+			title: m.settings_delete_title({ name }),
+			message: [docs, detail].filter(Boolean).join(' ') || undefined,
+			confirmLabel: m.common_delete(),
 			danger: true
 		});
 		if (ok) await run(api.delete(path), done);
@@ -221,7 +221,7 @@
 		};
 		const ok = await run(
 			catEdit.id ? api.put(`/categories/${catEdit.id}`, body) : api.post('/categories', body),
-			'Catégorie enregistrée.'
+			m.settings_category_saved()
 		);
 		if (ok) catEdit = null;
 	}
@@ -263,7 +263,7 @@
 		const body = { name: fieldEdit.name, kind: fieldEdit.kind, options };
 		const ok = await run(
 			fieldEdit.id ? api.put(`/fields/${fieldEdit.id}`, body) : api.post('/fields', body),
-			'Champ enregistré.'
+			m.settings_field_saved()
 		);
 		if (ok) fieldEdit = null;
 	}
@@ -287,7 +287,7 @@
 		};
 		const ok = await run(
 			corrEdit.id ? api.put(`/correspondents/${corrEdit.id}`, body) : api.post('/correspondents', body),
-			'Correspondant enregistré.'
+			m.settings_correspondent_saved()
 		);
 		if (ok) corrEdit = null;
 	}
@@ -295,14 +295,14 @@
 		if (!corrEdit?.id || !mergeTarget) return;
 		const target = catalog.correspondent(mergeTarget);
 		const confirmed = await ask({
-			title: 'Fusionner les correspondants ?',
-			message: `« ${corrEdit.name} » sera fusionné dans « ${target?.name} » : ses documents lui seront réattribués et son nom deviendra un alias.`,
-			confirmLabel: 'Fusionner'
+			title: m.settings_correspondents_merge_title(),
+			message: m.settings_correspondents_merge_message({ name: corrEdit.name, target: target?.name ?? '?' }),
+			confirmLabel: m.settings_merge()
 		});
 		if (!confirmed) return;
 		const ok = await run(
 			api.post(`/correspondents/${corrEdit.id}/merge`, { target_id: mergeTarget }),
-			'Correspondants fusionnés.'
+			m.settings_correspondents_merged()
 		);
 		if (ok) corrEdit = null;
 	}
@@ -343,7 +343,7 @@
 		};
 		const ok = await run(
 			tagEdit.id ? api.put(`/tags/${tagEdit.id}`, body) : api.post('/tags', body),
-			'Étiquette enregistrée.'
+			m.settings_tag_saved()
 		);
 		if (ok) tagEdit = null;
 	}
@@ -351,21 +351,21 @@
 		if (!tagEdit?.id || !tagMerge) return;
 		const target = catalog.tag(tagMerge);
 		const confirmed = await ask({
-			title: 'Fusionner les étiquettes ?',
-			message: `Les documents portant « ${tagEdit.name} » recevront « ${target?.name} », puis « ${tagEdit.name} » sera supprimée.`,
-			confirmLabel: 'Fusionner'
+			title: m.settings_tags_merge_title(),
+			message: m.settings_tags_merge_message({ name: tagEdit.name, target: target?.name ?? '?' }),
+			confirmLabel: m.settings_merge()
 		});
 		if (!confirmed) return;
-		const ok = await run(api.post(`/tags/${tagEdit.id}/merge`, { target_id: tagMerge }), 'Étiquettes fusionnées.');
+		const ok = await run(api.post(`/tags/${tagEdit.id}/merge`, { target_id: tagMerge }), m.settings_tags_merged());
 		if (ok) tagEdit = null;
 	}
 </script>
 
 <svelte:head>
-	<title>Paramètres · Gedeon</title>
+	<title>{m.common_page_title({ page: m.nav_settings() })}</title>
 </svelte:head>
 
-<h1>Paramètres du classement</h1>
+<h1>{m.settings_title()}</h1>
 
 <div class="tabs">
 	{#each tabs as [key, label] (key)}
@@ -378,22 +378,20 @@
 
 {#if tab === 'categories'}
 	<p class="muted">
-		La catégorie dit <em>ce qu’est</em> un document (facture, contrat…). Chaque document en a une seule ;
-		elle détermine les champs proposés.
+		<!-- Une seule phrase : les passages entre astérisques sont mis en italique. -->
+		{#each m.settings_categories_intro().split('*') as part, i (i)}{#if i % 2}<em>{part}</em>{:else}{part}{/if}{/each}
 	</p>
 	{#if catEdit}
 		<form class="card" onsubmit={saveCategory}>
-			<label>Nom <input bind:value={catEdit.name} required maxlength="100" /></label>
+			<label>{m.common_name()} <input bind:value={catEdit.name} required maxlength="100" /></label>
 			<label
-				>Description (facultative)
+				>{m.settings_description()}
 				<textarea rows="2" bind:value={catEdit.description} maxlength="300"></textarea>
 			</label>
 			<p class="muted small">
-				Ce que recouvre la catégorie, surtout face à une catégorie voisine (par exemple : « communication
-				collective non nominative, comme une circulaire d’école »). Transmise à l’IA avec le catalogue ;
-				300 caractères au plus, sur une ligne.
+				{m.settings_description_help()}
 			</p>
-			<span class="label">Champs proposés</span>
+			<span class="label">{m.settings_offered_fields()}</span>
 			<ul class="plain">
 				{#each catalog.fields as f (f.id)}
 					{@const sel = catEdit.fields.find((x) => x.field_id === f.id)}
@@ -404,11 +402,11 @@
 						<span class="muted">{fieldKindLabels[f.kind]}</span>
 						{#if sel}
 							<label class="inline muted"
-								><input type="checkbox" bind:checked={sel.required} />obligatoire pour classer</label
+								><input type="checkbox" bind:checked={sel.required} />{m.settings_required_to_file()}</label
 							>
 							{#if f.options.deadline}
 								<label class="inline muted"
-									>rappel
+									>{m.settings_remind_before()}
 									<input
 										type="number"
 										class="days"
@@ -419,7 +417,7 @@
 										oninput={(e) =>
 											(sel.remind_days = e.currentTarget.value === '' ? null : Number(e.currentTarget.value))}
 									/>
-									jours avant (vide : réglage du champ)</label
+									{m.settings_remind_after()}</label
 								>
 							{/if}
 						{/if}
@@ -427,16 +425,16 @@
 				{/each}
 			</ul>
 			<div class="row">
-				<button>Enregistrer</button>
-				<button type="button" class="secondary" onclick={() => (catEdit = null)}>Annuler</button>
+				<button>{m.common_save()}</button>
+				<button type="button" class="secondary" onclick={() => (catEdit = null)}>{m.common_cancel()}</button>
 			</div>
 		</form>
 	{:else}
-		<button onclick={() => editCategory()}>Nouvelle catégorie</button>
+		<button onclick={() => editCategory()}>{m.settings_category_new()}</button>
 	{/if}
 	<div class="card table-wrap">
 		<table>
-			<thead><tr><th>Nom</th><th>Champs</th><th>Documents</th><th></th></tr></thead>
+			<thead><tr><th>{m.common_name()}</th><th>{m.settings_fields()}</th><th>{m.common_documents()}</th><th></th></tr></thead>
 			<tbody>
 				{#each catalog.categories as c (c.id)}
 					<tr>
@@ -452,7 +450,7 @@
 						<td>{c.document_count}</td>
 						<td>
 							<div class="row">
-								<button class="secondary small" onclick={() => editCategory(c)}>Modifier</button>
+								<button class="secondary small" onclick={() => editCategory(c)}>{m.common_edit()}</button>
 								<button
 									class="danger small"
 									onclick={() =>
@@ -460,9 +458,9 @@
 											c.name,
 											c.document_count,
 											`/categories/${c.id}`,
-											'Catégorie supprimée.',
-											'Ils deviendront « sans catégorie ».'
-										)}>Supprimer</button
+											m.settings_category_deleted(),
+											m.settings_category_delete_detail()
+										)}>{m.common_delete()}</button
 								>
 							</div>
 						</td>
@@ -473,47 +471,45 @@
 	</div>
 {:else if tab === 'fields'}
 	<p class="muted">
-		Les champs personnalisés complètent un document (montant, numéro de contrat, échéance…). On les associe
-		aux catégories.
+		{m.settings_fields_intro()}
 	</p>
 	{#if fieldEdit}
 		<form class="card" onsubmit={saveField}>
 			<div class="grid2">
-				<label>Nom <input bind:value={fieldEdit.name} required maxlength="100" /></label>
+				<label>{m.common_name()} <input bind:value={fieldEdit.name} required maxlength="100" /></label>
 				<label
-					>Type
+					>{m.settings_type()}
 					<select bind:value={fieldEdit.kind} disabled={!!fieldEdit.id}>
 						{#each Object.entries(fieldKindLabels) as [k, l] (k)}<option value={k}>{l}</option>{/each}
 					</select>
 				</label>
 			</div>
 			{#if fieldEdit.kind === 'select'}
-				<label>Choix (un par ligne) <textarea rows="4" bind:value={fieldEdit.choices}></textarea></label>
+				<label>{m.settings_choices()} <textarea rows="4" bind:value={fieldEdit.choices}></textarea></label>
 			{:else if fieldEdit.kind === 'monetary'}
-				<label>Devise <input bind:value={fieldEdit.currency} maxlength="3" /></label>
+				<label>{m.settings_currency()} <input bind:value={fieldEdit.currency} maxlength="3" /></label>
 			{:else if fieldEdit.kind === 'date'}
 				<label class="inline"
-					><input type="checkbox" bind:checked={fieldEdit.deadline} /> Échéance : apparaît dans « Échéances à venir »
-					et fait l’objet d’un rappel par e-mail</label
+					><input type="checkbox" bind:checked={fieldEdit.deadline} /> {m.settings_deadline_option()}</label
 				>
 				{#if fieldEdit.deadline}
 					<label
-						>Rappel (jours avant la date)
+						>{m.settings_reminder_days()}
 						<input type="number" min="0" max="365" bind:value={fieldEdit.remind_days} required />
 					</label>
 				{/if}
 			{/if}
 			<div class="row">
-				<button>Enregistrer</button>
-				<button type="button" class="secondary" onclick={() => (fieldEdit = null)}>Annuler</button>
+				<button>{m.common_save()}</button>
+				<button type="button" class="secondary" onclick={() => (fieldEdit = null)}>{m.common_cancel()}</button>
 			</div>
 		</form>
 	{:else}
-		<button onclick={() => editField()}>Nouveau champ</button>
+		<button onclick={() => editField()}>{m.settings_field_new()}</button>
 	{/if}
 	<div class="card table-wrap">
 		<table>
-			<thead><tr><th>Nom</th><th>Type</th><th></th></tr></thead>
+			<thead><tr><th>{m.common_name()}</th><th>{m.settings_type()}</th><th></th></tr></thead>
 			<tbody>
 				{#each catalog.fields as f (f.id)}
 					<tr>
@@ -521,12 +517,12 @@
 						<td class="muted">
 							{fieldKindLabels[f.kind]}
 							{#if f.options.currency}({f.options.currency}){/if}
-							{#if f.options.deadline}· échéance, rappel {f.options.remind_days} j avant{/if}
+							{#if f.options.deadline}{m.settings_field_deadline({ n: f.options.remind_days ?? '' })}{/if}
 							{#if f.options.choices}: {f.options.choices.join(', ')}{/if}
 						</td>
 						<td>
 							<div class="row">
-								<button class="secondary small" onclick={() => editField(f)}>Modifier</button>
+								<button class="secondary small" onclick={() => editField(f)}>{m.common_edit()}</button>
 								<button
 									class="danger small"
 									onclick={() =>
@@ -534,9 +530,9 @@
 											f.name,
 											0,
 											`/fields/${f.id}`,
-											'Champ supprimé.',
-											'Toutes les valeurs de ce champ seront effacées des documents.'
-										)}>Supprimer</button
+											m.settings_field_deleted(),
+											m.settings_field_delete_detail()
+										)}>{m.common_delete()}</button
 								>
 							</div>
 						</td>
@@ -547,48 +543,46 @@
 	</div>
 {:else if tab === 'correspondents'}
 	<p class="muted">
-		Le correspondant est l’émetteur ou le destinataire d’un document. Les alias (variantes du nom) servent au
-		classement automatique. Le créancier d’une QR-facture absent de la liste est créé automatiquement : revoyez-le
-		puis enregistrez-le pour retirer la marque.
+		{m.settings_correspondents_intro()}
 	</p>
 	{#if corrEdit}
 		<form class="card" onsubmit={saveCorrespondent}>
-			<label>Nom <input bind:value={corrEdit.name} required maxlength="200" /></label>
+			<label>{m.common_name()} <input bind:value={corrEdit.name} required maxlength="200" /></label>
 			<div class="grid2">
-				<label>Alias (un par ligne) <textarea rows="3" bind:value={corrEdit.aliases}></textarea></label>
-				<label>Notes <textarea rows="3" bind:value={corrEdit.notes}></textarea></label>
+				<label>{m.settings_aliases_lines()} <textarea rows="3" bind:value={corrEdit.aliases}></textarea></label>
+				<label>{m.settings_notes()} <textarea rows="3" bind:value={corrEdit.notes}></textarea></label>
 			</div>
 			<div class="row">
-				<button>Enregistrer</button>
-				<button type="button" class="secondary" onclick={() => (corrEdit = null)}>Annuler</button>
+				<button>{m.common_save()}</button>
+				<button type="button" class="secondary" onclick={() => (corrEdit = null)}>{m.common_cancel()}</button>
 			</div>
 			{#if corrEdit.id}
 				<div class="row merge">
-					<select bind:value={mergeTarget} aria-label="Fusionner dans">
-						<option value="">Fusionner dans…</option>
+					<select bind:value={mergeTarget} aria-label={m.settings_merge_into()}>
+						<option value="">{m.settings_merge_into_option()}</option>
 						{#each catalog.correspondents.filter((c) => c.id !== corrEdit?.id) as c (c.id)}
 							<option value={c.id}>{c.name}</option>
 						{/each}
 					</select>
 					<button type="button" class="secondary small" disabled={!mergeTarget} onclick={mergeCorrespondent}
-						>Fusionner</button
+						>{m.settings_merge()}</button
 					>
 				</div>
 			{/if}
 		</form>
 	{:else}
 		<div class="row">
-			<button onclick={() => editCorrespondent()}>Nouveau correspondant</button>
+			<button onclick={() => editCorrespondent()}>{m.settings_correspondent_new()}</button>
 			<label class="inline"
-				><input type="checkbox" bind:checked={onlyAuto} />Créés automatiquement seulement ({catalog.correspondents.filter(
-					(c) => c.auto_created
-				).length})</label
+				><input type="checkbox" bind:checked={onlyAuto} />{m.settings_auto_only({
+					n: catalog.correspondents.filter((c) => c.auto_created).length
+				})}</label
 			>
 		</div>
 	{/if}
 	<div class="card table-wrap">
 		<table>
-			<thead><tr><th>Nom</th><th>Alias</th><th>Documents</th><th></th></tr></thead>
+			<thead><tr><th>{m.common_name()}</th><th>{m.settings_aliases()}</th><th>{m.common_documents()}</th><th></th></tr></thead>
 			<tbody>
 				{#each catalog.correspondents.filter((c) => !onlyAuto || c.auto_created) as c (c.id)}
 					<tr>
@@ -596,26 +590,26 @@
 							><a href="/documents?correspondent_id={c.id}">{c.name}</a>
 							{#if c.auto_created}<span
 									class="badge"
-									title="Créé par Gedeon (QR-facture ou IA) ; la marque disparaît une fois le correspondant modifié."
-									>créé automatiquement</span
+									title={m.settings_auto_created_help()}
+									>{m.settings_auto_created()}</span
 								>{/if}</td
 						>
 						<td class="muted">{c.aliases.join(', ')}</td>
 						<td>{c.document_count}</td>
 						<td>
 							<div class="row">
-								<button class="secondary small" onclick={() => editCorrespondent(c)}>Modifier</button>
+								<button class="secondary small" onclick={() => editCorrespondent(c)}>{m.common_edit()}</button>
 								<button
 									class="danger small"
 									onclick={() =>
-										remove(c.name, c.document_count, `/correspondents/${c.id}`, 'Correspondant supprimé.')}
-									>Supprimer</button
+										remove(c.name, c.document_count, `/correspondents/${c.id}`, m.settings_correspondent_deleted())}
+									>{m.common_delete()}</button
 								>
 							</div>
 						</td>
 					</tr>
 				{:else}
-					<tr><td colspan="4" class="muted">Aucun correspondant.</td></tr>
+					<tr><td colspan="4" class="muted">{m.settings_no_correspondent()}</td></tr>
 				{/each}
 			</tbody>
 		</table>
@@ -636,17 +630,14 @@
 	<RenderingSettings />
 {:else if tab === 'rules'}
 	<p class="muted">
-		Les règles proposent une catégorie, un correspondant ou des étiquettes quand un document est traité, avec
-		leur confiance. Une règle modifiée ne s’applique qu’aux prochains documents traités, sauf si un administrateur
-		la réapplique aux documents non confirmés. Les correspondants sont aussi reconnus par leur nom et leurs
-		alias, sans règle.
+		{m.settings_rules_intro()}
 	</p>
 	{#if ruleEdit}
 		<form class="card" onsubmit={saveRule}>
 			<div class="grid2">
-				<label>Nom <input bind:value={ruleEdit.name} required maxlength="100" /></label>
+				<label>{m.common_name()} <input bind:value={ruleEdit.name} required maxlength="100" /></label>
 				<label
-					>Type
+					>{m.settings_type()}
 					<select bind:value={ruleEdit.kind}>
 						{#each Object.entries(ruleKindLabels) as [k, l] (k)}<option value={k}>{l}</option>{/each}
 					</select>
@@ -654,22 +645,22 @@
 			</div>
 			<label
 				>{ruleEdit.kind === 'keyword'
-					? 'Mot ou expression (sans tenir compte des accents ni des majuscules)'
+					? m.settings_pattern_keyword()
 					: ruleEdit.kind === 'regex'
-						? 'Expression régulière (insensible à la casse)'
-						: 'IBAN du créancier (QR-facture ou texte)'}
+						? m.settings_pattern_regex()
+						: m.settings_pattern_iban()}
 				<input bind:value={ruleEdit.pattern} required maxlength="500" />
 			</label>
 			<div class="grid2">
 				<label
-					>Catégorie proposée
+					>{m.settings_suggested_category()}
 					<select bind:value={ruleEdit.category_id}>
 						<option value="">—</option>
 						{#each catalog.categories as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
 					</select>
 				</label>
 				<label
-					>Correspondant proposé
+					>{m.settings_suggested_correspondent()}
 					<select bind:value={ruleEdit.correspondent_id}>
 						<option value="">—</option>
 						{#each catalog.correspondents as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
@@ -677,121 +668,113 @@
 				</label>
 			</div>
 			<label
-				>Étiquettes proposées
+				>{m.settings_suggested_tags()}
 				<select multiple bind:value={ruleEdit.tag_ids} size="5">
 					{#each catalog.tags as t (t.id)}<option value={t.id}>{t.name}</option>{/each}
 				</select>
 			</label>
 			<label
-				>Confiance (%)
+				>{m.settings_confidence_percent()}
 				<input type="number" min="50" max="100" step="1" bind:value={ruleEdit.confidence} required />
-				<span class="muted small"
-					>Score des valeurs proposées par la règle : 75 % par défaut. À 85 % et plus, elles peuvent suffire à
-					l’auto-confirmation.</span
-				>
+				<span class="muted small">{m.settings_confidence_help()}</span>
 			</label>
-			<label class="inline"><input type="checkbox" bind:checked={ruleEdit.enabled} />Active</label>
+			<label class="inline"><input type="checkbox" bind:checked={ruleEdit.enabled} />{m.settings_rule_enabled()}</label>
 			<div class="row">
-				<button>Enregistrer</button>
-				<button type="button" class="secondary" onclick={() => (ruleEdit = null)}>Annuler</button>
+				<button>{m.common_save()}</button>
+				<button type="button" class="secondary" onclick={() => (ruleEdit = null)}>{m.common_cancel()}</button>
 			</div>
 		</form>
 	{:else}
 		<div class="row">
-			<button onclick={() => editRule()}>Nouvelle règle</button>
+			<button onclick={() => editRule()}>{m.settings_rule_new()}</button>
 			{#if session.user?.role === 'admin'}
-				<button class="secondary" onclick={previewReapply}>Réappliquer les règles aux documents non confirmés…</button>
+				<button class="secondary" onclick={previewReapply}>{m.settings_reapply_preview()}</button>
 			{/if}
 		</div>
 		{#if reapplyCount !== null}
 			<div class="card info row">
-				<span
-					>{reapplyCount} document{reapplyCount === 1 ? '' : 's'} non confirmé{reapplyCount === 1 ? '' : 's'} :
-					leurs propositions de Gedeon seront recalculées en tâche de fond. Les documents confirmés ne changent pas.</span
-				>
-				<button disabled={reapplyCount === 0} onclick={reapply}>Réappliquer</button>
-				<button class="secondary" onclick={() => (reapplyCount = null)}>Annuler</button>
+				<span>{m.settings_reapply_summary({ n: reapplyCount })}</span>
+				<button disabled={reapplyCount === 0} onclick={reapply}>{m.settings_reapply()}</button>
+				<button class="secondary" onclick={() => (reapplyCount = null)}>{m.common_cancel()}</button>
 			</div>
 		{/if}
 	{/if}
 	<div class="card table-wrap">
 		<table>
-			<thead><tr><th>Nom</th><th>Condition</th><th>Propose</th><th>Confiance</th><th></th></tr></thead>
+			<thead><tr><th>{m.common_name()}</th><th>{m.settings_condition()}</th><th>{m.settings_suggests()}</th><th>{m.settings_confidence()}</th><th></th></tr></thead>
 			<tbody>
 				{#each rules as r (r.id)}
 					<tr class:disabled={!r.enabled}>
-						<td>{r.name}{r.enabled ? '' : ' (inactive)'}</td>
-						<td><span class="muted">{ruleKindLabels[r.kind]} :</span> <code>{r.pattern}</code></td>
+						<td>{r.enabled ? r.name : m.settings_rule_inactive({ name: r.name })}</td>
+						<td><span class="muted">{m.settings_label_colon({ label: ruleKindLabels[r.kind] })}</span> <code>{r.pattern}</code></td>
 						<td>{ruleTargets(r)}</td>
-						<td>{r.confidence} %</td>
+						<td>{m.settings_percent({ n: formatNumber(r.confidence) })}</td>
 						<td>
 							<div class="row">
-								<button class="secondary small" onclick={() => editRule(r)}>Modifier</button>
-								<button class="danger small" onclick={() => removeRule(r)}>Supprimer</button>
+								<button class="secondary small" onclick={() => editRule(r)}>{m.common_edit()}</button>
+								<button class="danger small" onclick={() => removeRule(r)}>{m.common_delete()}</button>
 							</div>
 						</td>
 					</tr>
 				{:else}
-					<tr><td colspan="5" class="muted">Aucune règle.</td></tr>
+					<tr><td colspan="5" class="muted">{m.settings_no_rule()}</td></tr>
 				{/each}
 			</tbody>
 		</table>
 	</div>
 {:else}
 	<p class="muted">
-		Les étiquettes sont libres et cumulables. Un préfixe suivi de « : » crée une famille
-		(ex. <code>Impôts:2025</code>, <code>Personne:Marie</code>).
+		<Rich text={m.settings_tags_intro()} />
 	</p>
 	{#if tagEdit}
 		<form class="card" onsubmit={saveTag}>
 			<div class="grid2">
-				<label>Nom <input bind:value={tagEdit.name} required maxlength="100" /></label>
+				<label>{m.common_name()} <input bind:value={tagEdit.name} required maxlength="100" /></label>
 				<div>
-					<label class="inline"><input type="checkbox" bind:checked={tagEdit.useColor} />Couleur</label>
+					<label class="inline"><input type="checkbox" bind:checked={tagEdit.useColor} />{m.settings_color()}</label>
 					{#if tagEdit.useColor}<input type="color" bind:value={tagEdit.color} />{/if}
 				</div>
 			</div>
 			<label class="inline"
-				><input type="checkbox" bind:checked={tagEdit.technical} />Étiquette technique (provenance d’un import, par
-				exemple) : ignorée par le garde-fou de l’auto-confirmation</label
+				><input type="checkbox" bind:checked={tagEdit.technical} />{m.settings_tag_technical()}</label
 			>
 			<div class="row">
-				<button>Enregistrer</button>
-				<button type="button" class="secondary" onclick={() => (tagEdit = null)}>Annuler</button>
+				<button>{m.common_save()}</button>
+				<button type="button" class="secondary" onclick={() => (tagEdit = null)}>{m.common_cancel()}</button>
 			</div>
 			{#if tagEdit.id}
 				<div class="row merge">
-					<select bind:value={tagMerge} aria-label="Fusionner dans">
-						<option value="">Fusionner dans…</option>
+					<select bind:value={tagMerge} aria-label={m.settings_merge_into()}>
+						<option value="">{m.settings_merge_into_option()}</option>
 						{#each catalog.tags.filter((t) => t.id !== tagEdit?.id) as t (t.id)}
 							<option value={t.id}>{t.name}</option>
 						{/each}
 					</select>
 					<button type="button" class="secondary small" disabled={!tagMerge} onclick={mergeTag}
-						>Fusionner</button
+						>{m.settings_merge()}</button
 					>
 				</div>
 			{/if}
 		</form>
 	{:else}
 		<div class="row">
-			<button onclick={() => editTag()}>Nouvelle étiquette</button>
-			<input class="filter" type="search" placeholder="Filtrer…" bind:value={tagFilter} />
+			<button onclick={() => editTag()}>{m.settings_tag_new()}</button>
+			<input class="filter" type="search" placeholder={m.settings_filter()} bind:value={tagFilter} />
 		</div>
 	{/if}
 	{#each tagGroups as [family, tags] (family)}
 		<div class="card">
-			<h2>{family || 'Sans famille'}</h2>
+			<h2>{family || m.settings_no_family()}</h2>
 			<div class="row">
 				{#each tags as t (t.id)}
 					<span class="tag" style:--tag={t.color}>
 						<a href="/documents?tag_id={t.id}">{t.name}</a>
 						<span class="muted">{t.document_count}</span>
-						{#if t.technical}<span class="muted" title="Étiquette technique : ignorée par le garde-fou">⚙</span>{/if}
-						<button aria-label="Modifier {t.name}" onclick={() => editTag(t)}>✎</button>
+						{#if t.technical}<span class="muted" title={m.settings_tag_technical_hint()}>⚙</span>{/if}
+						<button aria-label={m.settings_edit_named({ name: t.name })} onclick={() => editTag(t)}>✎</button>
 						<button
-							aria-label="Supprimer {t.name}"
-							onclick={() => remove(t.name, t.document_count, `/tags/${t.id}`, 'Étiquette supprimée.')}
+							aria-label={m.settings_delete_named({ name: t.name })}
+							onclick={() => remove(t.name, t.document_count, `/tags/${t.id}`, m.settings_tag_deleted())}
 							>×</button
 						>
 					</span>
@@ -799,7 +782,7 @@
 			</div>
 		</div>
 	{:else}
-		<p class="muted">Aucune étiquette.</p>
+		<p class="muted">{m.settings_no_tag()}</p>
 	{/each}
 {/if}
 

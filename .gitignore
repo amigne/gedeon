@@ -25,6 +25,7 @@
 node_modules/
 /frontend/build/
 /frontend/.svelte-kit/
+/frontend/src/lib/paraglide/
 
 # Secrets de déploiement
 /secrets/

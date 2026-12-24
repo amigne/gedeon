@@ -1,0 +1,1375 @@
+{
+	"$schema": "https://inlang.com/schema/inlang-message-format",
+	"common_save": "Enregistrer",
+	"common_cancel": "Annuler",
+	"common_delete": "Supprimer",
+	"common_edit": "Modifier",
+	"common_add": "Ajouter",
+	"common_create": "Créer",
+	"common_close": "Fermer",
+	"common_validate": "Valider",
+	"common_remove": "Retirer",
+	"common_search": "Rechercher",
+	"common_back": "Retour",
+	"common_activate": "Activer",
+	"common_deactivate": "Désactiver",
+	"common_loading": "Chargement…",
+	"common_yes": "Oui",
+	"common_no": "Non",
+	"common_error_generic": "Une erreur est survenue.",
+	"common_saved_setting": "Réglage enregistré.",
+	"common_name": "Nom",
+	"common_date": "Date",
+	"common_title": "Titre",
+	"common_status": "État",
+	"common_category": "Catégorie",
+	"common_correspondent": "Correspondant",
+	"common_tag": "Étiquette",
+	"common_tags": "Étiquettes",
+	"common_custom_field": "Champ",
+	"common_document": "Document",
+	"common_documents": "Documents",
+	"common_folders": "Dossiers",
+	"common_password": "Mot de passe",
+	"common_page_title": "{page} — Gedeon",
+	"common_document_count": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document",
+				"p=*": "{n} documents"
+			}
+		}
+	],
+	"size_bytes": "{n} o",
+	"size_kilobytes": "{n} Ko",
+	"size_megabytes": "{n} Mo",
+	"status_unconfirmed": "Non confirmé",
+	"status_auto": "Auto-confirmé",
+	"status_sample": "À contrôler",
+	"status_confirmed": "Confirmé",
+	"ai_pending": "En attente de l’IA",
+	"ai_pending_help": "L’état du document sera calculé après la proposition de l’IA. Si le plafond mensuel est atteint, le document est repris dès qu’il se libère.",
+	"source_human": "saisie",
+	"source_import": "import",
+	"source_gedeon": "Gedeon",
+	"source_ai": "IA",
+	"method_rule": "règle",
+	"method_qr": "QR-facture",
+	"method_name": "nom reconnu",
+	"method_date": "date du texte",
+	"method_similar": "documents semblables",
+	"method_habit": "catégorie habituelle",
+	"method_arrival": "source d’arrivée",
+	"method_migration": "migration",
+	"method_confirm": "validation",
+	"method_edit": "saisie",
+	"method_high": "niveau élevé",
+	"method_medium": "niveau moyen",
+	"method_low": "niveau faible",
+	"candidates_none": "aucune",
+	"candidates_retained_hint": "Valeur retenue",
+	"candidates_choose_hint": "Choisir cette valeur",
+	"candidates_create_and_choose": "Créer et choisir",
+	"candidates_new_correspondent": "« {name} » (nouveau)",
+	"candidates_proposed_tags": "Proposées :",
+	"candidates_add_tag_hint": "Ajouter cette étiquette",
+	"candidates_blocking": "À vérifier avant l’auto-confirmation :",
+	"candidates_history": "Historique des propositions ({n})",
+	"candidates_history_empty": "Aucune proposition remplacée.",
+	"candidates_value": "Valeur",
+	"candidates_source": "Source",
+	"candidates_confidence": "Confiance",
+	"candidates_proposed": "Proposée",
+	"candidates_replaced": "Remplacée",
+	"action_validate_next": "Valider et suivant",
+	"action_return_to_file": "Renvoyer à classer",
+	"action_validate_selection": "Valider la sélection",
+	"list_missing_required": "Champs obligatoires manquants",
+	"list_to_check": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document tiré au sort attend votre contrôle.",
+				"p=*": "{n} documents tirés au sort attendent votre contrôle."
+			}
+		}
+	],
+	"list_start_check": "Contrôler",
+	"field_kind_text": "Texte",
+	"field_kind_number": "Nombre",
+	"field_kind_monetary": "Montant",
+	"field_kind_date": "Date",
+	"field_kind_select": "Liste de choix",
+	"field_kind_boolean": "Oui / non",
+	"rule_kind_keyword": "Mot-clé",
+	"rule_kind_regex": "Expression régulière",
+	"rule_kind_iban": "IBAN",
+	"role_admin": "Administrateur",
+	"role_editor": "Éditeur",
+	"role_reader": "Lecteur",
+	"due_today": "aujourd’hui",
+	"due_tomorrow": "demain",
+	"due_yesterday": "hier",
+	"due_in": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "dans {n} jour",
+				"p=*": "dans {n} jours"
+			}
+		}
+	],
+	"due_overdue": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "dépassée de {n} jour",
+				"p=*": "dépassée de {n} jours"
+			}
+		}
+	],
+	"nav_settings": "Paramètres",
+	"nav_users": "Utilisateurs",
+	"nav_audit": "Journal",
+	"nav_logout": "Déconnexion",
+	"nav_saved_search": "Recherche enregistrée",
+	"nav_changelog": "Journal des modifications",
+	"nav_source_code": "Code source",
+	"nav_licence": "Licence",
+	"login_title": "Connexion",
+	"login_failed": "Connexion impossible.",
+	"login_username": "Identifiant",
+	"login_enter_code": "Saisissez le code affiché par votre application d’authentification.",
+	"login_code": "Code à 6 chiffres",
+	"login_submit": "Se connecter",
+	"account_title": "Mon compte",
+	"account_language": "Langue",
+	"account_language_help": "Langue de l’interface. Les e-mails et certains messages du serveur restent en français.",
+	"account_language_browser": "Celle du navigateur",
+	"account_reminders": "Rappels d’échéances",
+	"account_reminders_help": "Récapitulatif par e-mail des échéances à suivre, envoyé vers 7 h. Chaque échéance n’est rappelée qu’une fois.",
+	"account_no_email": "Votre compte n’a pas d’adresse e-mail : aucun rappel ne vous sera envoyé.",
+	"account_frequency": "Fréquence",
+	"account_daily": "Chaque jour",
+	"account_weekly": "Chaque semaine (lundi, échéances des sept jours suivants)",
+	"account_never": "Jamais",
+	"account_password_mismatch": "Les deux saisies ne correspondent pas.",
+	"account_password_changed": "Mot de passe modifié. Les autres appareils sont déconnectés.",
+	"account_password_current": "Mot de passe actuel",
+	"account_password_new": "Nouveau mot de passe",
+	"account_password_min": "(12 caractères minimum)",
+	"account_password_confirm": "Confirmation",
+	"account_password_submit": "Modifier",
+	"account_totp": "Double authentification",
+	"account_totp_on": "Double authentification activée.",
+	"account_totp_off": "Double authentification désactivée.",
+	"account_totp_active": "Active : un code est demandé à chaque connexion.",
+	"account_totp_code_label": "Code de double authentification",
+	"account_totp_scan": "Scannez ce code avec votre application d’authentification (Aegis, 2FAS, Google Authenticator…) :",
+	"account_totp_key": "Ou saisissez la clé :",
+	"account_totp_recommended": "Recommandée : protège le compte même si le mot de passe est découvert.",
+	"account_totp_configure": "Configurer",
+	"account_sessions": "Sessions ouvertes",
+	"account_device": "Appareil",
+	"account_address": "Adresse",
+	"account_last_seen": "Dernière activité",
+	"account_this_session": "cette session",
+	"settings_categories": "Catégories",
+	"settings_fields": "Champs",
+	"settings_correspondents": "Correspondants",
+	"settings_rules": "Règles",
+	"settings_tab_sources": "Sources",
+	"settings_tab_backups": "Sauvegardes",
+	"settings_tab_mail": "E-mail",
+	"settings_tab_semantic": "Recherche par le sens",
+	"settings_tab_classification": "Classement automatique",
+	"settings_tab_ai": "Classification par l’IA",
+	"settings_tab_rendering": "Pages générées",
+	"settings_rule_saved": "Règle enregistrée. Elle s’applique aux prochains documents traités ; pour les documents non confirmés, réappliquez les règles.",
+	"settings_rule_delete_title": "Supprimer la règle « {name} » ?",
+	"settings_rule_deleted": "Règle supprimée.",
+	"settings_reapply_done": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "Règles réappliquées en tâche de fond à {n} document non confirmé.",
+				"p=*": "Règles réappliquées en tâche de fond à {n} documents non confirmés."
+			}
+		}
+	],
+	"settings_docs_concerned": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document concerné.",
+				"p=*": "{n} documents concernés."
+			}
+		}
+	],
+	"settings_delete_title": "Supprimer « {name} » ?",
+	"settings_category_saved": "Catégorie enregistrée.",
+	"settings_field_saved": "Champ enregistré.",
+	"settings_correspondent_saved": "Correspondant enregistré.",
+	"settings_correspondents_merge_title": "Fusionner les correspondants ?",
+	"settings_correspondents_merge_message": "« {name} » sera fusionné dans « {target} » : ses documents lui seront réattribués et son nom deviendra un alias.",
+	"settings_merge": "Fusionner",
+	"settings_correspondents_merged": "Correspondants fusionnés.",
+	"settings_tag_saved": "Étiquette enregistrée.",
+	"settings_tags_merge_title": "Fusionner les étiquettes ?",
+	"settings_tags_merge_message": "Les documents portant « {name} » recevront « {target} », puis « {name} » sera supprimée.",
+	"settings_tags_merged": "Étiquettes fusionnées.",
+	"settings_title": "Paramètres du classement",
+	"settings_categories_intro": "La catégorie dit *ce qu’est* un document (facture, contrat…). Chaque document en a une seule ; elle détermine les champs proposés.",
+	"settings_description": "Description (facultative)",
+	"settings_description_help": "Ce que recouvre la catégorie, surtout face à une catégorie voisine (par exemple : « communication collective non nominative, comme une circulaire d’école »). Transmise à l’IA avec le catalogue ; 300 caractères au plus, sur une ligne.",
+	"settings_offered_fields": "Champs proposés",
+	"settings_required_to_file": "obligatoire pour classer",
+	"settings_remind_before": "rappel",
+	"settings_remind_after": "jours avant (vide : réglage du champ)",
+	"settings_category_new": "Nouvelle catégorie",
+	"settings_category_deleted": "Catégorie supprimée.",
+	"settings_category_delete_detail": "Ils deviendront « sans catégorie ».",
+	"settings_fields_intro": "Les champs personnalisés complètent un document (montant, numéro de contrat, échéance…). On les associe aux catégories.",
+	"settings_type": "Type",
+	"settings_choices": "Choix (un par ligne)",
+	"settings_currency": "Devise",
+	"settings_deadline_option": "Échéance : apparaît dans « Échéances à venir » et fait l’objet d’un rappel par e-mail",
+	"settings_reminder_days": "Rappel (jours avant la date)",
+	"settings_field_new": "Nouveau champ",
+	"settings_field_deadline": "· échéance, rappel {n} j avant",
+	"settings_field_deleted": "Champ supprimé.",
+	"settings_field_delete_detail": "Toutes les valeurs de ce champ seront effacées des documents.",
+	"settings_correspondents_intro": "Le correspondant est l’émetteur ou le destinataire d’un document. Les alias (variantes du nom) servent au classement automatique. Le créancier d’une QR-facture absent de la liste est créé automatiquement : revoyez-le puis enregistrez-le pour retirer la marque.",
+	"settings_aliases_lines": "Alias (un par ligne)",
+	"settings_notes": "Notes",
+	"settings_merge_into": "Fusionner dans",
+	"settings_merge_into_option": "Fusionner dans…",
+	"settings_correspondent_new": "Nouveau correspondant",
+	"settings_auto_only": "Créés automatiquement seulement ({n})",
+	"settings_aliases": "Alias",
+	"settings_auto_created_help": "Créé par Gedeon (QR-facture ou IA) ; la marque disparaît une fois le correspondant modifié.",
+	"settings_auto_created": "créé automatiquement",
+	"settings_correspondent_deleted": "Correspondant supprimé.",
+	"settings_no_correspondent": "Aucun correspondant.",
+	"settings_rules_intro": "Les règles proposent une catégorie, un correspondant ou des étiquettes quand un document est traité, avec leur confiance. Une règle modifiée ne s’applique qu’aux prochains documents traités, sauf si un administrateur la réapplique aux documents non confirmés. Les correspondants sont aussi reconnus par leur nom et leurs alias, sans règle.",
+	"settings_pattern_keyword": "Mot ou expression (sans tenir compte des accents ni des majuscules)",
+	"settings_pattern_regex": "Expression régulière (insensible à la casse)",
+	"settings_pattern_iban": "IBAN du créancier (QR-facture ou texte)",
+	"settings_suggested_category": "Catégorie proposée",
+	"settings_suggested_correspondent": "Correspondant proposé",
+	"settings_suggested_tags": "Étiquettes proposées",
+	"settings_confidence_percent": "Confiance (%)",
+	"settings_confidence_help": "Score des valeurs proposées par la règle : 75 % par défaut. À 85 % et plus, elles peuvent suffire à l’auto-confirmation.",
+	"settings_rule_enabled": "Active",
+	"settings_rule_new": "Nouvelle règle",
+	"settings_reapply_preview": "Réappliquer les règles aux documents non confirmés…",
+	"settings_reapply_summary": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document non confirmé : ses propositions de Gedeon seront recalculées en tâche de fond. Les documents confirmés ne changent pas.",
+				"p=*": "{n} documents non confirmés : leurs propositions de Gedeon seront recalculées en tâche de fond. Les documents confirmés ne changent pas."
+			}
+		}
+	],
+	"settings_reapply": "Réappliquer",
+	"settings_condition": "Condition",
+	"settings_suggests": "Propose",
+	"settings_confidence": "Confiance",
+	"settings_rule_inactive": "{name} (inactive)",
+	"settings_label_colon": "{label} :",
+	"settings_percent": "{n} %",
+	"settings_no_rule": "Aucune règle.",
+	"settings_tags_intro": "Les étiquettes sont libres et cumulables. Un préfixe suivi de « : » crée une famille (ex. `Impôts:2025`, `Personne:Marie`).",
+	"settings_color": "Couleur",
+	"settings_tag_technical": "Étiquette technique (provenance d’un import, par exemple) : ignorée par le garde-fou de l’auto-confirmation",
+	"settings_tag_new": "Nouvelle étiquette",
+	"settings_filter": "Filtrer…",
+	"settings_no_family": "Sans famille",
+	"settings_tag_technical_hint": "Étiquette technique : ignorée par le garde-fou",
+	"settings_edit_named": "Modifier {name}",
+	"settings_delete_named": "Supprimer {name}",
+	"settings_tag_deleted": "Étiquette supprimée.",
+	"settings_no_tag": "Aucune étiquette.",
+	"users_created": "Compte « {name} » créé.",
+	"users_role_changed": "Rôle de {name} modifié.",
+	"users_enabled": "Compte {name} réactivé.",
+	"users_disabled": "Compte {name} désactivé.",
+	"users_password_title": "Nouveau mot de passe pour {name}",
+	"users_password_message": "Ses sessions seront fermées. Communiquez-lui ce mot de passe par un canal sûr.",
+	"users_password_label": "Mot de passe (12 caractères minimum)",
+	"users_password_reset": "Redéfinir",
+	"users_password_done": "Mot de passe redéfini.",
+	"users_totp_title": "Désactiver la double authentification ?",
+	"users_totp_message": "{name} pourra se connecter avec son seul mot de passe jusqu’à sa réactivation.",
+	"users_new": "Nouveau compte",
+	"users_display_name": "Nom affiché",
+	"users_email": "E-mail",
+	"users_optional": "(facultatif)",
+	"users_role": "Rôle",
+	"users_initial_password": "Mot de passe initial",
+	"users_account": "Compte",
+	"users_actions": "Actions",
+	"users_badge_disabled": "désactivé",
+	"users_badge_locked": "verrouillé",
+	"users_badge_totp": "2FA",
+	"users_unlocked": "Compte déverrouillé.",
+	"users_unlock": "Déverrouiller",
+	"users_totp_remove": "Retirer la 2FA",
+	"users_enable": "Réactiver",
+	"users_disable": "Désactiver",
+	"audit_login": "Connexion",
+	"audit_login_failed": "Échec de connexion",
+	"audit_logout": "Déconnexion",
+	"audit_password_changed": "Mot de passe modifié",
+	"audit_session_closed": "Session fermée",
+	"audit_totp_enabled": "2FA activée",
+	"audit_totp_disabled": "2FA désactivée",
+	"audit_user_created": "Compte créé",
+	"audit_user_updated": "Compte modifié",
+	"audit_password_reset": "Mot de passe redéfini",
+	"audit_user_unlocked": "Compte déverrouillé",
+	"audit_totp_reset": "2FA retirée",
+	"audit_title": "Journal d'activité",
+	"audit_account": "Compte",
+	"audit_action": "Action",
+	"audit_target": "Cible",
+	"audit_older": "Plus ancien",
+	"rendering_saved": "Format enregistré.",
+	"rendering_title": "Format des pages générées",
+	"rendering_intro": "Gedeon produit lui-même un PDF pour les fichiers texte (`.txt`, `.md`) : aperçu, vignette, archive et envoi par e-mail. Les fichiers originaux et les documents numérisés ne sont pas concernés.",
+	"rendering_format": "Format",
+	"rendering_a4": "A4 (210 × 297 mm)",
+	"rendering_letter": "Letter (8,5 × 11 pouces)",
+	"rendering_next": "S’applique aux prochains rendus. Un document déjà traité garde son format jusqu’à ce que son traitement soit relancé.",
+	"docs_sort_relevance": "Pertinence",
+	"docs_sort_date": "Date du document, récente",
+	"docs_sort_date_asc": "Date du document, ancienne",
+	"docs_sort_added": "Ajout récent",
+	"docs_sort_added_asc": "Ajout ancien",
+	"docs_sort_title": "Titre, A → Z",
+	"docs_sort_title_desc": "Titre, Z → A",
+	"docs_sort_category": "Catégorie, A → Z",
+	"docs_sort_category_desc": "Catégorie, Z → A",
+	"docs_sort_correspondent": "Correspondant, A → Z",
+	"docs_sort_correspondent_desc": "Correspondant, Z → A",
+	"docs_sort_deleted": "Suppression récente",
+	"docs_sort_deleted_asc": "Suppression ancienne",
+	"docs_save_search_title": "Enregistrer la recherche",
+	"docs_save_search_message": "Elle sera épinglée dans le menu et sur l’accueil ; ses résultats se mettent à jour d’eux-mêmes.",
+	"docs_save_search_placeholder": "ex. Déclaration 2025",
+	"docs_delete_search_title": "Supprimer la recherche ?",
+	"docs_delete_search_message": "La recherche « {name} » sera supprimée. Les documents ne sont pas touchés.",
+	"docs_empty_trash_title": "Vider la corbeille ?",
+	"docs_empty_trash_message": "Les {n} document(s) de la corbeille et leurs fichiers seront supprimés définitivement. Cette action est irréversible.",
+	"docs_empty_trash_message_all": "Toute la corbeille sera vidée, pas seulement les {shown} document(s) affichés : {n} document(s) et leurs fichiers seront supprimés définitivement. Cette action est irréversible.",
+	"docs_empty_trash": "Vider la corbeille",
+	"docs_trash_emptied": "{n} document(s) supprimé(s) définitivement.",
+	"docs_merge_title": "Fusionner {n} documents ?",
+	"docs_merge_message": [
+		{
+			"declarations": [
+				"input n",
+				"input title",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "Tous les fichiers seront réunis dans « {title} » (le premier de la liste), avec les étiquettes, dossiers et notes de l’autre. L’autre document sera supprimé.",
+				"p=*": "Tous les fichiers seront réunis dans « {title} » (le premier de la liste), avec les étiquettes, dossiers et notes des autres. Les {n} autres documents seront supprimés."
+			}
+		}
+	],
+	"docs_merge": "Fusionner",
+	"docs_all": "Tous",
+	"docs_tab_trash": "Corbeille",
+	"docs_search_placeholder": "Rechercher (contenu, titre, correspondant…)",
+	"docs_search_syntax": "Mots, \"expression exacte\", -mot à exclure, mot1 OR mot2",
+	"docs_done_unconfirmed": "Plus aucun document non confirmé.",
+	"docs_done_sample": "Plus aucun document à contrôler.",
+	"docs_done_unconfirmed_skipped": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "Plus aucun document non confirmé (hors documents passés : {n} restant).",
+				"p=*": "Plus aucun document non confirmé (hors documents passés : {n} restants)."
+			}
+		}
+	],
+	"docs_done_sample_skipped": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "Plus aucun document à contrôler (hors documents passés : {n} restant).",
+				"p=*": "Plus aucun document à contrôler (hors documents passés : {n} restants)."
+			}
+		}
+	],
+	"docs_unpin": "Retirer du menu",
+	"docs_pin": "Épingler dans le menu",
+	"docs_unpin_named": "Retirer « {name} » du menu",
+	"docs_pin_named": "Épingler « {name} » dans le menu",
+	"docs_delete_named": "Supprimer « {name} »",
+	"docs_save_this_search": "Enregistrer cette recherche",
+	"docs_clear_filters": "Effacer les filtres",
+	"docs_file_one_by_one": "Classer un par un",
+	"docs_check_one_by_one": "Contrôler un par un",
+	"docs_all_categories": "Toutes les catégories",
+	"docs_all_correspondents": "Tous les correspondants",
+	"docs_all_tags": "Toutes les étiquettes",
+	"docs_add_tag_prompt": "Ajouter une étiquette…",
+	"docs_add_tag": "Ajouter une étiquette",
+	"docs_remove_tag": "Retirer une étiquette",
+	"docs_remove_tag_prompt": "Retirer une étiquette…",
+	"docs_remove_named": "Retirer {name}",
+	"docs_sort_label": "Tri",
+	"docs_semantic_help": "Trouve aussi les documents proches par le sens, sans les mots cherchés. Décochée : plein texte seul.",
+	"docs_semantic": "Par le sens",
+	"docs_more_filters": "Plus de filtres",
+	"docs_folder": "Dossier",
+	"docs_document_date": "Date du document",
+	"docs_added_date": "Date d’ajout",
+	"docs_from": "Du",
+	"docs_to": "Au",
+	"docs_to_word": "au",
+	"docs_deadline": "Échéance",
+	"docs_before": "avant le",
+	"docs_deadline_before": "Échéance avant le",
+	"docs_deadline_help": "Échéance non traitée à cette date au plus tard (reports compris)",
+	"docs_reading_ai": "Lecture et IA",
+	"docs_doubtful": "Lecture douteuse",
+	"docs_ai_failed": "Échec de l’IA",
+	"docs_custom_field_prompt": "Champ personnalisé…",
+	"docs_comparison": "Comparaison",
+	"docs_contains": "contient",
+	"docs_value": "Valeur",
+	"docs_apply": "Appliquer",
+	"docs_modified": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document modifié.",
+				"p=*": "{n} documents modifiés."
+			}
+		}
+	],
+	"docs_refused_selected": "Les documents refusés restent sélectionnés :",
+	"docs_selected": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} sélectionné",
+				"p=*": "{n} sélectionnés"
+			}
+		}
+	],
+	"docs_deselect": "Désélectionner",
+	"docs_download_zip": "Télécharger (ZIP)",
+	"docs_ocr_help": "PDF avec texte sélectionnable lorsqu’il existe",
+	"docs_ocr_zip": "ZIP des PDF OCR",
+	"docs_download_limit": "Téléchargement : {n} documents au plus.",
+	"docs_send_email": "Envoyer par e-mail…",
+	"docs_merge_button": "Fusionner…",
+	"docs_category_unchanged": "Catégorie : inchangée",
+	"docs_category_none": "Catégorie : aucune",
+	"docs_correspondent_unchanged": "Correspondant : inchangé",
+	"docs_correspondent_none": "Correspondant : aucun",
+	"docs_status_unchanged": "État : inchangé",
+	"docs_add_to_folder": "Ajouter à un dossier…",
+	"docs_meaning_count": "+ {n} par le sens",
+	"docs_meaning_count_after": "+ {n} par le sens, à la suite",
+	"docs_meaning_pending": "· recherche par le sens…",
+	"docs_select_all": "Tout sélectionner",
+	"docs_deleted_on": "Supprimé le",
+	"docs_added_on": "Ajouté le",
+	"docs_select_named": "Sélectionner {title}",
+	"docs_processing": "Traitement…",
+	"docs_file_count": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} fichier",
+				"p=*": "{n} fichiers"
+			}
+		}
+	],
+	"docs_loading_more": "Chargement de la suite…",
+	"home_backup_unconfigured": "Les sauvegardes ne sont pas configurées.",
+	"home_backup_failed": "La dernière sauvegarde a échoué : {error}",
+	"home_backup_stale": "Aucune sauvegarde réussie depuis plus de deux jours.",
+	"home_greeting": "Bonjour {name}",
+	"home_search_placeholder": "Rechercher un document…",
+	"home_search_label": "Rechercher un document",
+	"home_backup_settings": "Paramètres › Sauvegardes",
+	"home_semantic_progress": "Recherche par le sens : {done} documents pris en compte sur {total}",
+	"home_semantic_unavailable": "(modèle indisponible)",
+	"home_details": "Détails",
+	"home_processing": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "Traitement en cours : {n} document en file (OCR, extraction).",
+				"p=*": "Traitement en cours : {n} documents en file (OCR, extraction)."
+			}
+		}
+	],
+	"home_failed_jobs": "Traitements en échec",
+	"home_retry": "Relancer",
+	"home_recent": "Derniers documents ajoutés",
+	"home_no_documents": "Aucun document. [Déposer des fichiers](0)",
+	"home_document_date": "Date du document",
+	"deadlines_card_title": "Échéances à venir",
+	"deadlines_card_period": "Période",
+	"deadlines_card_days": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} jour",
+				"p=*": "{n} jours"
+			}
+		}
+	],
+	"deadlines_card_quarter": "3 mois",
+	"deadlines_card_year": "1 an",
+	"deadlines_card_empty": "Aucune échéance dans cette période.",
+	"deadlines_card_late": "en retard",
+	"deadlines_card_postponed": "{field} (reportée)",
+	"deadlines_card_footer": "En retard : 30 derniers jours. [Voir dans la liste](0)",
+	"folders_search_placeholder": "Rechercher…",
+	"folders_new": "Nouveau dossier",
+	"folders_intro": "Un dossier regroupe des documents qui vont ensemble : un envoi, un sinistre, un achat important… Un document peut figurer dans plusieurs dossiers.",
+	"folders_notes": "Notes",
+	"folders_empty": "Aucun dossier.",
+	"folders_saved": "Dossier enregistré.",
+	"folders_delete_title": "Supprimer ce dossier ?",
+	"folders_delete_message": "Les documents qu’il contient sont conservés.",
+	"folders_folder": "Dossier",
+	"folders_download_zip": "Télécharger le dossier (ZIP)",
+	"folders_ocr_help": "PDF avec texte sélectionnable lorsqu’il existe",
+	"folders_ocr_zip": "ZIP des PDF OCR",
+	"folders_send_email": "Envoyer par e-mail…",
+	"folders_add_hint": "Ajoutez des documents depuis leur page (section « Dossiers »).",
+	"classif_intro": "Chaque valeur d’un document est retenue parmi ses valeurs candidates (saisies, sources d’arrivée, Gedeon, IA). Un document dont toutes les valeurs du minimum sont sûres est auto-confirmé ; une part tirée au sort passe « à contrôler » pour mesurer le taux d’erreur réel.",
+	"classif_template_saved": "Modèle enregistré.",
+	"classif_auto_title_disabled": "Titre automatique désactivé.",
+	"classif_apply_title": "Appliquer le modèle aux documents existants ?",
+	"classif_apply_message": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document dont le titre est encore celui du fichier (ou déjà calculé) recevra un titre d’après le modèle, en tâche de fond. Les titres saisis ou importés ne sont pas touchés. Chaque changement est inscrit au journal.",
+				"p=*": "{n} documents dont le titre est encore celui du fichier (ou déjà calculé) recevront un titre d’après le modèle, en tâche de fond. Les titres saisis ou importés ne sont pas touchés. Chaque changement est inscrit au journal."
+			}
+		}
+	],
+	"classif_apply": "Appliquer",
+	"classif_queued": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document mis en file.",
+				"p=*": "{n} documents mis en file."
+			}
+		}
+	],
+	"classif_settings_saved": "Réglages enregistrés.",
+	"classif_resume_title": "Reprendre l’auto-confirmation ?",
+	"classif_resume_message": "Les documents qui remplissent les conditions redeviennent auto-confirmés. Les paliers de l’échantillon et le décompte du garde-fou repartent de zéro : les prochains documents sont tous contrôlés, et les erreurs passées ne comptent plus (elles restent dans les mesures « depuis toujours »). L’action est inscrite au journal.",
+	"classif_resume": "Reprendre",
+	"classif_resumed": "Auto-confirmation reprise.",
+	"classif_deleted_field": "Champ supprimé",
+	"classif_level_high": "élevé",
+	"classif_level_medium": "moyen",
+	"classif_level_low": "faible",
+	"classif_percent": "{value} %",
+	"classif_tier_all": "tous les documents ({drawn} sur {total})",
+	"classif_tier_mid": "{rate} % des documents ({drawn} sur {total})",
+	"classif_tier_permanent": "{rate} % des documents, en permanence",
+	"classif_suspended_since": "**Auto-confirmation suspendue** depuis le {date} :",
+	"classif_suspended_reason": "{errors} erreurs sur {checks} contrôles pour le champ « {field} » ({rate}, seuil {threshold} %).",
+	"classif_suspended_too_many": "trop d’erreurs parmi les derniers contrôles.",
+	"classif_suspended_effect": "Les documents auto-confirmés attendent une validation humaine ; ceux à contrôler le restent.",
+	"classif_resume_auto": "Reprendre l’auto-confirmation",
+	"classif_held": "**Auto-confirmation en attente** : {done} sur {needed} documents « à contrôler » validés depuis la dernière activation. D’ici là, un document qui n’est pas tiré au sort reste non confirmé ; il sera réévalué automatiquement une fois ces contrôles validés.",
+	"classif_documents_to_check": "Documents à contrôler",
+	"classif_auto_confirm_heading": "Auto-confirmation",
+	"classif_auto_confirm_label": "Auto-confirmer les documents dont le minimum est sûr",
+	"classif_threshold": "Seuil (%)",
+	"classif_gap": "Avance sur la deuxième valeur (points)",
+	"classif_confidences_heading": "Confiances des sources",
+	"classif_conf_arrival": "Étiquette de la source d’arrivée (%)",
+	"classif_conf_qr": "QR-facture (%)",
+	"classif_conf_import": "Import et migration (%)",
+	"classif_conf_text": "Gedeon : nom, date, semblables, habitude (%)",
+	"classif_confidences_help": "Une valeur saisie ou validée par un humain est toujours à 100 % et finale. La confiance d’une règle se règle sur la règle elle-même. Un changement s’applique aux candidats des documents non confirmés, puis l’état est recalculé.",
+	"classif_ai_levels_heading": "Niveaux de l’IA",
+	"classif_ai_high": "Élevé (%)",
+	"classif_ai_medium": "Moyen (%)",
+	"classif_ai_low": "Faible (%)",
+	"classif_sample_heading": "Échantillon « à contrôler »",
+	"classif_sample_full": "Tous les documents jusqu’à (contrôles)",
+	"classif_sample_mid_rate": "Puis une part de (%)",
+	"classif_sample_mid_until": "jusqu’à (contrôles)",
+	"classif_sample_rate": "Ensuite, en permanence (%)",
+	"classif_guard_errors": "Garde-fou : erreurs tolérées (%)",
+	"classif_guard_help": "Les paliers et le décompte du garde-fou repartent de zéro à chaque activation de l’auto-confirmation et à chaque reprise. Tant que les premiers contrôles (20, ou moins si le premier palier est plus court) ne sont pas validés, aucun document n’est auto-confirmé hors échantillon : les documents retenus sont réévalués ensuite. Le garde-fou porte sur la catégorie, le correspondant et la date, champ par champ, parmi les 100 derniers contrôles : au-delà des erreurs tolérées, et à partir de 20 contrôles, l’auto-confirmation est suspendue et les administrateurs sont prévenus. Les étiquettes et les champs de la catégorie sont mesurés sans suspendre ; une valeur laissée vide puis remplie est comptée à part, et une étiquette technique ou supprimée n’est pas mesurée.",
+	"classif_title_heading": "Titre automatique",
+	"classif_title_help": "Une fois les valeurs d’un document arrêtées (auto-confirmation ou validation), son titre est calculé d’après le modèle, puis recalculé si la catégorie, le correspondant ou la date sont corrigés. Seul un titre tiré du nom du fichier, ou déjà calculé, est remplacé : un titre saisi ou importé reste. Variables : `\\{correspondant\\}`, `\\{catégorie\\}`, `\\{date\\}` ; une variable sans valeur disparaît avec son séparateur. Modèle vide : fonction désactivée.",
+	"classif_template": "Modèle",
+	"classif_date_format": "Format de la date",
+	"classif_date_format_help": "Date : `JJ` jour, `MM` mois, `MMMM` mois en lettres, `AAAA` ou `AA` année.",
+	"classif_save_template": "Enregistrer le modèle",
+	"classif_suggest_template": "Proposer un modèle",
+	"classif_apply_existing": "Appliquer aux documents existants ({count})",
+	"classif_measures_heading": "Mesures",
+	"classif_current_tier": "Palier en cours : {tier}.",
+	"classif_checks_total": "Contrôles validés : {checks}, dont {errors} avec au moins une correction ({rate}).",
+	"classif_checks_recent": "Depuis la dernière relance ({date}), sur les {checks} derniers : {rate} avec une erreur sur un champ décisif.",
+	"classif_pending": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "À contrôler : {n} document.",
+				"p=*": "À contrôler : {n} documents."
+			}
+		}
+	],
+	"classif_guard_heading": "Garde-fou (depuis la dernière relance)",
+	"classif_checks": "Contrôles",
+	"classif_errors": "Erreurs",
+	"classif_missing": "Manquantes",
+	"classif_rate": "Taux",
+	"classif_decisive": "(décisif)",
+	"classif_decisive_minimum": "(décisif, {checks} sur {min} contrôles minimum)",
+	"classif_all_time": "Depuis toujours",
+	"classif_ai_level": "Niveau de l’IA",
+	"classif_values": "Valeurs",
+	"classif_no_checks": "Aucun contrôle validé pour l’instant.",
+	"ai_settings_invalid_budget": "Plafond mensuel invalide.",
+	"ai_settings_saved": "Réglages enregistrés.",
+	"ai_settings_reset_title": "Remettre à zéro le compteur du mois ?",
+	"ai_settings_reset_message": "Le plafond repart de zéro pour ce mois-ci : de nouveaux appels sont possibles et les documents en attente de l’IA sont repris, dans l’ordre d’arrivée. La dépense réelle reste dans l’historique ; l’action est inscrite au journal.",
+	"ai_settings_reset": "Remettre à zéro",
+	"ai_settings_reset_done": "Compteur du mois remis à zéro.",
+	"ai_settings_test_ok": "Connexion réussie : la clé et le modèle sont acceptés.",
+	"ai_settings_intro": "Après la lecture de chaque nouveau document (OCR), l’IA propose sa catégorie, son correspondant, sa date, ses champs, ses étiquettes et d’éventuels points de découpage, avec un niveau de confiance pour chacun. Ses propositions sont des valeurs candidates, comme celles de Gedeon et des sources d’arrivée ; la valeur retenue s’applique au document, mais seul un humain le confirme. L’état du document est calculé après sa réponse.",
+	"ai_settings_capped": "**Plafond mensuel atteint.** Plus aucune proposition jusqu’au 1er du mois prochain, sauf si vous relevez le plafond ci-dessous ou remettez le compteur du mois à zéro. Les nouveaux documents restent « en attente de l’IA » et seront repris dans l’ordre d’arrivée.",
+	"ai_settings_provider": "Fournisseur",
+	"ai_settings_enable": "Proposer un classement par l’IA pour les nouveaux documents",
+	"ai_settings_provider_soon": "{name} (bientôt)",
+	"ai_settings_model": "Modèle",
+	"ai_settings_model_option": "{label} : {input} / {output} par million de tokens",
+	"ai_settings_key": "Clé d’API",
+	"ai_settings_key_keep": "Clé d’API (laisser vide pour la conserver)",
+	"ai_settings_key_clear": "Effacer la clé enregistrée",
+	"ai_settings_budget": "Plafond de dépense mensuel (dollars)",
+	"ai_settings_max_chars": "Texte envoyé au plus par document (caractères)",
+	"ai_settings_cost_help": "Coût estimé : environ {cost} par document de cette taille ; le plafond n’est jamais dépassé (le coût maximal d’un appel est réservé avant l’envoi). Une fois atteint, plus aucun appel jusqu’au mois suivant ; un e-mail prévient les administrateurs. Mettre 0 suspend tous les appels.",
+	"ai_settings_instructions": "Consignes supplémentaires (facultatif)",
+	"ai_settings_instructions_placeholder": "Ex. : les décomptes de caisse maladie vont dans « Santé ».",
+	"ai_settings_other_uses": "Autres usages",
+	"ai_settings_reread_label": "Relecture des pages par l’IA (sur demande, document par document)",
+	"ai_settings_reread_help": "Sur la fiche d’un document mal lu, un éditeur peut faire relire les pages qu’il choisit. **Exception : l’image de ces pages est envoyée au fournisseur** (1568 pixels au plus, sans les métadonnées du fichier), jamais automatiquement.",
+	"ai_settings_backfill_label": "Reproposer par lots les documents non confirmés (moitié prix)",
+	"ai_settings_backfill_help": "Propose un classement pour les documents non confirmés (fonds migré compris), en lots traités par le fournisseur en quelques heures. Seul le texte part, comme pour les nouveaux documents. Lancement ci-dessous, une fois activée.",
+	"ai_settings_data_help": "Ce qui est envoyé pour une proposition : le texte lu du document (tronqué), son titre et la liste de vos catégories, champs, correspondants et étiquettes. Jamais le fichier. La clé est chiffrée et n’est jamais réaffichée. Réglages techniques : effort « {effort} », {tokens} tokens de réponse au plus.",
+	"ai_settings_last_change": "Dernière modification : {date}.",
+	"ai_settings_test": "Tester la connexion",
+	"ai_settings_usage_heading": "Consommation",
+	"ai_settings_this_month": "Ce mois-ci : {spent} sur {budget}",
+	"ai_settings_reset_counter": "Remettre à zéro le compteur du mois",
+	"ai_settings_reset_info": "Compteur remis à zéro le {date} ({amount} déjà dépensés ce mois-là, comptés dans l’historique).",
+	"ai_settings_month": "Mois",
+	"ai_settings_calls": "Appels",
+	"ai_settings_failures": "Échecs",
+	"ai_settings_input_tokens": "Tokens d’entrée",
+	"ai_settings_cache_tokens": "dont cache (écrit / lu)",
+	"ai_settings_output_tokens": "Tokens de sortie",
+	"ai_settings_estimated_cost": "Coût estimé",
+	"ai_settings_month_capped": "{month} (plafond atteint)",
+	"ai_settings_cost_note": "Coût calculé d’après les tarifs publics du fournisseur ; la facture du fournisseur fait foi.",
+	"ai_settings_no_calls": "Aucun appel pour l’instant.",
+	"backfill_status_running": "en cours",
+	"backfill_status_paused": "en pause",
+	"backfill_status_canceling": "annulation en cours",
+	"backfill_status_canceled": "annulée",
+	"backfill_status_done": "terminée",
+	"backfill_batch_preparing": "en préparation",
+	"backfill_batch_submitted": "chez le fournisseur",
+	"backfill_batch_ended": "terminé, résultats à relever",
+	"backfill_batch_collected": "relevé",
+	"backfill_heading": "Reproposer par lots",
+	"backfill_intro": "Documents non confirmés ayant du texte (fonds migré compris), jamais les documents confirmés. Chaque proposition devient des valeurs candidates de l’IA, comme pour un nouveau document, et l’état du document est recalculé. Lots de 100 documents, à moitié prix, traités en général en moins d’une heure, au plus en 24 heures.",
+	"backfill_last_run": "**Dernière reprise : {status}** (lancée le {date}).",
+	"backfill_progress": "{done} proposition(s) sur {total} document(s) ; {pending} en attente, {submitted} chez le fournisseur, {failed} en échec.",
+	"backfill_progress_skipped": "{done} proposition(s) sur {total} document(s) ; {pending} en attente, {submitted} chez le fournisseur, {failed} en échec, {skipped} ignoré(s).",
+	"backfill_cost": "Coût : {cost}.",
+	"backfill_resume": "Reprendre",
+	"backfill_cancel": "Annuler la reprise",
+	"backfill_see_failures": "Voir les échecs",
+	"backfill_see_failures_manual": "Voir les {count} échec(s), à classer à la main",
+	"backfill_batches": "Lots ({count})",
+	"backfill_batch_line": "{date} : {count} requête(s), {status}",
+	"backfill_batch_counts": "({succeeded} réussie(s), {errored} en erreur, {expired} expirée(s))",
+	"backfill_new_run": "Nouvelle reprise",
+	"backfill_without_category": "Sans catégorie seulement",
+	"backfill_without_correspondent": "Sans correspondant seulement",
+	"backfill_date_from": "Date du document à partir du",
+	"backfill_date_to": "jusqu’au",
+	"backfill_include_proposed": "Reprendre aussi les documents déjà proposés",
+	"backfill_estimate": "Estimer",
+	"backfill_preview": "{documents} document(s), {batches} lot(s), avec {provider} ({model}).",
+	"backfill_preview_cost": "Coût probable : {estimated} ; au plus {maximum} (tarif des lots, moitié prix).",
+	"backfill_preview_limit": "Le coût maximal de chaque lot est réservé sur le plafond mensuel ; s’il ne le permet pas, la reprise se met en pause.",
+	"backfill_start": "Lancer la reprise",
+	"semantic_state_missing": "pas encore téléchargé",
+	"semantic_state_downloading": "téléchargement en cours (environ 250 Mo)",
+	"semantic_state_ready": "prêt",
+	"semantic_state_error": "indisponible",
+	"semantic_intro": "La recherche par le sens trouve aussi les documents qui ne contiennent pas les mots cherchés (« note de courant » trouve une facture d’électricité). Elle s’ajoute au plein texte, sans le remplacer. Le modèle tourne sur ce serveur : aucun texte ne sort de la machine.",
+	"semantic_disabled": "**Désactivée.** Pour l’activer, ajoutez `enabled = true` dans la section `[semantic]` de la configuration (ou `GEDEON_SEMANTIC__ENABLED=true`), puis redémarrez le serveur et le worker. Le modèle est téléchargé une fois (environ 250 Mo) et occupe environ 400 Mo de mémoire dans le worker.",
+	"semantic_model": "Modèle",
+	"semantic_state_after_model": " : {state}",
+	"semantic_waiting_worker": "en attente du worker",
+	"semantic_since": "(depuis le {date})",
+	"semantic_progress": "{done} sur {total} pris en compte ({percent} %)",
+	"semantic_failed": "{count} en échec (nouvel essai le lendemain, ou dès que le texte change)",
+	"semantic_slow": "Le worker traite les documents quand il n’a rien de plus urgent (environ 2 secondes par page de texte sur deux processeurs). Les documents récents passent en premier ; ceux qui ne sont pas encore pris en compte restent trouvables par le plein texte.",
+	"sources_saved": "Source enregistrée.",
+	"sources_run_requested_notice": "Relève de « {name} » demandée : elle a lieu dans les secondes qui suivent.",
+	"sources_delete_title": "Supprimer la source ?",
+	"sources_delete_message": "La source « {name} » ne sera plus relevée. Les documents déjà importés sont conservés.",
+	"sources_summary_folder": "Dossier {path}",
+	"sources_every_seconds": "toutes les {n} s",
+	"sources_every_minutes": "toutes les {n} min",
+	"sources_every_hours": "toutes les {n} h",
+	"sources_count_imported": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} importé",
+				"p=*": "{n} importés"
+			}
+		}
+	],
+	"sources_count_duplicates": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} doublon",
+				"p=*": "{n} doublons"
+			}
+		}
+	],
+	"sources_count_rejected": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} refusé",
+				"p=*": "{n} refusés"
+			}
+		}
+	],
+	"sources_count_ignored": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} ignoré",
+				"p=*": "{n} ignorés"
+			}
+		}
+	],
+	"sources_nothing_new": "rien de nouveau",
+	"sources_intro": "Les sources déposent automatiquement les documents dans « À classer ». Un **dossier surveillé** est un sous-dossier de la racine prévue dans la configuration (`sources.watch_root`, `/inbox` dans Docker), alimenté par exemple par le FTP d’un scanner. Une **boîte e-mail** est relevée en IMAP chiffré (TLS) : seules les pièces jointes des expéditeurs autorisés sont importées.",
+	"sources_edit_title": "Modifier la source",
+	"sources_new_folder": "Nouveau dossier surveillé",
+	"sources_new_mailbox": "Nouvelle boîte e-mail",
+	"sources_name_placeholder": "ex. Scanner du bureau",
+	"sources_interval": "Relève toutes les (minutes)",
+	"sources_path": "Sous-dossier (relatif à la racine des dossiers surveillés)",
+	"sources_path_placeholder": "ex. scanner",
+	"sources_folder_help": "Un fichier est importé une fois complètement écrit, puis retiré du dossier. Les doublons vont dans `doublons/`, les fichiers refusés dans `erreurs/`, avec un fichier `.erreur.txt` expliquant pourquoi.",
+	"sources_imap_server": "Serveur IMAP",
+	"sources_host_placeholder": "imap.exemple.ch",
+	"sources_port": "Port (TLS)",
+	"sources_password_keep": "(laisser vide pour le conserver)",
+	"sources_password_placeholder": "mot de passe d’application conseillé",
+	"sources_mailbox": "Dossier relevé",
+	"sources_senders": "Expéditeurs autorisés (un par ligne : adresse complète ou `@domaine.ch`)",
+	"sources_senders_placeholder": "scanner@exemple.ch\n@ma-banque.ch",
+	"sources_after": "Après import",
+	"sources_after_move": "Déplacer le message",
+	"sources_after_mark_read": "Marquer comme lu",
+	"sources_after_delete": "Supprimer le message",
+	"sources_move_to": "Dossier de destination",
+	"sources_trusted_server": "Serveur de confiance (facultatif)",
+	"sources_trusted_placeholder": "ex. mx.exemple.ch",
+	"sources_trusted_help": "Identifiant écrit par votre serveur de messagerie au début de l’en-tête `Authentication-Results`, par ex. `mx.exemple.ch`. Recommandé : seul le verdict de ce serveur (SPF, DKIM, DMARC) est alors pris en compte. Vide : le premier en-tête du message fait foi.",
+	"sources_require_auth": "Exiger un expéditeur authentifié par le serveur de réception",
+	"sources_require_auth_help": "Recommandé. Seuls les messages authentifiés pour le domaine de leur expéditeur (DMARC, ou SPF ou DKIM alignés) sont importés. Décochez si un expéditeur légitime est refusé comme « non authentifié » : seuls les échecs explicites sont alors refusés, et la liste des expéditeurs autorisés reste la seule protection contre une adresse falsifiée.",
+	"sources_keep_body": "Conserver aussi le texte du message (fichier texte joint au document)",
+	"sources_unread_help": "Seuls les messages non lus sont relevés. Ceux d’expéditeurs non autorisés sont marqués comme lus et signalés ci-dessous, jamais importés. Le mot de passe est chiffré et n’est jamais réaffiché.",
+	"sources_tags": "Étiquettes posées sur les documents reçus",
+	"sources_active": "Active",
+	"sources_badge_folder": "Dossier",
+	"sources_badge_email": "E-mail",
+	"sources_inactive": "inactive",
+	"sources_run_pending": "Relève demandée…",
+	"sources_run_now": "Relever maintenant",
+	"sources_last_failed": "Dernière relève en échec ({date}) : {error}",
+	"sources_last_ok": "Dernière relève le {date} : {report}.",
+	"sources_never_run": "Pas encore relevée.",
+	"sources_details": "Détail ({n})",
+	"sources_empty": "Aucune source.",
+	"mail_saved": "Réglages enregistrés.",
+	"mail_test_sent": "E-mail de test envoyé à {recipients}.",
+	"mail_server_title": "Serveur d’envoi (SMTP)",
+	"mail_server_help": "Sert à l’envoi de documents par e-mail et aux alertes des administrateurs (sauvegarde en échec, source en défaut), envoyées à l’adresse e-mail de leur compte. La connexion est toujours chiffrée.",
+	"mail_server": "Serveur",
+	"mail_host_placeholder": "smtp.exemple.ch",
+	"mail_port": "Port",
+	"mail_encryption": "Chiffrement",
+	"mail_tls_implicit": "TLS dès la connexion (port 465)",
+	"mail_tls_starttls": "STARTTLS obligatoire (port 587)",
+	"mail_from_address": "Adresse de l’expéditeur",
+	"mail_from_placeholder": "ged@exemple.ch",
+	"mail_from_name": "Nom affiché",
+	"mail_username": "Identifiant (vide : sans authentification)",
+	"mail_password_keep": "(laisser vide pour le conserver)",
+	"mail_password_placeholder": "mot de passe d’application conseillé",
+	"mail_max_size": "Taille maximale d’un envoi (Mo, pièces jointes avant encodage)",
+	"mail_size_help": "Les pièces jointes grossissent d’environ un tiers en transit : 15 Mo donnent un message d’environ 20 Mo, ce que la plupart des serveurs acceptent. Le mot de passe est chiffré et n’est jamais réaffiché.",
+	"mail_updated": "Dernière modification : {date}.",
+	"mail_test_title": "E-mail de test",
+	"mail_test_unconfigured": "Enregistrez d’abord le serveur et l’adresse de l’expéditeur.",
+	"mail_test_placeholder": "Destinataire (vide : l’adresse de votre compte)",
+	"mail_test_recipient": "Destinataire de l’e-mail de test",
+	"mail_test_send": "Envoyer un e-mail de test",
+	"backup_requested": "Sauvegarde demandée : elle démarre dans moins d’une minute.",
+	"backup_title": "Sauvegardes",
+	"backup_no_key": "Aucune sauvegarde : aucune clé publique age n’est configurée (`backup.recipients`).",
+	"backup_daily_at": "Chaque jour à {time}",
+	"backup_not_scheduled": "Pas de sauvegarde planifiée (`backup.time`)",
+	"backup_encrypted": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "chiffrées pour {n} clé age",
+				"p=*": "chiffrées pour {n} clés age"
+			}
+		}
+	],
+	"backup_kept": "conservées : {daily} quotidiennes, {weekly} hebdomadaires, {monthly} mensuelles",
+	"backup_folder": "Dossier :",
+	"backup_folder_note": "(à exporter hors du serveur, par exemple avec rclone).",
+	"backup_last_ok": "Dernière réussite",
+	"backup_never": "jamais",
+	"backup_last_failure": "Dernier échec",
+	"backup_failure": "{date} : {error}",
+	"backup_stale": "Aucune sauvegarde réussie depuis plus de deux jours.",
+	"backup_pending": "Sauvegarde en attente…",
+	"backup_now": "Sauvegarder maintenant",
+	"backup_archives": "Archives présentes",
+	"backup_unreadable": "Le dossier des sauvegardes n’est pas lisible par le serveur web.",
+	"backup_no_archive": "Aucune archive.",
+	"backup_restore": "Restauration : `gedeon restore --identity <clé privée> <archive>` dans une installation neuve (voir docs/sauvegarde.md). La clé privée ne doit jamais être sur ce serveur.",
+	"reread_percent": "{n} %",
+	"reread_requested": "Relecture demandée : le texte relu s’affichera ici pour validation.",
+	"reread_applied": "Texte relu appliqué : la recherche et la classification l’utilisent désormais.",
+	"reread_reverted": "Texte de Tesseract rétabli.",
+	"reread_title": "Lecture du texte",
+	"reread_doubtful_badge": "lecture douteuse",
+	"reread_doubtful": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "Une page semble mal lue (estimation sans IA : part de mots plausibles).",
+				"p=*": "{n} pages semblent mal lues (estimation sans IA : part de mots plausibles)."
+			}
+		}
+	],
+	"reread_running": "Relecture par l’IA en cours…",
+	"reread_failed": "Relecture sans résultat : {error}",
+	"reread_review_title": "Texte relu, à valider",
+	"reread_review_help": "Comparez avec le texte lu par Tesseract ; seules les pages cochées remplaceront ce texte (recherche, classification). Le PDF n’est pas modifié. Coût : {cost}.",
+	"reread_missing": "Absente(s) de la réponse de l’IA : page(s) {pages}. Non relue(s), le texte de Tesseract y est conservé ; relancez une relecture si besoin.",
+	"reread_page_missing": "Page {n} : absente de la réponse, non relue",
+	"reread_page": "Page {n}",
+	"reread_no_text": "(aucun texte)",
+	"reread_by_ai": "Relu par l’IA",
+	"reread_not_in_response": "(absente de la réponse)",
+	"reread_apply": "Appliquer le texte relu",
+	"reread_discard": "Écarter",
+	"reread_open": "Faire relire par l’IA…",
+	"reread_choose_help": "Choisissez les pages ({max} au plus). Rien ne part sans votre confirmation.",
+	"reread_choose_doubtful": "Choisir les pages douteuses",
+	"reread_no_image": "Pas d’image pour ce fichier",
+	"reread_done_badge": "relue",
+	"reread_leaving": "**Les images de {n} page(s) vont quitter votre instance** pour être lues par {provider} ({model}) : {size} au total, sans les métadonnées du fichier. Le texte lu du document et votre catalogue de classement partent aussi.",
+	"reread_cost": "Coût probable : {estimated} ; au plus {max} (réservé sur le plafond mensuel).",
+	"reread_page_notes": "Page {n} : {notes}",
+	"reread_notes_separator": " ; ",
+	"reread_warnings_separator": " ; ",
+	"reread_send": "Envoyer pour relecture",
+	"reread_ask_pages": "Faire relire {n} page(s) par l’IA",
+	"reread_ask_no_page": "Faire relire page(s) par l’IA",
+	"reread_pages_done": "Pages relues : {pages}.",
+	"reread_revert": "Revenir au texte de Tesseract",
+	"email_too_many": "{max} destinataires au plus.",
+	"email_sent_title": "E-mail envoyé",
+	"email_sent": [
+		{
+			"declarations": [
+				"input n",
+				"input size",
+				"input recipients",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} fichier ({size}) envoyé à {recipients}.",
+				"p=*": "{n} fichiers ({size}) envoyés à {recipients}."
+			}
+		}
+	],
+	"email_title": "Envoyer par e-mail",
+	"email_attached_folder": "Documents du dossier, en pièces jointes.",
+	"email_attached_count": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document, en pièces jointes.",
+				"p=*": "{n} documents, en pièces jointes."
+			}
+		}
+	],
+	"email_recipients": "Destinataires (une adresse par ligne ou séparées par des virgules, {max} au plus)",
+	"email_recipient_placeholder": "nom@exemple.ch",
+	"email_subject": "Objet",
+	"email_message": "Message",
+	"email_files": "Fichiers",
+	"email_originals": "Originaux",
+	"email_ocr_pdf": "PDF avec texte (OCR) lorsqu’il existe",
+	"email_sending": "Envoi…",
+	"email_send": "Envoyer",
+	"qrpay_title": "QR de paiement",
+	"qrpay_help": "Scannez ce code avec l’appli de votre banque. Le paiement se vérifie et se signe dans l’appli ; Gedeon n’envoie rien à la banque.",
+	"qrpay_unverified": "Gedeon n’a pas vérifié le compte du créancier.",
+	"qrpay_caution": "Ces données viennent de la facture elle-même : avant de payer, comparez le compte à celui d’une facture précédente ou demandez-le au créancier par un canal connu.",
+	"qrpay_alt": "QR-code de paiement de la facture",
+	"qrpay_creditor": "Créancier",
+	"qrpay_account": "Compte",
+	"qrpay_amount": "Montant",
+	"qrpay_open_amount": "libre ({currency}), à saisir dans l’appli",
+	"qrpay_reference": "Référence",
+	"doc_deadlines_title": "Échéances",
+	"doc_deadlines_date": " : {date}",
+	"doc_deadlines_done_on": "traitée le {date}",
+	"doc_deadlines_postponed": "reportée, prévue le {date}",
+	"doc_deadlines_reminder": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "rappel {n} jour avant",
+				"p=*": "rappel {n} jours avant"
+			}
+		}
+	],
+	"doc_deadlines_reopen": "Rouvrir",
+	"doc_deadlines_undo_postpone": "Annuler le report",
+	"doc_deadlines_mark_done": "Marquer traitée",
+	"doc_deadlines_postpone_to": "Reporter au",
+	"doc_deadlines_postpone": "Reporter",
+	"doc_deadlines_postpone_open": "Reporter…",
+	"doc_percent": "{n} %",
+	"doc_processing_done": "Traitement terminé : de nouvelles suggestions sont disponibles.",
+	"doc_processing_restarted": "Traitement relancé.",
+	"doc_confirmed": "Document validé.",
+	"doc_changes_saved": "Modifications enregistrées.",
+	"doc_returned": "Document renvoyé à classer.",
+	"doc_ai_received_dirty": "Proposition de l’IA reçue ; vos modifications non enregistrées sont gardées.",
+	"doc_ai_received": "Proposition de l’IA reçue (coût estimé {cost}) : vérifiez les champs marqués avant d’enregistrer.",
+	"doc_detach_title": "Détacher le fichier ?",
+	"doc_detach_message": "« {name} » deviendra un document à part, à classer séparément.",
+	"doc_detach": "Détacher",
+	"doc_detached": "Fichier détaché : nouveau document « {title} ».",
+	"doc_merge_title": "Fusionner les documents ?",
+	"doc_merge_message": "Les fichiers, étiquettes, dossiers et notes de « {title} » seront réunis dans ce document, puis « {title} » sera supprimé. Sa catégorie et ses champs ne sont pas repris.",
+	"doc_merge": "Fusionner",
+	"doc_merged": "« {title} » a été fusionné dans ce document.",
+	"doc_new_correspondent": "Nouveau correspondant",
+	"doc_correspondent_placeholder": "ex. Banque Cantonale",
+	"doc_duplicate": "{name} : déjà présent dans « {title} »",
+	"doc_rejected_file": "{name} : {reason}",
+	"doc_remove_file_title": "Retirer le fichier ?",
+	"doc_remove_file_message": "« {name} » sera retiré de ce document et placé dans la corbeille, comme un document à part.",
+	"doc_file_removed": "Fichier retiré et placé dans la corbeille.",
+	"doc_title_generated": "Titre calculé d’après le modèle.",
+	"doc_trash_title": "Mettre à la corbeille ?",
+	"doc_trash_message": "Le document pourra être restauré pendant la durée de conservation de la corbeille.",
+	"doc_trash": "Mettre à la corbeille",
+	"doc_trashed": "Document mis à la corbeille.",
+	"doc_purge_title": "Supprimer définitivement ?",
+	"doc_purge_message": "Le document et ses fichiers seront effacés. Cette action est irréversible.",
+	"doc_purge": "Supprimer définitivement",
+	"doc_added_to_folder": "Document ajouté au dossier.",
+	"doc_link_added": "Lien ajouté.",
+	"doc_mode_filing": "Classement",
+	"doc_mode_check": "Contrôle",
+	"doc_queue_unconfirmed": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document non confirmé",
+				"p=*": "{n} documents non confirmés"
+			}
+		}
+	],
+	"doc_queue_sample": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document à contrôler",
+				"p=*": "{n} documents à contrôler"
+			}
+		}
+	],
+	"doc_skip": "Passer",
+	"doc_quit": "Quitter",
+	"doc_back": "← Documents",
+	"doc_in_trash_since": "Ce document est dans la corbeille depuis le {date}.",
+	"doc_restored": "Document restauré.",
+	"doc_restore": "Restaurer",
+	"doc_full_size": "Ouvrir en taille réelle",
+	"doc_preview_reduced": "Aperçu réduit : ce format ne s’affiche pas dans le navigateur. Téléchargez l’original pour le voir en entier.",
+	"doc_preview_preparing": "Aperçu en préparation…",
+	"doc_preview_unavailable": "Aperçu indisponible pour ce type de fichier.",
+	"doc_open_tab": "Ouvrir dans un onglet",
+	"doc_download_original": "Télécharger l’original",
+	"doc_download_pdf": "Télécharger la version PDF",
+	"doc_download_ocr": "Télécharger la version OCR (PDF)",
+	"doc_all_files_zip": "Tous les fichiers (ZIP)",
+	"doc_send_email": "Envoyer par e-mail…",
+	"doc_page_count": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} page",
+				"p=*": "{n} pages"
+			}
+		}
+	],
+	"doc_show_payment_qr": "Afficher le QR de paiement",
+	"doc_processing": "Traitement en cours (texte, OCR, suggestions)… La fiche se met à jour d’elle-même.",
+	"doc_processing_failed": "Le traitement a échoué :",
+	"doc_after_name": " : {detail}",
+	"doc_reprocess": "Relancer le traitement",
+	"doc_split_proposed": "Ce fichier semble réunir plusieurs documents : découpage proposé après la page {pages} (proposition de l’IA).",
+	"doc_view_split": "Voir le découpage…",
+	"doc_ai_pending": "En attente de l’IA : l’état du document sera calculé après sa proposition. Si le plafond mensuel est atteint, le document est repris dès qu’il se libère.",
+	"doc_ai_failed": "Proposition de l’IA impossible",
+	"doc_ai_failed_detail": " : {error}. À classer à la main.",
+	"doc_ai_failed_confirmed": "Vérifiez le classement puis enregistrez : l’échec est alors considéré comme traité. Pour redemander une proposition, renvoyez d’abord le document à classer.",
+	"doc_ai_running": "Proposition en cours…",
+	"doc_ai_suggest": "Proposer un classement par l’IA",
+	"doc_title_proposal": "Titre selon le modèle : « {title} »",
+	"doc_applied_on_confirm": "(appliqué à la confirmation)",
+	"doc_apply_title": "Appliquer ce titre",
+	"doc_date": "Date du document",
+	"doc_new": "Nouveau",
+	"doc_remove_tag": "Retirer {name}",
+	"doc_tag_placeholder": "Ajouter une étiquette (Entrée pour créer)",
+	"doc_notes": "Notes",
+	"doc_shortcut_validate": "Ctrl+Entrée",
+	"doc_qr_bill": "QR-facture",
+	"doc_qr_creditor": "Créancier",
+	"doc_qr_account": "Compte",
+	"doc_qr_amount": "Montant",
+	"doc_qr_open_amount": "libre",
+	"doc_qr_reference": "Référence",
+	"doc_qr_message": "Communication",
+	"doc_qr_payable_by": "Payable par",
+	"doc_qr_rejected": "Pas de QR de paiement : le code de cette facture n’est pas conforme (montant, IBAN ou caractères). Contrôlez-le sur le document avant de payer.",
+	"doc_qr_reprocess": "Relancez le traitement du document pour afficher le QR de paiement (facture lue par une version antérieure).",
+	"doc_qr_unread": "Section de paiement repérée, mais son QR-code n’a pas pu être lu : ni données de paiement, ni QR de paiement. Contrôlez le montant et le créancier, et payez avec le document d’origine.",
+	"doc_extracted_text": [
+		{
+			"declarations": [
+				"input n",
+				"input count",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "Texte extrait ({count} caractère)",
+				"p=*": "Texte extrait ({count} caractères)"
+			}
+		}
+	],
+	"doc_files": "Fichiers",
+	"doc_error_badge": "erreur",
+	"doc_add_files": "Ajouter des fichiers",
+	"doc_ai_privacy": "Le texte lu du document (tronqué) est envoyé à {provider}, jamais le fichier.",
+	"doc_split": "Découper…",
+	"doc_merge_placeholder": "Fusionner avec un autre document (titre)…",
+	"doc_open_folder": "Ouvrir le dossier",
+	"doc_removed_from_folder": "Retiré du dossier.",
+	"doc_folder_load_failed": "Impossible de charger le dossier.",
+	"doc_folder_empty": "Aucun autre document dans ce dossier.",
+	"doc_this_document": "(ce document)",
+	"doc_no_folder": "Dans aucun dossier.",
+	"doc_folder": "Dossier",
+	"doc_add_to_folder": "Ajouter à un dossier…",
+	"doc_shipment": "Même envoi",
+	"doc_shipment_help": "Documents reçus ou expédiés avec celui-ci, quels que soient leurs dossiers.",
+	"doc_removed_from_shipment": "Retiré de l’envoi.",
+	"doc_leave_shipment": "Retirer ce document de l’envoi",
+	"doc_linked": "Documents liés",
+	"doc_link_removed": "Lien retiré.",
+	"doc_no_link": "Aucun lien.",
+	"doc_link_placeholder": "Lier à un document (titre)…",
+	"doc_meta": "Ajouté le {created} · modifié le {updated} · source : {source}",
+	"doc_origin": "{system} n° {ids}",
+	"split_page": "p. {a}",
+	"split_page_range": "p. {a}–{b}",
+	"split_title": "Découper le document",
+	"split_help": "Cliquez entre deux pages pour poser une coupure (✂). Chaque morceau deviendra un document distinct ; l’original ira à la corbeille. Les morceaux forment un envoi : chaque fiche montre les autres documents du même envoi.",
+	"split_page_alt": "Page {n}",
+	"split_remove_cut_after": "Retirer la coupure après la page {n}",
+	"split_cut_after": "Couper après la page {n}",
+	"split_remove_cut": "Retirer la coupure",
+	"split_cut_here": "Couper ici",
+	"split_summary": [
+		{
+			"declarations": [
+				"input n",
+				"input parts",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document : {parts}",
+				"p=*": "{n} documents : {parts}"
+			}
+		}
+	],
+	"split_busy": "Découpage…",
+	"split_submit": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "Découper en {n} document",
+				"p=*": "Découper en {n} documents"
+			}
+		}
+	],
+	"dropzone_label": "Déposer des fichiers",
+	"dropzone_uploading": "Envoi en cours…",
+	"dropzone_drop_or": "Glissez des fichiers ici ou",
+	"dropzone_choose": "choisissez-les",
+	"dropzone_formats": "PDF, photos (JPEG, PNG, HEIC…), TIFF, TXT, DOCX, ODT",
+	"dropzone_single": "Regrouper tous les fichiers en un seul document",
+	"dropzone_added": [
+		{
+			"declarations": [
+				"input n",
+				"local p = n: plural"
+			],
+			"selectors": [
+				"p"
+			],
+			"match": {
+				"p=one": "{n} document ajouté.",
+				"p=*": "{n} documents ajoutés."
+			}
+		}
+	],
+	"dropzone_file_now": "Classer maintenant",
+	"dropzone_see_unconfirmed": "Voir les documents non confirmés",
+	"dropzone_exists": "existe déjà :",
+	"dropzone_in_trash": "(dans la corbeille)",
+	"dropzone_after_name": " : {reason}"
+}

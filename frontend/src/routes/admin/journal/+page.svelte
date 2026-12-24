@@ -1,21 +1,21 @@
 <script lang="ts">
-	import { api, formatDate, type AuditEntry } from '#lib';
+	import { api, formatDate, m, type AuditEntry } from '#lib';
 
 	const PAGE = 100;
 
 	const labels: Record<string, string> = {
-		'auth.login': 'Connexion',
-		'auth.login_failed': 'Échec de connexion',
-		'auth.logout': 'Déconnexion',
-		'auth.password_changed': 'Mot de passe modifié',
-		'auth.session_closed': 'Session fermée',
-		'auth.totp_enabled': '2FA activée',
-		'auth.totp_disabled': '2FA désactivée',
-		'user.created': 'Compte créé',
-		'user.updated': 'Compte modifié',
-		'user.password_reset': 'Mot de passe redéfini',
-		'user.unlocked': 'Compte déverrouillé',
-		'user.totp_reset': '2FA retirée'
+		'auth.login': m.audit_login(),
+		'auth.login_failed': m.audit_login_failed(),
+		'auth.logout': m.audit_logout(),
+		'auth.password_changed': m.audit_password_changed(),
+		'auth.session_closed': m.audit_session_closed(),
+		'auth.totp_enabled': m.audit_totp_enabled(),
+		'auth.totp_disabled': m.audit_totp_disabled(),
+		'user.created': m.audit_user_created(),
+		'user.updated': m.audit_user_updated(),
+		'user.password_reset': m.audit_password_reset(),
+		'user.unlocked': m.audit_user_unlocked(),
+		'user.totp_reset': m.audit_totp_reset()
 	};
 
 	let entries = $state<AuditEntry[]>([]);
@@ -37,14 +37,14 @@
 </script>
 
 <svelte:head>
-	<title>Journal — Gedeon</title>
+	<title>{m.common_page_title({ page: m.nav_audit() })}</title>
 </svelte:head>
 
-<h1>Journal d'activité</h1>
+<h1>{m.audit_title()}</h1>
 
 <div class="card table-wrap">
 	<table>
-		<thead><tr><th>Date</th><th>Compte</th><th>Action</th><th>Cible</th><th>Adresse</th></tr></thead>
+		<thead><tr><th>{m.common_date()}</th><th>{m.audit_account()}</th><th>{m.audit_action()}</th><th>{m.audit_target()}</th><th>{m.account_address()}</th></tr></thead>
 		<tbody>
 			{#each entries as e (e.id)}
 				<tr class:failed={e.action === 'auth.login_failed'}>
@@ -58,7 +58,7 @@
 		</tbody>
 	</table>
 	{#if more}
-		<button class="secondary" onclick={loadMore} disabled={loading}>Plus ancien</button>
+		<button class="secondary" onclick={loadMore} disabled={loading}>{m.audit_older()}</button>
 	{/if}
 </div>
 

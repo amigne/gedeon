@@ -33,21 +33,16 @@ fn stem(name: &str) -> &str {
 async fn new_document_from(
     pool: &PgPool,
     storage: &Storage,
-    path: &std::path::Path,
-    original_name: String,
+    incoming: Incoming,
     // Titre et son origine (issue #91).
     (title, title_source): (String, titles::Source),
     source: &str,
     created_by: Option<Uuid>,
 ) -> Result<Uuid> {
-    let staged = storage.stage_copy(path).await?;
     let ingested = documents::ingest(
         pool,
         storage,
-        vec![Incoming {
-            original_name,
-            staged,
-        }],
+        vec![incoming],
         IngestOptions {
             title: Some(&title),
             source,
@@ -144,6 +139,11 @@ pub async fn split(
             _ => titles::Source::User,
         };
         let parts = tools.split_pdf(&work, &source, &ranges).await?;
+        let reread: serde_json::Value =
+            sqlx::query_scalar("SELECT reread FROM document_files WHERE id = $1")
+                .bind(file.id)
+                .fetch_one(pool)
+                .await?;
         let n = parts.len();
         let mut created = Vec::with_capacity(n);
         for (i, (part, (a, b))) in parts.iter().zip(&ranges).enumerate() {
@@ -161,8 +161,8 @@ pub async fn split(
                 new_document_from(
                     pool,
                     storage,
-                    part,
-                    name,
+                    Incoming::new(name, storage.stage_copy(part).await?)
+                        .with_reread(reread_range(&reread, *a, *b)),
                     (title, split_source),
                     "split",
                     created_by,
@@ -185,6 +185,22 @@ pub async fn split(
     }
     documents::trash(pool, storage, id).await?;
     Ok(SplitResult { documents: created })
+}
+
+/// Pages relues d'un morceau (`a` à `b`, base 1), renumérotées à partir de 1.
+fn reread_range(reread: &serde_json::Value, a: usize, b: usize) -> serde_json::Value {
+    reread
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(page, text)| {
+            let page: usize = page.parse().ok()?;
+            (a..=b)
+                .contains(&page)
+                .then(|| ((page - a + 1).to_string(), text.clone()))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 // --- Détachement d'un fichier --------------------------------------------------------
@@ -211,7 +227,6 @@ pub async fn detach_file(
     if doc.files.len() < 2 {
         return Err(Error::Validation("le document n'a qu'un fichier".into()));
     }
-    let path = storage.file_path(&doc.storage_path, &file.stored_name)?;
     let title = stem(&file.original_name).replace(['_', '-'], " ");
     let title = if title.trim().is_empty() {
         doc.summary.title.clone()
@@ -221,8 +236,7 @@ pub async fn detach_file(
     let new_id = new_document_from(
         pool,
         storage,
-        &path,
-        file.original_name.clone(),
+        Incoming::copy_of(pool, storage, &doc.storage_path, file).await?,
         (title, titles::Source::File),
         "detach",
         created_by,
@@ -302,11 +316,7 @@ pub async fn merge(
     let mut incoming = Vec::new();
     for d in &docs {
         for f in &d.files {
-            let path = storage.file_path(&d.storage_path, &f.stored_name)?;
-            incoming.push(Incoming {
-                original_name: f.original_name.clone(),
-                staged: storage.stage_copy(&path).await?,
-            });
+            incoming.push(Incoming::copy_of(pool, storage, &d.storage_path, f).await?);
         }
     }
     documents::add_files(pool, storage, target, incoming, true).await?;
@@ -490,6 +500,16 @@ pub async fn bulk_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_relues_d_un_morceau() {
+        let all = serde_json::json!({ "1": "un", "3": "trois", "4": "quatre" });
+        assert_eq!(
+            reread_range(&all, 3, 5),
+            serde_json::json!({ "1": "trois", "2": "quatre" })
+        );
+        assert_eq!(reread_range(&all, 2, 2), serde_json::json!({}));
+    }
 
     #[test]
     fn bornes_des_morceaux() {

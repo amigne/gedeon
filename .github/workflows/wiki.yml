@@ -1,0 +1,53 @@
+name: Wiki
+
+# Publie docs/users dans le wiki du dépôt. Le wiki est un miroir : son contenu est
+# remplacé à chaque publication. Il doit être activé dans les réglages du dépôt, avec une
+# première page créée à la main (sans elle, le dépôt du wiki n'existe pas).
+on:
+  push:
+    branches: [master]
+    paths:
+      - "docs/users/**"
+      - scripts/docs-users.py
+      - .github/workflows/wiki.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wiki
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      # Écriture dans le wiki.
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/docs-users.py check
+      - run: python3 scripts/docs-users.py wiki "$RUNNER_TEMP/pages"
+      - name: Publier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git
+          if ! git clone --depth 1 "https://github.com/$GITHUB_REPOSITORY.wiki.git" "$RUNNER_TEMP/wiki"; then
+            echo "::error::Wiki inaccessible : activez-le dans les réglages du dépôt et créez une première page."
+            exit 1
+          fi
+          rsync -a --delete --exclude=/.git "$RUNNER_TEMP/pages/" "$RUNNER_TEMP/wiki/"
+          cd "$RUNNER_TEMP/wiki"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Wiki déjà à jour."
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "Documentation de $GITHUB_SHA"
+          git push

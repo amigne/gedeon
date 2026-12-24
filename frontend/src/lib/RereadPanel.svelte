@@ -4,12 +4,13 @@
 	import {
 		api,
 		errorMessage,
-		formatSize,
 		DOUBTFUL_BELOW,
 		type AiStatus,
 		type RereadPreview,
 		type RereadState
 	} from './api';
+	import { formatDollars, formatNumber, formatSize, m } from './i18n';
+	import Rich from './Rich.svelte';
 
 	let {
 		documentId,
@@ -35,8 +36,8 @@
 	let busy = $state(false);
 
 	const key = (p: { file_id: string; page: number }) => `${p.file_id}:${p.page}`;
-	const pct = (q: number | null) => (q === null ? '—' : `${Math.round(q * 100)} %`);
-	const dollars = (m: number) => `${(m / 1e6).toFixed(4)} $`;
+	const pct = (q: number | null) =>
+		q === null ? '—' : m.reread_percent({ n: formatNumber(Math.round(q * 100)) });
 
 	async function load() {
 		try {
@@ -108,14 +109,14 @@
 			keep = {};
 			await load();
 			onchanged();
-		}, 'Relecture demandée : le texte relu s’affichera ici pour validation.');
+		}, m.reread_requested());
 	const applyText = (rid: string) =>
 		run(async () => {
 			const pages = (latest?.result ?? []).filter((p) => keep[p.number]).map((p) => p.number);
 			await api.post(`/documents/${documentId}/reread/${rid}/apply`, { pages });
 			await load();
 			onchanged();
-		}, 'Texte relu appliqué : la recherche et la classification l’utilisent désormais.');
+		}, m.reread_applied());
 	const discard = (rid: string) =>
 		run(async () => {
 			await api.post(`/documents/${documentId}/reread/${rid}/discard`, {});
@@ -126,58 +127,55 @@
 			await api.post(`/documents/${documentId}/reread/revert`, {});
 			await load();
 			onchanged();
-		}, 'Texte de Tesseract rétabli.');
+		}, m.reread_reverted());
 </script>
 
 {#if st && (doubtful.length || anyReread || latest || (canWrite && ai?.reread))}
 	<div class="card">
 		<h2>
-			Lecture du texte
-			{#if doubtful.length}<span class="badge warn-badge">lecture douteuse</span>{/if}
+			{m.reread_title()}
+			{#if doubtful.length}<span class="badge warn-badge">{m.reread_doubtful_badge()}</span>{/if}
 		</h2>
 		{#if error}<p class="error">{error}</p>{/if}
 		{#if notice}<p class="success">{notice}</p>{/if}
 		{#if doubtful.length}
 			<p class="muted small">
-				{doubtful.length === 1 ? 'Une page semble mal lue' : `${doubtful.length} pages semblent mal lues`} (estimation
-				sans IA : part de mots plausibles).
+				{m.reread_doubtful({ n: doubtful.length })}
 			</p>
 		{/if}
 
 		{#if latest?.status === 'queued'}
-			<p class="info">Relecture par l’IA en cours…</p>
+			<p class="info">{m.reread_running()}</p>
 		{:else if latest?.status === 'failed'}
-			<p class="error">Relecture sans résultat : {latest.error}</p>
-			{#if canWrite}<button class="secondary small" disabled={busy} onclick={() => discard(latest!.id)}>Fermer</button>{/if}
+			<p class="error">{m.reread_failed({ error: latest.error ?? '' })}</p>
+			{#if canWrite}<button class="secondary small" disabled={busy} onclick={() => discard(latest!.id)}>{m.common_close()}</button>{/if}
 		{:else if latest?.status === 'ready'}
-			<h3>Texte relu, à valider</h3>
+			<h3>{m.reread_review_title()}</h3>
 			<p class="muted small">
-				Comparez avec le texte lu par Tesseract ; seules les pages cochées remplaceront ce texte (recherche,
-				classification). Le PDF n’est pas modifié. Coût : {dollars(latest.cost_micros)}.
+				{m.reread_review_help({ cost: formatDollars(latest.cost_micros, 4) })}
 			</p>
 			{#if missingPages.length > 0}
 				<p class="warning" role="alert">
-					Absente(s) de la réponse de l’IA : page(s) {missingPages.join(', ')}. Non relue(s), le texte de
-					Tesseract y est conservé ; relancez une relecture si besoin.
+					{m.reread_missing({ pages: missingPages.join(', ') })}
 				</p>
 			{/if}
 			{#each latest.result ?? [] as p (p.number)}
 				<div class="compare">
 					{#if p.text === undefined}
-						<span class="muted">Page {p.number} : absente de la réponse, non relue</span>
+						<span class="muted">{m.reread_page_missing({ n: p.number })}</span>
 					{:else}
 						<label class="inline"
-							><input type="checkbox" bind:checked={keep[p.number]} disabled={!canWrite} /> Page {p.number}</label
+							><input type="checkbox" bind:checked={keep[p.number]} disabled={!canWrite} /> {m.reread_page({ n: p.number })}</label
 						>
 					{/if}
 					<div class="cols">
 						<div>
-							<span class="muted small">Tesseract</span>
-							<pre>{p.previous || '(aucun texte)'}</pre>
+							<span class="muted small">{'Tesseract' /* texte-ok */}</span>
+							<pre>{p.previous || m.reread_no_text()}</pre>
 						</div>
 						<div>
-							<span class="muted small">Relu par l’IA</span>
-							<pre>{p.text ?? '(absente de la réponse)'}</pre>
+							<span class="muted small">{m.reread_by_ai()}</span>
+							<pre>{p.text ?? m.reread_not_in_response()}</pre>
 						</div>
 					</div>
 				</div>
@@ -185,37 +183,37 @@
 			{#if canWrite}
 				<div class="row">
 					<button disabled={busy || !Object.values(keep).some(Boolean)} onclick={() => applyText(latest!.id)}
-						>Appliquer le texte relu</button
+						>{m.reread_apply()}</button
 					>
-					<button class="secondary" disabled={busy} onclick={() => discard(latest!.id)}>Écarter</button>
+					<button class="secondary" disabled={busy} onclick={() => discard(latest!.id)}>{m.reread_discard()}</button>
 				</div>
 			{/if}
 		{/if}
 
 		{#if canWrite && ai?.reread && latest?.status !== 'queued' && latest?.status !== 'ready'}
 			<details open={doubtful.length > 0}>
-				<summary>Faire relire par l’IA…</summary>
+				<summary>{m.reread_open()}</summary>
 				<p class="muted small">
-					Choisissez les pages ({st.max_pages} au plus). Rien ne part sans votre confirmation.
+					{m.reread_choose_help({ max: st.max_pages })}
 					{#if doubtful.length}<button type="button" class="link" onclick={chooseDoubtful}
-							>Choisir les pages douteuses</button
+							>{m.reread_choose_doubtful()}</button
 						>{/if}
 				</p>
 				<ul class="pages">
 					{#each st.pages as p (key(p))}
 						<li>
-							<label class="inline" title={p.renderable ? '' : 'Pas d’image pour ce fichier'}
+							<label class="inline" title={p.renderable ? '' : m.reread_no_image()}
 								><input
 									type="checkbox"
 									bind:checked={chosen[key(p)]}
 									disabled={!p.renderable}
 									onchange={() => (preview = null)}
 								/>
-								Page {p.number}
+								{m.reread_page({ n: p.number })}
 								<span class:low={p.quality !== null && p.quality < DOUBTFUL_BELOW} class="muted small"
 									>{pct(p.quality)}</span
 								>
-								{#if p.reread}<span class="badge">relue</span>{/if}</label
+								{#if p.reread}<span class="badge">{m.reread_done_badge()}</span>{/if}</label
 							>
 						</li>
 					{/each}
@@ -223,34 +221,43 @@
 				{#if preview}
 					<div class="card warn">
 						<p>
-							<strong>Les images de {preview.pages.length} page(s) vont quitter votre instance</strong> pour être lues
-							par {preview.provider} ({preview.model}) : {formatSize(preview.bytes)} au total, sans les métadonnées du
-							fichier. Le texte lu du document et votre catalogue de classement partent aussi.
+							<Rich
+								text={m.reread_leaving({
+									n: preview.pages.length,
+									provider: preview.provider,
+									model: preview.model,
+									size: formatSize(preview.bytes)
+								})}
+							/>
 						</p>
 						<p class="small">
-							Coût probable : {dollars(preview.estimated_cost_micros)} ; au plus {dollars(preview.max_cost_micros)}
-							(réservé sur le plafond mensuel).
+							{m.reread_cost({
+								estimated: formatDollars(preview.estimated_cost_micros, 4),
+								max: formatDollars(preview.max_cost_micros, 4)
+							})}
 						</p>
 						{#if preview.notes.length}
 							<ul class="small">
 								{#each preview.notes as n (n.number)}
 									<li>
-										Page {n.number} : {n.notes.join(', ')}{#if n.notes.length && n.warnings.length}&nbsp;; {/if}
-										{#if n.warnings.length}<strong class="low">{n.warnings.join(' ; ')}</strong>{/if}
+										{m.reread_page_notes({ n: n.number, notes: n.notes.join(', ') })}{#if n.notes.length && n.warnings.length}{m.reread_notes_separator()}{/if}
+										{#if n.warnings.length}<strong class="low">{n.warnings.join(m.reread_warnings_separator())}</strong>{/if}
 									</li>
 								{/each}
 							</ul>
 						{/if}
 						<div class="row">
-							<button disabled={busy} onclick={send}>Envoyer pour relecture</button>
-							<button class="secondary" onclick={() => (preview = null)}>Annuler</button>
+							<button disabled={busy} onclick={send}>{m.reread_send()}</button>
+							<button class="secondary" onclick={() => (preview = null)}>{m.common_cancel()}</button>
 						</div>
 					</div>
 				{:else}
 					<button
 						class="secondary small"
 						disabled={busy || selection.length === 0 || selection.length > st.max_pages}
-						onclick={askPreview}>Faire relire {selection.length || ''} page(s) par l’IA</button
+						onclick={askPreview}>{selection.length
+							? m.reread_ask_pages({ n: selection.length })
+							: m.reread_ask_no_page()}</button
 					>
 				{/if}
 			</details>
@@ -258,11 +265,13 @@
 
 		{#if canWrite && anyReread && latest?.status !== 'ready'}
 			<p class="small">
-				Pages relues : {st.pages
-					.filter((p) => p.reread)
-					.map((p) => p.number)
-					.join(', ')}.
-				<button type="button" class="link" disabled={busy} onclick={revert}>Revenir au texte de Tesseract</button>
+				{m.reread_pages_done({
+					pages: st.pages
+						.filter((p) => p.reread)
+						.map((p) => p.number)
+						.join(', ')
+				})}
+				<button type="button" class="link" disabled={busy} onclick={revert}>{m.reread_revert()}</button>
 			</p>
 		{/if}
 	</div>

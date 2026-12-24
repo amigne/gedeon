@@ -131,7 +131,14 @@ pub fn validate_value(field: &Field, value: &Value) -> Result<Value> {
     }
     match field.kind {
         FieldKind::Text => {
-            let s = value.as_str().ok_or_else(|| err("texte attendu"))?.trim();
+            // Caractères de contrôle retirés : PostgreSQL refuse U+0000 (issue #151).
+            let s: String = value
+                .as_str()
+                .ok_or_else(|| err("texte attendu"))?
+                .chars()
+                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .collect();
+            let s = s.trim();
             if s.chars().count() > 1000 {
                 return Err(err("1000 caractères au maximum"));
             }
@@ -788,6 +795,13 @@ pub async fn merge_correspondents(
     .bind(target)
     .execute(&mut *tx)
     .await?;
+    crate::sampling::replace_correspondent(&mut tx, source, target).await?;
+    // Règles de classement : elles proposent désormais la cible (issue #153).
+    sqlx::query("UPDATE rules SET correspondent_id = $2 WHERE correspondent_id = $1")
+        .bind(source)
+        .bind(target)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM correspondents WHERE id = $1")
         .bind(source)
         .execute(&mut *tx)
@@ -954,11 +968,17 @@ pub async fn merge_tags(pool: &PgPool, source: Uuid, target: Uuid) -> Result<Tag
     .bind(target)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE document_candidates SET tag_id = $2 WHERE tag_id = $1")
-        .bind(source)
-        .bind(target)
-        .execute(&mut *tx)
-        .await?;
+    // Un refus de l'étiquette source ne dit rien de la cible : il disparaît avec elle
+    // (issue #155).
+    sqlx::query(
+        "UPDATE document_candidates SET tag_id = $2
+         WHERE tag_id = $1 AND value IS DISTINCT FROM 'false'::jsonb",
+    )
+    .bind(source)
+    .bind(target)
+    .execute(&mut *tx)
+    .await?;
+    crate::sampling::replace_tag(&mut tx, source, target).await?;
     sqlx::query("DELETE FROM tags WHERE id = $1")
         .bind(source)
         .execute(&mut *tx)

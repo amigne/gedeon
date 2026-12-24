@@ -111,6 +111,12 @@ En cas d'échec, l'erreur est affichée dans Paramètres › Sauvegardes, signal
 des administrateurs et écrite dans les journaux du worker. La notification par e-mail
 viendra avec la configuration SMTP.
 
+Si des fichiers de documents enregistrés en base sont absents du disque (volume non monté,
+fichiers effacés à la main), la sauvegarde est **en échec** : l'archive est gardée sous le
+nom `gedeon-…-incomplete.tar.zst.age` (la dernière seulement, jusqu'à la prochaine sauvegarde réussie), et aucune bonne archive n'est
+supprimée tant que le problème dure. Le message donne le nombre de fichiers manquants et un
+exemple.
+
 ### Fichiers temporaires
 
 Pendant une sauvegarde, la base est d'abord exportée en clair dans un dossier de travail,
@@ -150,7 +156,8 @@ dossier de données sans documents. Elle n'écrase jamais de données existantes
    ```
 
 2. Copiez l'archive et la clé privée dans un dossier temporaire, par exemple `./restore/`,
-   lisible par l'utilisateur des conteneurs.
+   lisible **et accessible en écriture** par l'utilisateur des conteneurs (`--key-out` y
+   écrit la clé maîtresse ; la commande le vérifie avant de commencer).
 
 3. Restaurez :
 

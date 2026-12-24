@@ -85,7 +85,7 @@ Les identifiants (`F-xx`) servent de référence pour le développement.
 
 - **F-10 OCR automatique** (Tesseract via OCRmyPDF, langues configurables) produisant un PDF avec couche texte. L'original est conservé intact à côté.
 - **F-11 Extraction de la date du document** depuis le texte (formats usuels).
-- **F-12 Lecture des QR-factures suisses** (Swiss QR Code) : IBAN, créancier, montant, devise, référence, sans IA. La fiche affiche aussi le **QR de paiement** : le code de la facture redessiné à l'identique, module pour module (ou, à défaut, un code au même contenu), avec la croix suisse, à scanner avec l'appli bancaire, sans lien avec la banque. Les factures lues avant la 0.0.4 demandent de relancer le traitement ; celles lues par la 0.0.4 aussi, pour obtenir le dessin identique.
+- **F-12 Lecture des QR-factures suisses** (Swiss QR Code) : IBAN, créancier, montant, devise, référence, sans IA. La fiche affiche aussi le **QR de paiement** : le code de la facture redessiné à l'identique, module pour module (ou, à défaut, un code au même contenu), avec la croix suisse, à scanner avec l'appli bancaire, sans lien avec la banque. Les factures lues avant la 0.0.4 demandent de relancer le traitement ; celles lues par la 0.0.4 aussi, pour obtenir le dessin identique. Un second lecteur (`rxing`) relève les codes numérisés que le premier (`rqrr`) ne lit pas ; si une section de paiement est repérée sans code lisible, la fiche le signale.
 - **F-13 Candidats de Gedeon** : catégorie, correspondant, date, étiquettes, à partir de règles configurables (mots-clés, IBAN, expressions régulières), de la QR-facture, du nom reconnu dans le texte, de la date extraite et de la similarité avec les documents **confirmés** (jamais les documents auto-confirmés, pour éviter l'auto-renforcement). Confiances : voir F-64.
   - Décision (QR-facture) : le nom du créancier est comparé à l'identique (sans accents, casse ni espaces) aux noms et alias du catalogue ; sans correspondance, le correspondant est créé. Plus de recherche « contenu dans » pour la QR-facture ; elle reste pour le nom trouvé dans le texte.
   - Décision (changement de règle) : une règle créée ou modifiée n'est pas réappliquée automatiquement ; un administrateur lance « réappliquer les règles aux documents non confirmés », après un aperçu du nombre de documents touchés.
@@ -278,7 +278,7 @@ Outil **séparé** (`gedeon-migrate-mayan`), livré dans le même dépôt, **ent
 
 ### 9.4 Interface
 
-- En français ; textes externalisés pour permettre d'autres langues ultérieurement.
+- En français (langue de référence) et en anglais (issue #138). Textes dans `frontend/messages/*.json`, compilés par Paraglide ; `pnpm run lint:texts` refuse un texte en dur ou une traduction manquante. Langue : préférence du compte, sinon celle du navigateur, sinon le français. Formats suisses dans les deux langues. E-mails et messages d'erreur du serveur : en français seulement pour l'instant.
 - Thèmes clair et sombre.
 
 ## 10. Architecture technique
