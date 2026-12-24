@@ -57,6 +57,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   contrôlait aucune (issue #184).
 - Publication d'une version : refusée si le commit étiqueté n'est pas sur `master` ou si la
   CI n'y a pas réussi (issue #228).
+- Guide de l'utilisateur : publié dans le wiki à chaque version, même s'il n'a pas changé
+  (issue #238).
 
 ## [0.0.6] - 2026-12-24
 
