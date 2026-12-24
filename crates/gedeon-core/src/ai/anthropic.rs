@@ -560,6 +560,42 @@ mod tests {
         assert!(matches!(parse("<html>"), Err(Failure::Malformed(None, _))));
     }
 
+    /// Réponse 200 coupée en cours de corps : jamais prise pour une réponse vide (#145).
+    #[tokio::test]
+    async fn reponse_coupee() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 500\r\n\r\n{\"id\":")
+                    .await;
+            }
+        });
+        let cfg = crate::config::AiConfig {
+            anthropic_url: url,
+            timeout_secs: 10,
+        };
+        let ai = crate::ai::Ai::new(crate::crypto::SecretBox::from_bytes([7; 32]), &cfg)
+            .unwrap()
+            .with_retry_base(Duration::from_millis(1));
+        let send = |m: Method, path: &'static str| {
+            let c = &ai.anthropic;
+            async move { c.send("clé", m, path, None, None).await }
+        };
+        assert!(matches!(
+            send(Method::POST, "/v1/messages").await,
+            Err(Failure::Uncertain(_))
+        ));
+        assert!(matches!(
+            send(Method::GET, "/v1/messages/batches/x/results").await,
+            Err(Failure::Unavailable(_))
+        ));
+    }
+
     #[test]
     fn corps_de_la_requete() {
         let schema = json!({"type": "object"});

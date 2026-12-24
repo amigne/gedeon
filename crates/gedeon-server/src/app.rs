@@ -279,6 +279,34 @@ pub mod tests {
             .unwrap()
     }
 
+    /// Client parti : une modification va jusqu'au bout, une lecture s'arrête (#144).
+    #[tokio::test]
+    async fn modification_menee_a_son_terme() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt;
+        let done = Arc::new(AtomicUsize::new(0));
+        let d = done.clone();
+        let slow = move || async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            d.fetch_add(1, Ordering::SeqCst);
+        };
+        let app = Router::new()
+            .route("/", get(slow.clone()).post(slow))
+            .layer(axum::middleware::from_fn(to_completion));
+        for method in ["GET", "POST"] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri("/")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let cut =
+                tokio::time::timeout(Duration::from_millis(20), app.clone().oneshot(req)).await;
+            assert!(cut.is_err());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(done.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn version_et_en_tetes_de_securite() {
         let r = get_path(test_router(None), "/api/v1/version").await;

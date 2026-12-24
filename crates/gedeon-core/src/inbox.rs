@@ -407,6 +407,27 @@ mod tests {
     }
 
     #[test]
+    fn remplacement_de_meme_taille_et_meme_date_detecte() {
+        let root = tempfile::tempdir().unwrap();
+        let scan = root.path().join("scan");
+        std::fs::create_dir(&scan).unwrap();
+        let path = scan.join("a.pdf");
+        let date = std::time::SystemTime::UNIX_EPOCH;
+        let put = |content: &[u8]| {
+            std::fs::write(&path, content).unwrap();
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(date).unwrap();
+        };
+        put(b"%PDF a");
+        let dir = WatchDir::open(root.path(), Path::new("scan")).unwrap();
+        let before = dir.snapshot(c"a.pdf").unwrap();
+        assert_eq!(dir.snapshot(c"a.pdf"), Some(before));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        put(b"%PDF b");
+        assert_ne!(dir.snapshot(c"a.pdf"), Some(before));
+    }
+
+    #[test]
     fn mise_de_cote_sans_ecrasement() {
         let root = tempfile::tempdir().unwrap();
         let scan = root.path().join("scan");

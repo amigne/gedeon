@@ -649,6 +649,24 @@ impl Drop for ProcessGroup {
 mod tests {
     use super::*;
 
+    /// Sortie d'un outil : lue jusqu'au bout, gardée en partie seulement (#189).
+    #[tokio::test]
+    async fn sortie_d_outil_plafonnee() {
+        let data: Vec<u8> = (0..500_000u32).map(|i| (i % 251) as u8).collect();
+        let head = read_bounded(Some(&data[..]), 1000, false).await.unwrap();
+        assert_eq!(head, data[..1000]);
+        let tail = read_bounded(Some(&data[..]), 1000, true).await.unwrap();
+        assert_eq!(tail, data[data.len() - 1000..]);
+        let small = read_bounded(Some(&data[..10]), 1000, true).await.unwrap();
+        assert_eq!(small, data[..10]);
+        assert!(
+            read_bounded(None::<&[u8]>, 10, true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn delai_depasse_tue_les_sous_processus() {
         let work = tempfile::tempdir().unwrap();

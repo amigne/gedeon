@@ -795,6 +795,7 @@ pub async fn merge_correspondents(
     .bind(target)
     .execute(&mut *tx)
     .await?;
+    crate::sampling::replace_correspondent(&mut tx, source, target).await?;
     // Règles de classement : elles proposent désormais la cible (issue #153).
     sqlx::query("UPDATE rules SET correspondent_id = $2 WHERE correspondent_id = $1")
         .bind(source)
@@ -802,7 +803,6 @@ pub async fn merge_correspondents(
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM correspondents WHERE id = $1")
-    crate::sampling::replace_correspondent(&mut tx, source, target).await?;
         .bind(source)
         .execute(&mut *tx)
         .await?;

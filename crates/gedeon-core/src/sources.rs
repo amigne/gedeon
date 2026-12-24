@@ -642,6 +642,12 @@ impl Runner {
                 )
                 .bind(src.id)
                 .bind(serde_json::to_value(&report).map_err(json)?)
+                .bind(
+                    report
+                        .failed
+                        .as_deref()
+                        .map(|e| e.chars().take(500).collect::<String>()),
+                )
                 .execute(&self.pool)
                 .await?;
             }
@@ -653,12 +659,6 @@ impl Runner {
                     .bind(msg)
                     .execute(&self.pool)
                     .await?;
-                .bind(
-                    report
-                        .failed
-                        .as_deref()
-                        .map(|e| e.chars().take(500).collect::<String>()),
-                )
             }
         }
         Ok(())
