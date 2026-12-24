@@ -1834,14 +1834,15 @@ pub async fn update(
             .map(|f| (f.field_id, &f.value))
             .collect();
         for (field_id, raw) in new_values {
-            // Inchangée : gardée telle quelle, même si un choix de liste a été renommé ou
-            // retiré depuis (issue #197).
-            if values.get(field_id).copied() == Some(raw) {
-                continue;
-            }
             let field = all_fields
                 .get(field_id)
                 .ok_or_else(|| Error::Validation("champ personnalisé inconnu".into()))?;
+            // Choix de liste inchangé : gardé, même renommé ou retiré depuis (issue #197).
+            if field.kind == catalog::FieldKind::Select
+                && values.get(field_id).copied() == Some(raw)
+            {
+                continue;
+            }
             let v = catalog::validate_value(field, raw)?;
             if values.get(field_id).copied() != Some(&v)
                 && !(v.is_null() && !values.contains_key(field_id))

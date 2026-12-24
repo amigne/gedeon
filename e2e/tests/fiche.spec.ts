@@ -114,7 +114,7 @@ test('fiche : saisie gardée, réponses en retard ignorées ; corbeille filtrée
 	await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
 	await title.fill('Deuxième version');
 	answer();
-	await expect(page.getByRole('heading', { name: 'Première version' })).toBeVisible();
+	await expect(page.getByText('Modifications enregistrées.')).toBeVisible();
 	await expect(title).toHaveValue('Deuxième version');
 	expect((await get(ids[1])).title).toBe('Première version');
 
