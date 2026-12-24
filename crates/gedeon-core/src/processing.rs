@@ -230,14 +230,6 @@ impl Processor {
             }
             None => None,
         };
-        if let Some(old) = f
-            .ocr_name
-            .as_deref()
-            .filter(|o| Some(*o) != new_ocr.as_deref())
-        {
-            self.storage.remove_file(rel, old).await?;
-        }
-
         let has_thumbnail = match &render {
             Some(pdf) => match self.tools.thumbnail(work, pdf).await {
                 Ok(jpg) => self.storage.put_thumbnail(f.id, &jpg).await.is_ok(),
@@ -267,6 +259,16 @@ impl Processor {
         .bind(has_thumbnail)
         .execute(&self.pool)
         .await?;
+        // Ancienne version : supprimée une fois la nouvelle enregistrée. Dans l'autre sens,
+        // un arrêt entre les deux laisse en base un fichier absent du disque (issue #205).
+        if let Some(old) = f
+            .ocr_name
+            .as_deref()
+            .filter(|o| Some(*o) != new_ocr.as_deref())
+            && let Err(e) = self.storage.remove_file(rel, old).await
+        {
+            tracing::warn!(fichier = old, erreur = %e, "ancienne version OCR non supprimée");
+        }
         Ok(())
     }
 

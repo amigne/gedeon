@@ -11201,3 +11201,65 @@ async fn sauvegarde_interrompue_ou_jamais_reussie(pool: PgPool) {
     assert!(st.running_since.is_none() && st.last_error.is_none());
     assert!(keys().await.is_empty());
 }
+
+/// Nouveau traitement : l'ancienne version OCR reste sur le disque tant que la nouvelle
+/// n'est pas enregistrée en base (#205).
+#[sqlx::test(migrations = "../../migrations")]
+async fn ancienne_version_ocr_supprimee_apres_enregistrement(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let up = c
+        .upload("/documents", &[("note.txt", b"Une note.")], &[])
+        .await;
+    let id: uuid::Uuid = up.body["documents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let rel: String = sqlx::query_scalar("SELECT storage_path FROM documents WHERE id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let old = dir
+        .path()
+        .join("documents")
+        .join(rel)
+        .join("ancien.ocr.pdf");
+    std::fs::write(&old, PDF).unwrap();
+    sqlx::query("UPDATE document_files SET ocr_name = 'ancien.ocr.pdf'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Enregistrement du résultat impossible.
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'refusé'; END $$;
+         CREATE TRIGGER refuse BEFORE UPDATE OF ocr_name ON document_files
+           FOR EACH ROW EXECUTE FUNCTION refuse();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    run_worker_once(&pool, dir.path()).await;
+    let name = || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT ocr_name FROM document_files")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(name().await.as_deref(), Some("ancien.ocr.pdf"));
+    assert!(old.exists(), "version encore inscrite en base supprimée");
+
+    sqlx::raw_sql("DROP TRIGGER refuse ON document_files; DELETE FROM jobs;")
+        .execute(&pool)
+        .await
+        .unwrap();
+    gedeon_core::processing::reprocess(&pool, id).await.unwrap();
+    run_worker_once(&pool, dir.path()).await;
+    assert_eq!(name().await.as_deref(), Some("01-note.ocr.pdf"));
+    assert!(!old.exists());
+}
