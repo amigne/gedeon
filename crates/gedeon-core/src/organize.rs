@@ -449,32 +449,11 @@ pub async fn bulk_update(
     let mut out = BulkResult::default();
     let mut updated = Vec::with_capacity(req.ids.len());
     for id in &req.ids {
-        let doc = match documents::get(pool, *id).await {
-            Ok(d) => d,
-            Err(Error::NotFound) => continue,
-            Err(e) => return Err(e),
-        };
-        let tag_ids = if req.add_tag_ids.is_empty() && req.remove_tag_ids.is_empty() {
-            None
-        } else {
-            let mut tags: Vec<Uuid> = doc
-                .summary
-                .tag_ids
-                .iter()
-                .copied()
-                .filter(|t| !req.remove_tag_ids.contains(t))
-                .collect();
-            for t in &req.add_tag_ids {
-                if !tags.contains(t) {
-                    tags.push(*t);
-                }
-            }
-            Some(tags)
-        };
         let upd = Update {
             category_id: req.category_id,
             correspondent_id: req.correspondent_id,
-            tag_ids,
+            add_tag_ids: req.add_tag_ids.clone(),
+            remove_tag_ids: req.remove_tag_ids.clone(),
             ..Default::default()
         };
         match documents::update(pool, storage, *id, upd, actor).await {
@@ -482,11 +461,19 @@ pub async fn bulk_update(
                 out.updated += 1;
                 updated.push(*id);
             }
-            Err(Error::Validation(message)) => out.errors.push(BulkError {
-                id: *id,
-                title: doc.summary.title.clone(),
-                message,
-            }),
+            Err(Error::NotFound) => {}
+            Err(Error::Validation(message)) => {
+                let title: String = sqlx::query_scalar("SELECT title FROM documents WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await?
+                    .unwrap_or_default();
+                out.errors.push(BulkError {
+                    id: *id,
+                    title,
+                    message,
+                });
+            }
             Err(e) => return Err(e),
         }
     }

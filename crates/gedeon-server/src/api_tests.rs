@@ -10795,3 +10795,131 @@ async fn purge_interrompue_sans_fichiers_orphelins(pool: PgPool) {
     assert_eq!(sweep().await.unwrap(), 1);
     assert_eq!(files_on_disk(dir.path()), before);
 }
+
+/// Lance `f` pendant qu'une autre transaction tient le document `id`, qu'elle modifie avec
+/// `sql` (paramètre : le document), puis libère : `f` doit tenir compte de la modification.
+async fn pendant_une_modification<F>(pool: &PgPool, id: &str, sql: &str, f: F) -> F::Output
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send,
+{
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM documents WHERE id = $1::uuid FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let task = tokio::spawn(f);
+    // `f` attend le verrou (constaté dans pg_locks, sans délai fixe).
+    for _ in 0..500 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+                            AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting || task.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    sqlx::query(sql).bind(id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    task.await.unwrap()
+}
+
+/// Modification et validation tiennent compte de ce qui vient d'être enregistré par
+/// ailleurs (issue #167).
+#[sqlx::test(migrations = "../../migrations")]
+async fn modifications_simultanees_d_une_fiche(pool: PgPool) {
+    use gedeon_core::documents::{self, Update};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let r = c.upload("/documents", &[("a.pdf", PDF)], &[]).await;
+    let id = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let uid: uuid::Uuid = id.parse().unwrap();
+    let actor = gedeon_core::audit::Actor::default();
+
+    // Titre et notes : seul le champ envoyé change.
+    let (p, s, a) = (pool.clone(), storage.clone(), actor.clone());
+    let d = pendant_une_modification(
+        &pool,
+        &id,
+        "UPDATE documents SET notes = 'note voisine' WHERE id = $1::uuid",
+        async move {
+            let upd = Update {
+                title: Some("Nouveau titre".into()),
+                ..Default::default()
+            };
+            documents::update(&p, &s, uid, upd, &a).await
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(d.summary.title, "Nouveau titre");
+    assert_eq!(d.notes, "note voisine");
+
+    // Validation : les valeurs finales sont celles en base, pas celles lues avant.
+    let categories = c.get("/categories").await.body;
+    let (first, second) = (
+        categories[0]["id"].as_str().unwrap().to_owned(),
+        categories[1]["id"].as_str().unwrap().to_owned(),
+    );
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({ "category_id": first })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let (p, s, a) = (pool.clone(), storage.clone(), actor.clone());
+    pendant_une_modification(
+        &pool,
+        &id,
+        &format!("UPDATE documents SET category_id = '{second}' WHERE id = $1::uuid"),
+        async move { documents::confirm(&p, &s, uid, &a).await },
+    )
+    .await
+    .unwrap();
+    let d = c.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(d["status"], "confirmed");
+    assert_eq!(d["category_id"], second.as_str());
+    let human = active_candidates(&d, "category");
+    assert_eq!(human.len(), 1, "{human:?}");
+    assert_eq!(human[0]["value"], second.as_str());
+
+    // Étiquettes ajoutées ou retirées : les autres restent.
+    let mut tags = Vec::new();
+    for name in ["un", "deux", "trois"] {
+        let t = c
+            .post("/tags", json!({ "name": name, "color": "#112233" }))
+            .await;
+        tags.push(t.body["id"].as_str().unwrap().to_owned());
+    }
+    for body in [
+        json!({ "add_tag_ids": [tags[0], tags[1]] }),
+        json!({ "add_tag_ids": [tags[2]], "remove_tag_ids": [tags[0]] }),
+    ] {
+        let r = c
+            .send("PATCH", &format!("/documents/{id}"), Some(body), true)
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    let d = c.get(&format!("/documents/{id}")).await.body;
+    let mut got: Vec<&str> = d["tag_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_str().unwrap())
+        .collect();
+    got.sort_unstable();
+    let mut want = vec![tags[1].as_str(), tags[2].as_str()];
+    want.sort_unstable();
+    assert_eq!(got, want);
+}

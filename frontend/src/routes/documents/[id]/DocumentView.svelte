@@ -318,28 +318,39 @@
 		return typeof v === 'string' && v && !choices.includes(v) ? [v, ...choices] : choices;
 	}
 
+	/**
+	 * Champs modifiés seulement : ce qu'une autre personne ou le traitement a changé
+	 * depuis l'affichage de la fiche n'est pas écrasé (issue #167).
+	 */
+	function changes(): Record<string, unknown> {
+		const base = JSON.parse(baseline) as ReturnType<typeof formOf>;
+		const out: Record<string, unknown> = {};
+		if (form.title !== base.title) out.title = form.title;
+		if (form.notes !== base.notes) out.notes = form.notes;
+		for (const k of ['category_id', 'correspondent_id', 'document_date'] as const)
+			if (form[k] !== base[k]) out[k] = form[k] || null;
+		out.add_tag_ids = form.tag_ids.filter((t) => !base.tag_ids.includes(t));
+		out.remove_tag_ids = base.tag_ids.filter((t) => !form.tag_ids.includes(t));
+		const fields: Record<string, unknown> = {};
+		for (const { field } of shownFields) {
+			const v = form.fields[field.id] ?? null;
+			const before = base.fields[field.id] ?? null;
+			if (JSON.stringify(v === '' ? null : v) !== JSON.stringify(before === '' ? null : before))
+				fields[field.id] = v === '' ? null : v;
+		}
+		out.fields = fields;
+		return out;
+	}
+
 	/** Enregistre ; avec `confirm`, valide ensuite le document (valeurs finales, « confirmé »). */
 	async function save(confirm = false): Promise<boolean> {
 		saving = true;
 		error = '';
 		notice = '';
 		try {
-			const fields: Record<string, unknown> = {};
-			for (const { field } of shownFields) {
-				const v = form.fields[field.id];
-				fields[field.id] = v === '' || v === undefined ? null : v;
-			}
 			// Ce qui est saisi avant la réponse est gardé (issue #200).
 			const sent = keyOf(form);
-			const saved = await api.patch<DocumentDetail>(`/documents/${id}`, {
-					title: form.title,
-					category_id: form.category_id || null,
-					correspondent_id: form.correspondent_id || null,
-					document_date: form.document_date || null,
-					notes: form.notes,
-					tag_ids: form.tag_ids,
-					fields
-				});
+			const saved = await api.patch<DocumentDetail>(`/documents/${id}`, changes());
 			baseline = sent;
 			refresh(saved, true);
 			if (confirm) refresh(await api.post<DocumentDetail>(`/documents/${id}/confirm`), true);
