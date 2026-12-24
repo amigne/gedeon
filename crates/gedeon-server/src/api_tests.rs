@@ -11341,3 +11341,72 @@ async fn archives_incompletes_listees_puis_supprimees(pool: PgPool) {
     let all = backup::list_all(&backups).await.unwrap();
     assert!(all.iter().all(|a| !a.incomplete), "{all:?}");
 }
+
+/// Source « dossier surveillé » relevée dans `root`, avec son sous-dossier `scan`.
+async fn folder_source(
+    pool: &PgPool,
+    data: &std::path::Path,
+    root: &std::path::Path,
+) -> (uuid::Uuid, gedeon_core::sources::Runner) {
+    use gedeon_core::sources::{self, Runner, SourceInput, SourceKind};
+    let secrets = gedeon_core::crypto::SecretBox::from_bytes([7; 32]);
+    std::fs::create_dir_all(root.join("scan")).unwrap();
+    let storage = gedeon_core::storage::Storage::new(data);
+    storage.init().await.unwrap();
+    let src = sources::create(
+        pool,
+        &secrets,
+        &SourceInput {
+            kind: SourceKind::Folder,
+            name: "Scanner".into(),
+            enabled: true,
+            settings: json!({ "path": "scan" }),
+            password: None,
+            tag_ids: vec![],
+            interval_secs: None,
+            trusted_authserv_id: None,
+            require_authenticated_sender: true,
+        },
+    )
+    .await
+    .unwrap();
+    let config = gedeon_core::config::SourcesConfig {
+        watch_root: root.to_path_buf(),
+        ..Default::default()
+    };
+    let runner = Runner::new(pool.clone(), storage, secrets, config, 1024 * 1024);
+    (src.id, runner)
+}
+
+/// Écrit un fichier daté de `offset` secondes (négatif : dans le passé).
+fn write_dated(path: &std::path::Path, data: &str, offset: i64) {
+    std::fs::write(path, data).unwrap();
+    let delta = std::time::Duration::from_secs(offset.unsigned_abs());
+    let now = std::time::SystemTime::now();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(if offset < 0 { now - delta } else { now + delta })
+        .unwrap();
+}
+
+/// Dossier surveillé : fichier daté dans le futur importé, fichier illisible signalé (#168).
+#[sqlx::test(migrations = "../../migrations")]
+async fn dossier_surveille_date_future_et_illisible(pool: PgPool) {
+    use std::os::unix::fs::PermissionsExt;
+    let (data, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (id, runner) = folder_source(&pool, data.path(), root.path()).await;
+    let scan = root.path().join("scan");
+    write_dated(&scan.join("futur.txt"), "Lettre du futur.", 86_400);
+    let locked = scan.join("prive.txt");
+    write_dated(&locked, "Lettre illisible.", -60);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(runner.run_due().await.unwrap(), 1);
+    let src = gedeon_core::sources::get(&pool, id).await.unwrap();
+    assert_eq!(src.last_report["imported"], 1, "{:?}", src.last_report);
+    assert!(!scan.join("futur.txt").exists());
+    let error = src.last_error.unwrap_or_default();
+    assert!(error.contains("prive.txt"), "{error}");
+    assert!(locked.exists());
+}

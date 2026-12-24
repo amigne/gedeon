@@ -797,15 +797,20 @@ impl Runner {
         let mut report = Report::default();
         // 1. Fichiers candidats, avec taille et date de modification.
         let (root, sub) = (self.config.watch_root.clone(), sub.to_path_buf());
-        let (dir, candidates) = blocking(move || -> Result<_> {
+        let (dir, listing) = blocking(move || -> Result<_> {
             let dir = WatchDir::open(&root, &sub)?;
             let mut list = dir.list(MAX_LISTED, ignored_name)?;
             // Derniers arrivés d'abord : des fichiers impossibles à retirer ne cachent
             // jamais les nouveaux (issue #195).
-            list.sort_by_key(|e| std::cmp::Reverse(e.snapshot.changed()));
+            list.entries
+                .sort_by_key(|e| std::cmp::Reverse(e.snapshot.changed()));
             Ok((Arc::new(dir), list))
         })
         .await??;
+        for (name, e) in listing.unreadable {
+            report.fail(format!("{name} : lecture impossible ({e})"));
+        }
+        let candidates = listing.entries;
         if candidates.is_empty() {
             return Ok(report);
         }
@@ -820,10 +825,15 @@ impl Runner {
             let before = entry.snapshot;
             let d = dir.clone();
             let n = entry.name.clone();
-            let Some(now) = blocking(move || d.snapshot(&n)).await? else {
-                continue;
+            let now = match blocking(move || d.snapshot(&n)).await? {
+                Ok(Some(now)) => now,
+                Ok(None) => continue,
+                Err(e) => {
+                    report.fail(format!("{name} : lecture impossible ({e})"));
+                    continue;
+                }
             };
-            if now != before || now.age_secs() < 5 || now.len == 0 {
+            if now != before || just_written(now.age_secs()) || now.len == 0 {
                 continue; // encore en cours d'écriture : prochaine relève
             }
             if now.len > self.max_file_bytes {
@@ -838,8 +848,13 @@ impl Runner {
             // un fichier remplacé depuis le contrôle n'est pas lu.
             let d = dir.clone();
             let n = entry.name.clone();
-            let Some(file) = blocking(move || d.open_file(&n, now)).await? else {
-                continue;
+            let file = match blocking(move || d.open_file(&n, now)).await? {
+                Ok(Some(file)) => file,
+                Ok(None) => continue,
+                Err(e) => {
+                    report.fail(format!("{name} : lecture impossible ({e})"));
+                    continue;
+                }
             };
             let staged = match self.storage.stage_file(file, self.max_file_bytes).await {
                 Ok(staged) => staged,
@@ -1253,6 +1268,13 @@ impl Runner {
     }
 }
 
+/// Fichier modifié il y a moins de 5 secondes : son écriture n'est peut-être pas finie. Une
+/// date en avance de plus d'une minute ne dit rien (horloge du scanner déréglée) : seule la
+/// stabilité du fichier compte alors, sinon il ne serait jamais importé (issue #168).
+fn just_written(age_secs: i64) -> bool {
+    (-60..5).contains(&age_secs)
+}
+
 /// Le fichier du dossier surveillé est-il toujours celui de `expected` ?
 async fn unchanged(
     dir: &Arc<WatchDir>,
@@ -1260,7 +1282,7 @@ async fn unchanged(
     expected: inbox::Snapshot,
 ) -> Result<bool> {
     let (d, n) = (dir.clone(), entry.name.clone());
-    Ok(blocking(move || d.snapshot(&n)).await? == Some(expected))
+    Ok(matches!(blocking(move || d.snapshot(&n)).await?, Ok(Some(now)) if now == expected))
 }
 
 fn json(e: serde_json::Error) -> Error {
