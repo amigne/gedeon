@@ -44,6 +44,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   (issue #232).
 - Boîte IMAP : un objet de message contenant un caractère nul ne fait plus perdre le
   rapport de relève (issue #170).
+- Boîte IMAP : cent messages en erreur permanente n'empêchent plus de relever les suivants
+  (issue #201).
 
 ## [0.0.6] - 2026-12-24
 

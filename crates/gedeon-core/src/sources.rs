@@ -624,6 +624,8 @@ type FileKey = (CString, inbox::Snapshot);
 pub struct Runner {
     /// Fichiers déjà essayés, par source.
     files: Mutex<HashMap<Uuid, Attempts<FileKey>>>,
+    /// Messages (UID) déjà essayés, par source.
+    mails: Mutex<HashMap<Uuid, Attempts<u32>>>,
     pool: PgPool,
     storage: Storage,
     secrets: SecretBox,
@@ -641,6 +643,7 @@ impl Runner {
     ) -> Self {
         Self {
             files: Mutex::default(),
+            mails: Mutex::default(),
             pool,
             storage,
             secrets,
@@ -1067,7 +1070,15 @@ impl Runner {
             .into_iter()
             .collect();
         uids.sort_unstable();
-        uids.truncate(MAX_PER_RUN);
+        // Messages en erreur, restés non lus : après les autres (issue #201).
+        let (waiting, stuck) = {
+            let mut mails = lock(&self.mails);
+            let tried = mails.entry(src.id).or_default();
+            tried.order(&mut uids, |uid| *uid);
+            let left = uids.split_off(uids.len().min(MAX_PER_RUN));
+            let stuck = left.iter().filter(|uid| tried.contains(uid)).count();
+            (left.len() - stuck, stuck)
+        };
         // UID EXPUNGE (UIDPLUS) n'efface que les messages traités ; sans lui, les
         // messages sont seulement marqués supprimés (un EXPUNGE général effacerait
         // aussi ceux marqués par un autre logiciel de messagerie).
@@ -1087,6 +1098,7 @@ impl Runner {
             .min(u64::from(u32::MAX));
 
         for uid in uids {
+            lock(&self.mails).entry(src.id).or_default().note(uid);
             let set = uid.to_string();
             // Taille d'abord : un message démesuré n'est pas téléchargé.
             let sizes: Vec<_> = session
@@ -1157,6 +1169,7 @@ impl Runner {
             }
         }
         let _ = session.logout().await;
+        report.leave(waiting, stuck);
         Ok(report)
     }
 

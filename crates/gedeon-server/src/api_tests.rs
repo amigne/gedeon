@@ -11534,3 +11534,44 @@ async fn imap_objet_avec_caractere_nul(pool: PgPool) {
     assert!(notes.ends_with("Objet : Offre"), "{notes}");
     assert!(imap.unseen().is_empty());
 }
+
+/// Refuse en base, comme une donnée invalide, les fichiers nommés « Panne… ».
+async fn refuse_failing_files(pool: &PgPool) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'donnée refusée' USING ERRCODE = '22000'; END $$;
+         CREATE TRIGGER refuse BEFORE INSERT ON document_files
+           FOR EACH ROW WHEN (NEW.original_name LIKE 'Panne%') EXECUTE FUNCTION refuse();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// 100 messages en erreur permanente : les suivants sont quand même relevés (#201).
+#[sqlx::test(migrations = "../../migrations")]
+async fn imap_messages_en_erreur_ne_bloquent_pas_les_suivants(pool: PgPool) {
+    let data = tempfile::tempdir().unwrap();
+    let imap = gedeon_core::mail::testing::FakeImap::start().await;
+    let (id, runner) = imap_source(&pool, data.path(), &imap).await;
+    refuse_failing_files(&pool).await;
+    for uid in 1..=100 {
+        let body = format!("Message {uid}.");
+        imap.put(uid, &plain_mail("ami@example.org", "Panne", &body));
+    }
+    imap.put(101, &plain_mail("ami@example.org", "Lettre", "Bonjour."));
+    runner.run_due().await.unwrap();
+    assert_eq!(table_count(&pool, "documents").await, 0);
+    let error = gedeon_core::sources::get(&pool, id)
+        .await
+        .unwrap()
+        .last_error
+        .unwrap();
+    assert!(error.contains("1 élément(s) en attente"), "{error}");
+
+    gedeon_core::sources::request_run(&pool, id).await.unwrap();
+    runner.run_due().await.unwrap();
+    assert_eq!(table_count(&pool, "documents").await, 1);
+    // Les messages en erreur restent non lus, pour un nouvel essai.
+    assert_eq!(imap.unseen().len(), 100);
+}
