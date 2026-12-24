@@ -249,7 +249,13 @@ pub async fn public_tables(conn: &mut sqlx::PgConnection) -> Result<Vec<String>>
 
 /// Exporte la base dans `dir` (un fichier par table), dans un instantané cohérent.
 /// Export en clair : dossier en 0700, fichiers en 0600.
-async fn dump_database(pool: &PgPool, dir: &Path, version: &str) -> Result<Manifest> {
+///
+/// Retourne aussi les fichiers attendus dans l'archive (chemins sous `documents/`).
+async fn dump_database(
+    pool: &PgPool,
+    dir: &Path,
+    version: &str,
+) -> Result<(Manifest, HashSet<String>)> {
     crate::storage::create_private_dir(dir).await?;
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -265,6 +271,7 @@ async fn dump_database(pool: &PgPool, dir: &Path, version: &str) -> Result<Manif
     let files: i64 = sqlx::query_scalar("SELECT count(*) FROM document_files")
         .fetch_one(&mut *tx)
         .await?;
+    let expected = document_paths(&mut *tx).await?;
     let mut tables = Vec::new();
     for name in public_tables(&mut tx).await? {
         if SKIPPED_TABLES.contains(&name.as_str()) {
@@ -288,7 +295,7 @@ async fn dump_database(pool: &PgPool, dir: &Path, version: &str) -> Result<Manif
         tables.push(TableInfo { name, rows });
     }
     tx.commit().await?;
-    Ok(Manifest {
+    let manifest = Manifest {
         format: FORMAT.into(),
         created_at: Utc::now(),
         gedeon_version: version.into(),
@@ -296,7 +303,22 @@ async fn dump_database(pool: &PgPool, dir: &Path, version: &str) -> Result<Manif
         tables,
         documents,
         files,
-    })
+    };
+    Ok((manifest, expected))
+}
+
+/// Fichiers (originaux et versions OCR) enregistrés en base : chemins sous `documents/`.
+async fn document_paths<'e>(db: impl sqlx::PgExecutor<'e>) -> Result<HashSet<String>> {
+    Ok(sqlx::query_scalar::<_, String>(
+        "SELECT d.storage_path || '/' || n FROM document_files f
+         JOIN documents d ON d.id = f.document_id
+         CROSS JOIN LATERAL unnest(ARRAY[f.stored_name, f.ocr_name]) AS n
+         WHERE n IS NOT NULL",
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect())
 }
 
 struct ArchiveInput {
@@ -308,9 +330,22 @@ struct ArchiveInput {
     db_dir: PathBuf,
     tables: Vec<String>,
     data_dir: PathBuf,
+    /// Fichiers attendus, chemins sous `documents/`.
+    expected: HashSet<String>,
 }
 
-/// Crée une sauvegarde puis applique la rétention.
+/// Contenu archivé.
+struct Written {
+    archived: u64,
+    vanished: u64,
+    sha256: String,
+    /// Fichiers attendus, absents du disque.
+    missing: HashSet<String>,
+}
+
+/// Crée une sauvegarde puis applique la rétention. Si des fichiers de documents manquent
+/// sur le disque, l'archive est gardée mais la sauvegarde est en échec, et aucune archive
+/// plus ancienne n'est supprimée (issue #148).
 pub async fn create(
     pool: &PgPool,
     storage: &Storage,
@@ -351,7 +386,7 @@ pub async fn create(
     };
     let result = async {
         let db_dir = work.join("db");
-        let manifest = dump_database(pool, &db_dir, version).await?;
+        let (manifest, expected) = dump_database(pool, &db_dir, version).await?;
         let documents = manifest.documents;
         let name = archive_name(manifest.created_at);
         let target = dir.join(&name);
@@ -365,19 +400,33 @@ pub async fn create(
             db_dir,
             tables: manifest.tables.iter().map(|t| t.name.clone()).collect(),
             data_dir: data_dir.clone(),
+            expected,
         };
-        let (archived, vanished, sha256) =
-            tokio::task::spawn_blocking(move || write_archive(&input)).await??;
+        let written = tokio::task::spawn_blocking(move || write_archive(&input)).await??;
+        if !written.missing.is_empty() {
+            // Purgés ou remplacés pendant la sauvegarde : absents de la base aussi.
+            let now = document_paths(pool).await?;
+            let mut lost: Vec<&String> = written.missing.intersection(&now).collect();
+            lost.sort();
+            if let Some(first) = lost.first() {
+                return Err(Error::Processing(format!(
+                    "sauvegarde incomplète : {} fichier(s) de documents absents du disque \
+                     (par exemple {first}). L'archive {name} est gardée, les précédentes \
+                     aussi : vérifiez le dossier de données",
+                    lost.len()
+                )));
+            }
+        }
         let size = tokio::fs::metadata(&target).await?.len();
         let pruned = prune(&config.backup).await?;
         Ok(Report {
             archive: target,
             size,
             documents,
-            files_archived: archived,
-            files_vanished: vanished,
+            files_archived: written.archived,
+            files_vanished: written.vanished,
             pruned,
-            sha256,
+            sha256: written.sha256,
         })
     }
     .await;
@@ -418,8 +467,8 @@ impl<W: Write> Write for HashingWriter<W> {
 }
 
 /// Écrit l'archive chiffrée dans un fichier temporaire, puis la renomme. Retourne les
-/// fichiers archivés et disparus, et l'empreinte SHA-256 de l'archive.
-fn write_archive(input: &ArchiveInput) -> Result<(u64, u64, String)> {
+/// fichiers archivés, disparus et manquants, et l'empreinte SHA-256 de l'archive.
+fn write_archive(input: &ArchiveInput) -> Result<Written> {
     use std::os::unix::fs::OpenOptionsExt;
     let part = input.target.with_extension("age.part");
     let file = std::fs::OpenOptions::new()
@@ -427,7 +476,7 @@ fn write_archive(input: &ArchiveInput) -> Result<(u64, u64, String)> {
         .create_new(true)
         .mode(0o600)
         .open(&part)?;
-    let result = (|| -> Result<(u64, u64, String)> {
+    let result = (|| -> Result<Written> {
         let encryptor = age::Encryptor::with_recipients(
             input
                 .recipients
@@ -471,6 +520,7 @@ fn write_archive(input: &ArchiveInput) -> Result<(u64, u64, String)> {
         }
         let mut archived = 0;
         let mut vanished = 0;
+        let mut missing = input.expected.clone();
         for sub in ["documents", "cache/thumbnails"] {
             let root = input.data_dir.join(sub);
             if root.is_dir() {
@@ -480,6 +530,7 @@ fn write_archive(input: &ArchiveInput) -> Result<(u64, u64, String)> {
                     &format!("data/{sub}"),
                     &mut archived,
                     &mut vanished,
+                    &mut missing,
                 )?;
             }
         }
@@ -492,7 +543,12 @@ fn write_archive(input: &ArchiveInput) -> Result<(u64, u64, String)> {
         hashed.inner.sync_all()?;
         let digest = sha2::Digest::finalize(hashed.hasher);
         let sha256 = digest.iter().map(|b| format!("{b:02x}")).collect();
-        Ok((archived, vanished, sha256))
+        Ok(Written {
+            archived,
+            vanished,
+            sha256,
+            missing,
+        })
     })();
     match result {
         Ok(counts) => {
@@ -509,18 +565,20 @@ fn write_archive(input: &ArchiveInput) -> Result<(u64, u64, String)> {
     }
 }
 
-/// Ajoute récursivement les fichiers ordinaires de `root` (liens symboliques ignorés).
+/// Ajoute récursivement les fichiers ordinaires de `root` (liens symboliques ignorés) ;
+/// ceux de `missing` (chemins sous `documents/`) en sont retirés une fois archivés.
 fn append_tree<W: Write>(
     tar: &mut tar::Builder<W>,
     root: &Path,
     prefix: &str,
     archived: &mut u64,
     vanished: &mut u64,
+    missing: &mut HashSet<String>,
 ) -> Result<()> {
     let mut stack = vec![(root.to_path_buf(), prefix.to_owned())];
     while let Some((dir, name)) = stack.pop() {
         let mut entries: Vec<_> = match std::fs::read_dir(&dir) {
-            Ok(e) => e.filter_map(|e| e.ok()).collect(),
+            Ok(e) => e.collect::<std::io::Result<_>>()?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
         };
@@ -534,7 +592,8 @@ fn append_tree<W: Write>(
             let entry_name = format!("{name}/{file_name}");
             let ft = match e.file_type() {
                 Ok(ft) => ft,
-                Err(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
             };
             if ft.is_dir() {
                 stack.push((path, entry_name));
@@ -547,6 +606,9 @@ fn append_tree<W: Write>(
                         let len = f.metadata()?.len();
                         tar.append_data(&mut header(len, 0o644), &entry_name, &mut f)?;
                         *archived += 1;
+                        if let Some(rel) = entry_name.strip_prefix("data/documents/") {
+                            missing.remove(rel);
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => *vanished += 1,
                     Err(e) => return Err(e.into()),
