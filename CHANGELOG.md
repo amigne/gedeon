@@ -14,6 +14,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Modification simultanée d'une fiche : enregistrer ou valider n'annule plus ce qu'une
   autre personne ou le traitement vient de modifier. La fiche n'envoie que les champs
   changés (issue #167).
+- Lancer une commande `gedeon` pendant un dépôt ne fait plus échouer celui-ci. Les
+  téléversements abandonnés sont supprimés par le worker après 24 heures (issue #173).
 
 ## [0.0.6] - 2026-12-24
 
