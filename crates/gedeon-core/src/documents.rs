@@ -1,6 +1,6 @@
 //! Documents : dépôt, consultation, classement, corbeille, liens libres.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -172,7 +172,8 @@ macro_rules! summary_columns {
        (SELECT f.id FROM document_files f WHERE f.document_id = d.id AND f.has_thumbnail
         ORDER BY f.position LIMIT 1) AS thumbnail_file_id,
        EXISTS (SELECT 1 FROM jobs j WHERE j.document_id = d.id
-               AND j.status IN ('queued', 'running')) AS processing_pending"
+               AND j.status IN ('queued', 'running')
+               AND j.kind <> 'sync_metadata') AS processing_pending"
     };
 }
 const SUMMARY_SELECT: &str = concat!(summary_columns!(), "\nFROM documents d");
@@ -766,6 +767,77 @@ fn quote_joined(q: &str) -> String {
         .join("\"")
 }
 
+/// Retire d'une recherche (guillemets droits) les termes répétés, sans en changer le sens :
+/// l'extrait se calcule en un temps proportionnel aux répétitions de la recherche
+/// multipliées par celles du document (issue #132).
+fn dedupe_terms(q: &str) -> String {
+    let mut quoted = false;
+    let terms: Vec<&str> = q
+        .split(|c: char| {
+            quoted ^= c == '"';
+            !quoted && c.is_whitespace()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    // « OR » sépare des groupes de termes, tous exigés dans un groupe.
+    let groups: Vec<&[&str]> = terms.split(|t| t.eq_ignore_ascii_case("or")).collect();
+    if groups.iter().any(|g| g.is_empty()) {
+        // « or » en début ou en fin est un mot, pas un opérateur.
+        return q.to_owned();
+    }
+    let mut seen_groups = HashSet::new();
+    groups
+        .into_iter()
+        .filter_map(|group| {
+            let mut seen = HashSet::new();
+            let (mut keys, kept): (Vec<String>, Vec<&str>) = group
+                .iter()
+                .map(|t| (crate::text::fold(t), *t))
+                .filter(|(key, _)| seen.insert(key.clone()))
+                .unzip();
+            keys.sort_unstable();
+            seen_groups.insert(keys).then(|| kept.join(" "))
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+/// Répétitions admises dans une expression pour la surligner telle quelle.
+const MAX_REPEATS: usize = 10;
+
+/// Recherche à surligner dans l'extrait. Une expression qui répète sans cesse les mêmes
+/// mots y est remplacée par ces mots, pour la même raison que [`dedupe_terms`].
+fn highlighted(q: &str) -> String {
+    let mut quoted = false;
+    let terms = q.split(|c: char| {
+        quoted ^= c == '"';
+        !quoted && c.is_whitespace()
+    });
+    terms
+        .map(|term| {
+            let words: Vec<&str> = term
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect();
+            let mut seen = HashSet::new();
+            let distinct: Vec<&str> = words
+                .iter()
+                .filter(|w| seen.insert(crate::text::fold(w)))
+                .copied()
+                .collect();
+            if words.len() - distinct.len() <= MAX_REPEATS {
+                term.to_owned()
+            } else if term.starts_with('-') {
+                // Terme exclu : rien à surligner.
+                String::new()
+            } else {
+                distinct.join(" ")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Sépare d'une recherche les dates et références à barre oblique (« 15/03/2024 ») : sans
 /// tolérance aux fautes, elles restent des expressions exactes, rendues entre guillemets.
 fn split_references(q: &str) -> (String, String) {
@@ -775,16 +847,20 @@ fn split_references(q: &str) -> (String, String) {
     (rest.join(" "), quote_joined(&exact.join(" ")))
 }
 
-/// `WITH s AS (…)` : requête plein texte, une seule fois.
+/// `WITH s AS (…)` : requête plein texte (`tsq`) et mots à surligner (`hl`), une seule fois.
 /// Avec `v` (recherche hybride), `v` : documents des morceaux les plus proches.
 fn push_search_cte(
     qb: &mut QueryBuilder<'_, Postgres>,
     s: &Search,
     v: Option<(&QueryVector, &ListFilter)>,
 ) {
+    let q = dedupe_terms(&quote_joined(&s.q));
+    let hl = highlighted(&q);
     qb.push("WITH s AS (SELECT websearch_to_tsquery('gedeon_fr', gedeon_search_clean(")
-        .push_bind(quote_joined(&s.q))
-        .push(")) AS tsq) ");
+        .push_bind(q)
+        .push(")) AS tsq, websearch_to_tsquery('gedeon_fr', gedeon_search_clean(")
+        .push_bind(hl)
+        .push(")) AS hl) ");
     if let Some((v, f)) = v {
         // Documents des morceaux les plus proches (index HNSW, parcours itératif) :
         // filtres de la liste appliqués pendant le parcours, sinon les candidats
@@ -990,7 +1066,7 @@ pub async fn list(pool: &PgPool, f: &ListFilter) -> Result<Page> {
 /// caractères à usage privé, puis rétablis : mots découpés comme dans l'index, et pas de
 /// balise à analyser (coût quadratique sur des commentaires HTML répétés).
 const SNIPPET: &str = "translate(ts_headline('gedeon_fr', gedeon_break_runs(translate( \
-     left(d.content, 50000), '<>/\\', '\u{e000}\u{e001}\u{e002}\u{e003}')), s.tsq, \
+     left(d.content, 50000), '<>/\\', '\u{e000}\u{e001}\u{e002}\u{e003}')), s.hl, \
      'StartSel=\u{2063}, StopSel=\u{2064}, MaxFragments=2, MaxWords=18, MinWords=6, \
       FragmentDelimiter=\" … \"'), '\u{e000}\u{e001}\u{e002}\u{e003}', '<>/\\') AS snippet";
 
@@ -1179,6 +1255,69 @@ pub async fn list_meaning(pool: &PgPool, f: &ListFilter, v: &QueryVector) -> Res
 pub struct Incoming {
     pub original_name: String,
     pub staged: StagedFile,
+    /// Fichier déjà enregistré dans Gedeon (copie) : type repris, sans nouveau contrôle.
+    kind: Option<Kind>,
+    /// Texte déjà extrait ou importé, et pages relues par l'IA, à reporter sur la copie.
+    text: String,
+    reread: Value,
+}
+
+/// Type d'un fichier enregistré.
+#[derive(Debug)]
+struct Kind {
+    mime: String,
+    ext: String,
+    charset: Option<String>,
+}
+
+impl Incoming {
+    /// Fichier nouveau : son type sera contrôlé.
+    pub fn new(original_name: impl Into<String>, staged: StagedFile) -> Self {
+        Self {
+            original_name: original_name.into(),
+            staged,
+            kind: None,
+            text: String::new(),
+            reread: serde_json::json!({}),
+        }
+    }
+
+    /// Pages déjà relues par l'IA, par numéro de page.
+    pub fn with_reread(mut self, reread: Value) -> Self {
+        self.reread = reread;
+        self
+    }
+
+    /// Copie d'un fichier d'un document, avec son texte et ses pages relues (issue #157).
+    pub async fn copy_of(
+        pool: &PgPool,
+        storage: &Storage,
+        storage_path: &str,
+        file: &DocumentFile,
+    ) -> Result<Self> {
+        let path = storage.file_path(storage_path, &file.stored_name)?;
+        let (text, reread): (String, Value) =
+            sqlx::query_as("SELECT text_content, reread FROM document_files WHERE id = $1")
+                .bind(file.id)
+                .fetch_optional(pool)
+                .await?
+                .ok_or(Error::NotFound)?;
+        Ok(Self {
+            original_name: file.original_name.clone(),
+            staged: storage.stage_copy(&path).await?,
+            kind: Some(Kind {
+                mime: file.mime_type.clone(),
+                ext: file
+                    .stored_name
+                    .rsplit_once('.')
+                    .map_or("bin", |(_, e)| e)
+                    .to_owned(),
+                charset: file.charset.clone(),
+            }),
+            text,
+            reread,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1218,18 +1357,9 @@ pub struct IngestOptions<'a> {
 struct Accepted {
     original_name: String,
     staged: StagedFile,
-    mime: &'static str,
-    ext: &'static str,
-}
-
-impl Accepted {
-    /// Encodage à enregistrer : fichiers texte seulement.
-    fn charset(&self) -> Option<&'static str> {
-        (self.mime == "text/plain")
-            .then_some(self.staged.text)
-            .flatten()
-            .map(crate::plaintext::Charset::name)
-    }
+    kind: Kind,
+    text: String,
+    reread: Value,
 }
 
 /// Contrôle type et doublons ; retourne les fichiers acceptés.
@@ -1242,6 +1372,18 @@ async fn screen(
     let mut accepted = Vec::new();
     let mut seen: Vec<[u8; 32]> = Vec::new();
     for f in files {
+        // Copie d'un fichier déjà enregistré : acceptée telle quelle. Un nouveau contrôle
+        // pourrait la refuser, et la fusion perdrait le fichier (issue #142).
+        if let Some(kind) = f.kind {
+            accepted.push(Accepted {
+                original_name: f.original_name,
+                staged: f.staged,
+                kind,
+                text: f.text,
+                reread: f.reread,
+            });
+            continue;
+        }
         let Some((mime, ext)) =
             storage::detect_mime(&f.staged.head, f.staged.text, &f.original_name)
         else {
@@ -1297,11 +1439,21 @@ async fn screen(
             }
             seen.push(f.staged.sha256);
         }
+        // Encodage à enregistrer : fichiers texte seulement.
+        let charset = (mime == "text/plain")
+            .then_some(f.staged.text)
+            .flatten()
+            .map(|c| crate::plaintext::Charset::name(c).to_owned());
         accepted.push(Accepted {
             original_name: f.original_name,
             staged: f.staged,
-            mime,
-            ext,
+            kind: Kind {
+                mime: mime.to_owned(),
+                ext: ext.to_owned(),
+                charset,
+            },
+            text: f.text,
+            reread: f.reread,
         });
     }
     Ok(accepted)
@@ -1319,26 +1471,27 @@ async fn attach(
 ) -> Result<()> {
     for (i, f) in files.into_iter().enumerate() {
         let position = first_position + i;
-        let stored = storage::stored_name(position, &f.original_name, f.ext);
+        let stored = storage::stored_name(position, &f.original_name, &f.kind.ext);
         let size = i64::try_from(f.staged.size).unwrap_or(i64::MAX);
         let sha = f.staged.sha256;
-        let charset = f.charset();
         storage.commit(f.staged, rel_dir, &stored).await?;
         placed.push(stored.clone());
         sqlx::query(
             "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
-                                         mime_type, size, sha256, charset)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                                         mime_type, size, sha256, charset, text_content, reread)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(Uuid::now_v7())
         .bind(document_id)
         .bind(i32::try_from(position).unwrap_or(i32::MAX))
         .bind(f.original_name.chars().take(255).collect::<String>())
         .bind(&stored)
-        .bind(f.mime)
+        .bind(&f.kind.mime)
         .bind(size)
         .bind(sha.as_slice())
-        .bind(charset)
+        .bind(&f.kind.charset)
+        .bind(&f.text)
+        .bind(&f.reread)
         .execute(&mut **tx)
         .await?;
     }
@@ -1684,6 +1837,12 @@ pub async fn update(
             let field = all_fields
                 .get(field_id)
                 .ok_or_else(|| Error::Validation("champ personnalisé inconnu".into()))?;
+            // Choix de liste inchangé : gardé, même renommé ou retiré depuis (issue #197).
+            if field.kind == catalog::FieldKind::Select
+                && values.get(field_id).copied() == Some(raw)
+            {
+                continue;
+            }
             let v = catalog::validate_value(field, raw)?;
             if values.get(field_id).copied() != Some(&v)
                 && !(v.is_null() && !values.contains_key(field_id))
@@ -2051,17 +2210,30 @@ pub async fn trash(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
     sync_metadata(pool, storage, id).await
 }
 
+/// Sort un document de la corbeille. Le worker ignore les documents supprimés : le
+/// traitement (ou, s'il est fait, le recalcul) est remis en file (issue #156).
 pub async fn restore(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
     let n = sqlx::query(
         "UPDATE documents SET deleted_at = NULL WHERE id = $1 AND deleted_at IS NOT NULL",
     )
     .bind(id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     if n == 0 {
         return Err(Error::NotFound);
     }
+    // Toujours le traitement complet : il saute les fichiers déjà lus et refait la
+    // proposition de l'IA si elle a été manquée.
+    jobs::enqueue(
+        &mut *tx,
+        jobs::PROCESS_DOCUMENT,
+        id,
+        jobs::PRIORITY_INTERACTIVE,
+    )
+    .await?;
+    tx.commit().await?;
     sync_metadata(pool, storage, id).await
 }
 
@@ -2441,18 +2613,63 @@ pub async fn sync_metadata(pool: &PgPool, storage: &Storage, id: Uuid) -> Result
     storage.write_metadata(&rel, &meta).await
 }
 
-/// Réécrit `metadata.json` pour tous les documents touchés par un changement
-/// du catalogue (renommage d'une catégorie, d'une étiquette…).
+/// Au-delà, les documents touchés par un changement du catalogue sont mis à jour par le
+/// worker plutôt que pendant la requête (issue #158).
+const SYNC_NOW: usize = 50;
+
+/// Met à jour l'index et `metadata.json` des documents touchés par un changement du
+/// catalogue (renommage d'une catégorie, d'une étiquette…) : tout de suite s'il y en a
+/// peu, sinon par une tâche du worker pour chacun. Un document qui échoue est repris par
+/// le worker, sans faire échouer le changement, déjà enregistré.
 pub async fn sync_metadata_where(pool: &PgPool, storage: &Storage, ids: &[Uuid]) -> Result<()> {
-    for id in ids {
-        sync_metadata(pool, storage, *id).await?;
+    let mut later = Vec::new();
+    if ids.len() > SYNC_NOW {
+        later.extend_from_slice(ids);
+    } else {
+        for id in ids {
+            match sync_metadata(pool, storage, *id).await {
+                Ok(()) | Err(Error::NotFound) => {}
+                Err(e) => {
+                    tracing::warn!(document = %id, erreur = %e, "metadata.json repris plus tard");
+                    later.push(*id);
+                }
+            }
+        }
     }
-    Ok(())
+    if later.is_empty() {
+        return Ok(());
+    }
+    jobs::enqueue_all(pool, jobs::SYNC_METADATA, &later, jobs::PRIORITY_FOLLOW_UP).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn termes_repetes_retires_de_la_recherche() {
+        for (q, expected) in [
+            ("bail loyer", "bail loyer"),
+            ("bail Bail loyer BAIL", "bail loyer"),
+            ("bail -bail", "bail -bail"),
+            ("\"le bail\" bail \"Le bail\"", "\"le bail\" bail"),
+            // « OR » : répétitions retirées dans chaque groupe, puis entre les groupes.
+            ("a b a or c c OR b a", "a b OR c"),
+            ("or bail bail", "or bail bail"),
+            ("bail bail or", "bail bail or"),
+            ("\"a or a\" b", "\"a or a\" b"),
+        ] {
+            assert_eq!(dedupe_terms(q), expected, "{q}");
+        }
+        let many = "xa ".repeat(20);
+        assert_eq!(
+            highlighted("\"porte à porte\" bail"),
+            "\"porte à porte\" bail"
+        );
+        assert_eq!(highlighted(&format!("\"{many}xb\" bail")), "xa xb bail");
+        assert_eq!(highlighted(&format!("bail -\"{many}\"")).trim(), "bail");
+        assert_eq!(highlighted(&"xa/".repeat(20)), "xa");
+    }
 
     #[test]
     fn titres_par_defaut() {

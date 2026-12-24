@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { ApiError, api, ask, askText, roleLabels, session, type Role, type User } from '#lib';
+	import { ApiError, api, ask, askText, m, roleLabels, session, type Role, type User } from '#lib';
 
 	let users = $state<User[]>([]);
 	let error = $state('');
@@ -7,7 +7,7 @@
 
 	function fail(e: unknown) {
 		notice = '';
-		error = e instanceof ApiError ? e.message : 'Une erreur est survenue.';
+		error = e instanceof ApiError ? e.message : m.common_error_generic();
 	}
 
 	async function load() {
@@ -27,7 +27,7 @@
 		error = '';
 		try {
 			await api.post('/users', { ...form, email: form.email || null });
-			notice = `Compte « ${form.username} » créé.`;
+			notice = m.users_created({ name: form.username });
 			form = { username: '', display_name: '', email: '', role: 'reader', password: '' };
 			creating = false;
 			load();
@@ -48,52 +48,54 @@
 	}
 
 	function setRole(u: User, role: Role) {
-		act(api.patch(`/users/${u.id}`, { role }), `Rôle de ${u.display_name} modifié.`);
+		act(api.patch(`/users/${u.id}`, { role }), m.users_role_changed({ name: u.display_name }));
 	}
 
 	function toggleDisabled(u: User) {
 		act(
 			api.patch(`/users/${u.id}`, { disabled: !u.disabled }),
-			`Compte ${u.display_name} ${u.disabled ? 'réactivé' : 'désactivé'}.`
+			u.disabled
+				? m.users_enabled({ name: u.display_name })
+				: m.users_disabled({ name: u.display_name })
 		);
 	}
 
 	async function resetPassword(u: User) {
 		const pwd = await askText({
-			title: `Nouveau mot de passe pour ${u.display_name}`,
-			message: 'Ses sessions seront fermées. Communiquez-lui ce mot de passe par un canal sûr.',
+			title: m.users_password_title({ name: u.display_name }),
+			message: m.users_password_message(),
 			input: {
-				label: 'Mot de passe (12 caractères minimum)',
+				label: m.users_password_label(),
 				type: 'password',
 				minlength: 12,
 				maxlength: 256,
 				autocomplete: 'new-password'
 			},
-			confirmLabel: 'Redéfinir'
+			confirmLabel: m.users_password_reset()
 		});
-		if (pwd) act(api.post(`/users/${u.id}/password`, { new_password: pwd }), 'Mot de passe redéfini.');
+		if (pwd) act(api.post(`/users/${u.id}/password`, { new_password: pwd }), m.users_password_done());
 	}
 
 	async function resetTotp(u: User) {
 		const ok = await ask({
-			title: 'Désactiver la double authentification ?',
-			message: `${u.display_name} pourra se connecter avec son seul mot de passe jusqu’à sa réactivation.`,
-			confirmLabel: 'Désactiver',
+			title: m.users_totp_title(),
+			message: m.users_totp_message({ name: u.display_name }),
+			confirmLabel: m.common_deactivate(),
 			danger: true
 		});
-		if (ok) act(api.delete(`/users/${u.id}/totp`), 'Double authentification désactivée.');
+		if (ok) act(api.delete(`/users/${u.id}/totp`), m.account_totp_off());
 	}
 
 	load();
 </script>
 
 <svelte:head>
-	<title>Utilisateurs — Gedeon</title>
+	<title>{m.common_page_title({ page: m.nav_users() })}</title>
 </svelte:head>
 
 <div class="row head">
-	<h1>Utilisateurs</h1>
-	<button onclick={() => (creating = !creating)}>{creating ? 'Annuler' : 'Nouveau compte'}</button>
+	<h1>{m.nav_users()}</h1>
+	<button onclick={() => (creating = !creating)}>{creating ? m.common_cancel() : m.users_new()}</button>
 </div>
 
 {#if error}<p class="error" role="alert">{error}</p>{/if}
@@ -101,11 +103,11 @@
 
 {#if creating}
 	<form class="card grid" onsubmit={create}>
-		<label>Identifiant <input bind:value={form.username} required autocapitalize="none" /></label>
-		<label>Nom affiché <input bind:value={form.display_name} required /></label>
-		<label>E-mail <span class="muted">(facultatif)</span><input type="email" bind:value={form.email} /></label>
+		<label>{m.login_username()} <input bind:value={form.username} required autocapitalize="none" /></label>
+		<label>{m.users_display_name()} <input bind:value={form.display_name} required /></label>
+		<label>{m.users_email()} <span class="muted">{m.users_optional()}</span><input type="email" bind:value={form.email} /></label>
 		<label
-			>Rôle
+			>{m.users_role()}
 			<select bind:value={form.role}>
 				{#each Object.entries(roleLabels) as [value, label] (value)}
 					<option {value}>{label}</option>
@@ -113,17 +115,17 @@
 			</select>
 		</label>
 		<label
-			>Mot de passe initial
+			>{m.users_initial_password()}
 			<input type="password" bind:value={form.password} minlength="12" autocomplete="new-password" required />
 		</label>
-		<div><button type="submit">Créer</button></div>
+		<div><button type="submit">{m.common_create()}</button></div>
 	</form>
 {/if}
 
 <div class="card table-wrap">
 	<table>
 		<thead>
-			<tr><th>Compte</th><th>Rôle</th><th>État</th><th>Actions</th></tr>
+			<tr><th>{m.users_account()}</th><th>{m.users_role()}</th><th>{m.common_status()}</th><th>{m.users_actions()}</th></tr>
 		</thead>
 		<tbody>
 			{#each users as u (u.id)}
@@ -136,7 +138,7 @@
 						<select
 							value={u.role}
 							onchange={(e) => setRole(u, (e.currentTarget as HTMLSelectElement).value as Role)}
-							aria-label="Rôle"
+							aria-label={m.users_role()}
 						>
 							{#each Object.entries(roleLabels) as [value, label] (value)}
 								<option {value}>{label}</option>
@@ -144,28 +146,28 @@
 						</select>
 					</td>
 					<td>
-						{#if u.disabled}<span class="badge">désactivé</span>{/if}
-						{#if u.locked}<span class="badge">verrouillé</span>{/if}
-						{#if u.totp_enabled}<span class="badge">2FA</span>{/if}
+						{#if u.disabled}<span class="badge">{m.users_badge_disabled()}</span>{/if}
+						{#if u.locked}<span class="badge">{m.users_badge_locked()}</span>{/if}
+						{#if u.totp_enabled}<span class="badge">{m.users_badge_totp()}</span>{/if}
 					</td>
 					<td>
 						<div class="row">
 							{#if u.id !== session.user?.id}
-								<button class="small secondary" onclick={() => resetPassword(u)}>Mot de passe</button>
+								<button class="small secondary" onclick={() => resetPassword(u)}>{m.common_password()}</button>
 							{:else}
-								<a class="small" href="/compte">Mon compte</a>
+								<a class="small" href="/compte">{m.account_title()}</a>
 							{/if}
 							{#if u.locked}
-								<button class="small secondary" onclick={() => act(api.post(`/users/${u.id}/unlock`), 'Compte déverrouillé.')}
-									>Déverrouiller</button
+								<button class="small secondary" onclick={() => act(api.post(`/users/${u.id}/unlock`), m.users_unlocked())}
+									>{m.users_unlock()}</button
 								>
 							{/if}
 							{#if u.totp_enabled && u.id !== session.user?.id}
-								<button class="small secondary" onclick={() => resetTotp(u)}>Retirer la 2FA</button>
+								<button class="small secondary" onclick={() => resetTotp(u)}>{m.users_totp_remove()}</button>
 							{/if}
 							{#if u.id !== session.user?.id}
 								<button class="small danger" onclick={() => toggleDisabled(u)}>
-									{u.disabled ? 'Réactiver' : 'Désactiver'}
+									{u.disabled ? m.users_enable() : m.users_disable()}
 								</button>
 							{/if}
 						</div>

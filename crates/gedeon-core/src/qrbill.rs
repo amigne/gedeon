@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::qrdraw::{self, Drawing, Symbol};
 use crate::text::fold;
+use crate::{qrguard, qrlocate};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Party {
@@ -215,16 +216,20 @@ pub fn decode_image(path: &Path) -> Option<QrBill> {
     decode_luma(img)
 }
 
+/// Cherche une QR-facture avec `rqrr`, puis avec `rxing` s'il n'en rend aucune
+/// (issue #136). Les deux lectures sont bornées en temps (issue #139).
 pub fn decode_luma(img: image::GrayImage) -> Option<QrBill> {
-    let mut prepared = rqrr::PreparedImage::prepare(img);
-    prepared.detect_grids().into_iter().find_map(|g| {
-        let (meta, content) = g.decode().ok()?;
-        let mut bill = parse(&content)?;
-        if bill.payload.is_some() {
-            bill.drawing = qrdraw::capture(&g.grid, &meta, &content);
-        }
-        Some(bill)
-    })
+    qrguard::find(img.clone(), read_grid).or_else(|| qrlocate::find(img, read_grid))
+}
+
+/// QR-facture d'un code repéré, avec son dessin si le contenu permet de payer.
+fn read_grid(g: &rqrr::Grid<rqrr::SimpleGrid>) -> Option<QrBill> {
+    let (meta, content) = g.decode().ok()?;
+    let mut bill = parse(&content)?;
+    if bill.payload.is_some() {
+        bill.drawing = qrdraw::capture(&g.grid, &meta, &content);
+    }
+    Some(bill)
 }
 
 /// Indices (base 1) des pages qui mentionnent une section de paiement, d'après le
@@ -258,6 +263,34 @@ pub fn candidate_pages(text: &str) -> Vec<usize> {
         .map(|(i, _)| i + 1)
         .take(5)
         .collect()
+}
+
+/// La page contient-elle une section de paiement suisse ? Plus strict que
+/// [`candidate_pages`], pour signaler un code non lu : au moins deux de ses mentions
+/// (titre, récépissé, compte), une seule pouvant figurer dans n'importe quel courrier.
+pub fn has_payment_part(text: &str) -> bool {
+    const MENTIONS: [&[&str]; 3] = [
+        &[
+            "section paiement",
+            "zahlteil",
+            "payment part",
+            "sezione pagamento",
+        ],
+        &["recepisse", "empfangsschein", "receipt", "ricevuta"],
+        &[
+            "compte / payable a",
+            "konto / zahlbar an",
+            "account / payable to",
+            "conto / pagabile a",
+        ],
+    ];
+    text.split('\u{c}').any(|page| {
+        let p = fold(page);
+        let found = MENTIONS
+            .iter()
+            .filter(|words| words.iter().any(|w| p.contains(w)));
+        found.count() >= 2
+    })
 }
 
 #[cfg(test)]
@@ -402,6 +435,38 @@ mod tests {
     }
 
     #[test]
+    fn code_deforme_par_la_numerisation() {
+        // Avance irrégulière du scanner : lignes décalées jusqu'à 1,5 module au milieu du
+        // code, coins en place. `rqrr` ne le lit pas, `rxing` relève les modules (#136).
+        let original =
+            qrcode::QrCode::with_version(SAMPLE, qrcode::Version::Normal(16), qrcode::EcLevel::M)
+                .unwrap();
+        let (n, dark) = (original.width(), original.to_colors());
+        let (scale, margin) = (4.0, 40.0);
+        let side = (n as f32 * scale + 2.0 * margin) as u32;
+        let img = image::GrayImage::from_fn(side, side, |x, y| {
+            let module = |v: u32| (v as f32 + 0.5 - margin) / scale;
+            let (u, v) = (module(x), module(y));
+            let v = v + 1.5 * (v / n as f32 * std::f32::consts::PI).sin();
+            let inside = |a: f32| a >= 0.0 && a < n as f32;
+            let on =
+                inside(u) && inside(v) && dark[v as usize * n + u as usize] == qrcode::Color::Dark;
+            image::Luma([if on { 40 } else { 230 }])
+        });
+        let mut rqrr = rqrr::PreparedImage::prepare(img.clone());
+        assert!(rqrr.detect_grids().iter().all(|g| g.decode().is_err()));
+
+        let bill = decode_luma(img).expect("QR-facture lue");
+        assert_eq!(bill.payload.as_deref(), Some(SAMPLE));
+        // Réaffiché module pour module, et non redessiné autrement par Gedeon.
+        let shown = payment_symbol(&bill).unwrap();
+        assert_eq!(shown.width, n);
+        let dark: Vec<bool> = dark.iter().map(|c| *c == qrcode::Color::Dark).collect();
+        assert!(shown.dark == dark);
+        assert_ne!(qrdraw::symbol(SAMPLE, None).unwrap(), shown);
+    }
+
+    #[test]
     fn image_demesuree_refusee() {
         // Plus large que le côté maximal : refusée sans être décodée (issue #72).
         let dir = tempfile::tempdir().unwrap();
@@ -421,5 +486,10 @@ mod tests {
         let t = "Facture\n\u{c}Section paiement\nCompte / Payable à\n\u{c}Annexe";
         assert_eq!(candidate_pages(t), vec![2]);
         assert!(candidate_pages("Lettre sans paiement").is_empty());
+        assert!(has_payment_part(t));
+        assert!(has_payment_part("Empfangsschein\nZahlteil"));
+        // Une seule mention, ou des mentions sur des pages différentes.
+        assert!(!has_payment_part("Your receipt, payable by card"));
+        assert!(!has_payment_part("Section paiement\u{c}Récépissé"));
     }
 }

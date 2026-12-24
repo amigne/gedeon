@@ -1,6 +1,8 @@
 <script lang="ts">
 	// Sauvegardes : état, archives présentes, sauvegarde immédiate (administrateurs).
-	import { api, errorMessage, formatDate, formatSize } from './api';
+	import { api, errorMessage } from './api';
+	import { formatDate, formatSize, m } from './i18n';
+	import Rich from './Rich.svelte';
 
 	interface Overview {
 		configured: boolean;
@@ -43,7 +45,7 @@
 		error = '';
 		try {
 			await api.post('/backups/run', {});
-			notice = 'Sauvegarde demandée : elle démarre dans moins d’une minute.';
+			notice = m.backup_requested();
 			load();
 		} catch (e) {
 			error = errorMessage(e);
@@ -63,51 +65,54 @@
 
 {#if data}
 	<div class="card">
-		<h2>Sauvegardes</h2>
+		<h2>{m.backup_title()}</h2>
 		{#if !data.configured}
 			<p class="warn-text">
-				Aucune sauvegarde : aucune clé publique age n’est configurée (<code>backup.recipients</code>).
+				<Rich text={m.backup_no_key()} />
 			</p>
 		{:else}
 			<p>
-				{#if data.schedule}Chaque jour à {data.schedule}{:else}Pas de sauvegarde planifiée (<code>backup.time</code>){/if}
-				· chiffrées pour {data.recipients} clé{data.recipients > 1 ? 's' : ''} age
-				· conservées : {data.keep_daily} quotidiennes, {data.keep_weekly} hebdomadaires, {data.keep_monthly} mensuelles
+				{#if data.schedule}{m.backup_daily_at({ time: data.schedule })}{:else}<Rich text={m.backup_not_scheduled()} />{/if}
+				· {m.backup_encrypted({ n: data.recipients })}
+				· {m.backup_kept({ daily: data.keep_daily, weekly: data.keep_weekly, monthly: data.keep_monthly })}
 			</p>
-			<p class="muted small">Dossier : <code>{data.dir}</code> (à exporter hors du serveur, par exemple avec rclone).</p>
+			<p class="muted small">{m.backup_folder()} <code>{data.dir}</code> {m.backup_folder_note()}</p>
 		{/if}
 
 		<dl class="state">
-			<dt>Dernière réussite</dt>
+			<dt>{m.backup_last_ok()}</dt>
 			<dd>
 				{#if data.state.last_ok_at}
 					{formatDate(data.state.last_ok_at)}
 					{#if data.state.last_archive}· {data.state.last_archive}{/if}
 					{#if data.state.last_size != null}· {formatSize(data.state.last_size)}{/if}
-				{:else}jamais{/if}
+				{:else}{m.backup_never()}{/if}
 			</dd>
 			{#if failed}
-				<dt>Dernier échec</dt>
+				<dt>{m.backup_last_failure()}</dt>
 				<dd class="error">
-					{data.state.last_run_at ? formatDate(data.state.last_run_at) : ''} : {data.state.last_error}
+					{m.backup_failure({
+						date: data.state.last_run_at ? formatDate(data.state.last_run_at) : '',
+						error: data.state.last_error ?? ''
+					})}
 				</dd>
 			{/if}
 		</dl>
-		{#if stale && !failed}<p class="warn-text">Aucune sauvegarde réussie depuis plus de deux jours.</p>{/if}
+		{#if stale && !failed}<p class="warn-text">{m.backup_stale()}</p>{/if}
 
 		<div class="row">
 			<button disabled={!data.configured || data.state.run_requested} onclick={run}>
-				{data.state.run_requested ? 'Sauvegarde en attente…' : 'Sauvegarder maintenant'}
+				{data.state.run_requested ? m.backup_pending() : m.backup_now()}
 			</button>
 		</div>
 	</div>
 
 	<div class="card">
-		<h2>Archives présentes</h2>
+		<h2>{m.backup_archives()}</h2>
 		{#if data.archives_unavailable}
-			<p class="muted">Le dossier des sauvegardes n’est pas lisible par le serveur web.</p>
+			<p class="muted">{m.backup_unreadable()}</p>
 		{:else if data.archives.length === 0}
-			<p class="muted">Aucune archive.</p>
+			<p class="muted">{m.backup_no_archive()}</p>
 		{:else}
 			<table>
 				<tbody>
@@ -122,8 +127,7 @@
 			</table>
 		{/if}
 		<p class="muted small">
-			Restauration : <code>gedeon restore --identity &lt;clé privée&gt; &lt;archive&gt;</code> dans une installation neuve
-			(voir docs/sauvegarde.md). La clé privée ne doit jamais être sur ce serveur.
+			<Rich text={m.backup_restore()} />
 		</p>
 	</div>
 {/if}

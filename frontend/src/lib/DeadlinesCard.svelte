@@ -1,6 +1,8 @@
 <script lang="ts">
 	// Accueil : échéances en retard et à venir (F-51).
-	import { api, dueLabel, errorMessage, formatDay, type Deadline } from './api';
+	import { api, dueLabel, errorMessage, type Deadline } from './api';
+	import { formatDay, m } from './i18n';
+	import Rich from './Rich.svelte';
 
 	interface Upcoming {
 		overdue: Deadline[];
@@ -21,27 +23,27 @@
 
 <div class="card">
 	<div class="row head">
-		<h2>Échéances à venir</h2>
-		<select aria-label="Période" bind:value={days}>
-			<option value={7}>7 jours</option>
-			<option value={30}>30 jours</option>
-			<option value={90}>3 mois</option>
-			<option value={365}>1 an</option>
+		<h2>{m.deadlines_card_title()}</h2>
+		<select aria-label={m.deadlines_card_period()} bind:value={days}>
+			<option value={7}>{m.deadlines_card_days({ n: 7 })}</option>
+			<option value={30}>{m.deadlines_card_days({ n: 30 })}</option>
+			<option value={90}>{m.deadlines_card_quarter()}</option>
+			<option value={365}>{m.deadlines_card_year()}</option>
 		</select>
 	</div>
 	{#if error}<p class="error">{error}</p>{/if}
 	{#if data}
 		{#if data.overdue.length === 0 && data.upcoming.length === 0}
-			<p class="muted">Aucune échéance dans cette période.</p>
+			<p class="muted">{m.deadlines_card_empty()}</p>
 		{:else}
 			<table>
 				<tbody>
 					{#each data.overdue as d (d.document_id + d.field_id)}
 						<tr class="late">
 							<td class="nowrap">{formatDay(d.effective_date)}</td>
-							<td class="nowrap"><strong>en retard</strong> · {dueLabel(d.effective_date)}</td>
+							<td class="nowrap"><strong>{m.deadlines_card_late()}</strong> · {dueLabel(d.effective_date)}</td>
 							<td><a href="/documents/{d.document_id}">{d.title}</a></td>
-							<td class="muted">{d.field_name}{d.postponed_to ? ' (reportée)' : ''}</td>
+							<td class="muted">{d.postponed_to ? m.deadlines_card_postponed({ field: d.field_name }) : d.field_name}</td>
 						</tr>
 					{/each}
 					{#each data.upcoming as d (d.document_id + d.field_id)}
@@ -49,15 +51,16 @@
 							<td class="nowrap">{formatDay(d.effective_date)}</td>
 							<td class="nowrap muted">{dueLabel(d.effective_date)}</td>
 							<td><a href="/documents/{d.document_id}">{d.title}</a></td>
-							<td class="muted">{d.field_name}{d.postponed_to ? ' (reportée)' : ''}</td>
+							<td class="muted">{d.postponed_to ? m.deadlines_card_postponed({ field: d.field_name }) : d.field_name}</td>
 						</tr>
 					{/each}
 				</tbody>
 			</table>
 			<p class="muted small">
-				En retard : 30 derniers jours. <a href="/documents?deadline_before={data.upcoming.at(-1)?.effective_date ?? ''}"
-					>Voir dans la liste</a
-				>
+				<Rich
+					text={m.deadlines_card_footer()}
+					links={[`/documents?deadline_before=${data.upcoming.at(-1)?.effective_date ?? ''}`]}
+				/>
 			</p>
 		{/if}
 	{/if}

@@ -1,6 +1,7 @@
 /** État de la session côté navigateur. */
 
 import { goto } from '$app/navigation';
+import { applyLanguage } from './i18n';
 import { ApiError, api, setCsrfToken, setUnauthorizedHandler, type Me, type User } from './api';
 
 class SessionState {
@@ -24,6 +25,7 @@ class SessionState {
 	set(me: Me) {
 		this.user = me.user;
 		setCsrfToken(me.csrf_token);
+		applyLanguage(me.user.language);
 	}
 
 	clear() {

@@ -83,8 +83,13 @@ test('dépôt, traitement, classement, recherche, téléchargement, corbeille et
 	const title = `facture ${word}`;
 	await login(page, ADMIN, PASSWORD);
 
-	// Dépôt depuis l'accueil.
+	// Dépôt depuis l'accueil : le sélecteur natif est caché, le bouton l'ouvre.
 	await page.goto('/');
+	await expect(page.getByRole('button', { name: 'choisissez-les' })).toBeVisible();
+	await expect(page.locator('input[type="file"]')).toBeHidden();
+	const chooser = page.waitForEvent('filechooser');
+	await page.getByRole('button', { name: 'choisissez-les' }).click();
+	await chooser;
 	await page.locator('input[type="file"]').setInputFiles({
 		name: `${title}.pdf`,
 		mimeType: 'application/pdf',
@@ -248,7 +253,10 @@ test('envoi par e-mail : réglages SMTP et boîte d’envoi', async ({ page }) =
 	await page.getByRole('button', { name: 'E-mail', exact: true }).click();
 	await page.getByLabel('Serveur', { exact: true }).fill('127.0.0.1');
 	await page.getByLabel('Port', { exact: true }).fill('9');
-	await page.getByLabel('STARTTLS obligatoire (port 587)').check();
+	const starttls = page.getByLabel('STARTTLS obligatoire (port 587)');
+	await starttls.check();
+	// Bouton radio à côté de son texte, pas étiré sur toute la largeur.
+	expect((await starttls.boundingBox())!.width).toBeLessThan(30);
 	await expect(page.getByLabel('Port', { exact: true })).toHaveValue('9');
 	await page.getByLabel('Adresse de l’expéditeur').fill('ged@example.org');
 	await page.getByRole('button', { name: 'Enregistrer' }).click();
@@ -748,16 +756,21 @@ test('QR-facture : code de paiement identique, sous l’aperçu (issues #115 et 
 			name: `lettre ${word}.pdf`,
 			mimeType: 'application/pdf',
 			buffer: textPdf([`Lettre fictive ${word}, sans paiement`])
+		},
+		{
+			name: `illisible ${word}.pdf`,
+			mimeType: 'application/pdf',
+			buffer: textPdf([`Facture fictive ${word}`, 'Section paiement', 'Compte / Payable à', 'Robert Schneider AG'])
 		}
 	]);
-	await expect(page.getByText('2 documents ajoutés')).toBeVisible();
+	await expect(page.getByText('3 documents ajoutés')).toBeVisible();
 	const { items } = await (await page.request.get(`/api/v1/documents?q=${word}&semantic=false`)).json();
-	const id = (letter: boolean) =>
-		items.find((d: { id: string; title: string }) => d.title.startsWith('lettre') === letter).id;
+	const id = (prefix: string) =>
+		items.find((d: { id: string; title: string }) => d.title.startsWith(prefix)).id;
 
 	// Le bouton suit directement la carte d'aperçu.
 	const pay = page.getByRole('button', { name: 'Afficher le QR de paiement' });
-	await page.goto(`/documents/${id(false)}`);
+	await page.goto(`/documents/${id(word)}`);
 	await expect(pay).toBeVisible({ timeout: 90_000 });
 	await expect(pay).toHaveCount(1);
 	await expect(page.locator('.card + button', { hasText: 'Afficher le QR de paiement' })).toBeVisible();
@@ -768,14 +781,66 @@ test('QR-facture : code de paiement identique, sous l’aperçu (issues #115 et 
 	const code = dialog.getByRole('img', { name: 'QR-code de paiement de la facture' });
 	await expect.poll(() => code.evaluate((i: HTMLImageElement) => i.complete && i.naturalWidth > 0)).toBe(true);
 	// Mêmes modules que sur la facture (marge de 4 modules).
-	const svg = await (await page.request.get(`/api/v1/documents/${id(false)}/qr-bill`)).text();
+	const svg = await (await page.request.get(`/api/v1/documents/${id(word)}/qr-bill`)).text();
 	const drawn = [...svg.matchAll(/M(\d+) (\d+)h1v1h-1z/g)].map((m) => `${+m[1] - 4} ${+m[2] - 4}`);
 	expect(drawn).toEqual(qrBillModules);
 	await dialog.getByRole('button', { name: 'Fermer' }).click();
 	await expect(dialog).toBeHidden();
 
 	// Sans QR-facture : pas de bouton.
-	await page.goto(`/documents/${id(true)}`);
+	await page.goto(`/documents/${id('lettre')}`);
 	await expect(page.getByText('Texte extrait')).toBeVisible({ timeout: 90_000 });
 	await expect(pay).toHaveCount(0);
+	const unread = page.getByText('Section de paiement repérée, mais son QR-code n’a pas pu être lu');
+	await expect(unread).toHaveCount(0);
+
+	// Section de paiement sans code lisible : signalée sur la fiche (issue #136).
+	await page.goto(`/documents/${id('illisible')}`);
+	await expect(unread).toBeVisible({ timeout: 90_000 });
+	await expect(pay).toHaveCount(0);
+});
+
+test('langue : navigateur, préférence du compte et formats (issue #138)', async ({ page, browser }) => {
+	// Navigateur en anglais, sans préférence : écran de connexion et interface en anglais.
+	const context = await browser.newContext({ locale: 'en-GB', timezoneId: 'Europe/Zurich' });
+	const en = await context.newPage();
+	await en.goto('/connexion');
+	await expect(en.locator('html')).toHaveAttribute('lang', 'en');
+	await en.getByLabel('Username').fill(ADMIN);
+	await en.getByLabel('Password').fill(PASSWORD);
+	await en.getByRole('button', { name: 'Sign in' }).click();
+	await expect(en.getByRole('button', { name: 'Sign out' })).toBeVisible();
+	for (const path of ['/', '/documents', '/dossiers', '/parametres', '/admin/utilisateurs', '/admin/journal', '/compte']) {
+		await en.goto(path);
+		await expect(en.getByRole('heading', { level: 1 })).toBeVisible();
+		// Mots français qu'aucune traduction ne contient.
+		expect(await en.locator('body').innerText()).not.toMatch(
+			/Enregistrer|Supprimer|Rechercher|Étiquette|Catégorie|Dossiers|Déconnexion|Aucun/
+		);
+	}
+
+	// La préférence du compte l'emporte sur le navigateur, et survit au rechargement.
+	const language = en.getByLabel(/^(Language|Langue)/);
+	await language.selectOption('fr');
+	await expect(en.locator('html')).toHaveAttribute('lang', 'fr');
+	await expect(en.getByRole('heading', { level: 1 })).toHaveText('Mon compte');
+	await en.reload();
+	await expect(en.getByRole('heading', { level: 1 })).toHaveText('Mon compte');
+
+	// Appliquée aussi sur un autre appareil du même compte.
+	await language.selectOption('en');
+	await expect(en.locator('html')).toHaveAttribute('lang', 'en');
+	await page.goto('/connexion');
+	await page.getByLabel('Identifiant').fill(ADMIN);
+	await page.getByLabel('Mot de passe').fill(PASSWORD);
+	await page.getByRole('button', { name: 'Se connecter' }).click();
+	await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
+
+	// Sans préférence : retour à la langue de chaque navigateur.
+	await language.selectOption('');
+	await expect(language).toHaveValue('');
+	await expect(en.locator('html')).toHaveAttribute('lang', 'en');
+	await page.reload();
+	await expect(page.getByRole('button', { name: 'Déconnexion' })).toBeVisible();
+	await context.close();
 });

@@ -449,7 +449,17 @@ pub fn stored_name(position: usize, original_name: &str, ext: &str) -> String {
     while clean.contains("--") {
         clean = clean.replace("--", "-");
     }
-    let clean: String = clean.trim_matches(['-', '.']).chars().take(100).collect();
+    // Bornes en caractères et en octets : 255 octets par nom sur disque, dont le numéro,
+    // l'extension et le suffixe de la version OCR (issue #150).
+    let clean = clean.trim_matches(['-', '.']);
+    let end = clean
+        .char_indices()
+        .map(|(i, c)| i + c.len_utf8())
+        .take(100)
+        .take_while(|end| *end <= 200)
+        .last()
+        .unwrap_or(0);
+    let clean = clean[..end].to_owned();
     let clean = if clean.is_empty() {
         "fichier".to_owned()
     } else {
@@ -475,6 +485,10 @@ mod tests {
         assert_eq!(stored_name(1, "../../etc/passwd", "txt"), "02-passwd.txt");
         assert_eq!(stored_name(2, "", "pdf"), "03-fichier.pdf");
         assert_eq!(stored_name(0, "Été_2025.jpg", "jpg"), "01-Été_2025.jpg");
+        // Écriture à 3 ou 4 octets par caractère : le nom tient sur le disque.
+        let long = stored_name(0, &format!("{}.pdf", "領収書".repeat(80)), "pdf");
+        assert!(long.len() <= 210 && long.ends_with(".pdf"), "{long}");
+        assert_eq!(stored_name(0, &"a".repeat(300), "pdf").len(), 107);
     }
 
     #[test]

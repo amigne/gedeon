@@ -26,6 +26,10 @@ use crate::{Error, Result, imagesize};
 const MAX_TEXT_BYTES: usize = 5 * 1024 * 1024;
 /// Taille maximale décompressée lue dans une archive DOCX/ODT.
 const MAX_XML_BYTES: u64 = 20 * 1024 * 1024;
+/// Sortie d'un outil gardée en mémoire : début de la sortie standard, fin de la sortie
+/// d'erreur. Le reste est lu et jeté (issue #189).
+const MAX_STDOUT_BYTES: usize = 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// Mémoire maximale de chaque processus d'un outil externe (2 Gio), appliquée par
 /// `prlimit --data` (RLIMIT_DATA) : tas, `mmap` anonymes inscriptibles. Une image ou
 /// une page piégée fait échouer l'outil au lieu d'épuiser la mémoire de l'hôte.
@@ -101,13 +105,21 @@ impl Tools {
 
     /// Lance un programme sous les limites de [`Self::command`].
     async fn run(&self, work: &Path, program: &str, args: &[&std::ffi::OsStr]) -> Result<Vec<u8>> {
-        let child = self.command(work, program, args).spawn().map_err(|e| {
+        let mut child = self.command(work, program, args).spawn().map_err(|e| {
             Error::Processing(format!(
                 "prlimit (util-linux) introuvable ou non exécutable, {program} non lancé : {e}"
             ))
         })?;
         let mut group = ProcessGroup(child.id());
-        let out = tokio::time::timeout(self.timeout, child.wait_with_output())
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        let finished = async {
+            tokio::try_join!(
+                child.wait(),
+                read_bounded(stdout, MAX_STDOUT_BYTES, false),
+                read_bounded(stderr, MAX_STDERR_BYTES, true),
+            )
+        };
+        let (status, stdout, stderr) = tokio::time::timeout(self.timeout, finished)
             .await
             .map_err(|_| {
                 Error::Processing(format!(
@@ -117,17 +129,17 @@ impl Tools {
             })??;
         // Terminé normalement : son numéro de groupe peut déjà être réutilisé.
         group.0 = None;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr);
             let last: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
             let tail = last[last.len().saturating_sub(3)..].join(" / ");
             return Err(Error::Processing(format!(
                 "{program} a échoué ({}) : {}",
-                out.status.code().map_or("signal".into(), |c| c.to_string()),
+                status.code().map_or("signal".into(), |c| c.to_string()),
                 tail.chars().take(500).collect::<String>()
             )));
         }
-        Ok(out.stdout)
+        Ok(stdout)
     }
 
     async fn pdf_text(&self, work: &Path, pdf: &Path) -> Result<String> {
@@ -513,9 +525,48 @@ fn parse_page_size(out: &str) -> Option<(f64, f64)> {
 
 /// Lit un fichier texte (UTF-8 avec remplacement), tronqué à `MAX_TEXT_BYTES`.
 async fn read_text(path: &Path) -> Result<String> {
-    let bytes = tokio::fs::read(path).await?;
-    let bytes = &bytes[..bytes.len().min(MAX_TEXT_BYTES)];
-    Ok(String::from_utf8_lossy(bytes).replace('\0', ""))
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(path)
+        .await?
+        .take(MAX_TEXT_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    Ok(String::from_utf8_lossy(&bytes).replace('\0', ""))
+}
+
+/// Lit un tube jusqu'au bout, pour ne jamais bloquer l'outil, en ne gardant que `max`
+/// octets : les derniers (`tail`) ou les premiers.
+async fn read_bounded(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+    max: usize,
+    tail: bool,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut kept = Vec::new();
+    let Some(mut pipe) = pipe else {
+        return Ok(kept);
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if tail {
+            kept.extend_from_slice(&buf[..n]);
+            if kept.len() > 2 * max {
+                kept.drain(..kept.len() - max);
+            }
+        } else {
+            let room = max - kept.len();
+            kept.extend_from_slice(&buf[..n.min(room)]);
+        }
+    }
+    if kept.len() > max {
+        kept.drain(..kept.len() - max);
+    }
+    Ok(kept)
 }
 
 /// Texte d'un document bureautique (DOCX/ODT) : XML du corps sans les balises,
@@ -597,6 +648,24 @@ impl Drop for ProcessGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sortie d'un outil : lue jusqu'au bout, gardée en partie seulement (#189).
+    #[tokio::test]
+    async fn sortie_d_outil_plafonnee() {
+        let data: Vec<u8> = (0..500_000u32).map(|i| (i % 251) as u8).collect();
+        let head = read_bounded(Some(&data[..]), 1000, false).await.unwrap();
+        assert_eq!(head, data[..1000]);
+        let tail = read_bounded(Some(&data[..]), 1000, true).await.unwrap();
+        assert_eq!(tail, data[data.len() - 1000..]);
+        let small = read_bounded(Some(&data[..10]), 1000, true).await.unwrap();
+        assert_eq!(small, data[..10]);
+        assert!(
+            read_bounded(None::<&[u8]>, 10, true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[tokio::test]
     async fn delai_depasse_tue_les_sous_processus() {

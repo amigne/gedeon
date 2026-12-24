@@ -752,10 +752,17 @@ impl super::Ai {
         let mut requests = Vec::new();
         let mut costs = Vec::new();
         for id in ids {
-            let doc = documents::get(pool, id)
-                .await
-                .ok()
-                .filter(|d| d.summary.deleted_at.is_none() && !d.content.trim().is_empty());
+            // Supprimé, vide ou confirmé depuis le lancement : pas envoyé (issue #152).
+            let doc = match documents::get(pool, id).await {
+                Ok(d) => Some(d),
+                Err(Error::NotFound) => None,
+                Err(e) => return Err(e),
+            }
+            .filter(|d| {
+                d.summary.deleted_at.is_none()
+                    && d.summary.status != documents::Status::Confirmed
+                    && !d.content.trim().is_empty()
+            });
             let Some(doc) = doc else {
                 sqlx::query(
                     "UPDATE ai_backfill_items SET state = 'skipped' WHERE backfill_id = $1 AND document_id = $2",
@@ -889,7 +896,16 @@ impl super::Ai {
     #[allow(clippy::too_many_lines)]
     async fn collect(&self, pool: &PgPool, key: &str, s: &super::Row, b: &OpenBatch) -> Result<()> {
         let pid = b.provider_batch_id.as_deref().unwrap_or_default();
-        let results = match self.anthropic.batch_results(key, pid).await {
+        let expected: i64 = sqlx::query_scalar(
+            "SELECT coalesce((counts->>'succeeded')::bigint + (counts->>'errored')::bigint
+                    + (counts->>'canceled')::bigint + (counts->>'expired')::bigint, 0)
+             FROM ai_batches WHERE id = $1",
+        )
+        .bind(b.id)
+        .fetch_one(pool)
+        .await?;
+        let expected = u64::try_from(expected).unwrap_or(0);
+        let results = match self.anthropic.batch_results(key, pid, expected).await {
             Ok(r) => r,
             // Résultats introuvables (lot supprimé, résultats expirés après 29 jours) :
             // le lot est abandonné au lieu de bloquer la reprise et sa réservation.
@@ -972,11 +988,20 @@ impl super::Ai {
                     match reply.outcome {
                         Outcome::Answer(a) if same_catalog => {
                             match prompt::parse(&catalog, &a, None, today) {
-                                Ok(p) => {
-                                    self.store(pool, id, &p).await?;
-                                    ok += 1;
-                                    ("done", None)
-                                }
+                                Ok(p) => match self.store(pool, id, &p).await {
+                                    Ok(()) => {
+                                        ok += 1;
+                                        ("done", None)
+                                    }
+                                    Err(e) if e.is_infrastructure() => return Err(e),
+                                    // Propre à cette réponse : le lot n'est pas bloqué
+                                    // (issue #151).
+                                    Err(e) => {
+                                        failures += 1;
+                                        failed += 1;
+                                        ("failed", Some(format!("enregistrement refusé ({e})")))
+                                    }
+                                },
                                 Err(e) => {
                                     failures += 1;
                                     failed += 1;
@@ -1158,7 +1183,7 @@ impl super::Ai {
         .bind(backfill)
         .bind(id)
         .bind(state)
-        .bind(error)
+        .bind(error.map(|e| e.replace('\0', "")))
         .execute(pool)
         .await?;
         if state == "failed" {

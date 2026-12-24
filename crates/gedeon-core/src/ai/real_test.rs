@@ -554,7 +554,7 @@ async fn essai_reel_lot() {
         );
     }
     println!("lot terminé en {} s", start.elapsed().as_secs());
-    let results = match client.batch_results(key, &last.id).await {
+    let results = match client.batch_results(key, &last.id, 0).await {
         Ok(r) => r,
         Err(f) => panic!("résultats illisibles : {}", f.message()),
     };

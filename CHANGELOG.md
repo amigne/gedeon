@@ -4,6 +4,102 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
+## [0.0.6] - 2026-12-24
+
+### Remarques de mise à jour
+
+- Une sauvegarde est maintenant en échec si des fichiers de documents manquent sur le
+  disque. Si cela arrive après la mise à jour, l'alerte signale un problème qui existait
+  déjà : voir `docs/sauvegarde.md`.
+- QR-factures numérisées déjà traitées : leur code n'est pas relu tout seul. Pour un
+  document, « Relancer le traitement » sur sa fiche. Pour toutes les factures sans code
+  lu, sans refaire l'OCR, une fois Gedeon à jour :
+
+  ```bash
+  docker compose exec -T db psql -U gedeon -d gedeon -c "INSERT INTO jobs (kind, document_id, priority) SELECT 'process_document', id, 100 FROM documents WHERE deleted_at IS NULL AND jsonb_typeof(extracted->'qr_bill') = 'null' AND gedeon_unaccent(content) ~* 'section paiement|zahlteil|payment part|sezione pagamento' ON CONFLICT DO NOTHING"
+  ```
+
+### Ajouté
+
+- Interface en anglais, en plus du français. La langue suit celle du navigateur ; chacun
+  peut en choisir une autre dans « Mon compte ». Les dates, nombres et montants suivent la
+  langue, au format suisse. Les e-mails envoyés par Gedeon et les messages d'erreur du
+  serveur restent en français (issue #138).
+- Guide de l'utilisateur illustré, en français et en anglais, dans `docs/users/` : dépôt,
+  classement, recherche, échéances, compte et administration. Il est publié dans le wiki
+  du dépôt à chaque version (issue #137).
+
+### Corrigé
+
+- QR-factures numérisées : un code net que Gedeon ne trouvait pas, ou dont il relevait mal
+  les points, est maintenant lu, et son QR de paiement reste identique à celui de la
+  facture. Si aucun code n'est lu alors qu'une section de paiement est repérée, la fiche
+  et les journaux le signalent (issue #136).
+- Recherche : « 3ème », « 1ère » et les autres mots mêlant chiffres et accents sont de
+  nouveau surlignés dans les extraits (issue #132).
+- Recherche : l'extrait n'est plus lent quand la recherche et le document répètent les mêmes
+  mots des milliers de fois (issue #132).
+- Un très long texte fait de mots tous différents ne fait plus échouer l'indexation du
+  document : seul son début est cherchable (issue #132).
+- Le sélecteur de fichier du navigateur ne s'affiche plus sous la zone de dépôt ni sur la
+  fiche, en double du bouton. Les choix du chiffrement (réglages de l'e-mail) et des
+  fichiers à envoyer sont alignés avec leur texte.
+- « Vider la corbeille » annonce le nombre réel de documents effacés, même quand la liste
+  est filtrée (issue #140).
+- Modification en lot avec « Valider » : seuls les documents cochés au départ sont
+  confirmés (issue #199).
+- Fiche : ajouter à un dossier, lier un document ou ajouter un fichier n'efface plus les
+  modifications non enregistrées (issue #159). Une réponse en retard n'affiche plus un
+  document à la place d'un autre (issue #160), et « Valider et suivant » suivi de
+  « Passer » ne confirme plus le document suivant (issue #161). Ctrl+Entrée maintenu, ou
+  derrière une boîte ouverte, ne valide plus rien (issue #198). Ce qui est saisi pendant
+  l'enregistrement est gardé (issue #200). L'outil de découpage se
+  ferme en changeant de document (issue #188).
+- Fusion, détachement et découpage : aucun fichier n'est perdu s'il ne passe plus les
+  contrôles actuels (issue #142), et les pages relues par l'IA sont conservées
+  (issue #157).
+- Un document restauré de la corbeille avant d'avoir été traité l'est maintenant
+  (issue #156).
+- Dossier surveillé : un fichier modifié ou remplacé pendant son import reste en place
+  (issue #147). Un fichier ou un message en erreur ne bloque plus les suivants ; la source
+  est signalée en erreur (issue #150), aussi quand Gedeon ne peut pas retirer un fichier
+  importé (issue #195).
+- IMAP, « Supprimer le message » : un message qui n'a pas été entièrement importé est
+  marqué lu et laissé dans la boîte (issue #146), de même si la pièce n'existe plus que
+  dans la corbeille (issue #193) ou si le texte à conserver n'a pas été enregistré. Le
+  texte d'un message en plusieurs parties, ou en HTML, est conservé en entier (issues #194, #229).
+- Sauvegarde : elle échoue, avec alerte, si des fichiers de documents manquent sur le
+  disque ; l'archive est gardée à part et les précédentes ne sont pas supprimées
+  (issue #148).
+- Restauration : `--key-out` et `--config-out` sont vérifiés avant l'import (issue #149).
+- Fusion de correspondants : les règles de classement suivent (issue #153). Fusion
+  d'étiquettes : un refus de l'étiquette fusionnée ne retire plus l'autre (issue #155).
+- Garde-fou de l'auto-confirmation : une fusion ou un recalcul ne compte plus comme une
+  erreur (issue #154), et une catégorie corrigée à la main est toujours comptée
+  (issue #196).
+- Un document garde une valeur de liste renommée ou retirée du champ, et s'enregistre
+  normalement (issue #197).
+- Renommer ou fusionner un élément utilisé par plus de 50 documents répond tout de suite ;
+  le worker met les documents à jour ensuite (issue #158).
+- IA : une réponse coupée n'est plus prise pour une réponse vide, ce qui pouvait faire
+  payer un lot deux fois (issue #145). Une réponse inutilisable ne bloque plus une reprise
+  par lots (issue #151).
+
+### Sécurité
+
+- Désactivation de la double authentification : un code faux compte comme un mot de passe
+  faux (session fermée au cinquième) et est journalisé (issue #141).
+- Une modification va à son terme même si le navigateur coupe la connexion : un e-mail
+  envoyé est toujours journalisé et compté (issue #144). Une archive ZIP abandonnée ne
+  reste plus sur le disque (issue #143).
+- Reprise par lots : un document confirmé depuis le lancement n'est plus envoyé au
+  fournisseur d'IA (issue #152).
+- La sortie des outils de lecture de PDF est plafonnée en mémoire : un PDF piégé ne peut
+  plus faire arrêter le worker (issue #189).
+- QR-factures : une image piégée, couverte de repères de QR-code, ne bloque plus le
+  traitement des documents. La lecture du code s'arrête après quelques secondes par page
+  (issue #139).
+
 ## [0.0.5] - 2026-12-23
 
 ### Remarques de mise à jour

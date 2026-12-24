@@ -7,6 +7,7 @@
 		catalog,
 		errorMessage,
 		formatDay,
+		m,
 		session,
 		statusLabels,
 		Thumb,
@@ -49,7 +50,7 @@
 				folder_date: form.folder_date || null
 			});
 			editing = false;
-			notice = 'Dossier enregistré.';
+			notice = m.folders_saved();
 		} catch (err) {
 			error = errorMessage(err);
 		}
@@ -66,9 +67,9 @@
 
 	async function remove() {
 		const ok = await ask({
-			title: 'Supprimer ce dossier ?',
-			message: 'Les documents qu’il contient sont conservés.',
-			confirmLabel: 'Supprimer',
+			title: m.folders_delete_title(),
+			message: m.folders_delete_message(),
+			confirmLabel: m.common_delete(),
 			danger: true
 		});
 		if (!ok) return;
@@ -82,10 +83,10 @@
 </script>
 
 <svelte:head>
-	<title>{folder?.title ?? 'Dossier'} · Gedeon</title>
+	<title>{m.common_page_title({ page: folder?.title ?? m.folders_folder() })}</title>
 </svelte:head>
 
-<p><a href="/dossiers">← Dossiers</a></p>
+<p><a href="/dossiers">← {m.common_folders()}</a></p>
 {#if error}<p class="error">{error}</p>{/if}
 {#if notice}<p class="success">{notice}</p>{/if}
 
@@ -93,13 +94,13 @@
 	{#if editing}
 		<form class="card" onsubmit={save}>
 			<div class="grid2">
-				<label>Titre <input bind:value={form.title} required maxlength="300" /></label>
-				<label>Date <input type="date" bind:value={form.folder_date} /></label>
+				<label>{m.common_title()} <input bind:value={form.title} required maxlength="300" /></label>
+				<label>{m.common_date()} <input type="date" bind:value={form.folder_date} /></label>
 			</div>
-			<label>Notes <textarea rows="3" bind:value={form.notes}></textarea></label>
+			<label>{m.folders_notes()} <textarea rows="3" bind:value={form.notes}></textarea></label>
 			<div class="row">
-				<button>Enregistrer</button>
-				<button type="button" class="secondary" onclick={() => (editing = false)}>Annuler</button>
+				<button>{m.common_save()}</button>
+				<button type="button" class="secondary" onclick={() => (editing = false)}>{m.common_cancel()}</button>
 			</div>
 		</form>
 	{:else}
@@ -107,8 +108,8 @@
 			<h1>{folder.title}</h1>
 			{#if canWrite}
 				<div class="row">
-					<button class="secondary" onclick={() => (editing = true)}>Modifier</button>
-					<button class="danger" onclick={remove}>Supprimer</button>
+					<button class="secondary" onclick={() => (editing = true)}>{m.common_edit()}</button>
+					<button class="danger" onclick={remove}>{m.common_delete()}</button>
 				</div>
 			{/if}
 		</div>
@@ -118,20 +119,20 @@
 
 	<div class="card table-wrap">
 		<div class="toolbar">
-			<h2>{folder.document_count} document{folder.document_count > 1 ? 's' : ''}</h2>
+			<h2>{m.common_document_count({ n: folder.document_count })}</h2>
 			{#if folder.documents.length}
 				<div class="row">
-					<a class="button secondary small" href={zipUrl} download>Télécharger le dossier (ZIP)</a>
-					<a class="button secondary small" href="{zipUrl}?version=ocr" download title="PDF avec texte sélectionnable lorsqu’il existe"
-						>ZIP des PDF OCR</a
+					<a class="button secondary small" href={zipUrl} download>{m.folders_download_zip()}</a>
+					<a class="button secondary small" href="{zipUrl}?version=ocr" download title={m.folders_ocr_help()}
+						>{m.folders_ocr_zip()}</a
 					>
-					<button class="secondary small" onclick={() => (emailOpen = true)}>Envoyer par e-mail…</button>
+					<button class="secondary small" onclick={() => (emailOpen = true)}>{m.folders_send_email()}</button>
 				</div>
 			{/if}
 		</div>
 		{#if folder.documents.length === 0}
 			<p class="muted">
-				Ajoutez des documents depuis leur page (section « Dossiers »).
+				{m.folders_add_hint()}
 			</p>
 		{:else}
 			<table>
@@ -147,7 +148,7 @@
 							<td>{catalog.correspondent(d.correspondent_id)?.name ?? ''}</td>
 							<td>{formatDay(d.document_date)}</td>
 							{#if canWrite}
-								<td><button class="secondary small" onclick={() => removeDoc(d.id)}>Retirer</button></td>
+								<td><button class="secondary small" onclick={() => removeDoc(d.id)}>{m.common_remove()}</button></td>
 							{/if}
 						</tr>
 					{/each}

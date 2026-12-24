@@ -90,7 +90,15 @@ pub async fn select(
         .collect())
 }
 
-/// Construit l'archive des documents `ids`, dans cet ordre.
+impl Drop for Archive {
+    /// Le dossier de travail disparaît avec l'archive, servie ou non (issue #143).
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.work_dir);
+    }
+}
+
+/// Construit l'archive des documents `ids`, dans cet ordre. À ne pas abandonner en cours
+/// de route (l'écriture continuerait, sans nettoyage) : à lancer dans une tâche.
 pub async fn build(
     pool: &PgPool,
     storage: &Storage,

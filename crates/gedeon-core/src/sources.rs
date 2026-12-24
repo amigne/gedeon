@@ -26,6 +26,8 @@ use crate::{Error, Result};
 const PRIORITY_SOURCE: i16 = 50;
 /// Nombre maximal d'éléments (fichiers, messages) traités par relève.
 const MAX_PER_RUN: usize = 100;
+/// Nombre maximal de fichiers examinés dans un dossier surveillé.
+const MAX_LISTED: usize = 10_000;
 /// Images plus petites ignorées dans les courriels (logos de signature).
 const MIN_INLINE_IMAGE: usize = 15 * 1024;
 
@@ -163,9 +165,19 @@ pub struct Report {
     pub ignored: u32,
     /// Détail des événements notables (50 au plus).
     pub events: Vec<String>,
+    /// Première erreur propre à un fichier ou un message : la relève continue, mais la
+    /// source est signalée en erreur.
+    #[serde(skip)]
+    pub failed: Option<String>,
 }
 
 impl Report {
+    fn fail(&mut self, text: String) {
+        tracing::warn!(erreur = %text, "relève : élément non importé");
+        self.failed.get_or_insert_with(|| text.clone());
+        self.event(text);
+    }
+
     fn event(&mut self, text: impl Into<String>) {
         if self.events.len() < 50 {
             self.events.push(text.into());
@@ -174,8 +186,8 @@ impl Report {
 
     fn record(&mut self, outcome: Outcome) {
         match outcome {
-            Outcome::Imported(_) => self.imported += 1,
-            Outcome::Duplicate(why) => {
+            Outcome::Imported { .. } => self.imported += 1,
+            Outcome::Duplicate { why, .. } => {
                 self.duplicates += 1;
                 self.event(why);
             }
@@ -524,9 +536,28 @@ pub async fn forget_tag(pool: &PgPool, tag: Uuid, replacement: Option<Uuid>) -> 
 
 /// Résultat de l'intégration d'un fichier reçu.
 enum Outcome {
-    Imported(Uuid),
-    Duplicate(String),
+    /// `complete` : fichiers d'accompagnement compris.
+    Imported {
+        id: Uuid,
+        complete: bool,
+    },
+    Duplicate {
+        why: String,
+        /// Le document qui le contient est dans la corbeille : il sera purgé.
+        in_trash: bool,
+    },
     Rejected(String),
+}
+
+/// Sort d'un message reçu, pour savoir s'il peut quitter la boîte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Received {
+    /// Expéditeur refusé : rien n'a été lu.
+    Ignored,
+    /// Une partie au moins n'est pas dans Gedeon (refusée, trop grosse, écartée).
+    Partial,
+    /// Tout ce que le message contenait est dans Gedeon.
+    Complete,
 }
 
 pub struct Runner {
@@ -615,10 +646,18 @@ impl Runner {
                     );
                 }
                 sqlx::query(
-                    "UPDATE sources SET last_ok_at = now(), last_error = NULL, last_report = $2 WHERE id = $1",
+                    "UPDATE sources SET last_report = $2, last_error = $3,
+                            last_ok_at = CASE WHEN $3::text IS NULL THEN now() ELSE last_ok_at END
+                     WHERE id = $1",
                 )
                 .bind(src.id)
                 .bind(serde_json::to_value(&report).map_err(json)?)
+                .bind(
+                    report
+                        .failed
+                        .as_deref()
+                        .map(|e| e.chars().take(500).collect::<String>()),
+                )
                 .execute(&self.pool)
                 .await?;
             }
@@ -723,13 +762,24 @@ impl Runner {
                     .await?;
             }
             documents::sync_metadata(&self.pool, &self.storage, id).await?;
-            return Ok(Outcome::Imported(id));
+            return Ok(Outcome::Imported {
+                id,
+                complete: ingested.rejected.is_empty(),
+            });
         }
         if let Some(d) = ingested.duplicates.first() {
-            return Ok(Outcome::Duplicate(format!(
-                "{name} : déjà présent dans « {} »",
-                d.title
-            )));
+            return Ok(Outcome::Duplicate {
+                why: format!(
+                    "{name} : déjà présent dans « {} »{}",
+                    d.title,
+                    if d.in_trash {
+                        ", qui est dans la corbeille"
+                    } else {
+                        ""
+                    }
+                ),
+                in_trash: d.in_trash,
+            });
         }
         let reason = ingested
             .rejected
@@ -749,7 +799,10 @@ impl Runner {
         let (root, sub) = (self.config.watch_root.clone(), sub.to_path_buf());
         let (dir, candidates) = blocking(move || -> Result<_> {
             let dir = WatchDir::open(&root, &sub)?;
-            let list = dir.list(MAX_PER_RUN, ignored_name)?;
+            let mut list = dir.list(MAX_LISTED, ignored_name)?;
+            // Derniers arrivés d'abord : des fichiers impossibles à retirer ne cachent
+            // jamais les nouveaux (issue #195).
+            list.sort_by_key(|e| std::cmp::Reverse(e.snapshot.changed()));
             Ok((Arc::new(dir), list))
         })
         .await??;
@@ -758,7 +811,11 @@ impl Runner {
         }
         // 2. Fichier complet : taille et date inchangées après quelques secondes.
         tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut handled = 0;
         for entry in candidates {
+            if handled == MAX_PER_RUN {
+                break;
+            }
             let name = entry.display.clone();
             let before = entry.snapshot;
             let d = dir.clone();
@@ -787,32 +844,57 @@ impl Runner {
             let staged = match self.storage.stage_file(file, self.max_file_bytes).await {
                 Ok(staged) => staged,
                 Err(e) => {
-                    report.event(format!("{name} : lecture impossible ({e})"));
+                    let e = match e {
+                        e if e.is_infrastructure() => return Err(e),
+                        e => e,
+                    };
+                    report.fail(format!("{name} : lecture impossible ({e})"));
                     continue;
                 }
             };
+            // Écriture reprise pendant la copie : copie abandonnée, prochaine relève.
+            if !unchanged(&dir, &entry, now).await? {
+                staged.discard().await;
+                continue;
+            }
+            handled += 1;
             let outcome = self
                 .integrate(
                     src,
-                    Incoming {
-                        original_name: name.clone(),
-                        staged,
-                    },
+                    Incoming::new(name.clone(), staged),
                     Vec::new(),
                     "folder",
                     "",
                 )
-                .await?;
+                .await;
+            let outcome = match outcome {
+                Ok(o) => o,
+                Err(e) if e.is_infrastructure() => return Err(e),
+                // Propre à ce fichier : il reste en place, les suivants sont traités.
+                Err(e) => {
+                    report.fail(format!("{name} : import impossible ({e})"));
+                    continue;
+                }
+            };
+            // Modifié ou remplacé depuis la copie : le fichier en place n'est pas celui
+            // qui a été traité, il reste pour la prochaine relève (issue #147).
+            if !unchanged(&dir, &entry, now).await? {
+                report.record(outcome);
+                report.event(format!(
+                    "{name} : modifié pendant l'import, laissé dans le dossier"
+                ));
+                continue;
+            }
             match outcome {
-                Outcome::Imported(_) => {
+                Outcome::Imported { .. } => {
                     report.imported += 1;
                     let d = dir.clone();
                     let n = entry.name.clone();
                     if let Err(e) = blocking(move || d.remove(&n)).await? {
-                        report.event(format!("{name} : importé mais non retiré du dossier ({e})"));
+                        report.fail(format!("{name} : importé mais non retiré du dossier ({e})"));
                     }
                 }
-                Outcome::Duplicate(why) => {
+                Outcome::Duplicate { why, .. } => {
                     report.duplicates += 1;
                     self.set_aside(&dir, &entry, "doublons", &why, &mut report)
                         .await?;
@@ -841,7 +923,7 @@ impl Runner {
         let (d, e, w) = (dir.clone(), entry.clone(), why.to_owned());
         if let Err(err) = blocking(move || d.set_aside(&e.name, &e.display, sub, &w)).await? {
             tracing::warn!(source = %entry.display, "mise de côté impossible : {err}");
-            report.event(format!(
+            report.fail(format!(
                 "{} : mise de côté impossible ({err})",
                 entry.display
             ));
@@ -926,7 +1008,17 @@ impl Runner {
                 continue;
             };
             drop(fetched);
-            if !self.import_message(src, s, &raw, &mut report).await? {
+            let received = match self.import_message(src, s, &raw, &mut report).await {
+                Ok(r) => r,
+                Err(e) if e.is_infrastructure() => return Err(e),
+                // Propre à ce message : il reste non lu, les suivants sont traités
+                // (issue #150).
+                Err(e) => {
+                    report.fail(format!("message {uid} non importé : {e}"));
+                    continue;
+                }
+            };
+            if received == Received::Ignored {
                 // Message ignoré (expéditeur) : marqué lu, laissé en place.
                 mark_seen(&mut session, &set).await?;
                 continue;
@@ -934,6 +1026,13 @@ impl Runner {
             // Message traité : rangé selon la configuration.
             match s.after {
                 AfterImport::MarkRead => mark_seen(&mut session, &set).await?,
+                // Seul exemplaire de ce qui n'a pas été importé : gardé (issue #146).
+                AfterImport::Delete if received == Received::Partial => {
+                    mark_seen(&mut session, &set).await?;
+                    report.event(format!(
+                        "message {uid} : pas entièrement importé, laissé dans la boîte"
+                    ));
+                }
                 AfterImport::Delete => {
                     mark_seen(&mut session, &set).await?;
                     remove_message(&mut session, &set, uidplus).await?;
@@ -953,20 +1052,20 @@ impl Runner {
     }
 
     /// Intègre un message reçu : pièces jointes et, si demandé, son texte.
-    /// Retourne `false` si le message est ignoré (expéditeur refusé).
     pub async fn import_message(
         &self,
         src: &Source,
         s: &ImapSettings,
         raw: &[u8],
         report: &mut Report,
-    ) -> Result<bool> {
+    ) -> Result<Received> {
         let mail = parse_mail(
             raw,
             src.trusted_authserv_id.as_deref(),
             src.require_authenticated_sender,
         );
         let sender = mail.from.clone().unwrap_or_default();
+        let mut complete = !mail.skipped;
         if let Some(why) = &mail.spoofed {
             // L'adresse « From » se falsifie : le verdict du serveur de réception prime.
             report.ignored += 1;
@@ -975,7 +1074,7 @@ impl Runner {
                 if sender.is_empty() { "?" } else { &sender },
                 mail.subject
             ));
-            return Ok(false);
+            return Ok(Received::Ignored);
         }
         if !sender_allowed(&sender, &s.allowed_senders) {
             report.ignored += 1;
@@ -984,7 +1083,7 @@ impl Runner {
                 if sender.is_empty() { "?" } else { &sender },
                 mail.subject
             ));
-            return Ok(false);
+            return Ok(Received::Ignored);
         }
         let notes = format!(
             "Reçu par e-mail de {sender}{}\nObjet : {}",
@@ -1012,17 +1111,21 @@ impl Runner {
             items.push((format!("{title}.txt"), b.clone(), true));
         }
         if items.is_empty() {
+            complete = false;
             report.ignored += 1;
             report.event(format!(
                 "« {} » : aucune pièce jointe exploitable",
                 mail.subject
             ));
         }
+        // Texte à conserver : le message ne quitte la boîte que s'il est enregistré.
+        let mut body_saved = body.is_none();
         let attached_count = items.iter().filter(|i| !i.2).count();
         // Documents créés depuis ce courriel : un envoi s'il y en a plusieurs.
         let mut created = Vec::new();
         for (index, (name, data, is_body)) in items.into_iter().enumerate() {
             if data.len() as u64 > self.max_file_bytes {
+                complete = false;
                 report.rejected += 1;
                 report.event(format!("{name} : fichier trop volumineux"));
                 continue;
@@ -1034,27 +1137,33 @@ impl Runner {
                 && body_joined(body_placement(attached_count), index)
                 && b.len() as u64 <= self.max_file_bytes
             {
-                companions.push(Incoming {
-                    original_name: BODY_FILE_NAME.into(),
-                    staged: self.storage.stage_bytes(b, self.max_file_bytes).await?,
-                });
+                companions.push(Incoming::new(
+                    BODY_FILE_NAME,
+                    self.storage.stage_bytes(b, self.max_file_bytes).await?,
+                ));
             }
             let joined = !companions.is_empty();
             let outcome = self
                 .integrate(
                     src,
-                    Incoming {
-                        original_name: name,
-                        staged,
-                    },
+                    Incoming::new(name, staged),
                     companions,
                     "email",
                     &notes,
                 )
                 .await?;
             let rejected = matches!(outcome, Outcome::Rejected(_));
-            if let Outcome::Imported(id) = outcome {
-                created.push(id);
+            match &outcome {
+                Outcome::Imported { id, complete } => {
+                    created.push(*id);
+                    body_saved |= is_body || (joined && *complete);
+                }
+                // Seul exemplaire dans la corbeille : gardé dans la boîte (issue #193).
+                Outcome::Duplicate { in_trash, .. } => {
+                    complete &= !in_trash;
+                    body_saved |= is_body;
+                }
+                Outcome::Rejected(_) => complete = false,
             }
             report.record(outcome);
             // Pièce jointe refusée (type non pris en charge…) : le texte du message
@@ -1068,23 +1177,32 @@ impl Runner {
                 let outcome = self
                     .integrate(
                         src,
-                        Incoming {
-                            original_name: format!("{title}.txt"),
-                            staged,
-                        },
+                        Incoming::new(format!("{title}.txt"), staged),
                         Vec::new(),
                         "email",
                         &notes,
                     )
                     .await?;
-                if let Outcome::Imported(id) = outcome {
+                if let Outcome::Imported { id, .. } = outcome {
                     created.push(id);
                 }
+                body_saved |= matches!(
+                    outcome,
+                    Outcome::Imported { .. }
+                        | Outcome::Duplicate {
+                            in_trash: false,
+                            ..
+                        }
+                );
                 report.record(outcome);
             }
         }
         shipments::group(&self.pool, &self.storage, &created).await?;
-        Ok(true)
+        Ok(if complete && body_saved {
+            Received::Complete
+        } else {
+            Received::Partial
+        })
     }
 
     async fn connect_tls(
@@ -1133,6 +1251,16 @@ impl Runner {
             .map_err(|_| Error::Processing("TLS : délai dépassé".into()))?
             .map_err(|e| Error::Processing(format!("TLS : {e}")))
     }
+}
+
+/// Le fichier du dossier surveillé est-il toujours celui de `expected` ?
+async fn unchanged(
+    dir: &Arc<WatchDir>,
+    entry: &inbox::Entry,
+    expected: inbox::Snapshot,
+) -> Result<bool> {
+    let (d, n) = (dir.clone(), entry.name.clone());
+    Ok(blocking(move || d.snapshot(&n)).await? == Some(expected))
 }
 
 fn json(e: serde_json::Error) -> Error {
@@ -1289,6 +1417,9 @@ struct Mail {
     date: Option<String>,
     body: String,
     attachments: Vec<(String, Vec<u8>)>,
+    /// Pièces écartées sans être proposées à l'import (message transféré, pièce insérée
+    /// d'un type inattendu) ; les petites images de signature n'en sont pas.
+    skipped: bool,
 }
 
 /// Analyse un message. `trusted` : identifiant du serveur de réception de confiance
@@ -1305,6 +1436,7 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
             date: None,
             body: String::new(),
             attachments: Vec::new(),
+            skipped: true,
         };
     };
     let from = msg
@@ -1341,10 +1473,26 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
     let date = msg
         .date()
         .map(|d| format!("{:04}-{:02}-{:02}", d.year, d.month, d.day));
-    let body = msg.body_text(0).map(|b| b.into_owned()).unwrap_or_default();
+    // Toutes les parties de texte (texte, pièce jointe, texte…), dans l'ordre (issue #194).
+    let mut body = (0..msg.text_body_count())
+        .filter_map(|i| msg.body_text(i))
+        .filter(|t| !t.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    // Partie texte vide à côté du vrai texte en HTML (issue #229).
+    if body.is_empty() {
+        body = (0..msg.html_body_count())
+            .filter_map(|i| msg.body_html(i))
+            .map(|h| mail_parser::decoders::html::html_to_text(&h))
+            .filter(|t| !t.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
     let mut attachments = Vec::new();
+    let mut skipped = false;
     for (i, part) in msg.attachments().enumerate() {
         if part.is_message() {
+            skipped = true;
             continue; // message transféré en pièce jointe : non traité
         }
         let inline = part
@@ -1363,6 +1511,7 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
             continue;
         }
         if inline && !ctype.starts_with("image/") && ctype != "application/pdf" {
+            skipped = true;
             continue;
         }
         let name = part
@@ -1378,6 +1527,7 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
         date,
         body,
         attachments,
+        skipped,
     }
 }
 

@@ -1,4 +1,6 @@
+export * from './i18n';
 export * from './api';
+export { default as Rich } from './Rich.svelte';
 export { texts } from './texts';
 export { session } from './session.svelte';
 export { catalog } from './catalog.svelte';

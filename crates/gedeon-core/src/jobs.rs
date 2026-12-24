@@ -89,6 +89,27 @@ pub async fn enqueue<'e>(
     Ok(())
 }
 
+/// Met la même tâche en file pour plusieurs documents (ceux qui existent encore).
+pub async fn enqueue_all(
+    pool: &PgPool,
+    kind: &str,
+    document_ids: &[Uuid],
+    priority: i16,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO jobs (kind, document_id, priority)
+         SELECT $1, d.id, $3 FROM documents d WHERE d.id = ANY($2)
+         ON CONFLICT (kind, document_id) WHERE status = 'queued'
+         DO UPDATE SET priority = LEAST(jobs.priority, EXCLUDED.priority)",
+    )
+    .bind(kind)
+    .bind(document_ids)
+    .bind(priority)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Réserve la prochaine tâche prête.
 pub async fn claim(pool: &PgPool) -> Result<Option<Job>> {
     Ok(sqlx::query_as::<_, Job>(

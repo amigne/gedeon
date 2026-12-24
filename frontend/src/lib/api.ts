@@ -1,3 +1,4 @@
+import { m } from './i18n';
 import { texts } from './texts';
 /** Client de l'API Gedeon. */
 
@@ -12,6 +13,8 @@ export interface User {
 	totp_enabled: boolean;
 	disabled: boolean;
 	locked: boolean;
+	/** Langue de l'interface ; `null` : celle du navigateur. */
+	language: string | null;
 	created_at: string;
 }
 
@@ -298,7 +301,8 @@ export interface DocumentDetail extends DocumentSummary {
 	shipment_id: string | null;
 	shipment: { id: string; title: string; document_date: string | null }[];
 	content: string;
-	extracted: { qr_bill?: QrBill | null; dates?: string[] };
+	/** `qr_unread` : section de paiement repérée, mais aucun QR-code lu (issue #136). */
+	extracted: { qr_bill?: QrBill | null; qr_unread?: boolean; dates?: string[] };
 	candidates: CandidatesView;
 	/** Confirmation humaine (F-64). */
 	confirmed_at: string | null;
@@ -460,18 +464,18 @@ export function query(params: Record<string, string | number | boolean | null | 
 export const statusLabels: Record<Status, string> = texts.status;
 
 export const fieldKindLabels: Record<FieldKind, string> = {
-	text: 'Texte',
-	number: 'Nombre',
-	monetary: 'Montant',
-	date: 'Date',
-	select: 'Liste de choix',
-	boolean: 'Oui / non'
+	text: m.field_kind_text(),
+	number: m.field_kind_number(),
+	monetary: m.field_kind_monetary(),
+	date: m.field_kind_date(),
+	select: m.field_kind_select(),
+	boolean: m.field_kind_boolean()
 };
 
 export const ruleKindLabels: Record<RuleKind, string> = {
-	keyword: 'Mot-clé',
-	regex: 'Expression régulière',
-	iban: 'IBAN'
+	keyword: m.rule_kind_keyword(),
+	regex: m.rule_kind_regex(),
+	iban: m.rule_kind_iban()
 };
 
 /** IBAN groupé par 4 caractères. */
@@ -479,36 +483,15 @@ export function formatIban(iban: string): string {
 	return iban.replace(/(.{4})/g, '$1 ').trim();
 }
 
-export function formatDay(iso: string | null): string {
-	if (!iso) return '';
-	const [y, m, d] = iso.split('-');
-	return `${d}.${m}.${y}`;
-}
-
-export function formatSize(bytes: number): string {
-	if (bytes < 1024) return `${bytes} o`;
-	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} Ko`;
-	return `${(bytes / 1024 / 1024).toFixed(1)} Mo`;
-}
-
 export function errorMessage(e: unknown): string {
-	return e instanceof ApiError ? e.message : 'Une erreur est survenue.';
+	return e instanceof ApiError ? e.message : m.common_error_generic();
 }
 
 export const roleLabels: Record<Role, string> = {
-	admin: 'Administrateur',
-	editor: 'Éditeur',
-	reader: 'Lecteur'
+	admin: m.role_admin(),
+	editor: m.role_editor(),
+	reader: m.role_reader()
 };
-
-export function formatDate(iso: string): string {
-	return new Date(iso).toLocaleString('fr-CH', { dateStyle: 'short', timeStyle: 'short' });
-}
-
-/** Date seule (sans l'heure) d'un horodatage, au format court suisse. */
-export function formatDateOnly(iso: string): string {
-	return new Date(iso).toLocaleDateString('fr-CH', { dateStyle: 'short' });
-}
 
 /** Échéance d'un document (F-50). */
 export interface Deadline {
@@ -534,9 +517,9 @@ export function daysUntil(day: string): number {
 
 export function dueLabel(day: string): string {
 	const n = daysUntil(day);
-	if (n === 0) return 'aujourd’hui';
-	if (n === 1) return 'demain';
-	if (n > 1) return `dans ${n} jours`;
-	if (n === -1) return 'hier';
-	return `dépassée de ${-n} jours`;
+	if (n === 0) return m.due_today();
+	if (n === 1) return m.due_tomorrow();
+	if (n > 1) return m.due_in({ n });
+	if (n === -1) return m.due_yesterday();
+	return m.due_overdue({ n: -n });
 }

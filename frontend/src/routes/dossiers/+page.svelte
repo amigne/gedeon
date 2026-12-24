@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { api, errorMessage, formatDay, query, session, type Folder, type FolderDetail } from '#lib';
+	import { api, errorMessage, formatDay, m, query, session, type Folder, type FolderDetail } from '#lib';
 
 	let canWrite = $derived(session.user?.role !== 'reader');
 	let folders = $state<Folder[]>([]);
@@ -33,11 +33,11 @@
 </script>
 
 <svelte:head>
-	<title>Dossiers · Gedeon</title>
+	<title>{m.common_page_title({ page: m.common_folders() })}</title>
 </svelte:head>
 
 <div class="toolbar">
-	<h1>Dossiers</h1>
+	<h1>{m.common_folders()}</h1>
 	<div class="row">
 		<form
 			class="row"
@@ -46,17 +46,16 @@
 				load();
 			}}
 		>
-			<input type="search" placeholder="Rechercher…" bind:value={search} />
+			<input type="search" placeholder={m.folders_search_placeholder()} bind:value={search} />
 		</form>
 		{#if canWrite}
-			<button onclick={() => (creating = !creating)}>Nouveau dossier</button>
+			<button onclick={() => (creating = !creating)}>{m.folders_new()}</button>
 		{/if}
 	</div>
 </div>
 
 <p class="muted">
-	Un dossier regroupe des documents qui vont ensemble : un envoi, un sinistre, un achat important… Un
-	document peut figurer dans plusieurs dossiers.
+	{m.folders_intro()}
 </p>
 
 {#if error}<p class="error">{error}</p>{/if}
@@ -64,23 +63,23 @@
 {#if creating}
 	<form class="card" onsubmit={create}>
 		<div class="grid2">
-			<label>Titre <input bind:value={form.title} required maxlength="300" /></label>
-			<label>Date <input type="date" bind:value={form.folder_date} /></label>
+			<label>{m.common_title()} <input bind:value={form.title} required maxlength="300" /></label>
+			<label>{m.common_date()} <input type="date" bind:value={form.folder_date} /></label>
 		</div>
-		<label>Notes <textarea rows="2" bind:value={form.notes}></textarea></label>
+		<label>{m.folders_notes()} <textarea rows="2" bind:value={form.notes}></textarea></label>
 		<div class="row">
-			<button>Créer</button>
-			<button type="button" class="secondary" onclick={() => (creating = false)}>Annuler</button>
+			<button>{m.common_create()}</button>
+			<button type="button" class="secondary" onclick={() => (creating = false)}>{m.common_cancel()}</button>
 		</div>
 	</form>
 {/if}
 
 <div class="card table-wrap">
 	{#if folders.length === 0}
-		<p class="muted">Aucun dossier.</p>
+		<p class="muted">{m.folders_empty()}</p>
 	{:else}
 		<table>
-			<thead><tr><th>Titre</th><th>Date</th><th>Documents</th></tr></thead>
+			<thead><tr><th>{m.common_title()}</th><th>{m.common_date()}</th><th>{m.common_documents()}</th></tr></thead>
 			<tbody>
 				{#each folders as f (f.id)}
 					<tr>

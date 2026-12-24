@@ -2,7 +2,7 @@
 	import '../app.css';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { api, Dialog, listQuery, saved, session, type Version } from '#lib';
+	import { api, Dialog, listQuery, m, saved, session, type Version } from '#lib';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
@@ -56,46 +56,46 @@
 		<header>
 			<nav>
 				<a class="brand" href="/">Gedeon</a>
-				<a href="/documents" class:active={page.url.pathname.startsWith('/documents')}>Documents</a>
-				<a href="/dossiers" class:active={page.url.pathname.startsWith('/dossiers')}>Dossiers</a>
+				<a href="/documents" class:active={page.url.pathname.startsWith('/documents')}>{m.common_documents()}</a>
+				<a href="/dossiers" class:active={page.url.pathname.startsWith('/dossiers')}>{m.common_folders()}</a>
 				{#each saved.pinned as s (s.id)}
-					<a href="/documents?{s.query}" class="pinned" class:active={currentList === s.query} title="Recherche enregistrée"
+					<a href="/documents?{s.query}" class="pinned" class:active={currentList === s.query} title={m.nav_saved_search()}
 						>{s.name}</a
 					>
 				{/each}
 				{#if session.user.role !== 'reader'}
 					<a href="/parametres" class:active={page.url.pathname.startsWith('/parametres')}
-						>Paramètres</a
+						>{m.nav_settings()}</a
 					>
 				{/if}
 				{#if session.user.role === 'admin'}
 					<a href="/admin/utilisateurs" class:active={page.url.pathname.startsWith('/admin/utilisateurs')}
-						>Utilisateurs</a
+						>{m.nav_users()}</a
 					>
 					<a href="/admin/journal" class:active={page.url.pathname.startsWith('/admin/journal')}
-						>Journal</a
+						>{m.nav_audit()}</a
 					>
 				{/if}
 			</nav>
 			<div class="user">
 				<a href="/compte" class:active={page.url.pathname === '/compte'}>{session.user.display_name}</a>
-				<button class="secondary small" onclick={() => session.logout()}>Déconnexion</button>
+				<button class="secondary small" onclick={() => session.logout()}>{m.nav_logout()}</button>
 			</div>
 		</header>
 		<main>
 			{@render children()}
 		</main>
 		<footer class="muted small">
-			<a href="{REPO}/blob/master/CHANGELOG.md" target="_blank" rel="noopener noreferrer" title="Journal des modifications"
+			<a href="{REPO}/blob/master/CHANGELOG.md" target="_blank" rel="noopener noreferrer" title={m.nav_changelog()}
 				>Gedeon{version ? ` ${version}` : ''}</a
 			>
-			<a href={REPO} target="_blank" rel="noopener noreferrer">Code source</a>
-			<a href="{REPO}/blob/master/LICENSE" target="_blank" rel="noopener noreferrer" title="Licence">AGPL-3.0</a>
+			<a href={REPO} target="_blank" rel="noopener noreferrer">{m.nav_source_code()}</a>
+			<a href="{REPO}/blob/master/LICENSE" target="_blank" rel="noopener noreferrer" title={m.nav_licence()}>AGPL-3.0</a>
 		</footer>
 	</div>
 	<Dialog />
 {:else}
-	<p class="loading muted">Chargement…</p>
+	<p class="loading muted">{m.common_loading()}</p>
 {/if}
 
 <style>

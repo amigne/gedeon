@@ -49,9 +49,9 @@ Il ne protège pas contre :
   jeton présenté mais inconnu du compte n'est jamais adopté : un nouveau est émis. Un
   changement ou une réinitialisation du mot de passe oublie tous les appareils connus du
   compte. Chaque verrouillage est inscrit au journal d'audit, avec l'adresse d'origine.
-- Après 5 mots de passe actuels faux (changement de mot de passe, double
+- Après 5 mots de passe actuels ou codes faux (changement de mot de passe, double
   authentification), la session est fermée : une session volée ne permet pas de
-  chercher le mot de passe.
+  chercher le mot de passe, ni le code qui désactive la double authentification.
 - Au plus 4 vérifications de mot de passe (Argon2id) simultanées : une rafale de
   connexions ne peut pas épuiser la mémoire.
 - Activation de la double authentification : la confirmation expire après 10 minutes et
@@ -130,8 +130,8 @@ Il ne protège pas contre :
   composants sous la racine) ne doit pas être un lien : il est ouvert composant par
   composant, chacun relativement au précédent et sans suivre de lien, ce qui ne laisse
   aucune fenêtre entre contrôle et ouverture ; les fichiers sont ouverts avec
-  `O_NOFOLLOW` puis contrôlés sur le descripteur ouvert (fichier régulier, taille et date
-  inchangées depuis le contrôle) ; `erreurs/` et `doublons/` sont refusés s'ils sont des
+  `O_NOFOLLOW` puis contrôlés sur le descripteur ouvert (fichier régulier, taille et dates
+  inchangées depuis le contrôle, puis de nouveau avant son retrait) ; `erreurs/` et `doublons/` sont refusés s'ils sont des
   liens ; la mise de côté n'écrase jamais un fichier (`renameat2(RENAME_NOREPLACE)`).
 
 **Envoi d'e-mails**

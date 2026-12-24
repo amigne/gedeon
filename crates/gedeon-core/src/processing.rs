@@ -143,6 +143,8 @@ impl Processor {
         let content = documents::effective_content(&self.pool, id).await?;
 
         let mut qr: Option<QrBill> = None;
+        // Section de paiement repérée, mais aucun code lu (issue #136).
+        let mut qr_unread = false;
         for (text, mime, stored, ocr) in &files {
             let pdf = match (ocr, mime.as_str()) {
                 // Rendu d'un fichier texte : aucune image où lire un QR-code.
@@ -153,14 +155,20 @@ impl Processor {
             };
             if let Some(found) = self.find_qr_bill(&doc.storage_path, pdf, text).await {
                 qr = Some(found);
+                qr_unread = false;
                 break;
             }
+            qr_unread |= qrbill::has_payment_part(text);
+        }
+        if qr_unread {
+            tracing::warn!(document = %id, "section de paiement repérée, mais aucun QR-code de facture lu");
         }
 
         let today = Utc::now().date_naive();
         let found_dates = dates::find_dates(&content, today);
         let extracted = json!({
             "qr_bill": qr,
+            "qr_unread": qr_unread,
             "dates": found_dates.iter().take(5).map(|f| f.date).collect::<Vec<_>>(),
         });
         sqlx::query(

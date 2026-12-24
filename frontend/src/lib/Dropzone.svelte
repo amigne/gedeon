@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Zone de dépôt de fichiers (glisser-déposer ou sélection), avec compte rendu.
 	import { api, errorMessage, type UploadResult } from './api';
+	import { m } from './i18n';
 
 	let { large = false, onuploaded }: { large?: boolean; onuploaded?: (r: UploadResult) => void } = $props();
 
@@ -43,7 +44,7 @@
 	class:dragging
 	class:large
 	role="region"
-	aria-label="Déposer des fichiers"
+	aria-label={m.dropzone_label()}
 	ondragover={(e) => {
 		e.preventDefault();
 		dragging = true;
@@ -52,16 +53,16 @@
 	ondrop={onDrop}
 >
 	{#if uploading}
-		<p>Envoi en cours…</p>
+		<p>{m.dropzone_uploading()}</p>
 	{:else}
 		{#if large}<p class="icon" aria-hidden="true">⇪</p>{/if}
 		<p>
-			Glissez des fichiers ici ou
-			<button class="small" class:secondary={!large} onclick={() => fileInput?.click()}>choisissez-les</button>
+			{m.dropzone_drop_or()}
+			<button class="small" class:secondary={!large} onclick={() => fileInput?.click()}>{m.dropzone_choose()}</button>
 		</p>
-		{#if large}<p class="muted hint">PDF, photos (JPEG, PNG, HEIC…), TIFF, TXT, DOCX, ODT</p>{/if}
+		{#if large}<p class="muted hint">{m.dropzone_formats()}</p>{/if}
 		<label class="inline muted">
-			<input type="checkbox" bind:checked={single} /> Regrouper tous les fichiers en un seul document
+			<input type="checkbox" bind:checked={single} /> {m.dropzone_single()}
 		</label>
 	{/if}
 	<input
@@ -80,26 +81,24 @@
 	<div class="card report">
 		{#if report.documents.length}
 			<p class="success">
-				{report.documents.length} document{report.documents.length > 1 ? 's' : ''} ajouté{report.documents.length > 1
-					? 's'
-					: ''}.
+				{m.dropzone_added({ n: report.documents.length })}
 				{#if report.documents.length === 1}
-					<a href="/documents/{report.documents[0].id}?file=unconfirmed">Classer maintenant</a>
+					<a href="/documents/{report.documents[0].id}?file=unconfirmed">{m.dropzone_file_now()}</a>
 				{:else}
-					<a href="/documents?status=unconfirmed">Voir les documents non confirmés</a>
+					<a href="/documents?status=unconfirmed">{m.dropzone_see_unconfirmed()}</a>
 				{/if}
 			</p>
 		{/if}
 		{#each report.duplicates as d (d.name)}
 			<p>
-				<strong>{d.name}</strong> existe déjà :
-				<a href="/documents/{d.document_id}">{d.title}</a>{d.in_trash ? ' (dans la corbeille)' : ''}.
+				<strong>{d.name}</strong> {m.dropzone_exists()}
+				<a href="/documents/{d.document_id}">{d.title}</a>{d.in_trash ? ` ${m.dropzone_in_trash()}` : ''}.
 			</p>
 		{/each}
 		{#each report.rejected as r (r.name)}
-			<p class="error"><strong>{r.name}</strong> : {r.reason}</p>
+			<p class="error"><strong>{r.name}</strong>{m.dropzone_after_name({ reason: r.reason })}</p>
 		{/each}
-		<button class="secondary small" onclick={() => (report = null)}>Fermer</button>
+		<button class="secondary small" onclick={() => (report = null)}>{m.common_close()}</button>
 	</div>
 {/if}
 

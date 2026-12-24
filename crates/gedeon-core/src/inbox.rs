@@ -17,13 +17,15 @@ use rustix::io::Errno;
 
 use crate::{Error, Result};
 
-/// Taille et date de modification d'un fichier régulier, pour vérifier qu'il n'a pas
-/// changé entre deux contrôles.
+/// Taille et dates (contenu, puis inode) d'un fichier régulier, pour vérifier qu'il n'a
+/// pas changé, ni été remplacé, entre deux contrôles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Snapshot {
     pub len: u64,
     pub mtime: i64,
     pub mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
 }
 
 impl Snapshot {
@@ -33,7 +35,14 @@ impl Snapshot {
             len: meta.len(),
             mtime: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
         })
+    }
+
+    /// Date d'arrivée ou de dernier changement, pour trier.
+    pub fn changed(&self) -> (i64, i64) {
+        (self.ctime, self.ctime_nsec)
     }
 
     /// Âge de la dernière modification, en secondes (négatif : date future).
@@ -400,6 +409,27 @@ mod tests {
         .unwrap();
         assert!(dir.open_file(&entry.name, entry.snapshot).is_none());
         assert!(names(&dir).is_empty());
+    }
+
+    #[test]
+    fn remplacement_de_meme_taille_et_meme_date_detecte() {
+        let root = tempfile::tempdir().unwrap();
+        let scan = root.path().join("scan");
+        std::fs::create_dir(&scan).unwrap();
+        let path = scan.join("a.pdf");
+        let date = std::time::SystemTime::UNIX_EPOCH;
+        let put = |content: &[u8]| {
+            std::fs::write(&path, content).unwrap();
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(date).unwrap();
+        };
+        put(b"%PDF a");
+        let dir = WatchDir::open(root.path(), Path::new("scan")).unwrap();
+        let before = dir.snapshot(c"a.pdf").unwrap();
+        assert_eq!(dir.snapshot(c"a.pdf"), Some(before));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        put(b"%PDF b");
+        assert_ne!(dir.snapshot(c"a.pdf"), Some(before));
     }
 
     #[test]
