@@ -157,20 +157,27 @@ pub async fn clean_partial(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+const INCOMPLETE: &str = "-incomplete.tar.zst.age";
+
 /// Renomme une archive incomplète : hors rétention, elle ne prend jamais la place d'une
-/// bonne archive. Seule la dernière est gardée.
+/// bonne archive. Seule la dernière est gardée, jusqu'à la prochaine sauvegarde réussie.
 async fn set_incomplete(dir: &Path, name: &str) -> Result<String> {
-    const SUFFIX: &str = "-incomplete.tar.zst.age";
-    let new = name.replace(".tar.zst.age", SUFFIX);
+    let new = name.replace(".tar.zst.age", INCOMPLETE);
     tokio::fs::rename(dir.join(name), dir.join(&new)).await?;
+    remove_incomplete(dir, Some(&new)).await?;
+    Ok(new)
+}
+
+async fn remove_incomplete(dir: &Path, keep: Option<&str>) -> Result<()> {
     let mut entries = tokio::fs::read_dir(dir).await?;
     while let Some(e) = entries.next_entry().await? {
-        let old = e.file_name().to_string_lossy().into_owned();
-        if old.starts_with("gedeon-") && old.ends_with(SUFFIX) && old != new {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("gedeon-") && name.ends_with(INCOMPLETE) && Some(name.as_str()) != keep
+        {
             tokio::fs::remove_file(e.path()).await?;
         }
     }
-    Ok(new)
+    Ok(())
 }
 
 /// Archives du dossier, de la plus récente à la plus ancienne.
@@ -436,6 +443,7 @@ pub async fn create(
         }
         let size = tokio::fs::metadata(&target).await?.len();
         let pruned = prune(&config.backup).await?;
+        remove_incomplete(dir, None).await?;
         Ok(Report {
             archive: target,
             size,

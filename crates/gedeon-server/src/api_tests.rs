@@ -4797,6 +4797,39 @@ async fn courriel_recu_corps_joint_au_document(pool: PgPool) {
         std::fs::read_to_string(dir.path().join("documents").join(path).join(stored)).unwrap();
     assert!(text.contains("Avant.") && text.contains("Apres."), "{text}");
 
+    // Partie texte vide, vrai texte en HTML (#229).
+    let sixth = "JVBERi0xLjQKJSBzaXhpZW1lCjEgMCBvYmo8PD4+ZW5kb2JqCnRyYWlsZXI8PD4+CiUlRU9GCg==";
+    let html = String::from_utf8(mail(
+        "HTML",
+        "@@",
+        &[("facture-aout.pdf", "application/pdf", sixth)],
+    ))
+    .unwrap();
+    let at = html.find("@@").unwrap();
+    let part = html[..at].rfind("Content-Type:").unwrap();
+    let html = format!(
+        "{}Content-Type: multipart/alternative; boundary=\"alt\"\r\n\r\n--alt\r\nContent-Type: text/plain\r\n\r\n \r\n--alt\r\nContent-Type: text/html\r\n\r\n<p>Payer le 30.</p>\r\n--alt--\r\n{}",
+        &html[..part],
+        &html[at + 2..]
+    );
+    let mut report = Report::default();
+    let r = runner
+        .import_message(&src, &settings, html.as_bytes(), &mut report)
+        .await
+        .unwrap();
+    assert_eq!(r, Received::Complete, "{:?}", report.events);
+    let (path, stored): (String, String) = sqlx::query_as(
+        "SELECT d.storage_path, f.stored_name FROM document_files f
+         JOIN documents d ON d.id = f.document_id
+         WHERE d.title = 'facture aout' AND f.original_name = 'message.txt'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let text =
+        std::fs::read_to_string(dir.path().join("documents").join(path).join(stored)).unwrap();
+    assert!(text.contains("Payer le 30."), "{text}");
+
     // Donnée refusée par la base : erreur propre au message, pas une panne (issue #150).
     let fourth = "JVBERi0xLjQKJSBxdWF0cmllbWUKMSAwIG9iajw8Pj5lbmRvYmoKdHJhaWxlcjw8Pj4KJSVFT0YK";
     let raw = mail(

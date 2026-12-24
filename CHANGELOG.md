@@ -64,7 +64,7 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - IMAP, « Supprimer le message » : un message qui n'a pas été entièrement importé est
   marqué lu et laissé dans la boîte (issue #146), de même si la pièce n'existe plus que
   dans la corbeille (issue #193) ou si le texte à conserver n'a pas été enregistré. Le
-  texte d'un message en plusieurs parties est conservé en entier (issue #194).
+  texte d'un message en plusieurs parties, ou en HTML, est conservé en entier (issues #194, #229).
 - Sauvegarde : elle échoue, avec alerte, si des fichiers de documents manquent sur le
   disque ; l'archive est gardée à part et les précédentes ne sont pas supprimées
   (issue #148).

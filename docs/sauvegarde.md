@@ -113,7 +113,7 @@ viendra avec la configuration SMTP.
 
 Si des fichiers de documents enregistrés en base sont absents du disque (volume non monté,
 fichiers effacés à la main), la sauvegarde est **en échec** : l'archive est gardée sous le
-nom `gedeon-…-incomplete.tar.zst.age` (la dernière seulement), et aucune bonne archive n'est
+nom `gedeon-…-incomplete.tar.zst.age` (la dernière seulement, jusqu'à la prochaine sauvegarde réussie), et aucune bonne archive n'est
 supprimée tant que le problème dure. Le message donne le nombre de fichiers manquants et un
 exemple.
 

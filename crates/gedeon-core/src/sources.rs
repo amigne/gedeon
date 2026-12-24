@@ -1474,11 +1474,20 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
         .date()
         .map(|d| format!("{:04}-{:02}-{:02}", d.year, d.month, d.day));
     // Toutes les parties de texte (texte, pièce jointe, texte…), dans l'ordre (issue #194).
-    let body = (0..msg.text_body_count())
+    let mut body = (0..msg.text_body_count())
         .filter_map(|i| msg.body_text(i))
         .filter(|t| !t.trim().is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
+    // Partie texte vide à côté du vrai texte en HTML (issue #229).
+    if body.is_empty() {
+        body = (0..msg.html_body_count())
+            .filter_map(|i| msg.body_html(i))
+            .map(|h| mail_parser::decoders::html::html_to_text(&h))
+            .filter(|t| !t.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
     let mut attachments = Vec::new();
     let mut skipped = false;
     for (i, part) in msg.attachments().enumerate() {
