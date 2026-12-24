@@ -39,6 +39,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   précédente (issue #231).
 - Dossier surveillé : un fichier que Gedeon ne peut pas lire met la source en erreur au lieu
   d'être ignoré en silence. Un fichier daté dans le futur est importé (issue #168).
+- Dossier surveillé en lecture seule : tous les fichiers sont importés, 100 par relève, et
+  non plus seulement les 100 plus récents. L'erreur indique combien attendent encore
+  (issue #232).
 
 ## [0.0.6] - 2026-12-24
 

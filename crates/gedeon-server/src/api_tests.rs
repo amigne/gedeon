@@ -11410,3 +11410,54 @@ async fn dossier_surveille_date_future_et_illisible(pool: PgPool) {
     assert!(error.contains("prive.txt"), "{error}");
     assert!(locked.exists());
 }
+
+/// Dossier en lecture seule : tous les fichiers sont importés, 100 par relève, au lieu des
+/// 100 plus récents à chaque fois ; l'erreur dit qu'il en reste (#232).
+#[sqlx::test(migrations = "../../migrations")]
+async fn dossier_surveille_en_lecture_seule(pool: PgPool) {
+    use std::os::unix::fs::PermissionsExt;
+    let (data, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (id, runner) = folder_source(&pool, data.path(), root.path()).await;
+    let scan = root.path().join("scan");
+    for i in 0..105 {
+        write_dated(
+            &scan.join(format!("lettre-{i}.txt")),
+            &format!("Lettre {i}."),
+            -60,
+        );
+    }
+    let chmod = |mode| {
+        std::fs::set_permissions(&scan, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    chmod(0o500);
+    runner.run_due().await.unwrap();
+    assert_eq!(table_count(&pool, "documents").await, 100);
+    let error = |pool: PgPool| async move {
+        gedeon_core::sources::get(&pool, id)
+            .await
+            .unwrap()
+            .last_error
+            .unwrap_or_default()
+    };
+    let e = error(pool.clone()).await;
+    assert!(e.contains("non retiré du dossier"), "{e}");
+    assert!(e.contains("5 élément(s) en attente"), "{e}");
+
+    gedeon_core::sources::request_run(&pool, id).await.unwrap();
+    runner.run_due().await.unwrap();
+    assert_eq!(table_count(&pool, "documents").await, 105);
+    assert!(!error(pool.clone()).await.is_empty());
+
+    // Droits rétablis : le dossier se vide en deux relèves.
+    chmod(0o700);
+    for _ in 0..2 {
+        gedeon_core::sources::request_run(&pool, id).await.unwrap();
+        runner.run_due().await.unwrap();
+    }
+    assert_eq!(error(pool.clone()).await, "");
+    let left: Vec<_> = std::fs::read_dir(&scan)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["doublons"]);
+}
