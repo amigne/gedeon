@@ -11990,3 +11990,90 @@ async fn purge_automatique_passe_les_documents_disparus(pool: PgPool) {
     assert_eq!(purged, 2);
     assert_eq!(table_count(&pool, "documents").await, 0);
 }
+
+/// Fusion : les relectures par l'IA prêtes à valider sont reprises par la cible ; une
+/// relecture en cours fait attendre (#214).
+#[sqlx::test(migrations = "../../migrations")]
+async fn fusion_garde_les_relectures_a_valider(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let texts = [("a", "a1\u{c}a2"), ("b", "b1\u{c}b2"), ("d", "d1")];
+    let ids = docs_with_text(&pool, &mut c, &texts).await;
+    let mut rereads = Vec::new();
+    for ((id, (name, text)), page) in ids.iter().zip(texts).zip([1, 2, 1]) {
+        let file: uuid::Uuid = sqlx::query_scalar(
+            "UPDATE document_files SET text_content = $2, page_count = $3
+             WHERE document_id = $1::uuid RETURNING id",
+        )
+        .bind(id)
+        .bind(text)
+        .bind(i32::try_from(text.split('\u{c}').count()).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let p = json!({ "number": page, "file_id": file, "page": page });
+        let mut done = p.clone();
+        done["text"] = json!(format!("{name} relu"));
+        let rid: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO ai_rereads (id, document_id, status, pages, result, cost_micros)
+             VALUES (gen_random_uuid(), $1::uuid, 'ready', $2, $3, 10) RETURNING id",
+        )
+        .bind(id)
+        .bind(json!([p]))
+        .bind(json!([done]))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        rereads.push(rid);
+    }
+    let merge = format!("/documents/{}/merge", ids[0]);
+    let sources = json!({ "source_ids": [ids[1], ids[2]] });
+
+    // Relecture en cours pour une source : fusion refusée, rien n'est modifié.
+    let status = "UPDATE ai_rereads SET status = $2 WHERE id = $1";
+    for s in ["queued", "ready"] {
+        sqlx::query(status)
+            .bind(rereads[2])
+            .bind(s)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r = c.post(&merge, sources.clone()).await;
+        if s == "queued" {
+            assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+            assert_eq!(table_count(&pool, "documents").await, 3);
+        } else {
+            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        }
+    }
+
+    // Une seule relecture à valider, pages numérotées dans le document réuni.
+    let path = format!("/documents/{}/reread", ids[0]);
+    let latest = c.get(&path).await.body["latest"].clone();
+    assert_eq!(latest["status"], "ready");
+    assert_eq!(latest["cost_micros"], 30);
+    let numbers = |key: &str| -> Vec<u64> {
+        let pages = latest[key].as_array().unwrap();
+        pages
+            .iter()
+            .map(|p| p["number"].as_u64().unwrap())
+            .collect()
+    };
+    assert_eq!(numbers("pages"), [1, 4, 5]);
+    assert_eq!(numbers("result"), [1, 4, 5]);
+    let r = c
+        .post(
+            &format!("{path}/{}/apply", latest["id"].as_str().unwrap()),
+            json!({}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["pages"], json!([1, 4, 5]));
+    let d = c.get(&format!("/documents/{}", ids[0])).await;
+    let content = d.body["content"].as_str().unwrap();
+    for t in ["a relu", "a2", "b1", "b relu", "d relu"] {
+        assert!(content.contains(t), "{t} : {content}");
+    }
+}

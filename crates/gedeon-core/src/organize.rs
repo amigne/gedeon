@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::ai::reread;
 use crate::documents::{self, Incoming, IngestOptions, Update};
 use crate::extract::Tools;
 use crate::folders;
@@ -420,10 +421,12 @@ async fn merge_locked(
         .execute(&mut **tx)
         .await?;
     let target_doc = documents::Locked::read(tx, target).await?;
+    reread::none_running(tx, target, &sources).await?;
     let mut docs = Vec::with_capacity(sources.len());
     for (id, copies) in merged {
         let d = documents::Locked::read(tx, id).await?;
-        documents::append_copies(
+        let before = reread::page_total(tx, target).await?;
+        let files = documents::append_copies(
             tx,
             storage,
             (target, rel_dir),
@@ -432,6 +435,7 @@ async fn merge_locked(
             placed,
         )
         .await?;
+        reread::hand_over(tx, (id, target), &files, before).await?;
         docs.push(d);
     }
 
