@@ -1487,7 +1487,7 @@ async fn attach(
         let stored = storage::stored_name(position, &f.original_name, &f.kind.ext);
         let size = i64::try_from(f.staged.size).unwrap_or(i64::MAX);
         let sha = f.staged.sha256;
-        storage.commit(f.staged, rel_dir, &stored).await?;
+        let stored = storage.commit(f.staged, rel_dir, &stored).await?;
         placed.push(stored.clone());
         sqlx::query(
             "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
@@ -1609,43 +1609,61 @@ pub async fn add_files(
     }
     let accepted = screen(pool, files, allow_duplicates, &mut out).await?;
     if !accepted.is_empty() {
-        let next = doc.files.iter().map(|f| f.position + 1).max().unwrap_or(0);
-        let mut tx = pool.begin().await?;
         let mut placed = Vec::new();
-        let first = usize::try_from(next).unwrap_or(0);
-        if let Err(e) = attach(
-            &mut tx,
-            storage,
-            id,
-            &doc.storage_path,
-            first,
-            accepted,
-            &mut placed,
-        )
-        .await
-        {
-            drop(tx);
+        if let Err(e) = append(pool, storage, &doc, accepted, &mut placed).await {
             for name in placed {
                 storage.remove_file(&doc.storage_path, &name).await?;
             }
             return Err(e);
         }
-        sqlx::query("UPDATE documents SET updated_at = now() WHERE id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        jobs::enqueue(
-            &mut *tx,
-            jobs::PROCESS_DOCUMENT,
-            id,
-            jobs::PRIORITY_INTERACTIVE,
-        )
-        .await?;
-        tx.commit().await?;
         sync_metadata(pool, storage, id).await?;
     }
     out.document = Some(get(pool, id).await?);
     Ok(out)
+}
+
+/// Ajoute les fichiers à la suite de ceux du document. Celui-ci est verrouillé avant le
+/// choix des positions et des noms : deux ajouts simultanés se suivent (issue #212).
+async fn append(
+    pool: &PgPool,
+    storage: &Storage,
+    doc: &Detail,
+    files: Vec<Accepted>,
+    placed: &mut Vec<String>,
+) -> Result<()> {
+    let id = doc.summary.id;
+    let mut tx = pool.begin().await?;
+    Locked::read(&mut tx, id).await?;
+    let next: i32 = sqlx::query_scalar(
+        "SELECT coalesce(max(position) + 1, 0) FROM document_files WHERE document_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let first = usize::try_from(next).unwrap_or(0);
+    attach(
+        &mut tx,
+        storage,
+        id,
+        &doc.storage_path,
+        first,
+        files,
+        placed,
+    )
+    .await?;
+    sqlx::query("UPDATE documents SET updated_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    jobs::enqueue(
+        &mut *tx,
+        jobs::PROCESS_DOCUMENT,
+        id,
+        jobs::PRIORITY_INTERACTIVE,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Retire un fichier d'un document (au moins un fichier doit rester).

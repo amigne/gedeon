@@ -2572,7 +2572,18 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
     put("copie.txt", b"Lettre de la commune.");
     put("page.html", b"<html><script>alert(1)</script></html>");
     put(".cache", b"ignored");
-    std::fs::write(scan.join("en-cours.pdf"), b"%PDF-1.4 en cours").unwrap(); // trop récent
+    // Fichier en cours d'écriture pendant toute la relève, quelle que soit sa durée.
+    let writing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let writer = {
+        let (path, writing) = (scan.join("en-cours.pdf"), writing.clone());
+        std::fs::write(&path, b"%PDF-1.4 en cours").unwrap();
+        std::thread::spawn(move || {
+            while writing.load(std::sync::atomic::Ordering::Relaxed) {
+                std::fs::write(&path, b"%PDF-1.4 en cours").unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })
+    };
     // Lien symbolique vers un fichier hors du dossier : jamais suivi, laissé en place.
     std::fs::write(inbox.path().join("secret.txt"), b"Hors du dossier.").unwrap();
     std::os::unix::fs::symlink(inbox.path().join("secret.txt"), scan.join("lien.txt")).unwrap();
@@ -2591,6 +2602,8 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
         1,
         "la source IMAP désactivée n'est pas relevée"
     );
+    writing.store(false, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
     let src = c.get("/sources").await;
     let folder = src
         .body
@@ -10989,4 +11002,71 @@ async fn fichier_abime_jamais_copie(pool: PgPool) {
     }
     assert_eq!(files_on_disk(dir.path()), before);
     assert_eq!(c.get("/documents").await.body["total"], 3);
+}
+
+/// Ajouts simultanés de fichiers de même nom : chacun a sa position et son fichier
+/// (issue #212).
+#[sqlx::test(migrations = "../../migrations")]
+async fn ajouts_simultanes_de_fichiers(pool: PgPool) {
+    use gedeon_core::documents::{self, Incoming};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let r = c.upload("/documents", &[("a.pdf", PDF)], &[]).await;
+    let id = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let uid: uuid::Uuid = id.parse().unwrap();
+
+    let mut tasks = Vec::new();
+    for i in 0..4 {
+        let (pool, storage) = (pool.clone(), storage.clone());
+        tasks.push(tokio::spawn(async move {
+            let staged = storage
+                .stage_bytes(format!("%PDF-1.4 {i}").as_bytes(), 1024)
+                .await
+                .unwrap();
+            let files = vec![Incoming::new("page.pdf", staged)];
+            documents::add_files(&pool, &storage, uid, files, false).await
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    let d = c.get(&format!("/documents/{id}")).await.body;
+    let files = d["files"].as_array().unwrap();
+    let positions: Vec<i64> = files
+        .iter()
+        .map(|f| f["position"].as_i64().unwrap())
+        .collect();
+    assert_eq!(positions, [0, 1, 2, 3, 4]);
+    let mut contents = std::collections::HashSet::new();
+    for f in files {
+        let name = f["stored_name"].as_str().unwrap();
+        let path = files_on_disk(dir.path())
+            .into_iter()
+            .find(|p| p.ends_with(name))
+            .unwrap();
+        contents.insert(std::fs::read(dir.path().join(path)).unwrap());
+    }
+    assert_eq!(contents.len(), 5);
+
+    // Document jeté pendant l'ajout : refusé, aucun fichier laissé.
+    let staged = storage.stage_bytes(b"%PDF-1.4 x", 1024).await.unwrap();
+    let before = files_on_disk(dir.path())
+        .into_iter()
+        .filter(|f| f.starts_with("documents"))
+        .count();
+    let (p, s) = (pool.clone(), storage.clone());
+    let r = pendant_une_modification(
+        &pool,
+        &id,
+        "UPDATE documents SET deleted_at = now() WHERE id = $1::uuid",
+        async move {
+            documents::add_files(&p, &s, uid, vec![Incoming::new("x.pdf", staged)], false).await
+        },
+    )
+    .await;
+    assert!(r.is_err());
+    assert_eq!(files_on_disk(dir.path()).len(), before);
 }

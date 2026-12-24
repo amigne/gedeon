@@ -20,6 +20,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   d'être copié avec une nouvelle empreinte (issue #215).
 - `metadata.json` : deux écritures simultanées pour un même document n'échouent plus, et
   le fichier décrit toujours le dernier état (issue #179).
+- Ajouts simultanés de fichiers au même document : tous sont gardés, à la suite, même
+  s'ils portent le même nom (issue #212).
 
 ## [0.0.6] - 2026-12-24
 

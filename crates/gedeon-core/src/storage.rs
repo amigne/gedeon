@@ -268,23 +268,49 @@ impl Storage {
         up.finish().await
     }
 
-    /// Place un fichier téléversé dans le dossier du document.
-    pub async fn commit(&self, staged: StagedFile, rel_dir: &str, stored_name: &str) -> Result<()> {
-        let dest = self.file_path(rel_dir, stored_name)?;
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).await?;
+    /// Place un fichier téléversé dans le dossier du document, sans jamais écraser un
+    /// fichier existant : si le nom est pris, un numéro est ajouté. Retourne le nom
+    /// donné.
+    pub async fn commit(
+        &self,
+        mut staged: StagedFile,
+        rel_dir: &str,
+        stored_name: &str,
+    ) -> Result<String> {
+        let (stem, ext) = stored_name.rsplit_once('.').unwrap_or((stored_name, ""));
+        for n in 1..=50 {
+            let name = match n {
+                1 => stored_name.to_owned(),
+                _ if ext.is_empty() => format!("{stem}-{n}"),
+                _ => format!("{stem}-{n}.{ext}"),
+            };
+            let dest = self.file_path(rel_dir, &name)?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).await?;
+            }
+            // Nom réservé par un fichier vide (création exclusive), puis remplacé : un
+            // renommage seul écraserait un fichier créé entre-temps.
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+            if let Err(e) = fs::rename(&staged.path, &dest).await {
+                let _ = fs::remove_file(&dest).await;
+                return Err(e.into());
+            }
+            // Placé : rien à supprimer à la destruction.
+            staged.path = PathBuf::new();
+            return Ok(name);
         }
-        if fs::try_exists(&dest).await? {
-            staged.discard().await;
-            return Err(Error::Conflict(format!(
-                "le fichier {stored_name} existe déjà"
-            )));
-        }
-        let mut staged = staged;
-        fs::rename(&staged.path, &dest).await?;
-        // Placé : rien à supprimer à la destruction.
-        staged.path = PathBuf::new();
-        Ok(())
+        Err(Error::Conflict(format!(
+            "le fichier {stored_name} existe déjà"
+        )))
     }
 
     /// Écrit `metadata.json` de façon atomique (fichier temporaire puis renommage). Le nom
@@ -712,6 +738,12 @@ mod tests {
         );
         s.commit(staged, "2026/12/abc", "01-a.pdf").await.unwrap();
         assert!(dir.path().join("documents/2026/12/abc/01-a.pdf").exists());
+        // Nom déjà pris : rien n'est écrasé.
+        let other = s.stage_bytes(b"%PDF-1.4 autre", 1024).await.unwrap();
+        let name = s.commit(other, "2026/12/abc", "01-a.pdf").await.unwrap();
+        assert_eq!(name, "01-a-2.pdf");
+        let kept = std::fs::read(dir.path().join("documents/2026/12/abc/01-a.pdf")).unwrap();
+        assert_eq!(kept, b"%PDF-1.4 contenu");
         s.write_metadata("2026/12/abc", &serde_json::json!({"titre": "x"}))
             .await
             .unwrap();
