@@ -4,10 +4,13 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
-## [Non publié]
+## [0.0.6] - 2026-12-24
 
 ### Remarques de mise à jour
 
+- Une sauvegarde est maintenant en échec si des fichiers de documents manquent sur le
+  disque. Si cela arrive après la mise à jour, l'alerte signale un problème qui existait
+  déjà : voir `docs/sauvegarde.md`.
 - QR-factures numérisées déjà traitées : leur code n'est pas relu tout seul. Pour un
   document, « Relancer le traitement » sur sa fiche. Pour toutes les factures sans code
   lu, sans refaire l'OCR, une fois Gedeon à jour :
