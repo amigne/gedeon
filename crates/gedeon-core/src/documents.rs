@@ -2610,13 +2610,33 @@ pub async fn sync_metadata(pool: &PgPool, storage: &Storage, id: Uuid) -> Result
     storage.write_metadata(&rel, &meta).await
 }
 
-/// Réécrit `metadata.json` pour tous les documents touchés par un changement
-/// du catalogue (renommage d'une catégorie, d'une étiquette…).
+/// Au-delà, les documents touchés par un changement du catalogue sont mis à jour par le
+/// worker plutôt que pendant la requête (issue #158).
+const SYNC_NOW: usize = 50;
+
+/// Met à jour l'index et `metadata.json` des documents touchés par un changement du
+/// catalogue (renommage d'une catégorie, d'une étiquette…) : tout de suite s'il y en a
+/// peu, sinon par une tâche du worker pour chacun. Un document qui échoue est repris par
+/// le worker, sans faire échouer le changement, déjà enregistré.
 pub async fn sync_metadata_where(pool: &PgPool, storage: &Storage, ids: &[Uuid]) -> Result<()> {
-    for id in ids {
-        sync_metadata(pool, storage, *id).await?;
+    let mut later = Vec::new();
+    if ids.len() > SYNC_NOW {
+        later.extend_from_slice(ids);
+    } else {
+        for id in ids {
+            match sync_metadata(pool, storage, *id).await {
+                Ok(()) | Err(Error::NotFound) => {}
+                Err(e) => {
+                    tracing::warn!(document = %id, erreur = %e, "metadata.json repris plus tard");
+                    later.push(*id);
+                }
+            }
+        }
     }
-    Ok(())
+    if later.is_empty() {
+        return Ok(());
+    }
+    jobs::enqueue_all(pool, jobs::SYNC_METADATA, &later, jobs::PRIORITY_FOLLOW_UP).await
 }
 
 #[cfg(test)]
