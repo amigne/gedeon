@@ -17,13 +17,15 @@ use rustix::io::Errno;
 
 use crate::{Error, Result};
 
-/// Taille et date de modification d'un fichier régulier, pour vérifier qu'il n'a pas
-/// changé entre deux contrôles.
+/// Taille et dates (contenu, puis inode) d'un fichier régulier, pour vérifier qu'il n'a
+/// pas changé, ni été remplacé, entre deux contrôles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Snapshot {
     pub len: u64,
     pub mtime: i64,
     pub mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
 }
 
 impl Snapshot {
@@ -33,6 +35,8 @@ impl Snapshot {
             len: meta.len(),
             mtime: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
         })
     }
 

@@ -791,6 +791,11 @@ impl Runner {
                     continue;
                 }
             };
+            // Écriture reprise pendant la copie : copie abandonnée, prochaine relève.
+            if !unchanged(&dir, &entry, now).await? {
+                staged.discard().await;
+                continue;
+            }
             let outcome = self
                 .integrate(
                     src,
@@ -803,6 +808,15 @@ impl Runner {
                     "",
                 )
                 .await?;
+            // Modifié ou remplacé depuis la copie : le fichier en place n'est pas celui
+            // qui a été traité, il reste pour la prochaine relève (issue #147).
+            if !unchanged(&dir, &entry, now).await? {
+                report.record(outcome);
+                report.event(format!(
+                    "{name} : modifié pendant l'import, laissé dans le dossier"
+                ));
+                continue;
+            }
             match outcome {
                 Outcome::Imported(_) => {
                     report.imported += 1;
@@ -1133,6 +1147,16 @@ impl Runner {
             .map_err(|_| Error::Processing("TLS : délai dépassé".into()))?
             .map_err(|e| Error::Processing(format!("TLS : {e}")))
     }
+}
+
+/// Le fichier du dossier surveillé est-il toujours celui de `expected` ?
+async fn unchanged(
+    dir: &Arc<WatchDir>,
+    entry: &inbox::Entry,
+    expected: inbox::Snapshot,
+) -> Result<bool> {
+    let (d, n) = (dir.clone(), entry.name.clone());
+    Ok(blocking(move || d.snapshot(&n)).await? == Some(expected))
 }
 
 fn json(e: serde_json::Error) -> Error {
