@@ -125,6 +125,7 @@ pub async fn split(
         return Err(documents::altered(&file.original_name));
     }
     let work = storage.work_dir().await?;
+    let mut created = Vec::new();
     let result = async {
         let pages = match file.page_count {
             Some(n) => usize::try_from(n).unwrap_or(0),
@@ -148,7 +149,6 @@ pub async fn split(
                 .fetch_one(pool)
                 .await?;
         let n = parts.len();
-        let mut created = Vec::with_capacity(n);
         for (i, (part, (a, b))) in parts.iter().zip(&ranges).enumerate() {
             let pages = if a == b {
                 format!("page-{a}")
@@ -173,21 +173,45 @@ pub async fn split(
                 .await?,
             );
         }
-        Ok::<_, Error>(created)
+        // Les morceaux d'un même scan forment un envoi (celui de l'original s'il en a un).
+        match doc.shipment_id {
+            Some(_) => shipments::join(pool, storage, id, &created).await?,
+            None => {
+                shipments::group(pool, storage, &created).await?;
+            }
+        }
+        documents::trash(pool, storage, id).await
     }
     .await;
     storage.remove_work_dir(&work).await;
-    let created = result?;
-
-    // Les morceaux d'un même scan forment un envoi (celui de l'original s'il en a un).
-    match doc.shipment_id {
-        Some(_) => shipments::join(pool, storage, id, &created).await?,
-        None => {
-            shipments::group(pool, storage, &created).await?;
+    if let Err(e) = result {
+        // Tout ou rien : les morceaux déjà créés sont effacés (issue #182).
+        if original_kept(pool, id, &e).await {
+            for part in created {
+                documents::discard_created(pool, storage, part).await;
+            }
+            let _ = shipments::cleanup(pool, storage).await;
         }
+        return Err(e);
     }
-    documents::trash(pool, storage, id).await?;
     Ok(SplitResult { documents: created })
+}
+
+/// Après une découpe en échec : l'original est-il resté tel quel ? Non s'il est parti à la
+/// corbeille avant l'erreur, s'il n'existe plus, ou si la base ne répond pas : les morceaux
+/// sont alors gardés.
+async fn original_kept(pool: &PgPool, id: Uuid, e: &Error) -> bool {
+    let trashed: std::result::Result<Option<bool>, _> =
+        sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM documents WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await;
+    match trashed {
+        Ok(Some(false)) => true,
+        // Mis à la corbeille par quelqu'un d'autre (autre découpe simultanée…).
+        Ok(Some(true)) => matches!(e, Error::NotFound),
+        Ok(None) | Err(_) => false,
+    }
 }
 
 /// Pages relues d'un morceau (`a` à `b`, base 1), renumérotées à partir de 1.

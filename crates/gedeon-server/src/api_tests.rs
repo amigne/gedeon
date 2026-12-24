@@ -11886,3 +11886,107 @@ async fn detachement_en_echec_sans_copie(pool: PgPool) {
             .unwrap();
     assert_eq!(files, [1, 1]);
 }
+
+/// Découpe ou dépôt en échec : ni morceau ni fichier laissés (#182).
+#[sqlx::test(migrations = "../../migrations")]
+async fn decoupe_et_depot_en_echec_sans_reste(pool: PgPool) {
+    use gedeon_core::organize;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let r = c.upload("/documents", &[("scan.pdf", PDF)], &[]).await;
+    let id: uuid::Uuid = r.body["documents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    sqlx::query("UPDATE document_files SET page_count = 3")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    gedeon_core::extract::testing::fake_pdf_tools(bin.path());
+    let mut tools =
+        gedeon_core::extract::Tools::new(&gedeon_core::config::ProcessingConfig::default())
+            .unwrap();
+    tools.fake_tools = Some(bin.path().to_owned());
+    let req = organize::SplitRequest {
+        after_pages: vec![1, 2],
+    };
+    let before = files_on_disk(dir.path());
+
+    // Troisième morceau refusé à la mise en file, puis original impossible à écarter.
+    for trigger in [
+        "CREATE TRIGGER refuse BEFORE INSERT ON jobs FOR EACH ROW
+           WHEN (NEW.kind = 'process_document') EXECUTE FUNCTION refuse()",
+        "CREATE TRIGGER refuse BEFORE UPDATE ON documents FOR EACH ROW
+           WHEN (NEW.deleted_at IS NOT NULL) EXECUTE FUNCTION refuse()",
+    ] {
+        sqlx::raw_sql(
+            "CREATE OR REPLACE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN
+                 IF TG_TABLE_NAME = 'documents' OR (SELECT count(*) FROM documents) >= 4 THEN
+                   RAISE EXCEPTION 'refusé' USING ERRCODE = '22000';
+                 END IF;
+                 RETURN NEW;
+               END $$",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(trigger).execute(&pool).await.unwrap();
+        let r = organize::split(&pool, &storage, &tools, id, &req, None).await;
+        assert!(r.is_err(), "{trigger}");
+        assert_eq!(table_count(&pool, "documents").await, 1, "{trigger}");
+        assert_eq!(files_on_disk(dir.path()), before, "{trigger}");
+        sqlx::raw_sql("DROP FUNCTION refuse CASCADE")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    // Sans panne : trois morceaux, original à la corbeille.
+    let out = organize::split(&pool, &storage, &tools, id, &req, None)
+        .await
+        .unwrap();
+    assert_eq!(out.documents.len(), 3);
+    assert_eq!(table_count(&pool, "documents").await, 4);
+}
+
+/// La purge automatique passe un document supprimé entre-temps (#182).
+#[sqlx::test(migrations = "../../migrations")]
+async fn purge_automatique_passe_les_documents_disparus(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    c.upload(
+        "/documents",
+        &[
+            ("a.txt", b"Premier texte"),
+            ("b.txt", b"Autre texte"),
+            ("c.txt", b"Dernier texte"),
+        ],
+        &[],
+    )
+    .await;
+    // Le document « b » disparaît pendant la purge du premier.
+    sqlx::raw_sql(
+        "UPDATE documents SET deleted_at = now() - interval '90 days';
+         CREATE FUNCTION disparait() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN DELETE FROM documents WHERE title = 'b'; RETURN NULL; END $$;
+         CREATE TRIGGER disparait AFTER DELETE ON documents
+           FOR EACH ROW WHEN (OLD.title = 'a') EXECUTE FUNCTION disparait();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let purged = gedeon_core::documents::purge_expired(&pool, &storage, 30)
+        .await
+        .unwrap();
+    assert_eq!(purged, 2);
+    assert_eq!(table_count(&pool, "documents").await, 0);
+}

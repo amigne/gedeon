@@ -1566,33 +1566,41 @@ pub async fn ingest_with_companions(
     });
     let title = given.unwrap_or_else(|| crate::titles::default_title(&accepted[0].original_name));
 
-    let mut tx = pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO documents (id, title, storage_path, source, created_by, created_at, updated_at,
-                                title_source)
-         VALUES ($1, $2, $3, $4, $5, $6, $6, $7)",
-    )
-    .bind(id)
-    .bind(&title)
-    .bind(&rel_dir)
-    .bind(opts.source)
-    .bind(opts.created_by)
-    .bind(now)
-    .bind(title_source.as_str())
-    .execute(&mut *tx)
-    .await?;
-    let mut placed = Vec::new();
-    let result = attach(&mut tx, storage, id, &rel_dir, 0, accepted, &mut placed).await;
-    match result {
-        Ok(()) => {
-            jobs::enqueue(&mut *tx, jobs::PROCESS_DOCUMENT, id, opts.priority).await?;
-            tx.commit().await?
-        }
-        Err(e) => {
-            drop(tx);
+    let created = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO documents (id, title, storage_path, source, created_by, created_at,
+                                    updated_at, title_source)
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $7)",
+        )
+        .bind(id)
+        .bind(&title)
+        .bind(&rel_dir)
+        .bind(opts.source)
+        .bind(opts.created_by)
+        .bind(now)
+        .bind(title_source.as_str())
+        .execute(&mut *tx)
+        .await?;
+        attach(&mut tx, storage, id, &rel_dir, 0, accepted, &mut Vec::new()).await?;
+        jobs::enqueue(&mut *tx, jobs::PROCESS_DOCUMENT, id, opts.priority).await?;
+        tx.commit().await?;
+        Ok::<_, Error>(())
+    }
+    .await;
+    if let Err(e) = created {
+        // Aucun fichier orphelin (issue #182), sauf si la base connaît le document
+        // (validation dont la réponse s'est perdue) ou ne répond pas.
+        let known = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM documents WHERE id = $1)")
+            .bind(id)
+            .fetch_one(pool)
+            .await;
+        if matches!(known, Ok(false)) {
             storage.remove_document_dir(&rel_dir).await?;
-            return Err(e);
+        } else {
+            tracing::warn!(document = %id, "fichiers d'un dépôt en échec laissés sur le disque");
         }
+        return Err(e);
     }
     sync_metadata(pool, storage, id).await?;
     out.document = Some(get(pool, id).await?);
@@ -2512,22 +2520,14 @@ pub async fn sweep_purged(pool: &PgPool, storage: &Storage) -> Result<u64> {
     Ok(settled)
 }
 
-/// Vide la corbeille : purge tous les documents qui s'y trouvent. Un document restauré
-/// entre-temps est épargné. Retourne le nombre de documents supprimés.
+/// Vide la corbeille : purge tous les documents qui s'y trouvent. Retourne le nombre de
+/// documents supprimés.
 pub async fn empty_trash(pool: &PgPool, storage: &Storage) -> Result<u64> {
     let ids: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM documents WHERE deleted_at IS NOT NULL")
             .fetch_all(pool)
             .await?;
-    let mut purged = 0;
-    for id in ids {
-        match purge(pool, storage, id).await {
-            Ok(()) => purged += 1,
-            Err(Error::NotFound) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(purged)
+    purge_all(pool, storage, &ids).await
 }
 
 /// Purge les documents restés dans la corbeille plus de `days` jours.
@@ -2536,10 +2536,20 @@ pub async fn purge_expired(pool: &PgPool, storage: &Storage, days: i64) -> Resul
         .bind(Utc::now() - Duration::days(days.max(1)))
         .fetch_all(pool)
         .await?;
-    for id in &ids {
-        purge(pool, storage, *id).await?;
+    purge_all(pool, storage, &ids).await
+}
+
+/// Purge ces documents ; ceux restaurés ou supprimés entre-temps sont passés (issue #182).
+async fn purge_all(pool: &PgPool, storage: &Storage, ids: &[Uuid]) -> Result<u64> {
+    let mut purged = 0;
+    for id in ids {
+        match purge(pool, storage, *id).await {
+            Ok(()) => purged += 1,
+            Err(Error::NotFound) => {}
+            Err(e) => return Err(e),
+        }
     }
-    Ok(ids.len() as u64)
+    Ok(purged)
 }
 
 /// Fait attendre l'indexation des documents, pas les recherches. Si une indexation dure
