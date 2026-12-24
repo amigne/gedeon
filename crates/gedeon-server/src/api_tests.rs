@@ -11149,3 +11149,55 @@ async fn fusion_pendant_une_modification(pool: PgPool) {
     assert!(names.iter().any(|f| f.ends_with("02-b.png")), "{names:?}");
     assert!(!names.iter().any(|f| f.contains(&ids[1])), "{names:?}");
 }
+
+/// Worker tué à chaque sauvegarde : échec enregistré, puis alerte de retard même si aucune
+/// sauvegarde n'a jamais réussi (issue #171).
+#[sqlx::test(migrations = "../../migrations")]
+async fn sauvegarde_interrompue_ou_jamais_reussie(pool: PgPool) {
+    use gedeon_core::{alerts, backup};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path().join("data"));
+    storage.init().await.unwrap();
+    // Aucun horaire : seules les demandes explicites lancent une sauvegarde.
+    let config = backup_config(
+        &dir.path().join("data"),
+        &dir.path().join("backups"),
+        &backup::generate_key().public_key,
+        &gedeon_core::crypto::SecretBox::generate_base64(),
+    );
+    let run = || backup::run_if_due(&pool, &storage, &config, None, "0.0.0");
+    let keys = || async {
+        let mut k: Vec<String> = alerts::current(&pool, true)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| i.key)
+            .collect();
+        k.sort();
+        k
+    };
+    // Jamais tentée : rien à signaler.
+    assert!(keys().await.is_empty());
+
+    // Tentative en cours quand le worker est tué, trois jours plus tôt.
+    sqlx::query(
+        "UPDATE backup_state SET last_run_at = now() - interval '3 days',
+             first_run_at = now() - interval '3 days', running_since = now() - interval '3 days'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(keys().await, ["backup:stale"]);
+    assert!(run().await.unwrap().is_none());
+    let st = backup::state(&pool).await.unwrap();
+    assert!(st.last_error.unwrap().contains("interrompue"));
+    assert!(st.running_since.is_none());
+    assert_eq!(keys().await, ["backup:failed", "backup:stale"]);
+
+    // Sauvegarde réussie : plus rien à signaler.
+    backup::request_run(&pool).await.unwrap();
+    assert!(run().await.unwrap().is_some());
+    let st = backup::state(&pool).await.unwrap();
+    assert!(st.running_since.is_none() && st.last_error.is_none());
+    assert!(keys().await.is_empty());
+}

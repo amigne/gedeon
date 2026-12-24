@@ -47,16 +47,20 @@ pub async fn current(pool: &PgPool, backup_enabled: bool) -> Result<Vec<Incident
                 ),
             });
         }
-        if let Some(ok) = st.last_ok_at
-            && Utc::now() - ok > BACKUP_STALE
-        {
+        // Jamais réussie : le délai court depuis la première tentative (issue #171).
+        let since = st.last_ok_at.or(st.first_run_at);
+        if since.is_some_and(|t| Utc::now() - t > BACKUP_STALE) {
+            let day = |t: DateTime<Utc>| t.format("%Y-%m-%d %H:%M UTC").to_string();
             out.push(Incident {
                 key: "backup:stale".into(),
                 subject: "Aucune sauvegarde réussie depuis plus de deux jours".into(),
-                detail: format!(
-                    "Dernière sauvegarde réussie : {}.",
-                    ok.format("%Y-%m-%d %H:%M UTC")
-                ),
+                detail: match st.last_ok_at {
+                    Some(ok) => format!("Dernière sauvegarde réussie : {}.", day(ok)),
+                    None => format!(
+                        "Aucune sauvegarde n'a encore réussi (première tentative : {}).",
+                        st.first_run_at.map(day).unwrap_or_default()
+                    ),
+                },
             });
         }
     }

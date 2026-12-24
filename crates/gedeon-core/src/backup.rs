@@ -654,11 +654,16 @@ pub struct State {
     pub last_error: Option<String>,
     pub last_archive: Option<String>,
     pub last_size: Option<i64>,
+    /// Tentative commencée et pas terminée.
+    pub running_since: Option<DateTime<Utc>>,
+    /// Première tentative.
+    pub first_run_at: Option<DateTime<Utc>>,
 }
 
 pub async fn state(pool: &PgPool) -> Result<State> {
     Ok(sqlx::query_as::<_, State>(
-        "SELECT run_requested, last_run_at, last_ok_at, last_error, last_archive, last_size
+        "SELECT run_requested, last_run_at, last_ok_at, last_error, last_archive, last_size,
+                running_since, first_run_at
          FROM backup_state",
     )
     .fetch_one(pool)
@@ -685,6 +690,38 @@ pub fn last_slot(now: DateTime<chrono::Local>, at: NaiveTime) -> Option<DateTime
     Some(slot.with_timezone(&Utc))
 }
 
+/// Tentative commencée et jamais terminée (worker tué, machine arrêtée) : enregistrée comme
+/// un échec, donc signalée (issue #171). Pas de nouvel essai avant l'échéance suivante :
+/// une sauvegarde qui épuise la mémoire ferait redémarrer le worker en boucle. Retourne
+/// vrai si une tentative interrompue a été constatée.
+async fn close_interrupted(pool: &PgPool, started: DateTime<Utc>) -> Result<bool> {
+    let mut lock = pool.acquire().await?;
+    // Verrou pris : une sauvegarde est réellement en cours ailleurs.
+    let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(LOCK_KEY)
+        .fetch_one(&mut *lock)
+        .await?;
+    if !free {
+        return Ok(false);
+    }
+    let done = sqlx::query(
+        "UPDATE backup_state SET running_since = NULL, last_error = $2 WHERE running_since = $1",
+    )
+    .bind(started)
+    .bind(format!(
+        "sauvegarde commencée le {} et interrompue avant la fin (worker arrêté : mémoire \
+         insuffisante, redémarrage ?). Relancez-la depuis Paramètres, Sauvegardes",
+        started.format("%Y-%m-%d %H:%M UTC")
+    ))
+    .execute(&mut *lock)
+    .await;
+    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(LOCK_KEY)
+        .execute(&mut *lock)
+        .await;
+    Ok(done?.rows_affected() > 0)
+}
+
 /// Lance la sauvegarde si elle est demandée ou si l'horaire est passé depuis la
 /// dernière tentative. Appelé périodiquement par le worker.
 pub async fn run_if_due(
@@ -695,6 +732,11 @@ pub async fn run_if_due(
     version: &str,
 ) -> Result<Option<Report>> {
     let st = state(pool).await?;
+    if let Some(started) = st.running_since
+        && close_interrupted(pool, started).await?
+    {
+        tracing::error!(debut = %started, "sauvegarde interrompue avant la fin");
+    }
     let schedule = config.backup.schedule()?;
     let due_by_schedule = match (
         schedule,
@@ -706,13 +748,17 @@ pub async fn run_if_due(
     if !st.run_requested && !due_by_schedule {
         return Ok(None);
     }
-    sqlx::query("UPDATE backup_state SET run_requested = false, last_run_at = now()")
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE backup_state SET run_requested = false, last_run_at = now(),
+             running_since = now(), first_run_at = coalesce(first_run_at, now())",
+    )
+    .execute(pool)
+    .await?;
     match create(pool, storage, config, config_file, version).await {
         Ok(report) => {
             sqlx::query(
                 "UPDATE backup_state SET last_ok_at = now(), last_error = NULL,
+                 running_since = NULL,
                  last_archive = $1, last_size = $2",
             )
             .bind(
@@ -727,7 +773,7 @@ pub async fn run_if_due(
             Ok(Some(report))
         }
         Err(e) => {
-            sqlx::query("UPDATE backup_state SET last_error = $1")
+            sqlx::query("UPDATE backup_state SET last_error = $1, running_since = NULL")
                 .bind(e.to_string())
                 .execute(pool)
                 .await?;
