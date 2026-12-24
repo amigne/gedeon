@@ -444,6 +444,15 @@ pub async fn create(
         let size = tokio::fs::metadata(&target).await?.len();
         let pruned = prune(&config.backup).await?;
         remove_incomplete(dir, None).await?;
+        // Planifiée ou lancée à la main : l'empreinte est toujours journalisée (issue #172).
+        tracing::info!(
+            archive = %target.display(),
+            octets = size,
+            documents,
+            supprimees = pruned.len(),
+            sha256 = %written.sha256,
+            "sauvegarde terminée"
+        );
         Ok(Report {
             archive: target,
             size,

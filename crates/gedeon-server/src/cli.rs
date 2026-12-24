@@ -248,6 +248,32 @@ pub fn run_backup(cmd: BackupCommand) -> anyhow::Result<()> {
     }
 }
 
+/// Compte rendu de `gedeon backup`. L'empreinte se compare à celle qu'affiche
+/// `gedeon restore` : un conteneur `run --rm` ne laisse pas de journal (issue #172).
+pub fn backup_summary(r: &gedeon_core::backup::Report) -> String {
+    use std::fmt::Write;
+    let mut out = format!(
+        "Sauvegarde créée : {} ({} octets, {} documents, {} fichiers).\n\
+         Empreinte SHA-256 : {}\n",
+        r.archive.display(),
+        r.size,
+        r.documents,
+        r.files_archived,
+        r.sha256
+    );
+    if r.files_vanished > 0 {
+        let _ = writeln!(
+            out,
+            "{} fichiers ont disparu pendant la sauvegarde (purge simultanée).",
+            r.files_vanished
+        );
+    }
+    for name in &r.pruned {
+        let _ = writeln!(out, "Rétention : {name} supprimée.");
+    }
+    out
+}
+
 fn keygen(output: Option<&Path>) -> anyhow::Result<()> {
     use gedeon_core::backup;
     let key = backup::generate_key();
@@ -297,6 +323,22 @@ fn write_private(path: &Path, data: &[u8]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sauvegarde_manuelle_affiche_l_empreinte() {
+        let report = gedeon_core::backup::Report {
+            archive: "/backups/gedeon-20261224-030000.tar.zst.age".into(),
+            size: 1234,
+            documents: 2,
+            files_archived: 3,
+            files_vanished: 0,
+            pruned: vec!["gedeon-20261201-030000.tar.zst.age".into()],
+            sha256: "ab".repeat(32),
+        };
+        let text = backup_summary(&report);
+        assert!(text.contains(&report.sha256), "{text}");
+        assert!(text.contains("gedeon-20261201-030000.tar.zst.age supprimée"));
+    }
 
     #[test]
     fn cle_privee_en_mode_600_sans_ecraser() {

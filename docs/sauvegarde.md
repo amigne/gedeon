@@ -188,6 +188,8 @@ dossier de données sans documents. Elle n'écrase jamais de données existantes
    docker compose logs worker | grep "sauvegarde terminée"
    ```
 
+   Une sauvegarde lancée à la main affiche la sienne à la fin.
+
    Pour pouvoir la comparer après un sinistre, notez-la hors du serveur et du disque de
    sauvegarde (gestionnaire de mots de passe, avec la clé privée), ou calculez-la au moment
    où vous copiez l'archive ailleurs (`sha256sum gedeon-….tar.zst.age`).

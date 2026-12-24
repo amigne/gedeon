@@ -27,6 +27,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Sauvegarde : une sauvegarde interrompue par un arrêt brutal du worker est signalée comme
   un échec, et l'alerte « aucune sauvegarde réussie depuis plus de deux jours » part aussi
   si aucune n'a jamais réussi (issue #171).
+- `gedeon backup` lancé à la main affiche et journalise l'empreinte SHA-256 de l'archive,
+  comme la sauvegarde planifiée (issue #172).
 
 ## [0.0.6] - 2026-12-24
 
