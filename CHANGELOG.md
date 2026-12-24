@@ -29,6 +29,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   si aucune n'a jamais réussi (issue #171).
 - `gedeon backup` lancé à la main affiche et journalise l'empreinte SHA-256 de l'archive,
   comme la sauvegarde planifiée (issue #172).
+- Nouveau traitement d'un fichier : l'ancienne version OCR n'est supprimée qu'une fois la
+  nouvelle enregistrée. Un arrêt entre les deux ne fait plus signaler un faux fichier
+  manquant par la sauvegarde (issue #205).
 
 ## [0.0.6] - 2026-12-24
 
