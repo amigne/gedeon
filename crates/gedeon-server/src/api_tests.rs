@@ -11575,3 +11575,73 @@ async fn imap_messages_en_erreur_ne_bloquent_pas_les_suivants(pool: PgPool) {
     // Les messages en erreur restent non lus, pour un nouvel essai.
     assert_eq!(imap.unseen().len(), 100);
 }
+
+/// Message en erreur, puis panne de la source : deux incidents distincts (#204).
+#[sqlx::test(migrations = "../../migrations")]
+async fn panne_de_source_signalee_malgre_un_message_en_erreur(pool: PgPool) {
+    use gedeon_core::sources;
+    let data = tempfile::tempdir().unwrap();
+    let imap = gedeon_core::mail::testing::FakeImap::start().await;
+    let (id, runner) = imap_source(&pool, data.path(), &imap).await;
+    refuse_failing_files(&pool).await;
+    imap.put(1, &plain_mail("ami@example.org", "Panne", "Bonjour."));
+    let run = || async {
+        sources::request_run(&pool, id).await.unwrap();
+        runner.run_due().await.unwrap();
+        sources::get(&pool, id).await.unwrap()
+    };
+    let age = || async {
+        sqlx::query(
+            "UPDATE sources SET last_ok_at = last_ok_at - interval '2 hours',
+                    item_error_since = item_error_since - interval '2 hours'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    let keys = || async {
+        let all = gedeon_core::alerts::current(&pool, false).await.unwrap();
+        all.into_iter().map(|i| i.key).collect::<Vec<_>>()
+    };
+    let (outage, item) = (format!("source:{id}"), format!("source-items:{id}"));
+
+    let src = run().await;
+    assert!(src.last_error.unwrap().contains("message 1 non importé"));
+    assert!(src.last_ok_at.is_some(), "la relève elle-même a réussi");
+    assert!(keys().await.is_empty(), "erreur trop récente");
+    // Relève peu fréquente : l'ancienneté de la dernière réussite n'en fait pas une panne.
+    age().await;
+    assert_eq!(keys().await, std::slice::from_ref(&item));
+    run().await;
+    assert_eq!(keys().await, std::slice::from_ref(&item));
+
+    // Le serveur ne répond plus.
+    drop(imap);
+    let src = run().await;
+    assert!(!src.last_error.unwrap().contains("message 1"));
+    age().await;
+    assert_eq!(keys().await, [outage, item]);
+
+    // Retour à la normale : plus rien.
+    let back = gedeon_core::mail::testing::FakeImap::start().await;
+    sqlx::query("UPDATE sources SET settings = jsonb_set(settings, '{port}', to_jsonb($1))")
+        .bind(i32::from(back.port))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let config = gedeon_core::config::SourcesConfig {
+        imap_ca_file: Some(back.ca_file.clone()),
+        ..Default::default()
+    };
+    let runner = sources::Runner::new(
+        pool.clone(),
+        gedeon_core::storage::Storage::new(data.path()),
+        gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        config,
+        1024 * 1024,
+    );
+    sources::request_run(&pool, id).await.unwrap();
+    runner.run_due().await.unwrap();
+    assert_eq!(sources::get(&pool, id).await.unwrap().last_error, None);
+    assert!(keys().await.is_empty());
+}

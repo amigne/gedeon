@@ -16,7 +16,8 @@ use crate::{Error, Result};
 
 /// Sauvegarde sans réussite depuis plus de ce délai : alerte.
 const BACKUP_STALE: chrono::Duration = chrono::Duration::hours(48);
-/// Source en échec depuis plus de ce délai (sans relève réussie) : alerte.
+/// Source en échec depuis plus de ce délai (sans relève réussie), ou élément en échec
+/// depuis plus de ce délai : alerte.
 const SOURCE_FAILING: chrono::Duration = chrono::Duration::hours(1);
 
 /// Incident en cours.
@@ -83,6 +84,29 @@ pub async fn current(pool: &PgPool, backup_enabled: bool) -> Result<Vec<Incident
                 clip_line(&name),
                 ok.map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
                     .unwrap_or_else(|| "aucune".into()),
+                clip(&err)
+            ),
+        });
+    }
+    // Fichier ou message en échec répété, alors que la source répond : incident à part, pour
+    // qu'une vraie panne ensuite soit signalée (issue #204).
+    let items: Vec<(Uuid, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id, name, item_error, item_error_since FROM sources
+         WHERE enabled AND item_error IS NOT NULL AND item_error_since < now() - $1::interval
+         ORDER BY lower(name)",
+    )
+    .bind(SOURCE_FAILING)
+    .fetch_all(pool)
+    .await?;
+    for (id, name, err, since) in items {
+        out.push(Incident {
+            key: format!("source-items:{id}"),
+            subject: format!("Source « {} » : élément non importé", clip_line(&name)),
+            detail: format!(
+                "La source « {} » est relevée, mais au moins un fichier ou un message ne \
+                 peut pas être importé ou retiré, depuis le {}.\n\nErreur : {}",
+                clip_line(&name),
+                since.format("%Y-%m-%d %H:%M UTC"),
                 clip(&err)
             ),
         });
