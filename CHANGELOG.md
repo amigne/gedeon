@@ -22,6 +22,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   le fichier décrit toujours le dernier état (issue #179).
 - Ajouts simultanés de fichiers au même document : tous sont gardés, à la suite, même
   s'ils portent le même nom (issue #212).
+- Fusion : elle s'applique en entier ou pas du tout. Si un fichier est ajouté à l'un des
+  documents pendant la fusion, elle est refusée au lieu de le perdre (issue #211).
 
 ## [0.0.6] - 2026-12-24
 

@@ -11070,3 +11070,82 @@ async fn ajouts_simultanes_de_fichiers(pool: PgPool) {
     assert!(r.is_err());
     assert_eq!(files_on_disk(dir.path()).len(), before);
 }
+
+/// Fusion pendant une modification : un fichier ajouté à la source n'est pas perdu, des
+/// notes saisies dans la cible sont gardées (issue #211).
+#[sqlx::test(migrations = "../../migrations")]
+async fn fusion_pendant_une_modification(pool: PgPool) {
+    use gedeon_core::organize;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let r = c
+        .upload("/documents", &[("a.pdf", PDF), ("b.png", PNG)], &[])
+        .await;
+    let ids: Vec<String> = (0..2)
+        .map(|i| r.body["documents"][i]["id"].as_str().unwrap().to_owned())
+        .collect();
+    let (target, source): (uuid::Uuid, uuid::Uuid) =
+        (ids[0].parse().unwrap(), ids[1].parse().unwrap());
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{}", ids[1]),
+            Some(json!({ "notes": "Au dos" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let before = files_on_disk(dir.path());
+
+    let (p, s) = (pool.clone(), storage.clone());
+    let r = pendant_une_modification(
+        &pool,
+        &ids[1],
+        "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
+             mime_type, size, sha256)
+         SELECT gen_random_uuid(), document_id, 1, 'ajout.pdf', '02-ajout.pdf', mime_type, size, sha256
+         FROM document_files WHERE document_id = $1::uuid",
+        async move { organize::merge(&p, &s, target, &[source]).await },
+    )
+    .await;
+    assert!(
+        matches!(&r, Err(gedeon_core::Error::Conflict(m)) if m.contains("recommencez")),
+        "{:?}",
+        r.err()
+    );
+    // Rien n'a changé, ni en base ni sur le disque.
+    assert_eq!(files_on_disk(dir.path()), before);
+    let files: Vec<i64> = sqlx::query_scalar(
+        "SELECT count(*) FROM document_files GROUP BY document_id ORDER BY document_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(files, [1, 2]);
+    sqlx::query("DELETE FROM document_files WHERE stored_name = '02-ajout.pdf'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (p, s) = (pool.clone(), storage.clone());
+    let d = pendant_une_modification(
+        &pool,
+        &ids[0],
+        "UPDATE documents SET notes = 'note voisine' WHERE id = $1::uuid",
+        async move { organize::merge(&p, &s, target, &[source]).await },
+    )
+    .await
+    .unwrap();
+    assert!(
+        d.notes.starts_with("note voisine") && d.notes.contains("Au dos"),
+        "{}",
+        d.notes
+    );
+    assert_eq!(d.files.len(), 2);
+    let names: Vec<String> = files_on_disk(dir.path());
+    assert!(names.iter().any(|f| f.ends_with("02-b.png")), "{names:?}");
+    assert!(!names.iter().any(|f| f.contains(&ids[1])), "{names:?}");
+}
