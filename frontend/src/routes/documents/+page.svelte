@@ -509,7 +509,9 @@
 	let bulkEmpty = $derived(Object.values(bulk).every((v) => v === ''));
 
 	async function applyBulk() {
-		const body: Record<string, unknown> = { ids: [...selected] };
+		// Sélection figée : les cases cochées pendant l'attente ne sont pas concernées (issue #199).
+		const chosen = [...selected];
+		const body: Record<string, unknown> = { ids: chosen };
 		if (bulk.category) body.category_id = bulk.category === NONE ? null : bulk.category;
 		if (bulk.correspondent) body.correspondent_id = bulk.correspondent === NONE ? null : bulk.correspondent;
 		if (bulk.addTag) body.add_tag_ids = [bulk.addTag];
@@ -524,13 +526,13 @@
 			// Valider : après les modifications, les valeurs retenues deviennent finales.
 			if (validate) {
 				const failed = new Set(bulkReport.errors.map((e) => e.id));
-				const ids = [...selected].filter((i) => !failed.has(i));
+				const ids = chosen.filter((i) => !failed.has(i));
 				const r = await api.post<{ confirmed: number; errors: BulkResult['errors'] }>('/documents/confirm', { ids });
 				bulkReport = { updated: Math.max(bulkReport.updated, r.confirmed), errors: [...bulkReport.errors, ...r.errors] };
 			}
 			bulk = { category: NO_CHANGE, correspondent: NO_CHANGE, addTag: '', removeTag: '', status: '', folder: '' };
-			selected.clear();
-			for (const e of bulkReport.errors) selected.add(e.id);
+			const kept = new Set(bulkReport.errors.map((e) => e.id));
+			for (const i of chosen) if (!kept.has(i)) selected.delete(i);
 			await load();
 		} catch (e) {
 			error = errorMessage(e);
