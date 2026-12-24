@@ -799,10 +799,7 @@ impl Runner {
             let outcome = self
                 .integrate(
                     src,
-                    Incoming {
-                        original_name: name.clone(),
-                        staged,
-                    },
+                    Incoming::new(name.clone(), staged),
                     Vec::new(),
                     "folder",
                     "",
@@ -1048,19 +1045,16 @@ impl Runner {
                 && body_joined(body_placement(attached_count), index)
                 && b.len() as u64 <= self.max_file_bytes
             {
-                companions.push(Incoming {
-                    original_name: BODY_FILE_NAME.into(),
-                    staged: self.storage.stage_bytes(b, self.max_file_bytes).await?,
-                });
+                companions.push(Incoming::new(
+                    BODY_FILE_NAME,
+                    self.storage.stage_bytes(b, self.max_file_bytes).await?,
+                ));
             }
             let joined = !companions.is_empty();
             let outcome = self
                 .integrate(
                     src,
-                    Incoming {
-                        original_name: name,
-                        staged,
-                    },
+                    Incoming::new(name, staged),
                     companions,
                     "email",
                     &notes,
@@ -1082,10 +1076,7 @@ impl Runner {
                 let outcome = self
                     .integrate(
                         src,
-                        Incoming {
-                            original_name: format!("{title}.txt"),
-                            staged,
-                        },
+                        Incoming::new(format!("{title}.txt"), staged),
                         Vec::new(),
                         "email",
                         &notes,

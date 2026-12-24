@@ -1254,6 +1254,69 @@ pub async fn list_meaning(pool: &PgPool, f: &ListFilter, v: &QueryVector) -> Res
 pub struct Incoming {
     pub original_name: String,
     pub staged: StagedFile,
+    /// Fichier déjà enregistré dans Gedeon (copie) : type repris, sans nouveau contrôle.
+    kind: Option<Kind>,
+    /// Texte déjà extrait ou importé, et pages relues par l'IA, à reporter sur la copie.
+    text: String,
+    reread: Value,
+}
+
+/// Type d'un fichier enregistré.
+#[derive(Debug)]
+struct Kind {
+    mime: String,
+    ext: String,
+    charset: Option<String>,
+}
+
+impl Incoming {
+    /// Fichier nouveau : son type sera contrôlé.
+    pub fn new(original_name: impl Into<String>, staged: StagedFile) -> Self {
+        Self {
+            original_name: original_name.into(),
+            staged,
+            kind: None,
+            text: String::new(),
+            reread: serde_json::json!({}),
+        }
+    }
+
+    /// Pages déjà relues par l'IA, par numéro de page.
+    pub fn with_reread(mut self, reread: Value) -> Self {
+        self.reread = reread;
+        self
+    }
+
+    /// Copie d'un fichier d'un document, avec son texte et ses pages relues (issue #157).
+    pub async fn copy_of(
+        pool: &PgPool,
+        storage: &Storage,
+        storage_path: &str,
+        file: &DocumentFile,
+    ) -> Result<Self> {
+        let path = storage.file_path(storage_path, &file.stored_name)?;
+        let (text, reread): (String, Value) =
+            sqlx::query_as("SELECT text_content, reread FROM document_files WHERE id = $1")
+                .bind(file.id)
+                .fetch_optional(pool)
+                .await?
+                .ok_or(Error::NotFound)?;
+        Ok(Self {
+            original_name: file.original_name.clone(),
+            staged: storage.stage_copy(&path).await?,
+            kind: Some(Kind {
+                mime: file.mime_type.clone(),
+                ext: file
+                    .stored_name
+                    .rsplit_once('.')
+                    .map_or("bin", |(_, e)| e)
+                    .to_owned(),
+                charset: file.charset.clone(),
+            }),
+            text,
+            reread,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1293,18 +1356,9 @@ pub struct IngestOptions<'a> {
 struct Accepted {
     original_name: String,
     staged: StagedFile,
-    mime: &'static str,
-    ext: &'static str,
-}
-
-impl Accepted {
-    /// Encodage à enregistrer : fichiers texte seulement.
-    fn charset(&self) -> Option<&'static str> {
-        (self.mime == "text/plain")
-            .then_some(self.staged.text)
-            .flatten()
-            .map(crate::plaintext::Charset::name)
-    }
+    kind: Kind,
+    text: String,
+    reread: Value,
 }
 
 /// Contrôle type et doublons ; retourne les fichiers acceptés.
@@ -1317,6 +1371,18 @@ async fn screen(
     let mut accepted = Vec::new();
     let mut seen: Vec<[u8; 32]> = Vec::new();
     for f in files {
+        // Copie d'un fichier déjà enregistré : acceptée telle quelle. Un nouveau contrôle
+        // pourrait la refuser, et la fusion perdrait le fichier (issue #142).
+        if let Some(kind) = f.kind {
+            accepted.push(Accepted {
+                original_name: f.original_name,
+                staged: f.staged,
+                kind,
+                text: f.text,
+                reread: f.reread,
+            });
+            continue;
+        }
         let Some((mime, ext)) =
             storage::detect_mime(&f.staged.head, f.staged.text, &f.original_name)
         else {
@@ -1372,11 +1438,21 @@ async fn screen(
             }
             seen.push(f.staged.sha256);
         }
+        // Encodage à enregistrer : fichiers texte seulement.
+        let charset = (mime == "text/plain")
+            .then_some(f.staged.text)
+            .flatten()
+            .map(|c| crate::plaintext::Charset::name(c).to_owned());
         accepted.push(Accepted {
             original_name: f.original_name,
             staged: f.staged,
-            mime,
-            ext,
+            kind: Kind {
+                mime: mime.to_owned(),
+                ext: ext.to_owned(),
+                charset,
+            },
+            text: f.text,
+            reread: f.reread,
         });
     }
     Ok(accepted)
@@ -1394,26 +1470,27 @@ async fn attach(
 ) -> Result<()> {
     for (i, f) in files.into_iter().enumerate() {
         let position = first_position + i;
-        let stored = storage::stored_name(position, &f.original_name, f.ext);
+        let stored = storage::stored_name(position, &f.original_name, &f.kind.ext);
         let size = i64::try_from(f.staged.size).unwrap_or(i64::MAX);
         let sha = f.staged.sha256;
-        let charset = f.charset();
         storage.commit(f.staged, rel_dir, &stored).await?;
         placed.push(stored.clone());
         sqlx::query(
             "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
-                                         mime_type, size, sha256, charset)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                                         mime_type, size, sha256, charset, text_content, reread)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(Uuid::now_v7())
         .bind(document_id)
         .bind(i32::try_from(position).unwrap_or(i32::MAX))
         .bind(f.original_name.chars().take(255).collect::<String>())
         .bind(&stored)
-        .bind(f.mime)
+        .bind(&f.kind.mime)
         .bind(size)
         .bind(sha.as_slice())
-        .bind(charset)
+        .bind(&f.kind.charset)
+        .bind(&f.text)
+        .bind(&f.reread)
         .execute(&mut **tx)
         .await?;
     }

@@ -179,10 +179,7 @@ async fn read_form(s: &AppState, mut mp: Multipart) -> ApiResult<UploadForm> {
                         other => other.into(),
                     })?;
                 }
-                form.files.push(Incoming {
-                    original_name: name,
-                    staged: up.finish().await?,
-                });
+                form.files.push(Incoming::new(name, up.finish().await?));
             }
             Some("title") => form.title = Some(field.text().await.map_err(bad)?),
             Some("mode") => form.single = field.text().await.map_err(bad)? == "single",
