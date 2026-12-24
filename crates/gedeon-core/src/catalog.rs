@@ -961,11 +961,17 @@ pub async fn merge_tags(pool: &PgPool, source: Uuid, target: Uuid) -> Result<Tag
     .bind(target)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE document_candidates SET tag_id = $2 WHERE tag_id = $1")
-        .bind(source)
-        .bind(target)
-        .execute(&mut *tx)
-        .await?;
+    // Un refus de l'étiquette source ne dit rien de la cible : il disparaît avec elle
+    // (issue #155).
+    sqlx::query(
+        "UPDATE document_candidates SET tag_id = $2
+         WHERE tag_id = $1 AND value IS DISTINCT FROM 'false'::jsonb",
+    )
+    .bind(source)
+    .bind(target)
+    .execute(&mut *tx)
+    .await?;
+    crate::sampling::replace_tag(&mut tx, source, target).await?;
     sqlx::query("DELETE FROM tags WHERE id = $1")
         .bind(source)
         .execute(&mut *tx)
