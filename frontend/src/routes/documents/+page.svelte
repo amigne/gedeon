@@ -202,9 +202,21 @@
 	}
 
 	async function emptyTrash() {
+		// Toute la corbeille est vidée, même si la liste affichée est filtrée : le nombre
+		// annoncé est celui de la corbeille entière.
+		let total: number;
+		try {
+			total = (await api.get<DocumentPage>(`/documents${query({ trash: true, limit: 1 })}`)).total;
+		} catch (e) {
+			error = errorMessage(e);
+			return;
+		}
 		const ok = await ask({
 			title: m.docs_empty_trash_title(),
-			message: m.docs_empty_trash_message({ n: textTotal }),
+			message:
+				total === textTotal
+					? m.docs_empty_trash_message({ n: total })
+					: m.docs_empty_trash_message_all({ n: total, shown: textTotal }),
 			confirmLabel: m.docs_empty_trash(),
 			danger: true
 		});
