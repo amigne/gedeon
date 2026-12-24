@@ -11461,3 +11461,76 @@ async fn dossier_surveille_en_lecture_seule(pool: PgPool) {
         .collect();
     assert_eq!(left, ["doublons"]);
 }
+
+/// Boîte IMAP relevée sur le faux serveur `imap` ; messages acceptés de `example.org`,
+/// marqués lus une fois traités.
+async fn imap_source(
+    pool: &PgPool,
+    data: &std::path::Path,
+    imap: &gedeon_core::mail::testing::FakeImap,
+) -> (uuid::Uuid, gedeon_core::sources::Runner) {
+    use gedeon_core::sources::{self, Runner, SourceInput, SourceKind};
+    let secrets = gedeon_core::crypto::SecretBox::from_bytes([7; 32]);
+    let storage = gedeon_core::storage::Storage::new(data);
+    storage.init().await.unwrap();
+    let src = sources::create(
+        pool,
+        &secrets,
+        &SourceInput {
+            kind: SourceKind::Imap,
+            name: "Courriel".into(),
+            enabled: true,
+            settings: json!({ "host": "localhost", "port": imap.port, "username": "ged",
+                              "allowed_senders": ["@example.org"], "after": "mark_read",
+                              "keep_body": true }),
+            password: Some("x".into()),
+            tag_ids: vec![],
+            interval_secs: None,
+            trusted_authserv_id: None,
+            require_authenticated_sender: false,
+        },
+    )
+    .await
+    .unwrap();
+    let config = gedeon_core::config::SourcesConfig {
+        imap_ca_file: Some(imap.ca_file.clone()),
+        ..Default::default()
+    };
+    let runner = Runner::new(pool.clone(), storage, secrets, config, 1024 * 1024);
+    (src.id, runner)
+}
+
+fn plain_mail(from: &str, subject: &str, body: &str) -> String {
+    format!(
+        "From: {from}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n"
+    )
+}
+
+/// Objet contenant un caractère nul : le rapport est enregistré et le message importé (#170).
+#[sqlx::test(migrations = "../../migrations")]
+async fn imap_objet_avec_caractere_nul(pool: PgPool) {
+    let data = tempfile::tempdir().unwrap();
+    let imap = gedeon_core::mail::testing::FakeImap::start().await;
+    let (id, runner) = imap_source(&pool, data.path(), &imap).await;
+    let subject = "=?utf-8?Q?Of=00fre?=";
+    imap.put(1, &plain_mail("pub@example.com", subject, "Publicité."));
+    imap.put(2, &plain_mail("ami@example.org", subject, "Bonjour."));
+    assert_eq!(runner.run_due().await.unwrap(), 1);
+    let src = gedeon_core::sources::get(&pool, id).await.unwrap();
+    assert_eq!(src.last_error, None);
+    assert_eq!(src.last_report["ignored"], 1, "{}", src.last_report);
+    assert_eq!(src.last_report["imported"], 1);
+    assert!(
+        src.last_report["events"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("Offre")
+    );
+    let notes: String = sqlx::query_scalar("SELECT notes FROM documents")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(notes.ends_with("Objet : Offre"), "{notes}");
+    assert!(imap.unseen().is_empty());
+}

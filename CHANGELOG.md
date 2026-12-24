@@ -42,6 +42,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Dossier surveillé en lecture seule : tous les fichiers sont importés, 100 par relève, et
   non plus seulement les 100 plus récents. L'erreur indique combien attendent encore
   (issue #232).
+- Boîte IMAP : un objet de message contenant un caractère nul ne fait plus perdre le
+  rapport de relève (issue #170).
 
 ## [0.0.6] - 2026-12-24
 
