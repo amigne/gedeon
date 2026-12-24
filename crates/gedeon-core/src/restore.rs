@@ -592,6 +592,12 @@ pub async fn restore(
     ensure_empty(pool, data_dir).await?;
     ensure_free(opts.key_out.as_ref())?;
     ensure_free(opts.config_out.as_ref())?;
+    // Écriture essayée maintenant : après la validation de l'import, il serait trop tard
+    // (issue #149).
+    for out in [&opts.key_out, &opts.config_out].into_iter().flatten() {
+        write_private(out, b"")?;
+        std::fs::remove_file(out)?;
+    }
     let work = storage.work_dir().await?;
     let db_dir = work.join("db");
     let result = async {

@@ -150,7 +150,8 @@ dossier de données sans documents. Elle n'écrase jamais de données existantes
    ```
 
 2. Copiez l'archive et la clé privée dans un dossier temporaire, par exemple `./restore/`,
-   lisible par l'utilisateur des conteneurs.
+   lisible **et accessible en écriture** par l'utilisateur des conteneurs (`--key-out` y
+   écrit la clé maîtresse ; la commande le vérifie avant de commencer).
 
 3. Restaurez :
 
