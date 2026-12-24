@@ -176,6 +176,7 @@ pub struct Report {
 
 impl Report {
     fn fail(&mut self, text: String) {
+        let text = without_nul(&text);
         tracing::warn!(erreur = %text, "relève : élément non importé");
         self.failed.get_or_insert_with(|| text.clone());
         self.event(text);
@@ -183,7 +184,7 @@ impl Report {
 
     fn event(&mut self, text: impl Into<String>) {
         if self.events.len() < 50 {
-            self.events.push(text.into());
+            self.events.push(without_nul(&text.into()));
         }
     }
 
@@ -673,7 +674,10 @@ impl Runner {
                 .rows_affected()
                     > 0;
                 if claimed {
-                    self.run_and_record(&src).await?;
+                    // Rapport non enregistré : les autres sources sont relevées quand même.
+                    if let Err(e) = self.run_and_record(&src).await {
+                        tracing::error!(source = %src.name, erreur = %e, "relève non enregistrée");
+                    }
                 }
                 Ok(claimed)
             })
@@ -725,7 +729,7 @@ impl Runner {
                 .await?;
             }
             Err(e) => {
-                let msg: String = e.to_string().chars().take(500).collect();
+                let msg: String = without_nul(&e.to_string()).chars().take(500).collect();
                 tracing::warn!(source = %src.name, erreur = %msg, "échec de la relève");
                 sqlx::query("UPDATE sources SET last_error = $2 WHERE id = $1")
                     .bind(src.id)
@@ -1500,6 +1504,12 @@ fn sender_allowed(sender: &str, allowed: &[String]) -> bool {
 }
 
 /// Nom de fichier sûr (sans séparateur ni caractère de contrôle).
+/// Un caractère nul (possible dans un objet encodé) est refusé par la base, en texte comme
+/// en JSON : le rapport entier serait perdu (issue #170).
+fn without_nul(text: &str) -> String {
+    text.replace('\0', "")
+}
+
 fn safe_name(name: &str, fallback: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -1580,9 +1590,7 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
             require,
         )
     };
-    let subject: String = msg
-        .subject()
-        .unwrap_or("(sans objet)")
+    let subject: String = without_nul(msg.subject().unwrap_or("(sans objet)"))
         .chars()
         .take(300)
         .collect();
