@@ -5,11 +5,9 @@ name: Wiki
 # première page créée à la main (sans elle, le dépôt du wiki n'existe pas).
 on:
   push:
+    # Sans filtre sur les fichiers : `master` n'avance qu'à chaque version, et une
+    # publication manquée est rattrapée par la suivante. Sans changement, rien n'est écrit.
     branches: [master]
-    paths:
-      - "docs/users/**"
-      - scripts/docs-users.py
-      - .github/workflows/wiki.yml
   workflow_dispatch:
 
 permissions:
