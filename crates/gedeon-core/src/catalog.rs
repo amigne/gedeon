@@ -131,7 +131,14 @@ pub fn validate_value(field: &Field, value: &Value) -> Result<Value> {
     }
     match field.kind {
         FieldKind::Text => {
-            let s = value.as_str().ok_or_else(|| err("texte attendu"))?.trim();
+            // Caractères de contrôle retirés : PostgreSQL refuse U+0000 (issue #151).
+            let s: String = value
+                .as_str()
+                .ok_or_else(|| err("texte attendu"))?
+                .chars()
+                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .collect();
+            let s = s.trim();
             if s.chars().count() > 1000 {
                 return Err(err("1000 caractères au maximum"));
             }

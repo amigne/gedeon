@@ -981,11 +981,20 @@ impl super::Ai {
                     match reply.outcome {
                         Outcome::Answer(a) if same_catalog => {
                             match prompt::parse(&catalog, &a, None, today) {
-                                Ok(p) => {
-                                    self.store(pool, id, &p).await?;
-                                    ok += 1;
-                                    ("done", None)
-                                }
+                                Ok(p) => match self.store(pool, id, &p).await {
+                                    Ok(()) => {
+                                        ok += 1;
+                                        ("done", None)
+                                    }
+                                    Err(e) if e.is_infrastructure() => return Err(e),
+                                    // Propre à cette réponse : le lot n'est pas bloqué
+                                    // (issue #151).
+                                    Err(e) => {
+                                        failures += 1;
+                                        failed += 1;
+                                        ("failed", Some(format!("enregistrement refusé ({e})")))
+                                    }
+                                },
                                 Err(e) => {
                                     failures += 1;
                                     failed += 1;
@@ -1167,7 +1176,7 @@ impl super::Ai {
         .bind(backfill)
         .bind(id)
         .bind(state)
-        .bind(error)
+        .bind(error.map(|e| e.replace('\0', "")))
         .execute(pool)
         .await?;
         if state == "failed" {
