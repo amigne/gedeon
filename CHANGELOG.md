@@ -61,6 +61,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   (issue #238).
 - Recherche : les mots répétés sont aussi retirés quand elle commence ou finit par « or »
   (issue #191).
+- Découpage d'un PDF : la place occupée sur le disque pendant l'opération est limitée à
+  1 Gio, ou trois fois la taille de l'original (issue #190).
 
 ## [0.0.6] - 2026-12-24
 
