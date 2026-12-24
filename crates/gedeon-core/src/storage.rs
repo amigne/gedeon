@@ -143,19 +143,35 @@ impl Storage {
         Ok(())
     }
 
-    /// Crée les dossiers de travail et vide les téléversements abandonnés.
+    /// Crée les dossiers de travail. Ne supprime rien : les commandes d'administration
+    /// l'appellent pendant que le serveur reçoit des fichiers (issue #173).
     pub async fn init(&self) -> Result<()> {
         fs::create_dir_all(self.documents_dir()).await?;
-        let tmp = self.tmp_dir();
-        fs::create_dir_all(&tmp).await?;
-        let mut entries = fs::read_dir(&tmp).await?;
+        fs::create_dir_all(self.tmp_dir()).await?;
+        Ok(())
+    }
+
+    /// Supprime les téléversements abandonnés par un arrêt brutal : fichiers `.part` que
+    /// plus rien n'écrit depuis `max_age`. Le serveur et le worker en écrivent tous deux ;
+    /// l'âge seul distingue ceux qui sont en cours.
+    pub async fn clean_uploads(&self, max_age: std::time::Duration) -> Result<u64> {
+        let mut removed = 0;
+        let mut entries = fs::read_dir(self.tmp_dir()).await?;
         while let Some(e) = entries.next_entry().await? {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".part") {
-                let _ = fs::remove_file(e.path()).await;
+            if !e.file_name().to_string_lossy().ends_with(".part") {
+                continue;
+            }
+            // Fichier placé ou supprimé entre-temps : ignoré.
+            let Ok(modified) = e.metadata().await.and_then(|m| m.modified()) else {
+                continue;
+            };
+            if modified.elapsed().is_ok_and(|age| age >= max_age)
+                && fs::remove_file(e.path()).await.is_ok()
+            {
+                removed += 1;
             }
         }
-        Ok(())
+        Ok(removed)
     }
 
     /// Dossier relatif d'un document : `AAAA/MM/<id>`.
@@ -633,6 +649,29 @@ mod tests {
         s.clean_work_dirs().await.unwrap();
         assert!(!work.exists());
         assert!(other.exists());
+    }
+
+    /// Une commande `gedeon` lancée pendant un dépôt ne supprime pas son fichier (#173).
+    #[tokio::test]
+    async fn televersement_en_cours_epargne() {
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::new(dir.path());
+        s.init().await.unwrap();
+        let mut up = s.begin_upload(1024).await.unwrap();
+        up.write(b"%PDF-1.4").await.unwrap();
+        let old = dir.path().join("tmp/ancien.part");
+        let f = std::fs::File::create(&old).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(90_000))
+            .unwrap();
+        // Autre processus sur les mêmes données.
+        Storage::new(dir.path()).init().await.unwrap();
+        assert!(old.exists());
+        let day = Duration::from_secs(86_400);
+        assert_eq!(s.clean_uploads(day).await.unwrap(), 1);
+        assert!(!old.exists());
+        let staged = up.finish().await.unwrap();
+        s.commit(staged, "2026/12/abc", "01-a.pdf").await.unwrap();
     }
 
     #[tokio::test]

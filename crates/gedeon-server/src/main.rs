@@ -623,6 +623,12 @@ async fn maintain(
     if let Err(e) = gedeon_core::accounts::purge_known_devices(pool).await {
         tracing::error!(erreur = %e, "purge des appareils connus");
     }
+    // Un dépôt en cours écrit sans arrêt : un jour sans écriture, il est abandonné.
+    match storage.clean_uploads(Duration::from_secs(24 * 3600)).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(fichiers = n, "téléversements abandonnés supprimés"),
+        Err(e) => tracing::error!(erreur = %e, "nettoyage des téléversements"),
+    }
     match documents::sweep_purged(pool, storage).await {
         Ok(0) => {}
         Ok(n) => tracing::info!(dossiers = n, "suppressions interrompues terminées"),
