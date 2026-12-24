@@ -121,6 +121,9 @@ pub async fn split(
         ));
     }
     let source = storage.file_path(&doc.storage_path, &file.stored_name)?;
+    if storage.sha256(&source).await?.as_slice() != file.sha256.as_slice() {
+        return Err(documents::altered(&file.original_name));
+    }
     let work = storage.work_dir().await?;
     let result = async {
         let pages = match file.page_count {

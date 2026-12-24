@@ -1302,9 +1302,14 @@ impl Incoming {
                 .fetch_optional(pool)
                 .await?
                 .ok_or(Error::NotFound)?;
+        let staged = storage.stage_copy(&path).await?;
+        if staged.sha256.as_slice() != file.sha256.as_slice() {
+            staged.discard().await;
+            return Err(altered(&file.original_name));
+        }
         Ok(Self {
             original_name: file.original_name.clone(),
-            staged: storage.stage_copy(&path).await?,
+            staged,
             kind: Some(Kind {
                 mime: file.mime_type.clone(),
                 ext: file
@@ -1318,6 +1323,14 @@ impl Incoming {
             reread,
         })
     }
+}
+
+/// Fichier dont le contenu ne correspond plus à l'empreinte enregistrée : le copier lui en
+/// donnerait une nouvelle, et l'altération ne se verrait plus (issue #215).
+pub(crate) fn altered(name: &str) -> Error {
+    Error::Conflict(format!(
+        "« {name} » a été modifié ou abîmé sur le disque (empreinte différente) : rien n'a été          changé. Reprenez ce fichier dans une sauvegarde"
+    ))
 }
 
 #[derive(Debug, Serialize)]
