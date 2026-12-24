@@ -4,6 +4,14 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
+## [Non publié]
+
+### Corrigé
+
+- Suppression définitive : si elle échoue, le document reste dans la corbeille avec ses
+  fichiers. Des fichiers impossibles à effacer ne restent plus parmi les documents ; le
+  worker réessaie toutes les heures (issue #166).
+
 ## [0.0.6] - 2026-12-24
 
 ### Remarques de mise à jour

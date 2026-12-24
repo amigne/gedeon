@@ -39,6 +39,9 @@ pub fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Préfixe, dans `tmp/`, du dossier d'un document en cours de suppression définitive.
+const PURGED: &str = "purge-";
+
 /// Nombre d'octets conservés pour identifier le type réel du fichier.
 const SNIFF_LEN: usize = 8192;
 
@@ -273,6 +276,68 @@ impl Storage {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
+    }
+
+    fn purged_dir(&self, id: Uuid) -> PathBuf {
+        self.tmp_dir().join(format!("{PURGED}{id}"))
+    }
+
+    /// Écarte le dossier d'un document à supprimer : déplacé d'un coup dans `tmp/`, hors
+    /// de l'arborescence des documents (une reconstruction ne le recréerait pas). Un
+    /// dossier déjà absent n'est pas une erreur.
+    pub async fn set_aside(&self, id: Uuid, rel_dir: &str) -> Result<()> {
+        let src = self.document_dir(rel_dir)?;
+        fs::create_dir_all(self.tmp_dir()).await?;
+        match fs::rename(src, self.purged_dir(id)).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Remet en place un dossier écarté dont le document n'a finalement pas été supprimé.
+    /// Si le dossier a été recréé entre-temps (`metadata.json`), ses fichiers sont gardés.
+    pub async fn put_back(&self, id: Uuid, rel_dir: &str) -> Result<()> {
+        let src = self.purged_dir(id);
+        let dest = self.document_dir(rel_dir)?;
+        if !fs::try_exists(&src).await? {
+            return Ok(());
+        }
+        fs::create_dir_all(&dest).await?;
+        let mut entries = fs::read_dir(&src).await?;
+        while let Some(e) = entries.next_entry().await? {
+            let to = dest.join(e.file_name());
+            if !fs::try_exists(&to).await? {
+                fs::rename(e.path(), to).await?;
+            }
+        }
+        fs::remove_dir_all(&src).await?;
+        Ok(())
+    }
+
+    /// Efface un dossier écarté, une fois le document supprimé de la base.
+    pub async fn remove_set_aside(&self, id: Uuid) -> Result<()> {
+        match fs::remove_dir_all(self.purged_dir(id)).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Documents dont le dossier est écarté (suppression en cours ou interrompue).
+    pub async fn list_set_aside(&self) -> Result<Vec<Uuid>> {
+        let mut out = Vec::new();
+        let mut entries = match fs::read_dir(self.tmp_dir()).await {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
+        };
+        while let Some(e) = entries.next_entry().await? {
+            let name = e.file_name().to_string_lossy().into_owned();
+            out.extend(
+                name.strip_prefix(PURGED)
+                    .and_then(|n| n.parse::<Uuid>().ok()),
+            );
+        }
+        Ok(out)
     }
 
     /// Supprime définitivement le dossier d'un document.

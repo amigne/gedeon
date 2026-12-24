@@ -10729,3 +10729,69 @@ async fn archive_abandonnee_supprimee(pool: PgPool) {
     drop(a);
     assert!(!work.exists());
 }
+
+/// Purge : si le dossier ne peut pas être écarté, le document reste dans la corbeille ;
+/// s'il ne peut pas être effacé ensuite, il n'est plus parmi les documents et le worker
+/// termine plus tard (issue #166).
+#[sqlx::test(migrations = "../../migrations")]
+async fn purge_interrompue_sans_fichiers_orphelins(pool: PgPool) {
+    use std::os::unix::fs::PermissionsExt;
+    let chmod = |p: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    user(&pool, "admin", Role::Admin).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("admin", PASSWORD, None).await;
+    let r = c.upload("/documents", &[("a.pdf", PDF)], &[]).await;
+    let id = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    c.send("DELETE", &format!("/documents/{id}"), None, true)
+        .await;
+    let rel: String = sqlx::query_scalar("SELECT storage_path FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let doc_dir = dir.path().join("documents").join(&rel);
+    let month = doc_dir.parent().unwrap().to_owned();
+
+    // Déplacement impossible : rien n'est supprimé.
+    chmod(&month, 0o500);
+    let path = format!("/documents/{id}/purge");
+    let r = c.send("DELETE", &path, None, true).await;
+    chmod(&month, 0o700);
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(c.get("/documents?trash=true").await.body["total"], 1);
+    assert_eq!(std::fs::read(doc_dir.join("01-a.pdf")).unwrap(), PDF);
+
+    // Effacement impossible après la suppression en base.
+    let locked = doc_dir.join("verrou");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("x"), b"x").unwrap();
+    chmod(&locked, 0o500);
+    let r = c.send("DELETE", &path, None, true).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+    assert_eq!(c.get("/documents?trash=true").await.body["total"], 0);
+    assert!(!doc_dir.exists());
+    let aside = dir.path().join(format!("tmp/purge-{id}"));
+    assert!(aside.exists());
+    let sweep = || gedeon_core::documents::sweep_purged(&pool, &storage);
+    assert_eq!(sweep().await.unwrap(), 0);
+    chmod(&aside.join("verrou"), 0o700);
+    assert_eq!(sweep().await.unwrap(), 1);
+    assert!(!aside.exists());
+
+    // Arrêt brutal avant la validation en base : fichiers remis en place.
+    let r = c.upload("/documents", &[("b.png", PNG)], &[]).await;
+    let id = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let before = files_on_disk(dir.path());
+    let rel: String = sqlx::query_scalar("SELECT storage_path FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    storage.set_aside(id.parse().unwrap(), &rel).await.unwrap();
+    assert_eq!(sweep().await.unwrap(), 1);
+    assert_eq!(files_on_disk(dir.path()), before);
+}
