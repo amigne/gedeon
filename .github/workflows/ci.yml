@@ -90,6 +90,9 @@ jobs:
       - run: pnpm audit --prod
       - run: pnpm audit
         working-directory: e2e
+      # Guide de l'utilisateur : même plan dans les deux langues, liens et images valides.
+      - run: python3 scripts/docs-users.py check
+        working-directory: .
 
   # Image Docker et tests de bout en bout dans un navigateur, sur cette image.
   e2e:

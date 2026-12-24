@@ -22,6 +22,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   peut en choisir une autre dans « Mon compte ». Les dates, nombres et montants suivent la
   langue, au format suisse. Les e-mails envoyés par Gedeon et les messages d'erreur du
   serveur restent en français (issue #138).
+- Guide de l'utilisateur illustré, en français et en anglais, dans `docs/users/` : dépôt,
+  classement, recherche, échéances, compte et administration. Il est publié dans le wiki
+  du dépôt à chaque version (issue #137).
 
 ### Corrigé
 

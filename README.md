@@ -34,6 +34,7 @@ réservé à HTTPS.
 
 Documentation :
 
+- [guide de l'utilisateur](docs/users/fr/index.md) ([English](docs/users/en/index.md)) ;
 - [installation](docs/installation.md) ;
 - [exploitation](docs/exploitation.md) (mises à jour, surveillance, dépannage) ;
 - [sauvegarde et restauration](docs/sauvegarde.md) ;
