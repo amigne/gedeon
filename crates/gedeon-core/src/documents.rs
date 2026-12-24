@@ -1482,7 +1482,7 @@ async fn screen(
     Ok(accepted)
 }
 
-/// Place les fichiers sur disque puis les enregistre en base.
+/// Place les fichiers sur disque puis les enregistre en base. Retourne leurs identifiants.
 async fn attach(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     storage: &Storage,
@@ -1491,7 +1491,8 @@ async fn attach(
     first_position: usize,
     files: Vec<Accepted>,
     placed: &mut Vec<String>,
-) -> Result<()> {
+) -> Result<Vec<Uuid>> {
+    let mut ids = Vec::with_capacity(files.len());
     for (i, f) in files.into_iter().enumerate() {
         let position = first_position + i;
         let stored = storage::stored_name(position, &f.original_name, &f.kind.ext);
@@ -1499,12 +1500,14 @@ async fn attach(
         let sha = f.staged.sha256;
         let stored = storage.commit(f.staged, rel_dir, &stored).await?;
         placed.push(stored.clone());
+        let id = Uuid::now_v7();
+        ids.push(id);
         sqlx::query(
             "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
                                          mime_type, size, sha256, charset, text_content, reread)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
-        .bind(Uuid::now_v7())
+        .bind(id)
         .bind(document_id)
         .bind(i32::try_from(position).unwrap_or(i32::MAX))
         .bind(f.original_name.chars().take(255).collect::<String>())
@@ -1518,7 +1521,7 @@ async fn attach(
         .execute(&mut **tx)
         .await?;
     }
-    Ok(())
+    Ok(ids)
 }
 
 /// Crée un document à partir d'un ou plusieurs fichiers.
@@ -1656,6 +1659,7 @@ async fn append(
 }
 
 /// Ajoute les fichiers à un document déjà verrouillé et demande son traitement.
+/// Retourne leurs identifiants.
 async fn append_locked(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     storage: &Storage,
@@ -1663,7 +1667,7 @@ async fn append_locked(
     rel_dir: &str,
     files: Vec<Accepted>,
     placed: &mut Vec<String>,
-) -> Result<()> {
+) -> Result<Vec<Uuid>> {
     let next: i32 = sqlx::query_scalar(
         "SELECT coalesce(max(position) + 1, 0) FROM document_files WHERE document_id = $1",
     )
@@ -1671,7 +1675,7 @@ async fn append_locked(
     .fetch_one(&mut **tx)
     .await?;
     let first = usize::try_from(next).unwrap_or(0);
-    attach(tx, storage, id, rel_dir, first, files, placed).await?;
+    let ids = attach(tx, storage, id, rel_dir, first, files, placed).await?;
     sqlx::query("UPDATE documents SET updated_at = now() WHERE id = $1")
         .bind(id)
         .execute(&mut **tx)
@@ -1682,12 +1686,14 @@ async fn append_locked(
         id,
         jobs::PRIORITY_INTERACTIVE,
     )
-    .await
+    .await?;
+    Ok(ids)
 }
 
 /// Ajoute à `target` les copies des fichiers de `source`, tous deux verrouillés. Refusé si
 /// les fichiers de `source` ne sont plus ceux qui ont été copiés : il va être supprimé, un
-/// fichier ajouté entre-temps serait perdu (issue #211).
+/// fichier ajouté entre-temps serait perdu (issue #211). Retourne chaque fichier copié et sa
+/// copie.
 pub(crate) async fn append_copies(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     storage: &Storage,
@@ -1695,7 +1701,7 @@ pub(crate) async fn append_copies(
     (source, title): (Uuid, &str),
     copies: Vec<Incoming>,
     placed: &mut Vec<String>,
-) -> Result<()> {
+) -> Result<Vec<(Uuid, Uuid)>> {
     // Verrouillés aussi : une relecture appliquée au même moment attend.
     let now: Vec<(Uuid, String, Value)> = sqlx::query_as(
         "SELECT id, text_content, reread FROM document_files WHERE document_id = $1
@@ -1712,6 +1718,7 @@ pub(crate) async fn append_copies(
              recommencez"
         )));
     }
+    let old: Vec<Uuid> = now.iter().map(|f| f.0).collect();
     let files = copies
         .into_iter()
         .zip(now)
@@ -1725,7 +1732,20 @@ pub(crate) async fn append_copies(
             })
         })
         .collect();
-    append_locked(tx, storage, target, rel_dir, files, placed).await
+    let new = append_locked(tx, storage, target, rel_dir, files, placed).await?;
+    // Nombre de pages repris sans attendre le traitement : les pages des relectures sont
+    // numérotées d'après lui.
+    sqlx::query(
+        "UPDATE document_files n SET page_count = o.page_count
+         FROM unnest($1::uuid[], $2::uuid[]) AS c (old, new)
+         JOIN document_files o ON o.id = c.old
+         WHERE n.id = c.new",
+    )
+    .bind(&old)
+    .bind(&new)
+    .execute(&mut **tx)
+    .await?;
+    Ok(old.into_iter().zip(new).collect())
 }
 
 /// Retire du disque des fichiers placés par une opération annulée. Ceux que la base

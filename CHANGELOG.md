@@ -68,6 +68,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Échecs partiels (issue #182) : une découpe qui échoue ne laisse plus de morceaux, un dépôt
   plus de fichiers sans document ; la purge automatique de la corbeille ne s'arrête plus à un
   document déjà supprimé.
+- Fusion : une relecture par l'IA prête à valider n'est plus perdue avec le document réuni ;
+  la fusion attend la fin d'une relecture en cours (issue #214).
 
 ## [0.0.6] - 2026-12-24
 
