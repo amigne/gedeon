@@ -32,6 +32,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Nouveau traitement d'un fichier : l'ancienne version OCR n'est supprimée qu'une fois la
   nouvelle enregistrée. Un arrêt entre les deux ne fait plus signaler un faux fichier
   manquant par la sauvegarde (issue #205).
+- Restauration : `--key-out` et `--config-out` qui désignent le même fichier écrit de deux
+  façons (`cle` et `./cle`) sont refusés avant l'import, et non après (issue #236).
 
 ## [0.0.6] - 2026-12-24
 

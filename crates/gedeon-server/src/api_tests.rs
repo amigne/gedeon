@@ -11223,7 +11223,11 @@ async fn ancienne_version_ocr_supprimee_apres_enregistrement(pool: PgPool) {
         .fetch_one(&pool)
         .await
         .unwrap();
-    let old = dir.path().join("documents").join(rel).join("ancien.ocr.pdf");
+    let old = dir
+        .path()
+        .join("documents")
+        .join(rel)
+        .join("ancien.ocr.pdf");
     std::fs::write(&old, PDF).unwrap();
     sqlx::query("UPDATE document_files SET ocr_name = 'ancien.ocr.pdf'")
         .execute(&pool)
