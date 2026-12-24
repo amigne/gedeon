@@ -24,6 +24,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   s'ils portent le même nom (issue #212).
 - Fusion : elle s'applique en entier ou pas du tout. Si un fichier est ajouté à l'un des
   documents pendant la fusion, elle est refusée au lieu de le perdre (issue #211).
+- Sauvegarde : une sauvegarde interrompue par un arrêt brutal du worker est signalée comme
+  un échec, et l'alerte « aucune sauvegarde réussie depuis plus de deux jours » part aussi
+  si aucune n'a jamais réussi (issue #171).
 
 ## [0.0.6] - 2026-12-24
 
