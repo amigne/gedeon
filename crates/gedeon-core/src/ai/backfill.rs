@@ -889,7 +889,16 @@ impl super::Ai {
     #[allow(clippy::too_many_lines)]
     async fn collect(&self, pool: &PgPool, key: &str, s: &super::Row, b: &OpenBatch) -> Result<()> {
         let pid = b.provider_batch_id.as_deref().unwrap_or_default();
-        let results = match self.anthropic.batch_results(key, pid).await {
+        let expected: i64 = sqlx::query_scalar(
+            "SELECT coalesce((counts->>'succeeded')::bigint + (counts->>'errored')::bigint
+                    + (counts->>'canceled')::bigint + (counts->>'expired')::bigint, 0)
+             FROM ai_batches WHERE id = $1",
+        )
+        .bind(b.id)
+        .fetch_one(pool)
+        .await?;
+        let expected = u64::try_from(expected).unwrap_or(0);
+        let results = match self.anthropic.batch_results(key, pid, expected).await {
             Ok(r) => r,
             // Résultats introuvables (lot supprimé, résultats expirés après 29 jours) :
             // le lot est abandonné au lieu de bloquer la reprise et sa réservation.
