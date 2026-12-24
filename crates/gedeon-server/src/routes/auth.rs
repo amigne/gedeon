@@ -86,15 +86,19 @@ async fn login(
             if let Some(old) = read_cookie(&headers, cookie_name(state.cookie_secure)) {
                 sessions::delete_by_token(&state.pool, old).await?;
             }
-            let device_token = accounts::remember_device(&state.pool, user.id, device).await?;
-            let (token, session) = sessions::create(
+            let opened = sessions::create(
                 &state.pool,
-                user.id,
+                &user,
                 client.ip,
                 client.user_agent.as_deref(),
                 state.session_policy,
             )
             .await?;
+            // Mot de passe changé pendant la connexion : celui-ci ne vaut plus.
+            let Some((token, session)) = opened else {
+                return login_failed(&state, &client, &attempted).await;
+            };
+            let device_token = accounts::remember_device(&state.pool, user.id, device).await?;
             let actor = Actor {
                 user_id: Some(user.id),
                 username: Some(user.username.clone()),
@@ -122,26 +126,32 @@ async fn login(
             "totp_required",
             "code de double authentification requis",
         )),
-        Login::Failed => {
-            let actor = Actor {
-                ip: client.ip,
-                ..Actor::default()
-            };
-            audit::record(
-                &state.pool,
-                &actor,
-                "auth.login_failed",
-                Some(&attempted),
-                json!({}),
-            )
-            .await?;
-            Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "invalid_credentials",
-                "identifiants invalides ; après plusieurs échecs, le compte est bloqué quelques minutes",
-            ))
-        }
+        Login::Failed => login_failed(&state, &client, &attempted).await,
     }
+}
+
+async fn login_failed(
+    state: &AppState,
+    client: &ClientInfo,
+    attempted: &str,
+) -> ApiResult<Response> {
+    let actor = Actor {
+        ip: client.ip,
+        ..Actor::default()
+    };
+    audit::record(
+        &state.pool,
+        &actor,
+        "auth.login_failed",
+        Some(attempted),
+        json!({}),
+    )
+    .await?;
+    Err(ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "invalid_credentials",
+        "identifiants invalides ; après plusieurs échecs, le compte est bloqué quelques minutes",
+    ))
 }
 
 /// Limite les tentatives par adresse : connexion et toute vérification du mot de
@@ -260,9 +270,9 @@ async fn change_password(
     Json(req): Json<PasswordChange>,
 ) -> ApiResult<Response> {
     confirm_password(&state, &auth, &req.current_password).await?;
-    accounts::set_password(&state.pool, auth.user.id, req.new_password).await?;
     // Les autres appareils doivent se reconnecter.
-    sessions::delete_for_user(&state.pool, auth.user.id, Some(auth.session.id)).await?;
+    let keep = Some(auth.session.id);
+    accounts::set_password(&state.pool, auth.user.id, req.new_password, keep).await?;
     audit::record(
         &state.pool,
         &auth.actor(),

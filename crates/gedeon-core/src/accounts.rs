@@ -386,29 +386,40 @@ pub async fn set_language(pool: &PgPool, id: Uuid, language: Option<Language>) -
     Ok(())
 }
 
-/// Remplace le mot de passe et lève un éventuel verrouillage.
-/// L'appelant doit ensuite fermer les sessions concernées.
-pub async fn set_password(pool: &PgPool, id: Uuid, new_password: String) -> Result<()> {
+/// Remplace le mot de passe, lève un éventuel verrouillage et ferme les sessions du
+/// compte, sauf `keep` (celle qui change le mot de passe) : tout ou rien (issue #165).
+pub async fn set_password(
+    pool: &PgPool,
+    id: Uuid,
+    new_password: String,
+    keep: Option<Uuid>,
+) -> Result<()> {
     let user = get(pool, id).await?;
     password::validate(&new_password, &user.username)?;
     let hash = hash_blocking(new_password).await?;
+    let mut tx = pool.begin().await?;
+    // Première requête : verrouille le compte. Une connexion en cours avec l'ancien mot de
+    // passe a déjà créé sa session, fermée ci-dessous, ou sera refusée (voir
+    // `sessions::create`).
     sqlx::query(
         "UPDATE users SET password_hash = $2, password_changed_at = now(), failed_logins = 0,
          locked_until = NULL, updated_at = now() WHERE id = $1",
     )
     .bind(id)
     .bind(hash)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     // Appareils connus et échecs oubliés, comme les sessions (issue #60).
     sqlx::query("DELETE FROM known_devices WHERE user_id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM login_failures WHERE user_id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    crate::sessions::delete_for_user(&mut *tx, id, keep).await?;
+    tx.commit().await?;
     Ok(())
 }
 

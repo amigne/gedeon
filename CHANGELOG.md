@@ -50,6 +50,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   plus une vraie panne de la source survenue ensuite (issue #204).
 - `gedeon user reset-totp` ferme les sessions du compte, comme la réinitialisation depuis
   l'interface (issue #162).
+- Changement de mot de passe : le mot de passe et la fermeture des sessions sont
+  enregistrés ensemble. Une connexion en cours avec l'ancien mot de passe est refusée
+  (issue #165).
 
 ## [0.0.6] - 2026-12-24
 

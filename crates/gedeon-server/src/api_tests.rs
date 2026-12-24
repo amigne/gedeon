@@ -505,7 +505,7 @@ async fn verrou_par_adresse_hors_appareil_connu(pool: PgPool) {
     );
 
     // Changement de mot de passe : appareils connus et compteurs oubliés.
-    accounts::set_password(&pool, bob.id, "un autre mot de passe solide".into())
+    accounts::set_password(&pool, bob.id, "un autre mot de passe solide".into(), None)
         .await
         .unwrap();
     assert!(
@@ -11671,4 +11671,66 @@ async fn commande_reset_totp_ferme_les_sessions(pool: PgPool) {
             .await
             .unwrap();
     assert!(secret.is_none());
+}
+
+/// Changement de mot de passe : tout ou rien, et une connexion en cours avec l'ancien mot de
+/// passe n'obtient pas de session (#165).
+#[sqlx::test(migrations = "../../migrations")]
+async fn mot_de_passe_et_sessions_changes_ensemble(pool: PgPool) {
+    use gedeon_core::{accounts, sessions};
+    let new = "un autre mot de passe solide";
+    user(&pool, "alice", Role::Editor).await;
+    let mut a = Client::new(&pool);
+    a.login("alice", PASSWORD, None).await;
+    let read = || async {
+        let u = accounts::find_by_username(&pool, "alice").await.unwrap();
+        u.unwrap()
+    };
+    let before = read().await;
+
+    // Fermeture des sessions impossible : le mot de passe ne change pas non plus.
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'refusé'; END $$;
+         CREATE TRIGGER refuse BEFORE DELETE ON sessions
+           FOR EACH ROW EXECUTE FUNCTION refuse();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = accounts::set_password(&pool, before.id, new.into(), None).await;
+    assert!(r.is_err());
+    assert_eq!(read().await.password_hash, before.password_hash);
+    sqlx::raw_sql("DROP TRIGGER refuse ON sessions;")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Connexion dont le mot de passe a été vérifié avant le changement, et qui crée sa
+    // session pendant celui-ci : elle attend, puis est refusée.
+    let policy = sessions::SessionPolicy {
+        idle: chrono::Duration::hours(1),
+        absolute: chrono::Duration::hours(1),
+    };
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("UPDATE users SET password_hash = 'nouveau' WHERE id = $1")
+        .bind(before.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (opened, ()) = tokio::join!(
+        sessions::create(&pool, &before, None, None, policy),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            tx.commit().await.unwrap();
+        }
+    );
+    assert!(opened.unwrap().is_none());
+
+    accounts::set_password(&pool, before.id, new.into(), None)
+        .await
+        .unwrap();
+    assert_eq!(a.get("/auth/me").await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(table_count(&pool, "sessions").await, 0);
+    assert_eq!(a.login("alice", new, None).await.status, StatusCode::OK);
 }
