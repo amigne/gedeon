@@ -19,7 +19,7 @@ use crate::{Error, Result};
 
 /// Taille et dates (contenu, puis inode) d'un fichier régulier, pour vérifier qu'il n'a
 /// pas changé, ni été remplacé, entre deux contrôles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Snapshot {
     pub len: u64,
     pub mtime: i64,
@@ -68,6 +68,8 @@ pub(crate) struct Listing {
     pub entries: Vec<Entry>,
     /// Entrées impossibles à examiner, avec l'erreur (issue #168).
     pub unreadable: Vec<(String, io::Error)>,
+    /// Le dossier contient d'autres fichiers, au-delà du maximum demandé.
+    pub truncated: bool,
 }
 
 /// Dossier surveillé ouvert.
@@ -163,14 +165,15 @@ impl WatchDir {
                     continue;
                 }
             };
+            if out.entries.len() == max {
+                out.truncated = true;
+                break;
+            }
             out.entries.push(Entry {
                 name,
                 display,
                 snapshot,
             });
-            if out.entries.len() >= max {
-                break;
-            }
         }
         Ok(out)
     }
