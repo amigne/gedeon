@@ -11645,3 +11645,30 @@ async fn panne_de_source_signalee_malgre_un_message_en_erreur(pool: PgPool) {
     assert_eq!(sources::get(&pool, id).await.unwrap().last_error, None);
     assert!(keys().await.is_empty());
 }
+
+/// `gedeon user reset-totp` ferme les sessions du compte, comme la route
+/// d'administration (#162).
+#[sqlx::test(migrations = "../../migrations")]
+async fn commande_reset_totp_ferme_les_sessions(pool: PgPool) {
+    user(&pool, "alice", Role::Editor).await;
+    user(&pool, "bob", Role::Editor).await;
+    let (mut a, mut b) = (Client::new(&pool), Client::new(&pool));
+    a.login("alice", PASSWORD, None).await;
+    b.login("bob", PASSWORD, None).await;
+    sqlx::query("UPDATE users SET totp_secret = 'x' WHERE username = 'alice'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cmd = crate::cli::UserCommand::ResetTotp {
+        username: "alice".into(),
+    };
+    crate::cli::run_user(&pool, cmd).await.unwrap();
+    assert_eq!(a.get("/auth/me").await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(b.get("/auth/me").await.status, StatusCode::OK);
+    let secret: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT totp_secret FROM users WHERE username = 'alice'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(secret.is_none());
+}
