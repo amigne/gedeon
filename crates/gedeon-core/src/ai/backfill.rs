@@ -752,10 +752,17 @@ impl super::Ai {
         let mut requests = Vec::new();
         let mut costs = Vec::new();
         for id in ids {
-            let doc = documents::get(pool, id)
-                .await
-                .ok()
-                .filter(|d| d.summary.deleted_at.is_none() && !d.content.trim().is_empty());
+            // Supprimé, vide ou confirmé depuis le lancement : pas envoyé (issue #152).
+            let doc = match documents::get(pool, id).await {
+                Ok(d) => Some(d),
+                Err(Error::NotFound) => None,
+                Err(e) => return Err(e),
+            }
+            .filter(|d| {
+                d.summary.deleted_at.is_none()
+                    && d.summary.status != documents::Status::Confirmed
+                    && !d.content.trim().is_empty()
+            });
             let Some(doc) = doc else {
                 sqlx::query(
                     "UPDATE ai_backfill_items SET state = 'skipped' WHERE backfill_id = $1 AND document_id = $2",
