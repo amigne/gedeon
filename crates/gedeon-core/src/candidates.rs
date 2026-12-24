@@ -981,6 +981,8 @@ pub async fn recompute(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()>
     };
     if new_status == Status::Sample && status != Status::Sample {
         crate::sampling::snapshot(&mut tx, id, &snap).await?;
+    } else if new_status == Status::Sample {
+        crate::sampling::refresh(&mut tx, id, &snap).await?;
     } else if status == Status::Sample && new_status != Status::Sample {
         crate::sampling::drop_open(&mut tx, id).await?;
     }

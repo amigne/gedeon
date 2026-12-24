@@ -795,6 +795,7 @@ pub async fn merge_correspondents(
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM correspondents WHERE id = $1")
+    crate::sampling::replace_correspondent(&mut tx, source, target).await?;
         .bind(source)
         .execute(&mut *tx)
         .await?;

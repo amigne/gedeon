@@ -224,6 +224,66 @@ pub async fn snapshot(db: &mut PgConnection, id: Uuid, snap: &Snapshot) -> Resul
     Ok(())
 }
 
+/// Valeurs automatiques recalculées pour un document déjà à contrôler : la mesure suit la
+/// valeur affichée. Un champ fixé depuis par un humain n'est plus dans `snap` : il garde la
+/// valeur qui a été corrigée (issue #154).
+pub async fn refresh(db: &mut PgConnection, id: Uuid, snap: &Snapshot) -> Result<()> {
+    for ((field, field_id), m) in &snap.0 {
+        sqlx::query(
+            "UPDATE sample_fields f SET auto_value = $4, ai_level = $5, sources = $6
+             FROM sample_controls c
+             WHERE c.id = f.control_id AND c.document_id = $1 AND c.checked_at IS NULL
+               AND f.field = $2 AND f.field_id IS NOT DISTINCT FROM $3
+               AND f.auto_value <> $4",
+        )
+        .bind(id)
+        .bind(*field)
+        .bind(*field_id)
+        .bind(&m.value)
+        .bind(m.ai_level.map(Level::method))
+        .bind(
+            m.sources
+                .iter()
+                .map(|s| s.origin().to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Fusion de correspondants : contrôles ouverts mis à jour (issue #154).
+pub async fn replace_correspondent(db: &mut PgConnection, from: Uuid, to: Uuid) -> Result<()> {
+    sqlx::query(
+        "UPDATE sample_fields f SET auto_value = $2 FROM sample_controls c
+         WHERE c.id = f.control_id AND c.checked_at IS NULL
+           AND f.field = 'correspondent' AND f.auto_value = $1",
+    )
+    .bind(json!(from))
+    .bind(json!(to))
+    .execute(&mut *db)
+    .await?;
+    Ok(())
+}
+
+/// Fusion d'étiquettes : contrôles ouverts mis à jour (issue #154).
+pub async fn replace_tag(db: &mut PgConnection, from: Uuid, to: Uuid) -> Result<()> {
+    sqlx::query(
+        "UPDATE sample_fields f SET auto_value =
+                (SELECT jsonb_agg(DISTINCT CASE WHEN t = $1 THEN $2 ELSE t END)
+                 FROM jsonb_array_elements_text(f.auto_value) t)
+         FROM sample_controls c
+         WHERE c.id = f.control_id AND c.checked_at IS NULL
+           AND f.field = 'tags' AND f.auto_value ? $1",
+    )
+    .bind(from.to_string())
+    .bind(to.to_string())
+    .execute(&mut *db)
+    .await?;
+    Ok(())
+}
+
 /// Le document n'est plus à contrôler (il ne serait plus auto-confirmé) : contrôle
 /// ouvert abandonné.
 pub async fn drop_open(db: &mut PgConnection, id: Uuid) -> Result<()> {
