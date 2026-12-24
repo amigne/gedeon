@@ -539,6 +539,17 @@ enum Outcome {
     Rejected(String),
 }
 
+/// Sort d'un message reçu, pour savoir s'il peut quitter la boîte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Received {
+    /// Expéditeur refusé : rien n'a été lu.
+    Ignored,
+    /// Une partie au moins n'est pas dans Gedeon (refusée, trop grosse, écartée).
+    Partial,
+    /// Tout ce que le message contenait est dans Gedeon.
+    Complete,
+}
+
 pub struct Runner {
     pool: PgPool,
     storage: Storage,
@@ -964,7 +975,17 @@ impl Runner {
                 continue;
             };
             drop(fetched);
-            if !self.import_message(src, s, &raw, &mut report).await? {
+            let received = match self.import_message(src, s, &raw, &mut report).await {
+                Ok(r) => r,
+                Err(e) if e.is_infrastructure() => return Err(e),
+                // Propre à ce message : il reste non lu, les suivants sont traités
+                // (issue #150).
+                Err(e) => {
+                    report.fail(format!("message {uid} non importé : {e}"));
+                    continue;
+                }
+            };
+            if received == Received::Ignored {
                 // Message ignoré (expéditeur) : marqué lu, laissé en place.
                 mark_seen(&mut session, &set).await?;
                 continue;
@@ -972,6 +993,13 @@ impl Runner {
             // Message traité : rangé selon la configuration.
             match s.after {
                 AfterImport::MarkRead => mark_seen(&mut session, &set).await?,
+                // Seul exemplaire de ce qui n'a pas été importé : gardé (issue #146).
+                AfterImport::Delete if received == Received::Partial => {
+                    mark_seen(&mut session, &set).await?;
+                    report.event(format!(
+                        "message {uid} : pas entièrement importé, laissé dans la boîte"
+                    ));
+                }
                 AfterImport::Delete => {
                     mark_seen(&mut session, &set).await?;
                     remove_message(&mut session, &set, uidplus).await?;
@@ -991,20 +1019,20 @@ impl Runner {
     }
 
     /// Intègre un message reçu : pièces jointes et, si demandé, son texte.
-    /// Retourne `false` si le message est ignoré (expéditeur refusé).
     pub async fn import_message(
         &self,
         src: &Source,
         s: &ImapSettings,
         raw: &[u8],
         report: &mut Report,
-    ) -> Result<bool> {
+    ) -> Result<Received> {
         let mail = parse_mail(
             raw,
             src.trusted_authserv_id.as_deref(),
             src.require_authenticated_sender,
         );
         let sender = mail.from.clone().unwrap_or_default();
+        let mut complete = !mail.skipped;
         if let Some(why) = &mail.spoofed {
             // L'adresse « From » se falsifie : le verdict du serveur de réception prime.
             report.ignored += 1;
@@ -1013,7 +1041,7 @@ impl Runner {
                 if sender.is_empty() { "?" } else { &sender },
                 mail.subject
             ));
-            return Ok(false);
+            return Ok(Received::Ignored);
         }
         if !sender_allowed(&sender, &s.allowed_senders) {
             report.ignored += 1;
@@ -1022,7 +1050,7 @@ impl Runner {
                 if sender.is_empty() { "?" } else { &sender },
                 mail.subject
             ));
-            return Ok(false);
+            return Ok(Received::Ignored);
         }
         let notes = format!(
             "Reçu par e-mail de {sender}{}\nObjet : {}",
@@ -1050,6 +1078,7 @@ impl Runner {
             items.push((format!("{title}.txt"), b.clone(), true));
         }
         if items.is_empty() {
+            complete = false;
             report.ignored += 1;
             report.event(format!(
                 "« {} » : aucune pièce jointe exploitable",
@@ -1061,6 +1090,7 @@ impl Runner {
         let mut created = Vec::new();
         for (index, (name, data, is_body)) in items.into_iter().enumerate() {
             if data.len() as u64 > self.max_file_bytes {
+                complete = false;
                 report.rejected += 1;
                 report.event(format!("{name} : fichier trop volumineux"));
                 continue;
@@ -1088,6 +1118,7 @@ impl Runner {
                 )
                 .await?;
             let rejected = matches!(outcome, Outcome::Rejected(_));
+            complete &= !rejected;
             if let Outcome::Imported(id) = outcome {
                 created.push(id);
             }
@@ -1116,7 +1147,11 @@ impl Runner {
             }
         }
         shipments::group(&self.pool, &self.storage, &created).await?;
-        Ok(true)
+        Ok(if complete {
+            Received::Complete
+        } else {
+            Received::Partial
+        })
     }
 
     async fn connect_tls(
@@ -1331,6 +1366,9 @@ struct Mail {
     date: Option<String>,
     body: String,
     attachments: Vec<(String, Vec<u8>)>,
+    /// Pièces écartées sans être proposées à l'import (message transféré, pièce insérée
+    /// d'un type inattendu) ; les petites images de signature n'en sont pas.
+    skipped: bool,
 }
 
 /// Analyse un message. `trusted` : identifiant du serveur de réception de confiance
@@ -1347,6 +1385,7 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
             date: None,
             body: String::new(),
             attachments: Vec::new(),
+            skipped: true,
         };
     };
     let from = msg
@@ -1385,8 +1424,10 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
         .map(|d| format!("{:04}-{:02}-{:02}", d.year, d.month, d.day));
     let body = msg.body_text(0).map(|b| b.into_owned()).unwrap_or_default();
     let mut attachments = Vec::new();
+    let mut skipped = false;
     for (i, part) in msg.attachments().enumerate() {
         if part.is_message() {
+            skipped = true;
             continue; // message transféré en pièce jointe : non traité
         }
         let inline = part
@@ -1405,6 +1446,7 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
             continue;
         }
         if inline && !ctype.starts_with("image/") && ctype != "application/pdf" {
+            skipped = true;
             continue;
         }
         let name = part
@@ -1420,6 +1462,7 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
         date,
         body,
         attachments,
+        skipped,
     }
 }
 
