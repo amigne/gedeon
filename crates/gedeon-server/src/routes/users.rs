@@ -107,8 +107,7 @@ async fn reset_password(
 ) -> ApiResult<StatusCode> {
     not_self(&auth, id)?;
     let user = accounts::get(&state.pool, id).await?;
-    accounts::set_password(&state.pool, id, req.new_password).await?;
-    sessions::delete_for_user(&state.pool, id, None).await?;
+    accounts::set_password(&state.pool, id, req.new_password, None).await?;
     audit::record(
         &state.pool,
         &auth.actor(),

@@ -136,8 +136,7 @@ pub async fn run_user(pool: &PgPool, cmd: UserCommand) -> anyhow::Result<()> {
         UserCommand::ResetPassword { username } => {
             let user = find(pool, &username).await?;
             let password = read_password()?;
-            accounts::set_password(pool, user.id, password).await?;
-            sessions::delete_for_user(pool, user.id, None).await?;
+            accounts::set_password(pool, user.id, password, None).await?;
             audit::record(
                 pool,
                 &actor,
