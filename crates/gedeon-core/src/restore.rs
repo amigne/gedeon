@@ -330,6 +330,33 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Essaie d'écrire les fichiers de sortie, puis les retire : après la validation de
+/// l'import, il serait trop tard (issue #149). Tous existent en même temps pendant l'essai :
+/// deux écritures du même chemin (`cle` et `./cle`, lien symbolique…) sont reconnues par le
+/// système de fichiers lui-même (issue #236).
+fn try_outputs(outputs: &[Option<&Path>]) -> Result<()> {
+    let mut created: Vec<&Path> = Vec::new();
+    let mut result = Ok(());
+    for out in outputs.iter().copied().flatten() {
+        // `ensure_free` l'a trouvé libre : s'il existe, l'essai vient de le créer.
+        if !created.is_empty() && std::fs::symlink_metadata(out).is_ok() {
+            result = Err(invalid(
+                "--key-out et --config-out désignent le même fichier",
+            ));
+            break;
+        }
+        if let Err(e) = write_private(out, b"") {
+            result = Err(e);
+            break;
+        }
+        created.push(out);
+    }
+    for out in created {
+        std::fs::remove_file(out)?;
+    }
+    result
+}
+
 /// Ordre d'import : une table après celles qu'elle référence.
 async fn import_order(conn: &mut sqlx::PgConnection, tables: &[String]) -> Result<Vec<String>> {
     let edges: Vec<(String, String)> = sqlx::query_as(
@@ -592,17 +619,7 @@ pub async fn restore(
     ensure_empty(pool, data_dir).await?;
     ensure_free(opts.key_out.as_ref())?;
     ensure_free(opts.config_out.as_ref())?;
-    if opts.key_out.is_some() && opts.key_out == opts.config_out {
-        return Err(invalid(
-            "--key-out et --config-out désignent le même fichier".to_owned(),
-        ));
-    }
-    // Écriture essayée maintenant : après la validation de l'import, il serait trop tard
-    // (issue #149).
-    for out in [&opts.key_out, &opts.config_out].into_iter().flatten() {
-        write_private(out, b"")?;
-        std::fs::remove_file(out)?;
-    }
+    try_outputs(&[opts.key_out.as_deref(), opts.config_out.as_deref()])?;
     let work = storage.work_dir().await?;
     let db_dir = work.join("db");
     let result = async {
@@ -689,6 +706,27 @@ pub async fn restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorties_vers_le_meme_fichier() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sous")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("lien")).unwrap();
+        let key = dir.path().join("cle");
+        for same in ["cle", "./cle", "sous/../cle", "lien/cle"] {
+            let config = dir.path().join(same);
+            let e = try_outputs(&[Some(&key), Some(&config)]).unwrap_err();
+            assert!(e.to_string().contains("même fichier"), "{same} : {e}");
+            assert!(!key.exists(), "{same} : essai laissé sur le disque");
+        }
+        // Second chemin inutilisable : rien ne reste du premier.
+        assert!(try_outputs(&[Some(&key), Some(&dir.path().join("absent/x"))]).is_err());
+        assert!(!key.exists());
+        let config = dir.path().join("gedeon.toml");
+        try_outputs(&[Some(&key), Some(&config)]).unwrap();
+        try_outputs(&[None, Some(&config)]).unwrap();
+        assert!(!key.exists() && !config.exists());
+    }
 
     #[test]
     fn chemins_surs() {
