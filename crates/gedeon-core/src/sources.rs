@@ -163,9 +163,19 @@ pub struct Report {
     pub ignored: u32,
     /// Détail des événements notables (50 au plus).
     pub events: Vec<String>,
+    /// Première erreur propre à un fichier ou un message : la relève continue, mais la
+    /// source est signalée en erreur.
+    #[serde(skip)]
+    pub failed: Option<String>,
 }
 
 impl Report {
+    fn fail(&mut self, text: String) {
+        tracing::warn!(erreur = %text, "relève : élément non importé");
+        self.failed.get_or_insert_with(|| text.clone());
+        self.event(text);
+    }
+
     fn event(&mut self, text: impl Into<String>) {
         if self.events.len() < 50 {
             self.events.push(text.into());
@@ -615,7 +625,9 @@ impl Runner {
                     );
                 }
                 sqlx::query(
-                    "UPDATE sources SET last_ok_at = now(), last_error = NULL, last_report = $2 WHERE id = $1",
+                    "UPDATE sources SET last_report = $2, last_error = $3,
+                            last_ok_at = CASE WHEN $3::text IS NULL THEN now() ELSE last_ok_at END
+                     WHERE id = $1",
                 )
                 .bind(src.id)
                 .bind(serde_json::to_value(&report).map_err(json)?)
@@ -630,6 +642,12 @@ impl Runner {
                     .bind(msg)
                     .execute(&self.pool)
                     .await?;
+                .bind(
+                    report
+                        .failed
+                        .as_deref()
+                        .map(|e| e.chars().take(500).collect::<String>()),
+                )
             }
         }
         Ok(())
@@ -804,7 +822,16 @@ impl Runner {
                     "folder",
                     "",
                 )
-                .await?;
+                .await;
+            let outcome = match outcome {
+                Ok(o) => o,
+                Err(e) if e.is_infrastructure() => return Err(e),
+                // Propre à ce fichier : il reste en place, les suivants sont traités.
+                Err(e) => {
+                    report.fail(format!("{name} : import impossible ({e})"));
+                    continue;
+                }
+            };
             // Modifié ou remplacé depuis la copie : le fichier en place n'est pas celui
             // qui a été traité, il reste pour la prochaine relève (issue #147).
             if !unchanged(&dir, &entry, now).await? {

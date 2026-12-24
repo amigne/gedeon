@@ -49,6 +49,33 @@ pub enum Error {
     Task(#[from] tokio::task::JoinError),
 }
 
+impl Error {
+    /// Panne générale (base injoignable, disque plein), qui toucherait aussi les éléments
+    /// suivants ; sinon, l'erreur est propre à l'élément traité (donnée refusée par la
+    /// base, fichier illisible…).
+    pub fn is_infrastructure(&self) -> bool {
+        use std::io::ErrorKind;
+        match self {
+            // 22 : donnée invalide, 23 : contrainte, 54 : limite dépassée par la donnée.
+            Error::Database(sqlx::Error::Database(e)) => !e
+                .code()
+                .is_some_and(|c| ["22", "23", "54"].iter().any(|p| c.starts_with(p))),
+            Error::Database(
+                sqlx::Error::Encode(_)
+                | sqlx::Error::Decode(_)
+                | sqlx::Error::ColumnDecode { .. }
+                | sqlx::Error::RowNotFound,
+            ) => false,
+            Error::Database(_) | Error::Migration(_) => true,
+            Error::Io(e) => matches!(
+                e.kind(),
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::ReadOnlyFilesystem
+            ),
+            _ => false,
+        }
+    }
+}
+
 impl From<figment::Error> for Error {
     fn from(e: figment::Error) -> Self {
         Error::Config(e.to_string())
