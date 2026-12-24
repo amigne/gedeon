@@ -3676,7 +3676,96 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
         ("DELETE", format!("/sources/{id}"), true),
         ("POST", format!("/sources/{id}/run"), true),
         ("POST", "/backups/run".into(), true),
+        ("POST", "/documents/confirm".into(), true),
+        ("POST", format!("/documents/{id}/confirm"), true),
+        ("POST", format!("/documents/{id}/unconfirm"), true),
+        ("POST", format!("/documents/{id}/title/generate"), true),
+        ("POST", "/rules/reapply".into(), true),
+        ("PUT", "/settings/classification".into(), true),
+        ("POST", "/settings/classification/resume".into(), true),
+        ("PUT", "/settings/title".into(), true),
+        ("POST", "/settings/title/apply".into(), true),
+        ("POST", "/settings/ai/usage/reset".into(), true),
     ]
+}
+
+/// Routes modifiant l'état déclarées dans le code (`routes/*.rs`, préfixes de `app.rs`),
+/// identifiants remplacés par `{}`.
+fn declared_mutating_routes() -> std::collections::BTreeSet<(String, String)> {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let app = std::fs::read_to_string(src.join("app.rs")).unwrap();
+    // `.nest("/users", routes::users::router())` ; `.merge(…)` : pas de préfixe.
+    let prefix = |module: &str| {
+        let before = app.split(&format!("routes::{module}::router(")).next();
+        let before = before.filter(|b| b.len() < app.len());
+        let call = before
+            .unwrap_or_else(|| panic!("routes::{module} : non monté dans app.rs"))
+            .trim_end();
+        match call.rsplit_once("nest(") {
+            Some((_, arg)) if !arg.contains("merge(") => arg.split('"').nth(1).unwrap().to_owned(),
+            _ => String::new(),
+        }
+    };
+    let mut found = std::collections::BTreeSet::new();
+    for file in std::fs::read_dir(src.join("routes")).unwrap() {
+        let path = file.unwrap().path();
+        let module = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for route in text.split(".route(").skip(1) {
+            // Arguments de `.route(…)`, jusqu'à sa parenthèse fermante.
+            let mut depth = 1;
+            let end = route.find(|c| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth == 0
+            });
+            let args = &route[..end.unwrap()];
+            let (url, handlers) = args.trim_start()[1..].split_once('"').unwrap();
+            for method in ["post", "put", "patch", "delete"] {
+                let call = format!("{method}(");
+                let mut calls = handlers.match_indices(&call);
+                if calls.any(|(i, _)| {
+                    !handlers[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                }) {
+                    let url = if url == "/" { "" } else { url };
+                    found.insert((
+                        method.to_uppercase(),
+                        generic(&format!("{}{url}", prefix(&module))),
+                    ));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Chemin dont les identifiants (`{id}`, UUID, nombre) sont remplacés par `{}`.
+fn generic(path: &str) -> String {
+    path.split('/')
+        .map(|s| {
+            let id = s.starts_with('{')
+                || uuid::Uuid::parse_str(s).is_ok()
+                || (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+            if id { "{}" } else { s }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Une route ajoutée au code sans l'être à [`mutating_routes`] fait échouer ce test (#163).
+#[test]
+fn toutes_les_routes_de_modification_sont_controlees() {
+    let checked: std::collections::BTreeSet<(String, String)> = mutating_routes()
+        .into_iter()
+        .map(|(m, p, _)| (m.to_owned(), generic(&p)))
+        .collect();
+    let mut declared = declared_mutating_routes();
+    assert!(declared.len() > 70, "routes mal lues : {declared:?}");
+    // Seule route ouverte sans session.
+    assert!(declared.remove(&("POST".into(), "/auth/login".into())));
+    let missing: Vec<_> = declared.difference(&checked).collect();
+    assert!(missing.is_empty(), "routes non contrôlées : {missing:?}");
+    let stale: Vec<_> = checked.difference(&declared).collect();
+    assert!(stale.is_empty(), "routes disparues : {stale:?}");
 }
 
 /// Contrôle d'accès systématique : sans session (401), sans jeton CSRF (403) et,
