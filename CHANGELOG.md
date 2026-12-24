@@ -37,6 +37,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
 - Sauvegarde incomplète : l'archive est signalée dans la liste des archives, avec le nombre
   de fichiers manquants. Une archive à qui il en manque davantage ne remplace plus la
   précédente (issue #231).
+- Dossier surveillé : un fichier que Gedeon ne peut pas lire met la source en erreur au lieu
+  d'être ignoré en silence. Un fichier daté dans le futur est importé (issue #168).
 
 ## [0.0.6] - 2026-12-24
 
