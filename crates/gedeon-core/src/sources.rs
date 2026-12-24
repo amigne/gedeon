@@ -26,6 +26,8 @@ use crate::{Error, Result};
 const PRIORITY_SOURCE: i16 = 50;
 /// Nombre maximal d'éléments (fichiers, messages) traités par relève.
 const MAX_PER_RUN: usize = 100;
+/// Nombre maximal de fichiers examinés dans un dossier surveillé.
+const MAX_LISTED: usize = 10_000;
 /// Images plus petites ignorées dans les courriels (logos de signature).
 const MIN_INLINE_IMAGE: usize = 15 * 1024;
 
@@ -184,8 +186,8 @@ impl Report {
 
     fn record(&mut self, outcome: Outcome) {
         match outcome {
-            Outcome::Imported(_) => self.imported += 1,
-            Outcome::Duplicate(why) => {
+            Outcome::Imported { .. } => self.imported += 1,
+            Outcome::Duplicate { why, .. } => {
                 self.duplicates += 1;
                 self.event(why);
             }
@@ -534,8 +536,16 @@ pub async fn forget_tag(pool: &PgPool, tag: Uuid, replacement: Option<Uuid>) -> 
 
 /// Résultat de l'intégration d'un fichier reçu.
 enum Outcome {
-    Imported(Uuid),
-    Duplicate(String),
+    /// `complete` : fichiers d'accompagnement compris.
+    Imported {
+        id: Uuid,
+        complete: bool,
+    },
+    Duplicate {
+        why: String,
+        /// Le document qui le contient est dans la corbeille : il sera purgé.
+        in_trash: bool,
+    },
     Rejected(String),
 }
 
@@ -752,13 +762,24 @@ impl Runner {
                     .await?;
             }
             documents::sync_metadata(&self.pool, &self.storage, id).await?;
-            return Ok(Outcome::Imported(id));
+            return Ok(Outcome::Imported {
+                id,
+                complete: ingested.rejected.is_empty(),
+            });
         }
         if let Some(d) = ingested.duplicates.first() {
-            return Ok(Outcome::Duplicate(format!(
-                "{name} : déjà présent dans « {} »",
-                d.title
-            )));
+            return Ok(Outcome::Duplicate {
+                why: format!(
+                    "{name} : déjà présent dans « {} »{}",
+                    d.title,
+                    if d.in_trash {
+                        ", qui est dans la corbeille"
+                    } else {
+                        ""
+                    }
+                ),
+                in_trash: d.in_trash,
+            });
         }
         let reason = ingested
             .rejected
@@ -778,7 +799,10 @@ impl Runner {
         let (root, sub) = (self.config.watch_root.clone(), sub.to_path_buf());
         let (dir, candidates) = blocking(move || -> Result<_> {
             let dir = WatchDir::open(&root, &sub)?;
-            let list = dir.list(MAX_PER_RUN, ignored_name)?;
+            let mut list = dir.list(MAX_LISTED, ignored_name)?;
+            // Derniers arrivés d'abord : des fichiers impossibles à retirer ne cachent
+            // jamais les nouveaux (issue #195).
+            list.sort_by_key(|e| std::cmp::Reverse(e.snapshot.changed()));
             Ok((Arc::new(dir), list))
         })
         .await??;
@@ -787,7 +811,11 @@ impl Runner {
         }
         // 2. Fichier complet : taille et date inchangées après quelques secondes.
         tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut handled = 0;
         for entry in candidates {
+            if handled == MAX_PER_RUN {
+                break;
+            }
             let name = entry.display.clone();
             let before = entry.snapshot;
             let d = dir.clone();
@@ -816,7 +844,11 @@ impl Runner {
             let staged = match self.storage.stage_file(file, self.max_file_bytes).await {
                 Ok(staged) => staged,
                 Err(e) => {
-                    report.event(format!("{name} : lecture impossible ({e})"));
+                    let e = match e {
+                        e if e.is_infrastructure() => return Err(e),
+                        e => e,
+                    };
+                    report.fail(format!("{name} : lecture impossible ({e})"));
                     continue;
                 }
             };
@@ -825,6 +857,7 @@ impl Runner {
                 staged.discard().await;
                 continue;
             }
+            handled += 1;
             let outcome = self
                 .integrate(
                     src,
@@ -853,15 +886,15 @@ impl Runner {
                 continue;
             }
             match outcome {
-                Outcome::Imported(_) => {
+                Outcome::Imported { .. } => {
                     report.imported += 1;
                     let d = dir.clone();
                     let n = entry.name.clone();
                     if let Err(e) = blocking(move || d.remove(&n)).await? {
-                        report.event(format!("{name} : importé mais non retiré du dossier ({e})"));
+                        report.fail(format!("{name} : importé mais non retiré du dossier ({e})"));
                     }
                 }
-                Outcome::Duplicate(why) => {
+                Outcome::Duplicate { why, .. } => {
                     report.duplicates += 1;
                     self.set_aside(&dir, &entry, "doublons", &why, &mut report)
                         .await?;
@@ -890,7 +923,7 @@ impl Runner {
         let (d, e, w) = (dir.clone(), entry.clone(), why.to_owned());
         if let Err(err) = blocking(move || d.set_aside(&e.name, &e.display, sub, &w)).await? {
             tracing::warn!(source = %entry.display, "mise de côté impossible : {err}");
-            report.event(format!(
+            report.fail(format!(
                 "{} : mise de côté impossible ({err})",
                 entry.display
             ));
@@ -1085,6 +1118,8 @@ impl Runner {
                 mail.subject
             ));
         }
+        // Texte à conserver : le message ne quitte la boîte que s'il est enregistré.
+        let mut body_saved = body.is_none();
         let attached_count = items.iter().filter(|i| !i.2).count();
         // Documents créés depuis ce courriel : un envoi s'il y en a plusieurs.
         let mut created = Vec::new();
@@ -1118,9 +1153,17 @@ impl Runner {
                 )
                 .await?;
             let rejected = matches!(outcome, Outcome::Rejected(_));
-            complete &= !rejected;
-            if let Outcome::Imported(id) = outcome {
-                created.push(id);
+            match &outcome {
+                Outcome::Imported { id, complete } => {
+                    created.push(*id);
+                    body_saved |= is_body || (joined && *complete);
+                }
+                // Seul exemplaire dans la corbeille : gardé dans la boîte (issue #193).
+                Outcome::Duplicate { in_trash, .. } => {
+                    complete &= !in_trash;
+                    body_saved |= is_body;
+                }
+                Outcome::Rejected(_) => complete = false,
             }
             report.record(outcome);
             // Pièce jointe refusée (type non pris en charge…) : le texte du message
@@ -1140,14 +1183,22 @@ impl Runner {
                         &notes,
                     )
                     .await?;
-                if let Outcome::Imported(id) = outcome {
+                if let Outcome::Imported { id, .. } = outcome {
                     created.push(id);
                 }
+                body_saved |= matches!(
+                    outcome,
+                    Outcome::Imported { .. }
+                        | Outcome::Duplicate {
+                            in_trash: false,
+                            ..
+                        }
+                );
                 report.record(outcome);
             }
         }
         shipments::group(&self.pool, &self.storage, &created).await?;
-        Ok(if complete {
+        Ok(if complete && body_saved {
             Received::Complete
         } else {
             Received::Partial
@@ -1422,7 +1473,12 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
     let date = msg
         .date()
         .map(|d| format!("{:04}-{:02}-{:02}", d.year, d.month, d.day));
-    let body = msg.body_text(0).map(|b| b.into_owned()).unwrap_or_default();
+    // Toutes les parties de texte (texte, pièce jointe, texte…), dans l'ordre (issue #194).
+    let body = (0..msg.text_body_count())
+        .filter_map(|i| msg.body_text(i))
+        .filter(|t| !t.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     let mut attachments = Vec::new();
     let mut skipped = false;
     for (i, part) in msg.attachments().enumerate() {

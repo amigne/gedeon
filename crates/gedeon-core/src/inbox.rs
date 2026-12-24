@@ -40,6 +40,11 @@ impl Snapshot {
         })
     }
 
+    /// Date d'arrivée ou de dernier changement, pour trier.
+    pub fn changed(&self) -> (i64, i64) {
+        (self.ctime, self.ctime_nsec)
+    }
+
     /// Âge de la dernière modification, en secondes (négatif : date future).
     pub fn age_secs(&self) -> i64 {
         let now = std::time::SystemTime::now()

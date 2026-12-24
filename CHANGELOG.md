@@ -55,11 +55,15 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   (issue #156).
 - Dossier surveillé : un fichier modifié ou remplacé pendant son import reste en place
   (issue #147). Un fichier ou un message en erreur ne bloque plus les suivants ; la source
-  est signalée en erreur (issue #150).
+  est signalée en erreur (issue #150), aussi quand Gedeon ne peut pas retirer un fichier
+  importé (issue #195).
 - IMAP, « Supprimer le message » : un message qui n'a pas été entièrement importé est
-  marqué lu et laissé dans la boîte (issue #146).
+  marqué lu et laissé dans la boîte (issue #146), de même si la pièce n'existe plus que
+  dans la corbeille (issue #193) ou si le texte à conserver n'a pas été enregistré. Le
+  texte d'un message en plusieurs parties est conservé en entier (issue #194).
 - Sauvegarde : elle échoue, avec alerte, si des fichiers de documents manquent sur le
-  disque ; l'archive est gardée et les précédentes ne sont pas supprimées (issue #148).
+  disque ; l'archive est gardée à part et les précédentes ne sont pas supprimées
+  (issue #148).
 - Restauration : `--key-out` et `--config-out` sont vérifiés avant l'import (issue #149).
 - Fusion de correspondants : les règles de classement suivent (issue #153). Fusion
   d'étiquettes : un refus de l'étiquette fusionnée ne retire plus l'autre (issue #155).

@@ -4740,6 +4740,63 @@ async fn courriel_recu_corps_joint_au_document(pool: PgPool) {
             .unwrap();
         assert_eq!(got, expected);
     }
+    // Texte à conserver : pièce déjà présente avec un texte nouveau, message gardé (#194).
+    let reminder = mail(
+        "Rappel",
+        "Nouveau délai : le 30.",
+        &[("facture-mai.pdf", "application/pdf", third)],
+    );
+    let got = |raw: Vec<u8>, s: ImapSettings| {
+        let (runner, src) = (&runner, &src);
+        async move {
+            let mut report = Report::default();
+            let r = runner
+                .import_message(src, &s, &raw, &mut report)
+                .await
+                .unwrap();
+            (r, report.events.join(" "))
+        }
+    };
+    assert_eq!(
+        got(reminder.clone(), settings.clone()).await.0,
+        Received::Partial
+    );
+    // Seul exemplaire dans la corbeille : gardé aussi (#193).
+    sqlx::query("UPDATE documents SET deleted_at = now() WHERE title = 'facture mai'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (r, events) = got(reminder, no_body.clone()).await;
+    assert_eq!(r, Received::Partial);
+    assert!(events.contains("dans la corbeille"), "{events}");
+    // Texte en deux parties, de part et d'autre de la pièce.
+    let fifth = "JVBERi0xLjQKJSBjaW5xdWllbWUKMSAwIG9iajw8Pj5lbmRvYmoKdHJhaWxlcjw8Pj4KJSVFT0YK";
+    let split = String::from_utf8(mail(
+        "Deux parties",
+        "Avant.",
+        &[("facture-juin.pdf", "application/pdf", fifth)],
+    ))
+    .unwrap()
+    .replace(
+        "--b--",
+        "--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nApres.\r\n--b--",
+    );
+    assert_eq!(
+        got(split.into_bytes(), settings.clone()).await.0,
+        Received::Complete
+    );
+    let (path, stored): (String, String) = sqlx::query_as(
+        "SELECT d.storage_path, f.stored_name FROM document_files f
+         JOIN documents d ON d.id = f.document_id
+         WHERE d.title = 'facture juin' AND f.original_name = 'message.txt'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let text =
+        std::fs::read_to_string(dir.path().join("documents").join(path).join(stored)).unwrap();
+    assert!(text.contains("Avant.") && text.contains("Apres."), "{text}");
+
     // Donnée refusée par la base : erreur propre au message, pas une panne (issue #150).
     let fourth = "JVBERi0xLjQKJSBxdWF0cmllbWUKMSAwIG9iajw8Pj5lbmRvYmoKdHJhaWxlcjw8Pj4KJSVFT0YK";
     let raw = mail(
@@ -10425,8 +10482,16 @@ async fn sauvegarde_incomplete_et_cle_non_inscriptible(pool: PgPool) {
     assert!(e.to_string().contains("sauvegarde incomplète"), "{e}");
     let st = backup::state(&pool).await.unwrap();
     assert!(st.last_ok_at.is_none() && st.last_error.is_some());
-    let archives = backup::list(&backups).await.unwrap();
-    assert_eq!(archives.len(), 1);
+    // Hors de la liste et de la rétention ; une seule est gardée.
+    assert!(backup::list(&backups).await.unwrap().is_empty());
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    backup::request_run(&pool).await.unwrap();
+    assert!(
+        backup::run_if_due(&pool, &storage, &config, None, "test")
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1);
 
     let id_file = root.path().join("identity.txt");
     std::fs::write(&id_file, backup::expose(&generated.identity_file)).unwrap();
