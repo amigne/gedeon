@@ -75,6 +75,10 @@ pub struct ArchiveInfo {
     pub name: String,
     pub size: u64,
     pub created_at: DateTime<Utc>,
+    /// Des fichiers de documents manquaient sur le disque (issue #148).
+    pub incomplete: bool,
+    /// Nombre de fichiers manquants ; inconnu pour une archive de la 0.0.6.
+    pub missing_files: Option<u32>,
 }
 
 /// Clés publiques age configurées.
@@ -157,31 +161,69 @@ pub async fn clean_partial(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-const INCOMPLETE: &str = "-incomplete.tar.zst.age";
+const EXTENSION: &str = ".tar.zst.age";
+/// Suivi du nombre de fichiers manquants : `gedeon-…-incomplete-12.tar.zst.age`.
+const INCOMPLETE: &str = "-incomplete";
+
+/// Date et nombre de fichiers manquants d'une archive incomplète.
+fn parse_incomplete_name(name: &str) -> Option<(DateTime<Utc>, Option<u32>)> {
+    let (stamp, missing) = name.strip_suffix(EXTENSION)?.split_once(INCOMPLETE)?;
+    let missing = match missing {
+        "" => None,
+        n => Some(n.strip_prefix('-')?.parse().ok()?),
+    };
+    Some((parse_archive_name(&format!("{stamp}{EXTENSION}"))?, missing))
+}
 
 /// Renomme une archive incomplète : hors rétention, elle ne prend jamais la place d'une
-/// bonne archive. Seule la dernière est gardée, jusqu'à la prochaine sauvegarde réussie.
-async fn set_incomplete(dir: &Path, name: &str) -> Result<String> {
-    let new = name.replace(".tar.zst.age", INCOMPLETE);
+/// bonne archive. Restent la dernière, et celle à qui il manque le moins de fichiers :
+/// une archive plus abîmée ne la remplace pas (issue #231).
+async fn set_incomplete(dir: &Path, name: &str, missing: usize) -> Result<String> {
+    let new = name.replace(EXTENSION, &format!("{INCOMPLETE}-{missing}{EXTENSION}"));
     tokio::fs::rename(dir.join(name), dir.join(&new)).await?;
-    remove_incomplete(dir, Some(&new)).await?;
+    let old = list_incomplete(dir).await?;
+    // Nombre inconnu : dans le doute, tenue pour la meilleure.
+    let best = old
+        .iter()
+        .min_by_key(|a| {
+            (
+                a.missing_files.unwrap_or(0),
+                std::cmp::Reverse(a.created_at),
+            )
+        })
+        .map(|a| a.name.clone());
+    for a in old {
+        if a.name != new && Some(&a.name) != best.as_ref() {
+            tokio::fs::remove_file(dir.join(&a.name)).await?;
+        }
+    }
     Ok(new)
 }
 
-async fn remove_incomplete(dir: &Path, keep: Option<&str>) -> Result<()> {
-    let mut entries = tokio::fs::read_dir(dir).await?;
-    while let Some(e) = entries.next_entry().await? {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with("gedeon-") && name.ends_with(INCOMPLETE) && Some(name.as_str()) != keep
-        {
-            tokio::fs::remove_file(e.path()).await?;
-        }
+/// Retour à la normale : les archives incomplètes ne servent plus.
+async fn remove_incomplete(dir: &Path) -> Result<()> {
+    for a in list_incomplete(dir).await? {
+        tokio::fs::remove_file(dir.join(&a.name)).await?;
     }
     Ok(())
 }
 
-/// Archives du dossier, de la plus récente à la plus ancienne.
+/// Archives complètes du dossier, de la plus récente à la plus ancienne.
 pub async fn list(dir: &Path) -> Result<Vec<ArchiveInfo>> {
+    let mut all = list_all(dir).await?;
+    all.retain(|a| !a.incomplete);
+    Ok(all)
+}
+
+async fn list_incomplete(dir: &Path) -> Result<Vec<ArchiveInfo>> {
+    let mut all = list_all(dir).await?;
+    all.retain(|a| a.incomplete);
+    Ok(all)
+}
+
+/// Toutes les archives du dossier, incomplètes comprises, de la plus récente à la plus
+/// ancienne.
+pub async fn list_all(dir: &Path) -> Result<Vec<ArchiveInfo>> {
     let mut out = Vec::new();
     let mut entries = match tokio::fs::read_dir(dir).await {
         Ok(e) => e,
@@ -190,8 +232,12 @@ pub async fn list(dir: &Path) -> Result<Vec<ArchiveInfo>> {
     };
     while let Some(e) = entries.next_entry().await? {
         let name = e.file_name().to_string_lossy().into_owned();
-        let Some(created_at) = parse_archive_name(&name) else {
-            continue;
+        let (created_at, incomplete, missing_files) = match parse_archive_name(&name) {
+            Some(at) => (at, false, None),
+            None => match parse_incomplete_name(&name) {
+                Some((at, missing)) => (at, true, missing),
+                None => continue,
+            },
         };
         let meta = e.metadata().await?;
         if meta.is_file() {
@@ -199,6 +245,8 @@ pub async fn list(dir: &Path) -> Result<Vec<ArchiveInfo>> {
                 name,
                 size: meta.len(),
                 created_at,
+                incomplete,
+                missing_files,
             });
         }
     }
@@ -432,7 +480,7 @@ pub async fn create(
             let mut lost: Vec<&String> = written.missing.intersection(&now).collect();
             lost.sort();
             if let Some(first) = lost.first() {
-                let name = set_incomplete(dir, &name).await?;
+                let name = set_incomplete(dir, &name, lost.len()).await?;
                 return Err(Error::Processing(format!(
                     "sauvegarde incomplète : {} fichier(s) de documents absents du disque \
                      (par exemple {first}). L'archive {name} est gardée, les précédentes \
@@ -443,7 +491,7 @@ pub async fn create(
         }
         let size = tokio::fs::metadata(&target).await?.len();
         let pruned = prune(&config.backup).await?;
-        remove_incomplete(dir, None).await?;
+        remove_incomplete(dir).await?;
         // Planifiée ou lancée à la main : l'empreinte est toujours journalisée (issue #172).
         tracing::info!(
             archive = %target.display(),

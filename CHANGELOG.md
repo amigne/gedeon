@@ -34,6 +34,9 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   manquant par la sauvegarde (issue #205).
 - Restauration : `--key-out` et `--config-out` qui désignent le même fichier écrit de deux
   façons (`cle` et `./cle`) sont refusés avant l'import, et non après (issue #236).
+- Sauvegarde incomplète : l'archive est signalée dans la liste des archives, avec le nombre
+  de fichiers manquants. Une archive à qui il en manque davantage ne remplace plus la
+  précédente (issue #231).
 
 ## [0.0.6] - 2026-12-24
 
