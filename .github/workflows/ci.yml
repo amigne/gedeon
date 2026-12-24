@@ -1,8 +1,9 @@
 name: CI
 
+# Branches de développement (dev-X.Y.Z) et branches d'issues (issue-N-…) comprises.
 on:
   push:
-    branches: [master, dev]
+    branches: [master, dev, "dev-*", "issue-*", "ci-*"]
   pull_request:
 
 permissions:
