@@ -18,6 +18,8 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   téléversements abandonnés sont supprimés par le worker après 24 heures (issue #173).
 - Fusion, détachement et découpage : un fichier abîmé sur le disque est refusé au lieu
   d'être copié avec une nouvelle empreinte (issue #215).
+- `metadata.json` : deux écritures simultanées pour un même document n'échouent plus, et
+  le fichier décrit toujours le dernier état (issue #179).
 
 ## [0.0.6] - 2026-12-24
 
