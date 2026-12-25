@@ -202,3 +202,16 @@ test('processing status is still tracked after a network error (#221)', async ({
 	await expect(page.getByLabel('Titre')).toBeVisible();
 	await expect.poll(() => calls, { timeout: 15_000 }).toBeGreaterThanOrEqual(3);
 });
+
+test('a session that cannot be closed is reported (#225)', async ({ page, playwright, baseURL }) => {
+	// A second session of the same account.
+	const other = await playwright.request.newContext({ baseURL });
+	await other.post('/api/v1/auth/login', { data: { username: ADMIN, password: PASSWORD } });
+	await page.route('**/api/v1/auth/sessions/*', (r) =>
+		r.fulfill({ status: 500, json: { error: 'internal', message: 'Échec simulé' } })
+	);
+	await page.goto('/compte');
+	await page.getByRole('button', { name: 'Fermer', exact: true }).first().click();
+	await expect(page.getByRole('alert').filter({ hasText: 'Échec simulé' })).toBeVisible();
+	await other.dispose();
+});
