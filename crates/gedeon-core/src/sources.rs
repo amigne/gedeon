@@ -1622,8 +1622,16 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
     let date = msg
         .date()
         .map(|d| format!("{:04}-{:02}-{:02}", d.year, d.month, d.day));
-    // Toutes les parties de texte (texte, pièce jointe, texte…), dans l'ordre (issue #194).
+    // The parser only looks at the name given by `Content-Type`: a text file named by
+    // `Content-Disposition` alone is an attachment, not the text of the message (issue #233).
+    let is_file = |id: u32| {
+        msg.part(id)
+            .and_then(|p| p.content_disposition())
+            .is_some_and(|d| d.attribute("filename").is_some())
+    };
+    // All the text parts (text, attachment, text…), in order (issue #194).
     let mut body = (0..msg.text_body_count())
+        .filter(|&i| !is_file(msg.text_body[i]))
         .filter_map(|i| msg.body_text(i))
         .filter(|t| !t.trim().is_empty())
         .collect::<Vec<_>>()
@@ -1631,6 +1639,7 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
     // Partie texte vide à côté du vrai texte en HTML (issue #229).
     if body.is_empty() {
         body = (0..msg.html_body_count())
+            .filter(|&i| !is_file(msg.html_body[i]))
             .filter_map(|i| msg.body_html(i))
             .map(|h| mail_parser::decoders::html::html_to_text(&h))
             .filter(|t| !t.trim().is_empty())
@@ -1639,7 +1648,16 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
     }
     let mut attachments = Vec::new();
     let mut skipped = Vec::new();
-    for (i, part) in msg.attachments().enumerate() {
+    let mut ids = msg.attachments.clone();
+    ids.extend(
+        msg.text_body
+            .iter()
+            .chain(&msg.html_body)
+            .filter(|&&id| is_file(id)),
+    );
+    ids.sort_unstable();
+    ids.dedup();
+    for (i, part) in ids.iter().filter_map(|&id| msg.part(id)).enumerate() {
         if part.is_message() {
             skipped.push("message transféré en pièce jointe".into());
             continue;
