@@ -89,13 +89,14 @@
 				{/if}
 			</p>
 		{/if}
-		{#each report.duplicates as d (d.name)}
+		<!-- By position: several files can have the same name. -->
+		{#each report.duplicates as d, i (i)}
 			<p>
 				<strong>{d.name}</strong> {m.dropzone_exists()}
 				<a href="/documents/{d.document_id}">{d.title}</a>{d.in_trash ? ` ${m.dropzone_in_trash()}` : ''}.
 			</p>
 		{/each}
-		{#each report.rejected as r (r.name)}
+		{#each report.rejected as r, i (i)}
 			<p class="error"><strong>{r.name}</strong>{m.dropzone_after_name({ reason: r.reason })}</p>
 		{/each}
 		<button class="secondary small" onclick={() => (report = null)}>{m.common_close()}</button>
