@@ -225,3 +225,20 @@ test('the audit log reports an error and can be loaded again (#226)', async ({ p
 	await expect(page.getByRole('cell', { name: ADMIN, exact: true }).first()).toBeVisible();
 	await expect(page.getByRole('alert')).toHaveCount(0);
 });
+
+test('after a refusal, the list of users shows the actual role (#227)', async ({ page }) => {
+	const username = unique('role');
+	const created = await page.request.post('/api/v1/users', {
+		headers,
+		data: { username, display_name: username, email: null, role: 'reader', password: 'a long enough e2e passphrase' }
+	});
+	expect(created.ok()).toBe(true);
+	await page.route('**/api/v1/users/*', (r) =>
+		r.fulfill({ status: 409, json: { error: 'conflict', message: 'Refus simulé' } })
+	);
+	await page.goto('/admin/utilisateurs');
+	const role = page.getByRole('row').filter({ hasText: username }).getByLabel('Rôle');
+	await role.selectOption('editor');
+	await expect(page.getByRole('alert')).toHaveText('Refus simulé');
+	await expect(role).toHaveValue('reader');
+});
