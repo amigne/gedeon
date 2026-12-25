@@ -14,7 +14,7 @@ The text can be unfolded at the bottom of the document page:
 
 ![Text extracted from a document](../images/en/texte-extrait.png)
 
-If some pages seem badly read, the document page and the list show “doubtful reading”. A page can then be [re-read by the AI](ia.md#having-a-badly-read-page-re-read).
+If some pages seem badly read, the document page shows “doubtful reading”. In the list, the **Doubtful reading** filter (**More filters**) finds these documents. A page can then be [re-read by the AI](ia.md#having-a-badly-read-page-re-read).
 
 If processing fails, the document page gives the reason. **Run processing again** starts over.
 
