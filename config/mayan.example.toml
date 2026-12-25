@@ -4,7 +4,7 @@
 # hors de tout dépôt. Pour partir de votre structure Mayan :
 #   gedeon-migrate-mayan -m mayan.toml inventory -o mayan.toml
 # (avec un fichier ne contenant que la section [mayan]), puis complétez-le.
-# Voir docs/migration-mayan.md.
+# Voir docs/users/fr/migration-mayan.md.
 
 [mayan]
 url = "https://mayan.example.org"

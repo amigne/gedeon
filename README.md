@@ -9,14 +9,14 @@ GED (gestion électronique des documents) **personnelle**, pensée pour un foyer
 - Arrivée des documents par glisser-déposer, dossier surveillé (scanner) et boîte e-mail.
 - OCR automatique et recherche plein texte performante.
 - Formats : PDF, images (JPEG, PNG, TIFF, WebP, HEIC), texte brut, DOCX et ODT (détails
-  dans [exploitation](docs/exploitation.md#formats-acceptés)).
+  dans [exploitation](docs/users/fr/exploitation.md#formats-acceptés)).
 - Classement simple : catégories, correspondants, étiquettes, dossiers, champs personnalisés.
 - Fichiers lisibles sur disque, sauvegardes chiffrées.
 - Auto-hébergé, léger (2 vCPU / 3 Go de RAM), sécurité au premier plan.
 
 ## Installation
 
-Le guide [d'installation](docs/installation.md) couvre une VM Debian avec Docker Compose et
+Le guide [d'installation](docs/users/fr/installation.md) couvre une VM Debian avec Docker Compose et
 HTTPS par Caddy. En bref :
 
 ```sh
@@ -35,10 +35,10 @@ réservé à HTTPS.
 Documentation :
 
 - [guide de l'utilisateur](docs/users/fr/index.md) ([English](docs/users/en/index.md)) ;
-- [installation](docs/installation.md) ;
-- [exploitation](docs/exploitation.md) (mises à jour, surveillance, dépannage) ;
-- [sauvegarde et restauration](docs/sauvegarde.md) ;
-- [migration depuis Mayan EDMS](docs/migration-mayan.md) ;
+- [installation](docs/users/fr/installation.md) ;
+- [exploitation](docs/users/fr/exploitation.md) (mises à jour, surveillance, dépannage) ;
+- [sauvegarde et restauration](docs/users/fr/sauvegarde.md) ;
+- [migration depuis Mayan EDMS](docs/users/fr/migration-mayan.md) ;
 - [sécurité](SECURITY.md) (modèle de menace, signalement des vulnérabilités).
 
 ## Développement
