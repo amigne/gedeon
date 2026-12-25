@@ -4,6 +4,7 @@ export { default as Rich } from './Rich.svelte';
 export { texts } from './texts';
 export { session } from './session.svelte';
 export { catalog } from './catalog.svelte';
+export { auditLabels } from './auditLabels';
 export { ask, askText, dialog } from './dialog.svelte';
 export { default as Dialog } from './Dialog.svelte';
 export * as queue from './queue';
