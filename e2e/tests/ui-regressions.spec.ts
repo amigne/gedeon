@@ -76,3 +76,20 @@ test('removing a document from a folder keeps the input in progress; Cancel rest
 	await page.getByRole('button', { name: 'Modifier', exact: true }).click();
 	await expect(title).toHaveValue(folder.title);
 });
+
+test('resuming auto-confirmation keeps the unsaved settings (#224)', async ({ page }) => {
+	const settings = await (await page.request.get('/api/v1/settings/classification')).json();
+	await page.route('**/api/v1/settings/classification', (r) =>
+		r.fulfill({ json: { ...settings, suspended_at: '2026-12-01T08:00:00Z' } })
+	);
+	await page.route('**/api/v1/settings/classification/resume', (r) => r.fulfill({ json: settings }));
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'Classement automatique' }).click();
+	const field = page.getByLabel('Garde-fou : erreurs tolérées (%)');
+	await field.fill('17');
+	await page.getByRole('button', { name: 'Reprendre l’auto-confirmation' }).click();
+	await page.getByRole('dialog').getByRole('button', { name: 'Reprendre', exact: true }).click();
+	await expect(page.getByText('Auto-confirmation reprise.')).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Reprendre l’auto-confirmation' })).toHaveCount(0);
+	await expect(field).toHaveValue('17');
+});
