@@ -29,7 +29,7 @@ updates:
     commit-message:
       prefix: chore
       include: scope
-  # Checkers run by scripts/lint.sh and scripts/secrets.sh.
+  # Checkers run by scripts/lint.sh, secrets.sh and scan-image.sh.
   - package-ecosystem: docker-compose
     directory: /tools/checks
     target-branch: dev
