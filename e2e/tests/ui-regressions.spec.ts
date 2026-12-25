@@ -187,3 +187,18 @@ test('continuous filing reports that the next document cannot be fetched (#220)'
 	await expect(page.getByText('Document validé.')).toBeVisible();
 	await expect(page.getByText('Le document suivant n’a pas pu être chargé')).toBeVisible();
 });
+
+test('processing status is still tracked after a network error (#221)', async ({ page }) => {
+	const id = await addDocument(page);
+	let calls = 0;
+	await page.route(`**/api/v1/documents/${id}`, async (route) => {
+		calls++;
+		if (calls === 2) return route.abort();
+		const res = await route.fetch();
+		const doc = await res.json();
+		await route.fulfill({ response: res, json: calls === 1 ? { ...doc, processing: 'pending' } : doc });
+	});
+	await page.goto(`/documents/${id}`);
+	await expect(page.getByLabel('Titre')).toBeVisible();
+	await expect.poll(() => calls, { timeout: 15_000 }).toBeGreaterThanOrEqual(3);
+});

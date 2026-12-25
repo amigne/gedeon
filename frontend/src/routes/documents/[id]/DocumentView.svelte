@@ -251,7 +251,10 @@
 	}
 
 	// Pendant le traitement, la fiche se met à jour ; les saisies en cours ne sont pas écrasées.
+	// `attempt`: the next check is scheduled even if this one failed or changed nothing.
+	let attempt = $state(0);
 	$effect(() => {
+		void attempt;
 		if (doc?.processing !== 'pending') return;
 		const t = setTimeout(async () => {
 			try {
@@ -259,8 +262,9 @@
 				if (d.processing !== 'pending' && dirty) notice = m.doc_processing_done();
 				refresh(d);
 			} catch {
-				/* nouvel essai au prochain passage */
+				/* tried again below */
 			}
+			attempt++;
 		}, 3000);
 		return () => clearTimeout(t);
 	});
