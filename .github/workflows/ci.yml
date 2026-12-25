@@ -1,9 +1,10 @@
 name: CI
 
-# Branches de développement (dev-X.Y.Z) et branches d'issues (issue-N-…) comprises.
+# Includes the version branches (dev-X.Y.Z) and the issue branches (issue/N-…; issue-N-… is
+# the former naming, kept during the transition).
 on:
   push:
-    branches: [master, dev, "dev-*", "issue-*", "ci-*"]
+    branches: [master, dev, "dev-*", "issue/*", "issue-*", "ci-*"]
   pull_request:
 
 permissions:
