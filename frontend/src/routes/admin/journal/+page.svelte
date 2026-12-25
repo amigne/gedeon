@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { api, formatDate, m, type AuditEntry } from '#lib';
+	import { api, errorMessage, formatDate, m, type AuditEntry } from '#lib';
 
 	const PAGE = 100;
 
@@ -21,16 +21,23 @@
 	let entries = $state<AuditEntry[]>([]);
 	let more = $state(true);
 	let loading = $state(false);
+	let error = $state('');
 
 	async function loadMore() {
 		loading = true;
+		error = '';
 		const before = entries.at(-1)?.id;
-		const page = await api.get<AuditEntry[]>(
-			`/audit?limit=${PAGE}${before ? `&before=${before}` : ''}`
-		);
-		entries = [...entries, ...page];
-		more = page.length === PAGE;
-		loading = false;
+		try {
+			const page = await api.get<AuditEntry[]>(
+				`/audit?limit=${PAGE}${before ? `&before=${before}` : ''}`
+			);
+			entries = [...entries, ...page];
+			more = page.length === PAGE;
+		} catch (e) {
+			error = errorMessage(e);
+		} finally {
+			loading = false;
+		}
 	}
 
 	loadMore();
@@ -57,8 +64,11 @@
 			{/each}
 		</tbody>
 	</table>
+	{#if error}<p class="error" role="alert">{error}</p>{/if}
 	{#if more}
-		<button class="secondary" onclick={loadMore} disabled={loading}>{m.audit_older()}</button>
+		<button class="secondary" onclick={loadMore} disabled={loading}
+			>{error ? m.common_retry() : m.audit_older()}</button
+		>
 	{/if}
 </div>
 
