@@ -62,3 +62,17 @@ test('a confirmation dialog is cancelled when navigating back (#222)', async ({ 
 	await expect(page.getByRole('dialog')).toBeHidden();
 	expect((await page.request.get(`/api/v1/folders/${folder.id}`)).status()).toBe(200);
 });
+
+test('removing a document from a folder keeps the input in progress; Cancel restores (#223)', async ({ page }) => {
+	const folder = await addFolder(page, [await addDocument(page)]);
+	await page.goto(`/dossiers/${folder.id}`);
+	const title = page.getByLabel('Titre');
+	await page.getByRole('button', { name: 'Modifier', exact: true }).click();
+	await title.fill('Unsaved title');
+	await page.getByRole('button', { name: 'Retirer', exact: true }).click();
+	await expect(page.getByRole('button', { name: 'Retirer', exact: true })).toHaveCount(0);
+	await expect(title).toHaveValue('Unsaved title');
+	await page.getByRole('button', { name: 'Annuler', exact: true }).click();
+	await page.getByRole('button', { name: 'Modifier', exact: true }).click();
+	await expect(title).toHaveValue(folder.title);
+});
