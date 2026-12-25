@@ -236,6 +236,8 @@
 			</form>
 		{:else if setup}
 			<p>{m.account_totp_scan()}</p>
+			<!-- SVG drawn by the server (qrcode crate), without any text from the user. -->
+			<!-- eslint-disable-next-line svelte/no-at-html-tags -->
 			<div class="qr">{@html setup.qr_svg}</div>
 			<p class="muted">{m.account_totp_key()} <code>{setup.secret}</code></p>
 			<form onsubmit={confirmTotp} class="row">

@@ -162,6 +162,8 @@
 	}
 
 	// --- Champ personnalisé ---
+	// Its properties are bound to inputs: a $derived object would not be deeply reactive.
+	// eslint-disable-next-line svelte/prefer-writable-derived
 	let fieldDraft = $state({ id: '', op: 'eq', value: '' });
 	$effect(() => {
 		fieldDraft = { id: filters.field_id, op: filters.field_op || 'eq', value: filters.field_value };
@@ -466,10 +468,7 @@
 		return () => clearTimeout(t);
 	});
 
-	let search = $state('');
-	$effect(() => {
-		search = filters.q;
-	});
+	let search = $derived(filters.q);
 	function submitSearch(e: SubmitEvent) {
 		e.preventDefault();
 		setFilter({ q: search.trim() });

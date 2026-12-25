@@ -387,6 +387,7 @@
 
 	// --- Origine (références externes) ---
 	function originGroups(refs: { system: string; external_id: string }[] | undefined): [string, string[]][] {
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local, never read again after the return
 		const bySystem = new Map<string, string[]>();
 		for (const r of refs ?? []) bySystem.set(r.system, [...(bySystem.get(r.system) ?? []), r.external_id]);
 		return [...bySystem];
@@ -733,7 +734,6 @@
 			documentId={id}
 			fileId={doc.files[0].id}
 			pages={doc.files[0].page_count ?? 0}
-			title={doc.title}
 			initialCuts={splitCuts}
 			ondone={splitDone}
 			oncancel={() => (splitting = false)}

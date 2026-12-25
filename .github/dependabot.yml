@@ -29,6 +29,15 @@ updates:
     commit-message:
       prefix: chore
       include: scope
+  # Checkers run by scripts/lint.sh.
+  - package-ecosystem: docker-compose
+    directory: /tools/checks
+    target-branch: dev
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+      include: scope
   # Workflow actions, pinned by commit hash.
   - package-ecosystem: github-actions
     directory: /
