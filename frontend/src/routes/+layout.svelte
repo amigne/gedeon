@@ -1,8 +1,8 @@
 <script lang="ts">
 	import '../app.css';
-	import { goto } from '$app/navigation';
+	import { beforeNavigate, goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { api, Dialog, listQuery, m, saved, session, type Version } from '#lib';
+	import { api, Dialog, dialog, listQuery, m, saved, session, type Version } from '#lib';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
@@ -23,6 +23,9 @@
 		if (session.user) saved.load(true).catch(() => {});
 		else saved.reset();
 	});
+	// A dialog belongs to the page that opened it: leaving the page cancels it.
+	beforeNavigate(() => dialog.close(null));
+
 	let currentList = $derived(page.url.pathname === '/documents' ? listQuery(page.url.searchParams) : null);
 
 	// Pied de page : version du serveur, lue une fois par chargement de l'application (et

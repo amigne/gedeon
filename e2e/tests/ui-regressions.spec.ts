@@ -1,0 +1,64 @@
+// Regressions of the interface: input kept, errors shown, late answers ignored. The API answers
+// that are hard to provoke are simulated in the browser.
+import { expect, type Page, test } from '@playwright/test';
+import { textPdf, unique } from './fixtures';
+
+const ADMIN = process.env.GEDEON_E2E_USER ?? 'e2e';
+const PASSWORD = process.env.GEDEON_E2E_PASSWORD ?? '';
+
+let headers: Record<string, string> = {};
+
+test.beforeEach(async ({ page }) => {
+	await page.goto('/connexion');
+	await page.getByLabel('Identifiant').fill(ADMIN);
+	await page.getByLabel('Mot de passe').fill(PASSWORD);
+	await page.getByRole('button', { name: 'Se connecter' }).click();
+	await expect(page.getByRole('button', { name: 'Déconnexion' })).toBeVisible();
+	headers = { 'x-csrf-token': (await (await page.request.get('/api/v1/auth/me')).json()).csrf_token };
+});
+
+/** Follows an internal link without reloading the page. */
+async function follow(page: Page, url: string) {
+	await expect(page.locator('main')).toBeVisible();
+	await page.evaluate((href) => {
+		const a = document.createElement('a');
+		a.href = href;
+		document.querySelector('main')!.append(a);
+		a.click();
+	}, url);
+	await expect(page).toHaveURL(url);
+}
+
+/** Adds a one-page PDF and waits for its processing. */
+async function addDocument(page: Page): Promise<string> {
+	const word = unique('Regression');
+	const up = await page.request.post('/api/v1/documents', {
+		headers,
+		multipart: { files: { name: `${word}.pdf`, mimeType: 'application/pdf', buffer: textPdf([word]) } }
+	});
+	const id = (await up.json()).documents[0].id;
+	await expect
+		.poll(async () => (await (await page.request.get(`/api/v1/documents/${id}`)).json()).processing, { timeout: 60_000 })
+		.not.toBe('pending');
+	return id;
+}
+
+async function addFolder(page: Page, ids: string[] = []) {
+	const title = unique('Dossier');
+	const folder = await (await page.request.post('/api/v1/folders', { headers, data: { title } })).json();
+	if (ids.length)
+		await page.request.post(`/api/v1/folders/${folder.id}/documents`, { headers, data: { document_ids: ids } });
+	return { id: folder.id as string, title };
+}
+
+test('a confirmation dialog is cancelled when navigating back (#222)', async ({ page }) => {
+	const folder = await addFolder(page);
+	await page.goto('/dossiers');
+	await follow(page, `/dossiers/${folder.id}`);
+	await page.getByRole('button', { name: 'Supprimer', exact: true }).click();
+	await expect(page.getByRole('dialog')).toBeVisible();
+	await page.goBack();
+	await expect(page).toHaveURL('/dossiers');
+	await expect(page.getByRole('dialog')).toBeHidden();
+	expect((await page.request.get(`/api/v1/folders/${folder.id}`)).status()).toBe(200);
+});
