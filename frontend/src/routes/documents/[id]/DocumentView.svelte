@@ -400,8 +400,9 @@
 			notice = dirty ? m.doc_ai_received_dirty() : m.doc_ai_received({ cost: formatDollars(r.cost_micros, 4) });
 			refresh(d);
 		} catch (e) {
+			// The reload clears the message: shown afterwards.
+			await load();
 			error = errorMessage(e);
-			load();
 		} finally {
 			aiBusy = false;
 		}
