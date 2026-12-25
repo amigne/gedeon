@@ -43,6 +43,9 @@ Documentation :
 
 ## Développement
 
+Règles de développement (branches, tests, versions, sécurité) : [AGENTS.md](AGENTS.md), en
+anglais.
+
 Prérequis : Rust (stable), Node.js 24 (LTS) et pnpm, Docker. La version de pnpm (et son
 empreinte) est fixée par le champ `packageManager` de `frontend/package.json` ;
 `corepack enable pnpm` l'installe et la vérifie.
