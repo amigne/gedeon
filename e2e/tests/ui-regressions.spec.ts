@@ -215,3 +215,13 @@ test('a session that cannot be closed is reported (#225)', async ({ page, playwr
 	await expect(page.getByRole('alert').filter({ hasText: 'Échec simulé' })).toBeVisible();
 	await other.dispose();
 });
+
+test('the audit log reports an error and can be loaded again (#226)', async ({ page }) => {
+	await page.route('**/api/v1/audit?*', (r) => r.abort());
+	await page.goto('/admin/journal');
+	await expect(page.getByRole('alert')).toBeVisible();
+	await page.unroute('**/api/v1/audit?*');
+	await page.getByRole('button', { name: 'Réessayer' }).click();
+	await expect(page.getByRole('cell', { name: ADMIN, exact: true }).first()).toBeVisible();
+	await expect(page.getByRole('alert')).toHaveCount(0);
+});
