@@ -93,3 +93,30 @@ test('resuming auto-confirmation keeps the unsaved settings (#224)', async ({ pa
 	await expect(page.getByRole('button', { name: 'Reprendre l’auto-confirmation' })).toHaveCount(0);
 	await expect(field).toHaveValue('17');
 });
+
+/** Opens the page of a document shown as a two-page PDF, which can therefore be split. */
+async function openTwoPages(page: Page, id: string) {
+	await page.route(`**/api/v1/documents/${id}`, async (route) => {
+		const res = await route.fetch();
+		const doc = await res.json();
+		if (doc.files) doc.files[0].page_count = 2;
+		await route.fulfill({ response: res, json: doc });
+	});
+	await page.goto(`/documents/${id}`);
+}
+
+test('splitting offers to save the unsaved input first (#217)', async ({ page }) => {
+	const id = await addDocument(page);
+	await openTwoPages(page, id);
+	const title = page.getByLabel('Titre');
+	const dialog = page.getByRole('dialog');
+	await title.fill('Title before splitting');
+	await page.getByRole('button', { name: 'Découper…' }).click();
+	await dialog.getByRole('button', { name: 'Annuler' }).click();
+	await expect(title).toHaveValue('Title before splitting');
+	await page.getByRole('button', { name: 'Découper…' }).click();
+	await dialog.getByRole('button', { name: 'Enregistrer et continuer' }).click();
+	await expect(page.getByRole('heading', { name: 'Découper le document' })).toBeVisible();
+	const saved = await (await page.request.get(`/api/v1/documents/${id}`)).json();
+	expect(saved.title).toBe('Title before splitting');
+});

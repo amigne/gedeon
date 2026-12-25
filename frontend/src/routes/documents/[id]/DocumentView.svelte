@@ -422,6 +422,19 @@
 	let canSplit = $derived(
 		!!doc && doc.files.length === 1 && doc.files[0].mime_type === 'application/pdf' && (doc.files[0].page_count ?? 0) > 1
 	);
+	/** The parts take the saved values: unsaved input is saved first, if the user agrees. */
+	async function openSplit(cuts: number[]) {
+		if (dirty) {
+			const ok = await ask({
+				title: m.doc_split_unsaved_title(),
+				message: m.doc_split_unsaved_message(),
+				confirmLabel: m.doc_split_save()
+			});
+			if (!ok || !(await save()) || dirty) return;
+		}
+		splitCuts = cuts;
+		splitting = true;
+	}
 	function splitDone(r: SplitResult) {
 		splitting = false;
 		if (r.documents[0]) goto(mode ? queue.queueUrl(mode, r.documents[0]) : `/documents/${r.documents[0]}`);
@@ -790,10 +803,8 @@
 					<span>{m.doc_split_proposed({ pages: doc.split_after.join(', ') })}</span>
 					<button
 						class="secondary small"
-						onclick={() => {
-							splitCuts = doc?.split_after ?? [];
-							splitting = true;
-						}}>{m.doc_view_split()}</button
+						disabled={saving}
+						onclick={() => openSplit(doc?.split_after ?? [])}>{m.doc_view_split()}</button
 					>
 				</div>
 			{/if}
@@ -1103,11 +1114,8 @@
 					{#if canSplit}
 						<button
 							class="secondary small"
-							onclick={() => {
-								splitCuts = [];
-								splitting = true;
-							}}
-							disabled={doc.processing === 'pending'}>{m.doc_split()}</button
+							onclick={() => openSplit([])}
+							disabled={saving || doc.processing === 'pending'}>{m.doc_split()}</button
 						>
 					{/if}
 					<input bind:this={fileInput} type="file" multiple hidden onchange={(e) => addFiles(e.currentTarget.files)} />
