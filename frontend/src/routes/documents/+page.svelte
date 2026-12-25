@@ -478,8 +478,12 @@
 	// --- Classement enchaîné ---
 	async function startQueue(mode: queue.QueueMode) {
 		queue.resetQueue(mode);
-		const r = await queue.next(mode);
-		if (r.id && alive) goto(queue.queueUrl(mode, r.id));
+		try {
+			const r = await queue.next(mode);
+			if (r.id && alive) goto(queue.queueUrl(mode, r.id));
+		} catch (e) {
+			error = errorMessage(e);
+		}
 	}
 
 	// --- Sélection et modification en lot (F-25) ---

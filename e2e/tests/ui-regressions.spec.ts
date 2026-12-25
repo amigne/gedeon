@@ -175,3 +175,15 @@ test('the refusal of an AI suggestion stays displayed (#219)', async ({ page }) 
 	await page.waitForTimeout(500);
 	await expect(page.getByText('Refus simulé')).toBeVisible();
 });
+
+test('continuous filing reports that the next document cannot be fetched (#220)', async ({ page }) => {
+	const id = await addDocument(page);
+	const categories = await (await page.request.get('/api/v1/categories')).json();
+	await page.request.patch(`/api/v1/documents/${id}`, { headers, data: { category_id: categories[0].id } });
+	await page.goto(`/documents/${id}?file=unconfirmed`);
+	await expect(page.getByLabel('Titre')).not.toHaveValue('');
+	await page.route('**/api/v1/documents?*', (r) => r.abort());
+	await page.getByRole('button', { name: 'Valider et suivant' }).click();
+	await expect(page.getByText('Document validé.')).toBeVisible();
+	await expect(page.getByText('Le document suivant n’a pas pu être chargé')).toBeVisible();
+});
