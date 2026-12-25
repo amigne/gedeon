@@ -1,22 +1,7 @@
 <script lang="ts">
-	import { api, errorMessage, formatDate, m, type AuditEntry } from '#lib';
+	import { api, auditLabels, errorMessage, formatDate, m, type AuditEntry } from '#lib';
 
 	const PAGE = 100;
-
-	const labels: Record<string, string> = {
-		'auth.login': m.audit_login(),
-		'auth.login_failed': m.audit_login_failed(),
-		'auth.logout': m.audit_logout(),
-		'auth.password_changed': m.audit_password_changed(),
-		'auth.session_closed': m.audit_session_closed(),
-		'auth.totp_enabled': m.audit_totp_enabled(),
-		'auth.totp_disabled': m.audit_totp_disabled(),
-		'user.created': m.audit_user_created(),
-		'user.updated': m.audit_user_updated(),
-		'user.password_reset': m.audit_password_reset(),
-		'user.unlocked': m.audit_user_unlocked(),
-		'user.totp_reset': m.audit_totp_reset()
-	};
 
 	let entries = $state<AuditEntry[]>([]);
 	let more = $state(true);
@@ -57,7 +42,7 @@
 				<tr class:failed={e.action === 'auth.login_failed'}>
 					<td>{formatDate(e.at)}</td>
 					<td>{e.username ?? '—'}</td>
-					<td>{labels[e.action] ?? e.action}</td>
+					<td>{auditLabels[e.action] ?? e.action}</td>
 					<td>{e.target ?? ''}</td>
 					<td>{e.ip ?? ''}</td>
 				</tr>
