@@ -565,6 +565,8 @@ enum Outcome {
         complete: bool,
     },
     Duplicate {
+        /// Document that already contains the file.
+        id: Uuid,
         why: String,
         /// Le document qui le contient est dans la corbeille : il sera purgé.
         in_trash: bool,
@@ -810,6 +812,7 @@ impl Runner {
         }
         if let Some(d) = ingested.duplicates.first() {
             return Ok(Outcome::Duplicate {
+                id: d.document_id,
                 why: format!(
                     "{name} : déjà présent dans « {} »{}",
                     d.title,
@@ -1214,8 +1217,10 @@ impl Runner {
         // Texte à conserver : le message ne quitte la boîte que s'il est enregistré.
         let mut body_saved = body.is_none();
         let attached_count = items.iter().filter(|i| !i.2).count();
-        // Documents créés depuis ce courriel : un envoi s'il y en a plusieurs.
+        // Documents created from this message: a shipment if there are several.
         let mut created = Vec::new();
+        // Files already there: maybe imported from this same message by an interrupted attempt.
+        let mut present = Vec::new();
         for (index, (name, data, is_body)) in items.into_iter().enumerate() {
             if data.len() as u64 > self.max_file_bytes {
                 complete = false;
@@ -1252,7 +1257,8 @@ impl Runner {
                     body_saved |= is_body || (joined && *complete);
                 }
                 // Seul exemplaire dans la corbeille : gardé dans la boîte (issue #193).
-                Outcome::Duplicate { in_trash, .. } => {
+                Outcome::Duplicate { id, in_trash, .. } => {
+                    present.push(*id);
                     complete &= !in_trash;
                     body_saved |= is_body;
                 }
@@ -1276,8 +1282,10 @@ impl Runner {
                         &notes,
                     )
                     .await?;
-                if let Outcome::Imported { id, .. } = outcome {
-                    created.push(id);
+                match &outcome {
+                    Outcome::Imported { id, .. } => created.push(*id),
+                    Outcome::Duplicate { id, .. } => present.push(*id),
+                    Outcome::Rejected(_) => {}
                 }
                 body_saved |= matches!(
                     outcome,
@@ -1290,12 +1298,42 @@ impl Runner {
                 report.record(outcome);
             }
         }
-        shipments::group(&self.pool, &self.storage, &created).await?;
+        self.group_message(created, &present, &notes).await?;
         Ok(if complete && body_saved {
             Received::Complete
         } else {
             Received::Partial
         })
+    }
+
+    /// Groups the documents of a message into a shipment, including those an interrupted
+    /// attempt had already created from it (issue #202): same origin and same notes (sender,
+    /// date and subject). A document whose notes were changed since then is left alone.
+    async fn group_message(&self, created: Vec<Uuid>, present: &[Uuid], notes: &str) -> Result<()> {
+        let earlier: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, shipment_id FROM documents
+             WHERE id = ANY($1) AND id <> ALL($2) AND source = 'email' AND notes = $3
+               AND deleted_at IS NULL
+             ORDER BY created_at",
+        )
+        .bind(present)
+        .bind(&created)
+        .bind(notes)
+        .fetch_all(&self.pool)
+        .await?;
+        let grouped = earlier.iter().find(|(_, shipment)| shipment.is_some());
+        match grouped {
+            // Nothing new, and the message was already grouped: a choice made since then (a
+            // document taken out of the shipment) is kept.
+            Some(_) if created.is_empty() => Ok(()),
+            Some((of, _)) => shipments::join(&self.pool, &self.storage, *of, &created).await,
+            None => {
+                let ids: Vec<Uuid> = earlier.iter().map(|(id, _)| *id).chain(created).collect();
+                shipments::group(&self.pool, &self.storage, &ids)
+                    .await
+                    .map(|_| ())
+            }
+        }
     }
 
     async fn connect_tls(

@@ -5069,6 +5069,54 @@ async fn source_tags_and_notes_survive_an_error(pool: PgPool) {
     assert_eq!((tags, candidates), (vec![tag], 1));
 }
 
+/// Error on the second attachment: after the retry, both documents are in the same shipment
+/// (#202).
+#[sqlx::test(migrations = "../../migrations")]
+async fn attachments_are_grouped_after_a_retry(pool: PgPool) {
+    use gedeon_core::sources::Report;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path());
+    storage.init().await.unwrap();
+    let (runner, src, settings) = mail_source(&pool, storage, vec![]).await;
+    let raw = raw_mail(
+        "Two files",
+        &[
+            text_attachment("one.txt", "First file"),
+            text_attachment("two.txt", "Second file"),
+        ],
+    );
+    let import = || async {
+        let mut report = Report::default();
+        let r = runner
+            .import_message(&src, &settings, &raw, &mut report)
+            .await;
+        (r.is_ok(), report.imported, report.duplicates)
+    };
+    let shipments = || async {
+        sqlx::query_scalar::<_, Option<Uuid>>("SELECT shipment_id FROM documents ORDER BY title")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+
+    refuse(&pool, "INSERT ON documents", "NEW.title = 'two'").await;
+    assert_eq!(import().await, (false, 1, 0));
+    accept_again(&pool).await;
+    assert_eq!(shipments().await, [None]);
+
+    assert_eq!(import().await, (true, 1, 1));
+    let grouped = shipments().await;
+    assert_eq!(grouped.len(), 2);
+    assert!(
+        grouped[0].is_some() && grouped[0] == grouped[1],
+        "{grouped:?}"
+    );
+
+    // Received once more: nothing changes.
+    assert_eq!(import().await, (true, 0, 2));
+    assert_eq!(shipments().await, grouped);
+}
+
 // --- V2.2 : échéances --------------------------------------------------------------
 
 const DEADLINE_FIELD: &str = "00000000-0000-7000-8000-000000000205";
