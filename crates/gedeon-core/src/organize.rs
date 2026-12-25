@@ -51,6 +51,7 @@ async fn new_document_from(
             allow_duplicates: true,
             priority: jobs::PRIORITY_INTERACTIVE,
             title_source: Some(title_source),
+            arrival: None,
         },
     )
     .await?;

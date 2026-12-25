@@ -235,6 +235,7 @@ async fn upload(
                 allow_duplicates: form.allow_duplicates,
                 priority: gedeon_core::jobs::PRIORITY_INTERACTIVE,
                 title_source: None,
+                arrival: None,
             },
         )
         .await?;
