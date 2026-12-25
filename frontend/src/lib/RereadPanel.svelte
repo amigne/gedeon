@@ -58,12 +58,15 @@
 		void version;
 		load();
 	});
-	// Relecture en cours : suivi jusqu'au résultat.
+	// Rereading in progress: tracked until the result, even after a failed check.
+	let attempt = $state(0);
 	$effect(() => {
+		void attempt;
 		if (st?.latest?.status !== 'queued') return;
 		const t = setTimeout(async () => {
 			await load();
 			if (st?.latest?.status !== 'queued') onchanged();
+			else attempt++;
 		}, 3000);
 		return () => clearTimeout(t);
 	});
