@@ -90,6 +90,7 @@ jobs:
       # Aucun texte d'interface en dur, catalogues français et anglais complets.
       - run: pnpm run lint:texts
       - run: pnpm run check
+      - run: pnpm run test
       - run: pnpm run build
       # Complet : l'interface n'a que des devDependencies, dont le code compilé est servi.
       - run: pnpm audit
