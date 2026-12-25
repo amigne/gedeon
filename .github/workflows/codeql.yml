@@ -1,0 +1,49 @@
+name: CodeQL
+
+# Static security analysis. The findings are listed in the Security tab, which only the
+# maintainers can read: the logs of this workflow are public and give only their number.
+on:
+  push:
+    branches: [master, dev, "dev-*", "issue/*"]
+  pull_request:
+  schedule:
+    - cron: "23 4 * * 1" # new queries apply to unchanged code too
+
+permissions:
+  contents: read
+
+jobs:
+  codeql:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # upload of the findings
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust, javascript-typescript, python, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          config-file: ./.github/codeql.yml
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
+          output: sarif
+      - name: No critical, high or medium finding
+        run: ./scripts/check-sarif.py sarif
+
+  # One check whose name does not depend on the languages analysed, for the branch protection.
+  static-analysis:
+    if: ${{ always() }}
+    needs: codeql
+    runs-on: ubuntu-latest
+    steps:
+      - run: '[ "$RESULT" = success ]'
+        env:
+          RESULT: ${{ needs.codeql.result }}

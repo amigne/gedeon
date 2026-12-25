@@ -84,7 +84,8 @@ next one and report it.
 
 "All the tests" means unit, integration and end-to-end tests, linting, static analysis, security
 analysis, dependency analysis and secret detection. They must all pass, with no finding of
-critical, high or medium severity. The CI (`.github/workflows/ci.yml`) is the reference.
+critical, high or medium severity. The CI (`.github/workflows/ci.yml`, and `codeql.yml` for the
+static security analysis, which runs only there) is the reference.
 An ignored lint rule is justified next to where it is ignored.
 
 A fix in the logic of `frontend/src/lib/` that needs no component comes with a unit test, in

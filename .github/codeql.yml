@@ -1,0 +1,6 @@
+# CodeQL configuration (.github/workflows/codeql.yml).
+#
+# Accepted false positives go in `query-filters`, each with its reason. There is none today.
+name: Gedeon
+queries:
+  - uses: security-extended
