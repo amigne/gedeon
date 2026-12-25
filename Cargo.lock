@@ -1566,7 +1566,7 @@ checksum = "312d2295c7302019c395cfb90dacd00a82a2eabd700429bba9c7a3f38dbbe11b"
 
 [[package]]
 name = "gedeon-core"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "age",
  "argon2",
@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "gedeon-migrate-mayan"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "gedeon-server"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "age",
  "anyhow",

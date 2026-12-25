@@ -39,6 +39,9 @@ pub fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Préfixe, dans `tmp/`, du dossier d'un document en cours de suppression définitive.
+const PURGED: &str = "purge-";
+
 /// Nombre d'octets conservés pour identifier le type réel du fichier.
 const SNIFF_LEN: usize = 8192;
 
@@ -140,19 +143,35 @@ impl Storage {
         Ok(())
     }
 
-    /// Crée les dossiers de travail et vide les téléversements abandonnés.
+    /// Crée les dossiers de travail. Ne supprime rien : les commandes d'administration
+    /// l'appellent pendant que le serveur reçoit des fichiers (issue #173).
     pub async fn init(&self) -> Result<()> {
         fs::create_dir_all(self.documents_dir()).await?;
-        let tmp = self.tmp_dir();
-        fs::create_dir_all(&tmp).await?;
-        let mut entries = fs::read_dir(&tmp).await?;
+        fs::create_dir_all(self.tmp_dir()).await?;
+        Ok(())
+    }
+
+    /// Supprime les téléversements abandonnés par un arrêt brutal : fichiers `.part` que
+    /// plus rien n'écrit depuis `max_age`. Le serveur et le worker en écrivent tous deux ;
+    /// l'âge seul distingue ceux qui sont en cours.
+    pub async fn clean_uploads(&self, max_age: std::time::Duration) -> Result<u64> {
+        let mut removed = 0;
+        let mut entries = fs::read_dir(self.tmp_dir()).await?;
         while let Some(e) = entries.next_entry().await? {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".part") {
-                let _ = fs::remove_file(e.path()).await;
+            if !e.file_name().to_string_lossy().ends_with(".part") {
+                continue;
+            }
+            // Fichier placé ou supprimé entre-temps : ignoré.
+            let Ok(modified) = e.metadata().await.and_then(|m| m.modified()) else {
+                continue;
+            };
+            if modified.elapsed().is_ok_and(|age| age >= max_age)
+                && fs::remove_file(e.path()).await.is_ok()
+            {
+                removed += 1;
             }
         }
-        Ok(())
+        Ok(removed)
     }
 
     /// Dossier relatif d'un document : `AAAA/MM/<id>`.
@@ -217,6 +236,21 @@ impl Storage {
         self.stage_file(input, u64::MAX).await
     }
 
+    /// Empreinte SHA-256 d'un fichier enregistré.
+    pub async fn sha256(&self, path: &Path) -> Result<[u8; 32]> {
+        use tokio::io::AsyncReadExt;
+        let mut input = fs::File::open(path).await?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = input.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(hasher.finalize().into());
+            }
+            hasher.update(&buf[..n]);
+        }
+    }
+
     /// Copie dans la zone de dépôt depuis un fichier déjà ouvert (dossier surveillé :
     /// ouvert sans suivre de lien, puis contrôlé), dans la limite de `limit` octets.
     pub async fn stage_file(&self, input: std::fs::File, limit: u64) -> Result<StagedFile> {
@@ -234,38 +268,72 @@ impl Storage {
         up.finish().await
     }
 
-    /// Place un fichier téléversé dans le dossier du document.
-    pub async fn commit(&self, staged: StagedFile, rel_dir: &str, stored_name: &str) -> Result<()> {
-        let dest = self.file_path(rel_dir, stored_name)?;
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).await?;
+    /// Place un fichier téléversé dans le dossier du document, sans jamais écraser un
+    /// fichier existant : si le nom est pris, un numéro est ajouté. Retourne le nom
+    /// donné.
+    pub async fn commit(
+        &self,
+        mut staged: StagedFile,
+        rel_dir: &str,
+        stored_name: &str,
+    ) -> Result<String> {
+        let (stem, ext) = stored_name.rsplit_once('.').unwrap_or((stored_name, ""));
+        for n in 1..=50 {
+            let name = match n {
+                1 => stored_name.to_owned(),
+                _ if ext.is_empty() => format!("{stem}-{n}"),
+                _ => format!("{stem}-{n}.{ext}"),
+            };
+            let dest = self.file_path(rel_dir, &name)?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).await?;
+            }
+            // Nom réservé par un fichier vide (création exclusive), puis remplacé : un
+            // renommage seul écraserait un fichier créé entre-temps.
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+            if let Err(e) = fs::rename(&staged.path, &dest).await {
+                let _ = fs::remove_file(&dest).await;
+                return Err(e.into());
+            }
+            // Placé : rien à supprimer à la destruction.
+            staged.path = PathBuf::new();
+            return Ok(name);
         }
-        if fs::try_exists(&dest).await? {
-            staged.discard().await;
-            return Err(Error::Conflict(format!(
-                "le fichier {stored_name} existe déjà"
-            )));
-        }
-        let mut staged = staged;
-        fs::rename(&staged.path, &dest).await?;
-        // Placé : rien à supprimer à la destruction.
-        staged.path = PathBuf::new();
-        Ok(())
+        Err(Error::Conflict(format!(
+            "le fichier {stored_name} existe déjà"
+        )))
     }
 
-    /// Écrit `metadata.json` de façon atomique (fichier temporaire puis renommage).
+    /// Écrit `metadata.json` de façon atomique (fichier temporaire puis renommage). Le nom
+    /// temporaire est propre à chaque écriture : le serveur et le worker peuvent écrire en
+    /// même temps (issue #179).
     pub async fn write_metadata(&self, rel_dir: &str, metadata: &serde_json::Value) -> Result<()> {
         let dir = self.document_dir(rel_dir)?;
         fs::create_dir_all(&dir).await?;
-        let tmp = dir.join(".metadata.json.tmp");
-        let mut f = fs::File::create(&tmp).await?;
         let bytes = serde_json::to_vec_pretty(metadata)
             .map_err(|e| Error::Validation(format!("métadonnées : {e}")))?;
-        f.write_all(&bytes).await?;
-        f.sync_all().await?;
-        drop(f);
-        fs::rename(&tmp, dir.join("metadata.json")).await?;
-        Ok(())
+        let tmp = dir.join(format!(".metadata.json.{}.tmp", Uuid::now_v7()));
+        let written = async {
+            let mut f = fs::File::create(&tmp).await?;
+            f.write_all(&bytes).await?;
+            f.sync_all().await?;
+            drop(f);
+            fs::rename(&tmp, dir.join("metadata.json")).await
+        }
+        .await;
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp).await;
+        }
+        Ok(written?)
     }
 
     pub async fn remove_file(&self, rel_dir: &str, stored_name: &str) -> Result<()> {
@@ -273,6 +341,68 @@ impl Storage {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
+    }
+
+    fn purged_dir(&self, id: Uuid) -> PathBuf {
+        self.tmp_dir().join(format!("{PURGED}{id}"))
+    }
+
+    /// Écarte le dossier d'un document à supprimer : déplacé d'un coup dans `tmp/`, hors
+    /// de l'arborescence des documents (une reconstruction ne le recréerait pas). Un
+    /// dossier déjà absent n'est pas une erreur.
+    pub async fn set_aside(&self, id: Uuid, rel_dir: &str) -> Result<()> {
+        let src = self.document_dir(rel_dir)?;
+        fs::create_dir_all(self.tmp_dir()).await?;
+        match fs::rename(src, self.purged_dir(id)).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Remet en place un dossier écarté dont le document n'a finalement pas été supprimé.
+    /// Si le dossier a été recréé entre-temps (`metadata.json`), ses fichiers sont gardés.
+    pub async fn put_back(&self, id: Uuid, rel_dir: &str) -> Result<()> {
+        let src = self.purged_dir(id);
+        let dest = self.document_dir(rel_dir)?;
+        if !fs::try_exists(&src).await? {
+            return Ok(());
+        }
+        fs::create_dir_all(&dest).await?;
+        let mut entries = fs::read_dir(&src).await?;
+        while let Some(e) = entries.next_entry().await? {
+            let to = dest.join(e.file_name());
+            if !fs::try_exists(&to).await? {
+                fs::rename(e.path(), to).await?;
+            }
+        }
+        fs::remove_dir_all(&src).await?;
+        Ok(())
+    }
+
+    /// Efface un dossier écarté, une fois le document supprimé de la base.
+    pub async fn remove_set_aside(&self, id: Uuid) -> Result<()> {
+        match fs::remove_dir_all(self.purged_dir(id)).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Documents dont le dossier est écarté (suppression en cours ou interrompue).
+    pub async fn list_set_aside(&self) -> Result<Vec<Uuid>> {
+        let mut out = Vec::new();
+        let mut entries = match fs::read_dir(self.tmp_dir()).await {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
+        };
+        while let Some(e) = entries.next_entry().await? {
+            let name = e.file_name().to_string_lossy().into_owned();
+            out.extend(
+                name.strip_prefix(PURGED)
+                    .and_then(|n| n.parse::<Uuid>().ok()),
+            );
+        }
+        Ok(out)
     }
 
     /// Supprime définitivement le dossier d'un document.
@@ -570,6 +700,29 @@ mod tests {
         assert!(other.exists());
     }
 
+    /// Une commande `gedeon` lancée pendant un dépôt ne supprime pas son fichier (#173).
+    #[tokio::test]
+    async fn televersement_en_cours_epargne() {
+        use std::time::{Duration, SystemTime};
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::new(dir.path());
+        s.init().await.unwrap();
+        let mut up = s.begin_upload(1024).await.unwrap();
+        up.write(b"%PDF-1.4").await.unwrap();
+        let old = dir.path().join("tmp/ancien.part");
+        let f = std::fs::File::create(&old).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(90_000))
+            .unwrap();
+        // Autre processus sur les mêmes données.
+        Storage::new(dir.path()).init().await.unwrap();
+        assert!(old.exists());
+        let day = Duration::from_secs(86_400);
+        assert_eq!(s.clean_uploads(day).await.unwrap(), 1);
+        assert!(!old.exists());
+        let staged = up.finish().await.unwrap();
+        s.commit(staged, "2026/12/abc", "01-a.pdf").await.unwrap();
+    }
+
     #[tokio::test]
     async fn televersement_puis_placement() {
         let dir = tempfile::tempdir().unwrap();
@@ -585,6 +738,12 @@ mod tests {
         );
         s.commit(staged, "2026/12/abc", "01-a.pdf").await.unwrap();
         assert!(dir.path().join("documents/2026/12/abc/01-a.pdf").exists());
+        // Nom déjà pris : rien n'est écrasé.
+        let other = s.stage_bytes(b"%PDF-1.4 autre", 1024).await.unwrap();
+        let name = s.commit(other, "2026/12/abc", "01-a.pdf").await.unwrap();
+        assert_eq!(name, "01-a-2.pdf");
+        let kept = std::fs::read(dir.path().join("documents/2026/12/abc/01-a.pdf")).unwrap();
+        assert_eq!(kept, b"%PDF-1.4 contenu");
         s.write_metadata("2026/12/abc", &serde_json::json!({"titre": "x"}))
             .await
             .unwrap();
@@ -595,6 +754,32 @@ mod tests {
         );
         s.remove_document_dir("2026/12/abc").await.unwrap();
         assert!(!dir.path().join("documents/2026/12/abc").exists());
+    }
+
+    /// Écritures simultanées de `metadata.json` : toutes réussissent, le fichier est
+    /// entier et rien ne reste à côté (issue #179).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn metadata_ecrit_en_parallele() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::new(dir.path());
+        s.init().await.unwrap();
+        let tasks: Vec<_> = (0..40)
+            .map(|i| {
+                let s = s.clone();
+                tokio::spawn(async move {
+                    let v = serde_json::json!({ "n": i, "texte": "x".repeat(20_000) });
+                    s.write_metadata("2026/12/abc", &v).await
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        let doc = dir.path().join("documents/2026/12/abc");
+        let v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(doc.join("metadata.json")).unwrap()).unwrap();
+        assert_eq!(v["texte"].as_str().unwrap().len(), 20_000);
+        assert_eq!(std::fs::read_dir(&doc).unwrap().count(), 1);
     }
 
     #[tokio::test]

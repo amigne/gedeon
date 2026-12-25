@@ -65,7 +65,7 @@ To put together documents that arrived separately, tick them in the list, then c
 
 ![Confirming a merge](../images/en/fusion.png)
 
-The files join the first document in the list, with the tags, folders and notes of the others. On a document page, the **Merge with another document** field does the same.
+The files join the first document in the list, with the tags, folders and notes of the others. On a document page, the **Merge with another document** field does the same. An AI reread waiting for your approval is carried over too; if it is still running, wait until it is finished.
 
 The **Files** section also lets you add a file, **detach** it (it becomes a separate document) or remove it.
 

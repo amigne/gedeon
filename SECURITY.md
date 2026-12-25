@@ -68,7 +68,8 @@ Il ne protège pas contre :
 
 - Rôles lecteur, éditeur et administrateur, vérifiés côté serveur avant toute lecture de
   la requête.
-- Un test automatique vérifie chaque route qui modifie des données.
+- Un test automatique vérifie chaque route qui modifie des données ; il échoue si une route
+  du code manque à sa liste.
 - Un administrateur ne réinitialise ni son propre mot de passe ni sa propre double
   authentification par l'administration des comptes : il passe par **Mon compte**, qui
   demande le mot de passe actuel. Réinitialiser le mot de passe ou retirer la double

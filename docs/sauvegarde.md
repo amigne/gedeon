@@ -113,9 +113,11 @@ viendra avec la configuration SMTP.
 
 Si des fichiers de documents enregistrés en base sont absents du disque (volume non monté,
 fichiers effacés à la main), la sauvegarde est **en échec** : l'archive est gardée sous le
-nom `gedeon-…-incomplete.tar.zst.age` (la dernière seulement, jusqu'à la prochaine sauvegarde réussie), et aucune bonne archive n'est
-supprimée tant que le problème dure. Le message donne le nombre de fichiers manquants et un
-exemple.
+nom `gedeon-…-incomplete-N.tar.zst.age` (N : nombre de fichiers manquants), et aucune bonne
+archive n'est supprimée tant que le problème dure. Restent au plus la dernière archive
+incomplète et celle à qui il manque le moins de fichiers ; elles sont signalées dans la liste
+des archives et supprimées à la prochaine sauvegarde réussie. Le message d'erreur
+donne le nombre de fichiers manquants et un exemple.
 
 ### Fichiers temporaires
 
@@ -187,6 +189,8 @@ dossier de données sans documents. Elle n'écrase jamais de données existantes
    ```bash
    docker compose logs worker | grep "sauvegarde terminée"
    ```
+
+   Une sauvegarde lancée à la main affiche la sienne à la fin.
 
    Pour pouvoir la comparer après un sinistre, notez-la hors du serveur et du disque de
    sauvegarde (gestionnaire de mots de passe, avec la clé privée), ou calculez-la au moment

@@ -4,8 +4,11 @@
 //! relève à intervalle régulier. Le mot de passe IMAP est chiffré avec la clé
 //! maîtresse et n'est jamais renvoyé par l'API ni écrit dans les journaux.
 
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
+use std::hash::Hash;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -102,6 +105,7 @@ pub struct Source {
     pub run_requested: bool,
     pub last_run_at: Option<DateTime<Utc>>,
     pub last_ok_at: Option<DateTime<Utc>>,
+    /// Panne de la source, sinon première erreur propre à un fichier ou un message.
     pub last_error: Option<String>,
     pub last_report: Value,
     pub created_at: DateTime<Utc>,
@@ -173,6 +177,7 @@ pub struct Report {
 
 impl Report {
     fn fail(&mut self, text: String) {
+        let text = without_nul(&text);
         tracing::warn!(erreur = %text, "relève : élément non importé");
         self.failed.get_or_insert_with(|| text.clone());
         self.event(text);
@@ -180,7 +185,24 @@ impl Report {
 
     fn event(&mut self, text: impl Into<String>) {
         if self.events.len() < 50 {
-            self.events.push(text.into());
+            self.events.push(without_nul(&text.into()));
+        }
+    }
+
+    /// Éléments laissés pour la prochaine relève, au-delà de [`MAX_PER_RUN`] : signalés
+    /// en tête du rapport et dans l'erreur s'il y en a une.
+    fn leave(&mut self, waiting: usize, stuck: usize) {
+        if stuck > 0 && self.failed.is_none() {
+            self.fail(format!(
+                "{stuck} élément(s) déjà en échec, laissé(s) en place"
+            ));
+        }
+        if waiting > 0 {
+            let text = format!("{waiting} élément(s) en attente de la prochaine relève");
+            if let Some(failed) = &mut self.failed {
+                failed.push_str(&format!(" ; {text}"));
+            }
+            self.events.insert(0, text);
         }
     }
 
@@ -318,7 +340,8 @@ const DUE: &str = "enabled AND (run_requested OR last_run_at IS NULL
      OR last_run_at + make_interval(secs => interval_secs) <= now())";
 
 const SELECT: &str = "SELECT id, kind, name, enabled, settings, secret, tag_ids, interval_secs,
-    run_requested, last_run_at, last_ok_at, last_error, last_report, created_at,
+    run_requested, last_run_at, last_ok_at,
+    coalesce(last_error, item_error) AS last_error, last_report, created_at,
     trusted_authserv_id, require_authenticated_sender FROM sources";
 
 fn finish(mut s: Source) -> Source {
@@ -560,7 +583,51 @@ pub enum Received {
     Complete,
 }
 
+/// Éléments déjà essayés et toujours en place, avec l'ordre de leur dernier essai. Ils
+/// passent après les autres : des éléments impossibles à traiter ou à retirer n'occupent
+/// jamais toute la relève (issues #201 et #232). Gardé en mémoire : après un redémarrage,
+/// tout est simplement réessayé.
+struct Attempts<K> {
+    turn: u64,
+    tried: HashMap<K, u64>,
+}
+
+impl<K> Default for Attempts<K> {
+    fn default() -> Self {
+        Self {
+            turn: 0,
+            tried: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash> Attempts<K> {
+    /// Range les éléments présents : jamais essayés d'abord, dans l'ordre reçu, puis du
+    /// plus ancien essai au plus récent. Oublie ceux qui ont disparu.
+    fn order<T>(&mut self, items: &mut [T], key: impl Fn(&T) -> K) {
+        let present: HashSet<K> = items.iter().map(&key).collect();
+        self.tried.retain(|k, _| present.contains(k));
+        items.sort_by_key(|i| self.tried.get(&key(i)).copied().unwrap_or(0));
+    }
+
+    fn note(&mut self, key: K) {
+        self.turn += 1;
+        self.tried.insert(key, self.turn);
+    }
+
+    fn contains(&self, key: &K) -> bool {
+        self.tried.contains_key(key)
+    }
+}
+
+/// Fichier du dossier surveillé : modifié ou remplacé, il compte comme nouveau.
+type FileKey = (CString, inbox::Snapshot);
+
 pub struct Runner {
+    /// Fichiers déjà essayés, par source.
+    files: Mutex<HashMap<Uuid, Attempts<FileKey>>>,
+    /// Messages (UID) déjà essayés, par source.
+    mails: Mutex<HashMap<Uuid, Attempts<u32>>>,
     pool: PgPool,
     storage: Storage,
     secrets: SecretBox,
@@ -577,6 +644,8 @@ impl Runner {
         max_file_bytes: u64,
     ) -> Self {
         Self {
+            files: Mutex::default(),
+            mails: Mutex::default(),
             pool,
             storage,
             secrets,
@@ -610,7 +679,10 @@ impl Runner {
                 .rows_affected()
                     > 0;
                 if claimed {
-                    self.run_and_record(&src).await?;
+                    // Rapport non enregistré : les autres sources sont relevées quand même.
+                    if let Err(e) = self.run_and_record(&src).await {
+                        tracing::error!(source = %src.name, erreur = %e, "relève non enregistrée");
+                    }
                 }
                 Ok(claimed)
             })
@@ -646,8 +718,12 @@ impl Runner {
                     );
                 }
                 sqlx::query(
-                    "UPDATE sources SET last_report = $2, last_error = $3,
-                            last_ok_at = CASE WHEN $3::text IS NULL THEN now() ELSE last_ok_at END
+                    // Un élément en échec n'est pas une panne : la relève, elle, a réussi. Les
+                    // deux sont suivis à part, chacun avec son alerte (issue #204).
+                    "UPDATE sources SET last_report = $2, last_error = NULL, last_ok_at = now(),
+                            item_error = $3,
+                            item_error_since = CASE WHEN $3::text IS NOT NULL
+                                               THEN coalesce(item_error_since, now()) END
                      WHERE id = $1",
                 )
                 .bind(src.id)
@@ -662,7 +738,7 @@ impl Runner {
                 .await?;
             }
             Err(e) => {
-                let msg: String = e.to_string().chars().take(500).collect();
+                let msg: String = without_nul(&e.to_string()).chars().take(500).collect();
                 tracing::warn!(source = %src.name, erreur = %msg, "échec de la relève");
                 sqlx::query("UPDATE sources SET last_error = $2 WHERE id = $1")
                     .bind(src.id)
@@ -797,33 +873,65 @@ impl Runner {
         let mut report = Report::default();
         // 1. Fichiers candidats, avec taille et date de modification.
         let (root, sub) = (self.config.watch_root.clone(), sub.to_path_buf());
-        let (dir, candidates) = blocking(move || -> Result<_> {
+        let (dir, listing) = blocking(move || -> Result<_> {
             let dir = WatchDir::open(&root, &sub)?;
             let mut list = dir.list(MAX_LISTED, ignored_name)?;
             // Derniers arrivés d'abord : des fichiers impossibles à retirer ne cachent
             // jamais les nouveaux (issue #195).
-            list.sort_by_key(|e| std::cmp::Reverse(e.snapshot.changed()));
+            list.entries
+                .sort_by_key(|e| std::cmp::Reverse(e.snapshot.changed()));
             Ok((Arc::new(dir), list))
         })
         .await??;
+        for (name, e) in listing.unreadable {
+            report.fail(format!("{name} : lecture impossible ({e})"));
+        }
+        if listing.truncated {
+            report.event(format!(
+                "plus de {MAX_LISTED} fichiers dans le dossier : les autres attendent qu'il se vide"
+            ));
+        }
+        let mut candidates = listing.entries;
+        // Un seul fichier essayé ne doit pas priver les autres de leur tour (issue #232).
+        let key = |e: &inbox::Entry| (e.name.clone(), e.snapshot);
+        lock(&self.files)
+            .entry(src.id)
+            .or_default()
+            .order(&mut candidates, key);
         if candidates.is_empty() {
             return Ok(report);
         }
         // 2. Fichier complet : taille et date inchangées après quelques secondes.
         tokio::time::sleep(Duration::from_secs(3)).await;
         let mut handled = 0;
+        // Laissés pour la prochaine relève : jamais essayés, et déjà essayés en vain.
+        let (mut waiting, mut stuck) = (0, 0);
         for entry in candidates {
             if handled == MAX_PER_RUN {
-                break;
+                if lock(&self.files)
+                    .entry(src.id)
+                    .or_default()
+                    .contains(&key(&entry))
+                {
+                    stuck += 1;
+                } else {
+                    waiting += 1;
+                }
+                continue;
             }
             let name = entry.display.clone();
             let before = entry.snapshot;
             let d = dir.clone();
             let n = entry.name.clone();
-            let Some(now) = blocking(move || d.snapshot(&n)).await? else {
-                continue;
+            let now = match blocking(move || d.snapshot(&n)).await? {
+                Ok(Some(now)) => now,
+                Ok(None) => continue,
+                Err(e) => {
+                    report.fail(format!("{name} : lecture impossible ({e})"));
+                    continue;
+                }
             };
-            if now != before || now.age_secs() < 5 || now.len == 0 {
+            if now != before || just_written(now.age_secs()) || now.len == 0 {
                 continue; // encore en cours d'écriture : prochaine relève
             }
             if now.len > self.max_file_bytes {
@@ -838,8 +946,13 @@ impl Runner {
             // un fichier remplacé depuis le contrôle n'est pas lu.
             let d = dir.clone();
             let n = entry.name.clone();
-            let Some(file) = blocking(move || d.open_file(&n, now)).await? else {
-                continue;
+            let file = match blocking(move || d.open_file(&n, now)).await? {
+                Ok(Some(file)) => file,
+                Ok(None) => continue,
+                Err(e) => {
+                    report.fail(format!("{name} : lecture impossible ({e})"));
+                    continue;
+                }
             };
             let staged = match self.storage.stage_file(file, self.max_file_bytes).await {
                 Ok(staged) => staged,
@@ -858,6 +971,10 @@ impl Runner {
                 continue;
             }
             handled += 1;
+            lock(&self.files)
+                .entry(src.id)
+                .or_default()
+                .note(key(&entry));
             let outcome = self
                 .integrate(
                     src,
@@ -908,6 +1025,7 @@ impl Runner {
                 }
             }
         }
+        report.leave(waiting, stuck);
         Ok(report)
     }
 
@@ -958,7 +1076,15 @@ impl Runner {
             .into_iter()
             .collect();
         uids.sort_unstable();
-        uids.truncate(MAX_PER_RUN);
+        // Messages en erreur, restés non lus : après les autres (issue #201).
+        let (waiting, stuck) = {
+            let mut mails = lock(&self.mails);
+            let tried = mails.entry(src.id).or_default();
+            tried.order(&mut uids, |uid| *uid);
+            let left = uids.split_off(uids.len().min(MAX_PER_RUN));
+            let stuck = left.iter().filter(|uid| tried.contains(uid)).count();
+            (left.len() - stuck, stuck)
+        };
         // UID EXPUNGE (UIDPLUS) n'efface que les messages traités ; sans lui, les
         // messages sont seulement marqués supprimés (un EXPUNGE général effacerait
         // aussi ceux marqués par un autre logiciel de messagerie).
@@ -978,6 +1104,7 @@ impl Runner {
             .min(u64::from(u32::MAX));
 
         for uid in uids {
+            lock(&self.mails).entry(src.id).or_default().note(uid);
             let set = uid.to_string();
             // Taille d'abord : un message démesuré n'est pas téléchargé.
             let sizes: Vec<_> = session
@@ -1048,6 +1175,7 @@ impl Runner {
             }
         }
         let _ = session.logout().await;
+        report.leave(waiting, stuck);
         Ok(report)
     }
 
@@ -1253,6 +1381,17 @@ impl Runner {
     }
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Fichier modifié il y a moins de 5 secondes : son écriture n'est peut-être pas finie. Une
+/// date en avance de plus d'une minute ne dit rien (horloge du scanner déréglée) : seule la
+/// stabilité du fichier compte alors, sinon il ne serait jamais importé (issue #168).
+fn just_written(age_secs: i64) -> bool {
+    (-60..5).contains(&age_secs)
+}
+
 /// Le fichier du dossier surveillé est-il toujours celui de `expected` ?
 async fn unchanged(
     dir: &Arc<WatchDir>,
@@ -1260,7 +1399,7 @@ async fn unchanged(
     expected: inbox::Snapshot,
 ) -> Result<bool> {
     let (d, n) = (dir.clone(), entry.name.clone());
-    Ok(blocking(move || d.snapshot(&n)).await? == Some(expected))
+    Ok(matches!(blocking(move || d.snapshot(&n)).await?, Ok(Some(now)) if now == expected))
 }
 
 fn json(e: serde_json::Error) -> Error {
@@ -1384,6 +1523,12 @@ fn sender_allowed(sender: &str, allowed: &[String]) -> bool {
 }
 
 /// Nom de fichier sûr (sans séparateur ni caractère de contrôle).
+/// Un caractère nul (possible dans un objet encodé) est refusé par la base, en texte comme
+/// en JSON : le rapport entier serait perdu (issue #170).
+fn without_nul(text: &str) -> String {
+    text.replace('\0', "")
+}
+
 fn safe_name(name: &str, fallback: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -1464,9 +1609,7 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
             require,
         )
     };
-    let subject: String = msg
-        .subject()
-        .unwrap_or("(sans objet)")
+    let subject: String = without_nul(msg.subject().unwrap_or("(sans objet)"))
         .chars()
         .take(300)
         .collect();
@@ -1807,6 +1950,25 @@ mod tests {
     use super::*;
 
     /// Verdict d'une suite d'en-têtes (le plus haut d'abord) pour l'expéditeur `from`.
+    #[test]
+    fn elements_deja_essayes_en_dernier() {
+        let mut a = Attempts::default();
+        let mut items = vec![1, 2, 3, 4];
+        a.order(&mut items, |i| *i);
+        assert_eq!(items, [1, 2, 3, 4]);
+        a.note(1);
+        a.note(2);
+        let mut items = vec![1, 2, 3, 4, 5];
+        a.order(&mut items, |i| *i);
+        assert_eq!(items, [3, 4, 5, 1, 2]);
+        // Du plus ancien essai au plus récent ; un élément disparu est oublié.
+        a.note(1);
+        a.order(&mut items, |i| *i);
+        assert_eq!(items, [3, 4, 5, 2, 1]);
+        a.order(&mut [1], |i| *i);
+        assert!(a.contains(&1) && !a.contains(&2));
+    }
+
     fn verdict(headers: &[&str], trusted: Option<&str>, from: &str) -> Option<String> {
         verdict_with(headers, trusted, from, false)
     }

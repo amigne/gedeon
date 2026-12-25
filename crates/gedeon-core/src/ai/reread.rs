@@ -962,6 +962,112 @@ pub async fn apply(
     Ok(applied)
 }
 
+// --- Fusion de documents (issue #214) ---------------------------------------------
+
+/// Refuse la fusion tant qu'une relecture est en cours pour l'un des documents : ses
+/// fichiers changeraient d'identifiant pendant l'envoi. Une demande restée plus d'une heure
+/// sans réponse ne compte pas (voir [`Service::reread_request`]).
+pub(crate) async fn none_running(
+    db: &mut sqlx::PgConnection,
+    target: Uuid,
+    sources: &[Uuid],
+) -> Result<()> {
+    let title: Option<String> = sqlx::query_scalar(
+        "SELECT d.title FROM ai_rereads r JOIN documents d ON d.id = r.document_id
+         WHERE (d.id = $1 OR d.id = ANY($2)) AND r.status = 'queued'
+           AND r.created_at >= now() - interval '1 hour' LIMIT 1",
+    )
+    .bind(target)
+    .bind(sources)
+    .fetch_optional(db)
+    .await?;
+    match title {
+        Some(t) => Err(Error::Conflict(format!(
+            "une relecture par l'IA est en cours pour « {t} » : fusionnez une fois qu'elle est \
+             terminée"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Nombre de pages du document, comptées comme dans [`file_pages`].
+pub(crate) async fn page_total(db: &mut sqlx::PgConnection, id: Uuid) -> Result<u32> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(greatest(coalesce(page_count, 1), 1)), 0) FROM document_files
+         WHERE document_id = $1",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    Ok(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// Fusion : la relecture de `source` qui attend une validation passe à `target`. `files` :
+/// fichiers de `source` et leurs copies ; `before` : pages de `target` avant ces copies. Si
+/// `target` en attend une aussi, les deux n'en font plus qu'une.
+pub(crate) async fn hand_over(
+    db: &mut sqlx::PgConnection,
+    (source, target): (Uuid, Uuid),
+    files: &[(Uuid, Uuid)],
+    before: u32,
+) -> Result<()> {
+    const LATEST: &str =
+        "SELECT id, status, created_at, finished_at, pages, result, error, cost_micros
+         FROM ai_rereads WHERE document_id = $1 ORDER BY created_at DESC LIMIT 1 FOR UPDATE";
+    let latest = |r: Option<Reread>| r.filter(|r| r.status == "ready");
+    let Some(from) = latest(
+        sqlx::query_as(LATEST)
+            .bind(source)
+            .fetch_optional(&mut *db)
+            .await?,
+    ) else {
+        return Ok(());
+    };
+    let into = latest(
+        sqlx::query_as(LATEST)
+            .bind(target)
+            .fetch_optional(&mut *db)
+            .await?,
+    );
+    let moved = |pages: Vec<RereadPage>| -> Vec<RereadPage> {
+        pages
+            .into_iter()
+            .filter_map(|p| {
+                let file_id = files.iter().find(|(old, _)| *old == p.file_id)?.1;
+                Some(RereadPage {
+                    number: before.saturating_add(p.number),
+                    file_id,
+                    ..p
+                })
+            })
+            .collect()
+    };
+    let (mut pages, mut result) = (Vec::new(), Vec::new());
+    let mut cost = from.cost_micros;
+    let kept = into.as_ref().map_or(from.id, |r| r.id);
+    if let Some(r) = into {
+        pages = r.pages;
+        result = r.result.unwrap_or_default();
+        cost += r.cost_micros;
+    }
+    pages.extend(moved(from.pages));
+    result.extend(moved(from.result.unwrap_or_default()));
+    // Datée de la fusion : seule la plus récente du document est proposée.
+    sqlx::query(
+        "UPDATE ai_rereads SET document_id = $2, pages = $3, result = $4, cost_micros = $5,
+                created_at = now()
+         WHERE id = $1",
+    )
+    .bind(kept)
+    .bind(target)
+    .bind(serde_json::to_value(&pages).unwrap_or_default())
+    .bind(serde_json::to_value(&result).unwrap_or_default())
+    .bind(cost)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Écarte une relecture prête sans l'appliquer.
 pub async fn discard(pool: &PgPool, id: Uuid, rid: Uuid) -> Result<()> {
     // Une relecture en file depuis plus d'une heure peut aussi être écartée.

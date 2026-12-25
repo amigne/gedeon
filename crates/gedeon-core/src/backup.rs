@@ -75,6 +75,10 @@ pub struct ArchiveInfo {
     pub name: String,
     pub size: u64,
     pub created_at: DateTime<Utc>,
+    /// Des fichiers de documents manquaient sur le disque (issue #148).
+    pub incomplete: bool,
+    /// Nombre de fichiers manquants ; inconnu pour une archive de la 0.0.6.
+    pub missing_files: Option<u32>,
 }
 
 /// Clés publiques age configurées.
@@ -157,31 +161,69 @@ pub async fn clean_partial(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-const INCOMPLETE: &str = "-incomplete.tar.zst.age";
+const EXTENSION: &str = ".tar.zst.age";
+/// Suivi du nombre de fichiers manquants : `gedeon-…-incomplete-12.tar.zst.age`.
+const INCOMPLETE: &str = "-incomplete";
+
+/// Date et nombre de fichiers manquants d'une archive incomplète.
+fn parse_incomplete_name(name: &str) -> Option<(DateTime<Utc>, Option<u32>)> {
+    let (stamp, missing) = name.strip_suffix(EXTENSION)?.split_once(INCOMPLETE)?;
+    let missing = match missing {
+        "" => None,
+        n => Some(n.strip_prefix('-')?.parse().ok()?),
+    };
+    Some((parse_archive_name(&format!("{stamp}{EXTENSION}"))?, missing))
+}
 
 /// Renomme une archive incomplète : hors rétention, elle ne prend jamais la place d'une
-/// bonne archive. Seule la dernière est gardée, jusqu'à la prochaine sauvegarde réussie.
-async fn set_incomplete(dir: &Path, name: &str) -> Result<String> {
-    let new = name.replace(".tar.zst.age", INCOMPLETE);
+/// bonne archive. Restent la dernière, et celle à qui il manque le moins de fichiers :
+/// une archive plus abîmée ne la remplace pas (issue #231).
+async fn set_incomplete(dir: &Path, name: &str, missing: usize) -> Result<String> {
+    let new = name.replace(EXTENSION, &format!("{INCOMPLETE}-{missing}{EXTENSION}"));
     tokio::fs::rename(dir.join(name), dir.join(&new)).await?;
-    remove_incomplete(dir, Some(&new)).await?;
+    let old = list_incomplete(dir).await?;
+    // Nombre inconnu : dans le doute, tenue pour la meilleure.
+    let best = old
+        .iter()
+        .min_by_key(|a| {
+            (
+                a.missing_files.unwrap_or(0),
+                std::cmp::Reverse(a.created_at),
+            )
+        })
+        .map(|a| a.name.clone());
+    for a in old {
+        if a.name != new && Some(&a.name) != best.as_ref() {
+            tokio::fs::remove_file(dir.join(&a.name)).await?;
+        }
+    }
     Ok(new)
 }
 
-async fn remove_incomplete(dir: &Path, keep: Option<&str>) -> Result<()> {
-    let mut entries = tokio::fs::read_dir(dir).await?;
-    while let Some(e) = entries.next_entry().await? {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with("gedeon-") && name.ends_with(INCOMPLETE) && Some(name.as_str()) != keep
-        {
-            tokio::fs::remove_file(e.path()).await?;
-        }
+/// Retour à la normale : les archives incomplètes ne servent plus.
+async fn remove_incomplete(dir: &Path) -> Result<()> {
+    for a in list_incomplete(dir).await? {
+        tokio::fs::remove_file(dir.join(&a.name)).await?;
     }
     Ok(())
 }
 
-/// Archives du dossier, de la plus récente à la plus ancienne.
+/// Archives complètes du dossier, de la plus récente à la plus ancienne.
 pub async fn list(dir: &Path) -> Result<Vec<ArchiveInfo>> {
+    let mut all = list_all(dir).await?;
+    all.retain(|a| !a.incomplete);
+    Ok(all)
+}
+
+async fn list_incomplete(dir: &Path) -> Result<Vec<ArchiveInfo>> {
+    let mut all = list_all(dir).await?;
+    all.retain(|a| a.incomplete);
+    Ok(all)
+}
+
+/// Toutes les archives du dossier, incomplètes comprises, de la plus récente à la plus
+/// ancienne.
+pub async fn list_all(dir: &Path) -> Result<Vec<ArchiveInfo>> {
     let mut out = Vec::new();
     let mut entries = match tokio::fs::read_dir(dir).await {
         Ok(e) => e,
@@ -190,8 +232,12 @@ pub async fn list(dir: &Path) -> Result<Vec<ArchiveInfo>> {
     };
     while let Some(e) = entries.next_entry().await? {
         let name = e.file_name().to_string_lossy().into_owned();
-        let Some(created_at) = parse_archive_name(&name) else {
-            continue;
+        let (created_at, incomplete, missing_files) = match parse_archive_name(&name) {
+            Some(at) => (at, false, None),
+            None => match parse_incomplete_name(&name) {
+                Some((at, missing)) => (at, true, missing),
+                None => continue,
+            },
         };
         let meta = e.metadata().await?;
         if meta.is_file() {
@@ -199,6 +245,8 @@ pub async fn list(dir: &Path) -> Result<Vec<ArchiveInfo>> {
                 name,
                 size: meta.len(),
                 created_at,
+                incomplete,
+                missing_files,
             });
         }
     }
@@ -432,7 +480,7 @@ pub async fn create(
             let mut lost: Vec<&String> = written.missing.intersection(&now).collect();
             lost.sort();
             if let Some(first) = lost.first() {
-                let name = set_incomplete(dir, &name).await?;
+                let name = set_incomplete(dir, &name, lost.len()).await?;
                 return Err(Error::Processing(format!(
                     "sauvegarde incomplète : {} fichier(s) de documents absents du disque \
                      (par exemple {first}). L'archive {name} est gardée, les précédentes \
@@ -443,7 +491,16 @@ pub async fn create(
         }
         let size = tokio::fs::metadata(&target).await?.len();
         let pruned = prune(&config.backup).await?;
-        remove_incomplete(dir, None).await?;
+        remove_incomplete(dir).await?;
+        // Planifiée ou lancée à la main : l'empreinte est toujours journalisée (issue #172).
+        tracing::info!(
+            archive = %target.display(),
+            octets = size,
+            documents,
+            supprimees = pruned.len(),
+            sha256 = %written.sha256,
+            "sauvegarde terminée"
+        );
         Ok(Report {
             archive: target,
             size,
@@ -654,11 +711,16 @@ pub struct State {
     pub last_error: Option<String>,
     pub last_archive: Option<String>,
     pub last_size: Option<i64>,
+    /// Tentative commencée et pas terminée.
+    pub running_since: Option<DateTime<Utc>>,
+    /// Première tentative.
+    pub first_run_at: Option<DateTime<Utc>>,
 }
 
 pub async fn state(pool: &PgPool) -> Result<State> {
     Ok(sqlx::query_as::<_, State>(
-        "SELECT run_requested, last_run_at, last_ok_at, last_error, last_archive, last_size
+        "SELECT run_requested, last_run_at, last_ok_at, last_error, last_archive, last_size,
+                running_since, first_run_at
          FROM backup_state",
     )
     .fetch_one(pool)
@@ -685,6 +747,38 @@ pub fn last_slot(now: DateTime<chrono::Local>, at: NaiveTime) -> Option<DateTime
     Some(slot.with_timezone(&Utc))
 }
 
+/// Tentative commencée et jamais terminée (worker tué, machine arrêtée) : enregistrée comme
+/// un échec, donc signalée (issue #171). Pas de nouvel essai avant l'échéance suivante :
+/// une sauvegarde qui épuise la mémoire ferait redémarrer le worker en boucle. Retourne
+/// vrai si une tentative interrompue a été constatée.
+async fn close_interrupted(pool: &PgPool, started: DateTime<Utc>) -> Result<bool> {
+    let mut lock = pool.acquire().await?;
+    // Verrou pris : une sauvegarde est réellement en cours ailleurs.
+    let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(LOCK_KEY)
+        .fetch_one(&mut *lock)
+        .await?;
+    if !free {
+        return Ok(false);
+    }
+    let done = sqlx::query(
+        "UPDATE backup_state SET running_since = NULL, last_error = $2 WHERE running_since = $1",
+    )
+    .bind(started)
+    .bind(format!(
+        "sauvegarde commencée le {} et interrompue avant la fin (worker arrêté : mémoire \
+         insuffisante, redémarrage ?). Relancez-la depuis Paramètres, Sauvegardes",
+        started.format("%Y-%m-%d %H:%M UTC")
+    ))
+    .execute(&mut *lock)
+    .await;
+    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(LOCK_KEY)
+        .execute(&mut *lock)
+        .await;
+    Ok(done?.rows_affected() > 0)
+}
+
 /// Lance la sauvegarde si elle est demandée ou si l'horaire est passé depuis la
 /// dernière tentative. Appelé périodiquement par le worker.
 pub async fn run_if_due(
@@ -695,6 +789,11 @@ pub async fn run_if_due(
     version: &str,
 ) -> Result<Option<Report>> {
     let st = state(pool).await?;
+    if let Some(started) = st.running_since
+        && close_interrupted(pool, started).await?
+    {
+        tracing::error!(debut = %started, "sauvegarde interrompue avant la fin");
+    }
     let schedule = config.backup.schedule()?;
     let due_by_schedule = match (
         schedule,
@@ -706,13 +805,17 @@ pub async fn run_if_due(
     if !st.run_requested && !due_by_schedule {
         return Ok(None);
     }
-    sqlx::query("UPDATE backup_state SET run_requested = false, last_run_at = now()")
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE backup_state SET run_requested = false, last_run_at = now(),
+             running_since = now(), first_run_at = coalesce(first_run_at, now())",
+    )
+    .execute(pool)
+    .await?;
     match create(pool, storage, config, config_file, version).await {
         Ok(report) => {
             sqlx::query(
                 "UPDATE backup_state SET last_ok_at = now(), last_error = NULL,
+                 running_since = NULL,
                  last_archive = $1, last_size = $2",
             )
             .bind(
@@ -727,7 +830,7 @@ pub async fn run_if_due(
             Ok(Some(report))
         }
         Err(e) => {
-            sqlx::query("UPDATE backup_state SET last_error = $1")
+            sqlx::query("UPDATE backup_state SET last_error = $1, running_since = NULL")
                 .bind(e.to_string())
                 .execute(pool)
                 .await?;

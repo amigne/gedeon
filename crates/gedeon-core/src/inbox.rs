@@ -19,7 +19,7 @@ use crate::{Error, Result};
 
 /// Taille et dates (contenu, puis inode) d'un fichier régulier, pour vérifier qu'il n'a
 /// pas changé, ni été remplacé, entre deux contrôles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Snapshot {
     pub len: u64,
     pub mtime: i64,
@@ -60,6 +60,16 @@ pub(crate) struct Entry {
     pub name: CString,
     pub display: String,
     pub snapshot: Snapshot,
+}
+
+/// Contenu du dossier surveillé.
+#[derive(Debug, Default)]
+pub(crate) struct Listing {
+    pub entries: Vec<Entry>,
+    /// Entrées impossibles à examiner, avec l'erreur (issue #168).
+    pub unreadable: Vec<(String, io::Error)>,
+    /// Le dossier contient d'autres fichiers, au-delà du maximum demandé.
+    pub truncated: bool,
 }
 
 /// Dossier surveillé ouvert.
@@ -137,8 +147,8 @@ impl WatchDir {
     }
 
     /// Fichiers réguliers du dossier (liens, dossiers et noms ignorés écartés), au plus `max`.
-    pub fn list(&self, max: usize, ignored: impl Fn(&str) -> bool) -> io::Result<Vec<Entry>> {
-        let mut out = Vec::new();
+    pub fn list(&self, max: usize, ignored: impl Fn(&str) -> bool) -> io::Result<Listing> {
+        let mut out = Listing::default();
         for e in rustix::fs::Dir::read_from(&self.fd).map_err(io_err)? {
             let e = e.map_err(io_err)?;
             let display = e.file_name().to_string_lossy().into_owned();
@@ -147,49 +157,62 @@ impl WatchDir {
             }
             let name = e.file_name().to_owned();
             // Pas de lien symbolique : il pourrait désigner un fichier hors du dossier.
-            let Some(snapshot) = self.snapshot(&name) else {
-                continue;
+            let snapshot = match self.snapshot(&name) {
+                Ok(Some(s)) => s,
+                Ok(None) => continue,
+                Err(e) => {
+                    out.unreadable.push((display, e));
+                    continue;
+                }
             };
-            out.push(Entry {
+            if out.entries.len() == max {
+                out.truncated = true;
+                break;
+            }
+            out.entries.push(Entry {
                 name,
                 display,
                 snapshot,
             });
-            if out.len() >= max {
-                break;
-            }
         }
         Ok(out)
     }
 
     /// État actuel d'une entrée, sans suivre de lien ; `None` si ce n'est pas (ou
     /// plus) un fichier régulier.
-    pub fn snapshot(&self, name: &CStr) -> Option<Snapshot> {
-        let fd = rustix::fs::openat(
+    pub fn snapshot(&self, name: &CStr) -> io::Result<Option<Snapshot>> {
+        match rustix::fs::openat(
             &self.fd,
             name,
             OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
-        )
-        .ok()?;
-        Snapshot::of(&std::fs::File::from(fd).metadata().ok()?)
+        ) {
+            Ok(fd) => Ok(Snapshot::of(&std::fs::File::from(fd).metadata()?)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(e) => Err(io_err(e)),
+        }
     }
 
     /// Ouvre un fichier en lecture sans suivre de lien (`O_NOFOLLOW`, et `O_NONBLOCK`
     /// pour ne pas rester bloqué sur un tube), puis vérifie sur le descripteur ouvert
     /// qu'il s'agit toujours du fichier régulier contrôlé (taille et date identiques).
-    /// `None` sinon : il a changé, il sera repris à la prochaine relève.
-    pub fn open_file(&self, name: &CStr, expected: Snapshot) -> Option<std::fs::File> {
-        let fd = rustix::fs::openat(
+    /// `None` sinon : il a changé, il sera repris à la prochaine relève. Erreur : lecture
+    /// refusée (droits), qui ne se résoudra pas toute seule.
+    pub fn open_file(&self, name: &CStr, expected: Snapshot) -> io::Result<Option<std::fs::File>> {
+        let fd = match rustix::fs::openat(
             &self.fd,
             name,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
-        )
-        .ok()?;
+        ) {
+            Ok(fd) => fd,
+            // Disparu, ou remplacé par un lien ou un tube.
+            Err(Errno::NOENT | Errno::LOOP | Errno::NXIO) => return Ok(None),
+            Err(e) => return Err(io_err(e)),
+        };
         let file = std::fs::File::from(fd);
-        let now = Snapshot::of(&file.metadata().ok()?)?;
-        (now == expected).then_some(file)
+        let now = Snapshot::of(&file.metadata()?);
+        Ok((now == Some(expected)).then_some(file))
     }
 
     /// Retire un fichier du dossier.
@@ -282,6 +305,7 @@ mod tests {
         let mut n: Vec<_> = dir
             .list(100, |_| false)
             .unwrap()
+            .entries
             .into_iter()
             .map(|e| e.display)
             .collect();
@@ -349,7 +373,7 @@ mod tests {
         };
         for _ in 0..2000 {
             if let Ok(dir) = WatchDir::open(root.path(), Path::new("scans/famille")) {
-                let names = dir.list(10, |_| false).unwrap();
+                let names = dir.list(10, |_| false).unwrap().entries;
                 assert!(
                     names.iter().all(|e| e.display != "document.pdf"),
                     "lien suivi"
@@ -374,6 +398,31 @@ mod tests {
     }
 
     #[test]
+    fn fichiers_illisibles_signales() {
+        use std::os::unix::fs::PermissionsExt;
+        let chmod = |p: &Path, mode| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let root = tempfile::tempdir().unwrap();
+        let scan = root.path().join("scan");
+        std::fs::create_dir(&scan).unwrap();
+        std::fs::write(scan.join("a.pdf"), b"%PDF a").unwrap();
+        let dir = WatchDir::open(root.path(), Path::new("scan")).unwrap();
+        let entry = dir.list(10, |_| false).unwrap().entries.remove(0);
+        chmod(&scan.join("a.pdf"), 0o000);
+        let entry = Entry {
+            snapshot: dir.snapshot(&entry.name).unwrap().unwrap(),
+            ..entry
+        };
+        assert!(dir.open_file(&entry.name, entry.snapshot).is_err());
+        // Dossier sans droit d'accès à ses fichiers : la relève entière échoue.
+        chmod(&scan, 0o600);
+        let listing = dir.list(10, |_| false);
+        chmod(&scan, 0o700);
+        assert!(listing.is_err());
+    }
+
+    #[test]
     fn fichier_remplace_par_un_lien_non_suivi() {
         let root = tempfile::tempdir().unwrap();
         let scan = root.path().join("scan");
@@ -381,13 +430,21 @@ mod tests {
         std::fs::write(scan.join("a.pdf"), b"%PDF a").unwrap();
         std::fs::write(root.path().join("secret.pdf"), b"%PDF a").unwrap();
         let dir = WatchDir::open(root.path(), Path::new("scan")).unwrap();
-        let entry = dir.list(10, |_| false).unwrap().remove(0);
-        assert!(dir.open_file(&entry.name, entry.snapshot).is_some());
+        let entry = dir.list(10, |_| false).unwrap().entries.remove(0);
+        assert!(
+            dir.open_file(&entry.name, entry.snapshot)
+                .unwrap()
+                .is_some()
+        );
         // Contrôle fait, puis le fichier est remplacé par un lien (même taille).
         std::fs::remove_file(scan.join("a.pdf")).unwrap();
         symlink(root.path().join("secret.pdf"), scan.join("a.pdf")).unwrap();
-        assert!(dir.open_file(&entry.name, entry.snapshot).is_none());
-        assert!(dir.snapshot(&entry.name).is_none());
+        assert!(
+            dir.open_file(&entry.name, entry.snapshot)
+                .unwrap()
+                .is_none()
+        );
+        assert!(dir.snapshot(&entry.name).unwrap().is_none());
         // Remplacé par un autre fichier régulier (date différente) : non plus.
         std::fs::remove_file(scan.join("a.pdf")).unwrap();
         std::fs::write(scan.join("a.pdf"), b"%PDF b").unwrap();
@@ -396,7 +453,11 @@ mod tests {
             .open(scan.join("a.pdf"))
             .unwrap();
         f.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
-        assert!(dir.open_file(&entry.name, entry.snapshot).is_none());
+        assert!(
+            dir.open_file(&entry.name, entry.snapshot)
+                .unwrap()
+                .is_none()
+        );
         // Tube nommé : ni listé ni ouvert (pas de blocage).
         std::fs::remove_file(scan.join("a.pdf")).unwrap();
         rustix::fs::mknodat(
@@ -407,7 +468,11 @@ mod tests {
             0,
         )
         .unwrap();
-        assert!(dir.open_file(&entry.name, entry.snapshot).is_none());
+        assert!(
+            dir.open_file(&entry.name, entry.snapshot)
+                .unwrap()
+                .is_none()
+        );
         assert!(names(&dir).is_empty());
     }
 
@@ -425,11 +490,11 @@ mod tests {
         };
         put(b"%PDF a");
         let dir = WatchDir::open(root.path(), Path::new("scan")).unwrap();
-        let before = dir.snapshot(c"a.pdf").unwrap();
-        assert_eq!(dir.snapshot(c"a.pdf"), Some(before));
+        let before = dir.snapshot(c"a.pdf").unwrap().unwrap();
+        assert_eq!(dir.snapshot(c"a.pdf").unwrap(), Some(before));
         std::thread::sleep(std::time::Duration::from_millis(20));
         put(b"%PDF b");
-        assert_ne!(dir.snapshot(c"a.pdf"), Some(before));
+        assert_ne!(dir.snapshot(c"a.pdf").unwrap(), Some(before));
     }
 
     #[test]

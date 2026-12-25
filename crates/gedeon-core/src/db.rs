@@ -14,7 +14,8 @@ use uuid::Uuid;
 pub async fn connect(config: &DatabaseConfig) -> Result<PgPool> {
     let url = config.resolve_url()?;
     let pool = PgPoolOptions::new()
-        .max_connections(config.max_connections)
+        // Deux au moins : une opération sous verrou lit avec une seconde connexion.
+        .max_connections(config.max_connections.max(2))
         .acquire_timeout(Duration::from_secs(10))
         .connect(&url)
         .await?;

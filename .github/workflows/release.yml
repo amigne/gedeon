@@ -9,7 +9,25 @@ permissions:
   contents: read
 
 jobs:
+  # Une étiquette posée au mauvais endroit, ou avant la fin de la CI, ne publie rien.
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Commit sur master, CI réussie
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: ./scripts/check-release.sh HEAD
+
   image:
+    needs: check
     runs-on: ubuntu-latest
     permissions:
       contents: write   # release GitHub

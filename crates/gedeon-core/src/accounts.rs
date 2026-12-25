@@ -386,29 +386,40 @@ pub async fn set_language(pool: &PgPool, id: Uuid, language: Option<Language>) -
     Ok(())
 }
 
-/// Remplace le mot de passe et lève un éventuel verrouillage.
-/// L'appelant doit ensuite fermer les sessions concernées.
-pub async fn set_password(pool: &PgPool, id: Uuid, new_password: String) -> Result<()> {
+/// Remplace le mot de passe, lève un éventuel verrouillage et ferme les sessions du
+/// compte, sauf `keep` (celle qui change le mot de passe) : tout ou rien (issue #165).
+pub async fn set_password(
+    pool: &PgPool,
+    id: Uuid,
+    new_password: String,
+    keep: Option<Uuid>,
+) -> Result<()> {
     let user = get(pool, id).await?;
     password::validate(&new_password, &user.username)?;
     let hash = hash_blocking(new_password).await?;
+    let mut tx = pool.begin().await?;
+    // Première requête : verrouille le compte. Une connexion en cours avec l'ancien mot de
+    // passe a déjà créé sa session, fermée ci-dessous, ou sera refusée (voir
+    // `sessions::create`).
     sqlx::query(
         "UPDATE users SET password_hash = $2, password_changed_at = now(), failed_logins = 0,
          locked_until = NULL, updated_at = now() WHERE id = $1",
     )
     .bind(id)
     .bind(hash)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     // Appareils connus et échecs oubliés, comme les sessions (issue #60).
     sqlx::query("DELETE FROM known_devices WHERE user_id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM login_failures WHERE user_id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    crate::sessions::delete_for_user(&mut *tx, id, keep).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -909,14 +920,25 @@ async fn abandon_totp(pool: &PgPool, user_id: Uuid) -> Result<()> {
     Ok(())
 }
 
-pub async fn disable_totp(pool: &PgPool, user_id: Uuid) -> Result<()> {
+/// Retire la double authentification, à la demande de l'utilisateur lui-même.
+pub async fn disable_totp(db: impl sqlx::PgExecutor<'_>, user_id: Uuid) -> Result<()> {
     sqlx::query(
         "UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = NULL,
          updated_at = now() WHERE id = $1",
     )
     .bind(user_id)
-    .execute(pool)
+    .execute(db)
     .await?;
+    Ok(())
+}
+
+/// Retire la double authentification d'un compte et ferme toutes ses sessions, par un
+/// administrateur (interface ou ligne de commande, issue #162).
+pub async fn reset_totp(pool: &PgPool, user_id: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    disable_totp(&mut *tx, user_id).await?;
+    crate::sessions::delete_for_user(&mut *tx, user_id, None).await?;
+    tx.commit().await?;
     Ok(())
 }
 

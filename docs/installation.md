@@ -36,7 +36,7 @@ Créez un utilisateur dédié, propriétaire des fichiers, puis récupérez la v
 
 ```bash
 sudo useradd --system --create-home --home-dir /opt/gedeon --shell /usr/sbin/nologin gedeon
-sudo -u gedeon git clone --branch v0.0.6 --depth 1 https://github.com/amigne/gedeon.git /opt/gedeon/app
+sudo -u gedeon git clone --branch v0.0.7 --depth 1 https://github.com/amigne/gedeon.git /opt/gedeon/app
 sudo mkdir -p /srv/gedeon/data /srv/gedeon/inbox /srv/gedeon/backups
 sudo chown -R gedeon:gedeon /srv/gedeon
 ```
@@ -208,7 +208,8 @@ Ouvrez `https://ged.maison.example`, connectez-vous, puis :
      (SMB, FTP…). Gedeon doit pouvoir y supprimer les fichiers importés. Les liens
      symboliques ne sont jamais suivis : un sous-dossier surveillé, `erreurs/` ou
      `doublons/` qui en est un est refusé (erreur affichée sur la source), un fichier qui
-     en est un est laissé en place ;
+     en est un est laissé en place. Une relève traite au plus 100 fichiers ; ceux
+     qu'elle ne peut pas retirer passent après les nouveaux ;
    - **boîte IMAP** : TLS obligatoire et liste des expéditeurs autorisés. Seuls les
      messages dont votre serveur de messagerie **authentifie l'expéditeur** sont
      importés, d'après son en-tête `Authentication-Results` : `dmarc=pass` pour le
