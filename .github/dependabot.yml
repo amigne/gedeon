@@ -1,27 +1,88 @@
-# Mises à jour assistées des dépendances épinglées par empreinte : Dependabot ouvre
-# une PR (vers dev) quand une étiquette pointe vers une nouvelle empreinte.
+# Dependency updates proposed by Dependabot, as PRs to dev. Images and actions are pinned by
+# digest: a PR is opened when a tag points to a new digest.
+#
+# Commit messages and PR titles follow Conventional Commits: "chore(deps): …", "ci(deps): …".
+# Rust and npm: minor and patch updates are grouped in one PR per directory; each major update
+# has its own.
 version: 2
 updates:
-  # Images de base de docker/Dockerfile (FROM image:étiquette@sha256:…).
+  # Base images of docker/Dockerfile (FROM image:tag@sha256:…).
   - package-ecosystem: docker
     directory: /docker
     target-branch: dev
     schedule:
       interval: weekly
-    # Node : seulement les nouvelles empreintes de la version LTS choisie. Les versions
-    # majeures (dont les impaires, jamais LTS) se décident à la main (issue #106).
+    commit-message:
+      prefix: chore
+      include: scope
+    # Node: only new digests of the chosen LTS version. Major versions (odd ones are never LTS)
+    # are decided by hand (issue #106).
     ignore:
       - dependency-name: node
         update-types: ["version-update:semver-major"]
-  # Images de compose.yaml (base de données, épinglée par empreinte).
+  # Images of compose.yaml (database, pinned by digest).
   - package-ecosystem: docker-compose
     directory: /
     target-branch: dev
     schedule:
       interval: weekly
-  # Actions des workflows, épinglées par empreinte de commit.
+    commit-message:
+      prefix: chore
+      include: scope
+  # Workflow actions, pinned by commit hash.
   - package-ecosystem: github-actions
     directory: /
     target-branch: dev
     schedule:
       interval: weekly
+    commit-message:
+      prefix: ci
+      include: scope
+  # Rust crates of the workspace.
+  - package-ecosystem: cargo
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      cargo-minor-patch:
+        update-types: [minor, patch]
+  # Standalone benchmark tool, with its own Cargo.lock.
+  - package-ecosystem: cargo
+    directory: /tools/embed-bench
+    target-branch: dev
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      embed-bench-minor-patch:
+        update-types: [minor, patch]
+  # Interface (pnpm).
+  - package-ecosystem: npm
+    directory: /frontend
+    target-branch: dev
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      frontend-minor-patch:
+        update-types: [minor, patch]
+  # End-to-end tests (pnpm).
+  - package-ecosystem: npm
+    directory: /e2e
+    target-branch: dev
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      e2e-minor-patch:
+        update-types: [minor, patch]
