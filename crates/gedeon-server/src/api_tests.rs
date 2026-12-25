@@ -5117,6 +5117,50 @@ async fn attachments_are_grouped_after_a_retry(pool: PgPool) {
     assert_eq!(shipments().await, grouped);
 }
 
+/// Inline parts: a named file is imported whatever its declared type; a part left out is
+/// reported (#174).
+#[sqlx::test(migrations = "../../migrations")]
+async fn inline_parts_are_imported_or_reported(pool: PgPool) {
+    use gedeon_core::sources::{Received, Report};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path());
+    storage.init().await.unwrap();
+    let (runner, src, settings) = mail_source(&pool, storage, vec![]).await;
+    let part = |name: &str| {
+        format!(
+            "Content-Type: application/octet-stream\r\nContent-Disposition: inline{name}\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n\
+             JVBERi0xLjQKMSAwIG9iajw8Pj5lbmRvYmoKdHJhaWxlcjw8Pj4KJSVFT0YK"
+        )
+    };
+    for (name, expected, imported) in [
+        ("; filename=\"invoice.pdf\"", Received::Complete, 1),
+        ("", Received::Partial, 0),
+    ] {
+        let mut report = Report::default();
+        let received = runner
+            .import_message(
+                &src,
+                &settings,
+                &raw_mail("Inline", &[part(name)]),
+                &mut report,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (received, report.imported),
+            (expected, imported),
+            "{:?}",
+            report.events
+        );
+        let told = report
+            .events
+            .iter()
+            .any(|e| e.contains("partie insérée sans nom"));
+        assert_eq!(told, name.is_empty(), "{:?}", report.events);
+    }
+}
+
 // --- V2.2 : échéances --------------------------------------------------------------
 
 const DEADLINE_FIELD: &str = "00000000-0000-7000-8000-000000000205";

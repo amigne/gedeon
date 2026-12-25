@@ -1161,7 +1161,7 @@ impl Runner {
             src.require_authenticated_sender,
         );
         let sender = mail.from.clone().unwrap_or_default();
-        let mut complete = !mail.skipped;
+        let mut complete = mail.skipped.is_empty();
         if let Some(why) = &mail.spoofed {
             // L'adresse « From » se falsifie : le verdict du serveur de réception prime.
             report.ignored += 1;
@@ -1180,6 +1180,9 @@ impl Runner {
                 mail.subject
             ));
             return Ok(Received::Ignored);
+        }
+        for what in &mail.skipped {
+            report.event(format!("« {} » : {what}, non importé", mail.subject));
         }
         let notes = format!(
             "Reçu par e-mail de {sender}{}\nObjet : {}",
@@ -1565,9 +1568,9 @@ struct Mail {
     date: Option<String>,
     body: String,
     attachments: Vec<(String, Vec<u8>)>,
-    /// Pièces écartées sans être proposées à l'import (message transféré, pièce insérée
-    /// d'un type inattendu) ; les petites images de signature n'en sont pas.
-    skipped: bool,
+    /// Parts left out without being offered for import, as shown in the report (forwarded
+    /// message, unnamed inline part). Small signature images are not listed.
+    skipped: Vec<String>,
 }
 
 /// Analyse un message. `trusted` : identifiant du serveur de réception de confiance
@@ -1584,7 +1587,7 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
             date: None,
             body: String::new(),
             attachments: Vec::new(),
-            skipped: true,
+            skipped: vec!["message illisible".into()],
         };
     };
     let from = msg
@@ -1635,11 +1638,11 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
             .join("\n\n");
     }
     let mut attachments = Vec::new();
-    let mut skipped = false;
+    let mut skipped = Vec::new();
     for (i, part) in msg.attachments().enumerate() {
         if part.is_message() {
-            skipped = true;
-            continue; // message transféré en pièce jointe : non traité
+            skipped.push("message transféré en pièce jointe".into());
+            continue;
         }
         let inline = part
             .content_disposition()
@@ -1656,8 +1659,14 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
         {
             continue;
         }
-        if inline && !ctype.starts_with("image/") && ctype != "application/pdf" {
-            skipped = true;
+        // Unexpected declared type (a PDF sent as `application/octet-stream`…): a named part is
+        // a file, and its actual content decides at import. Without a name, it is left out.
+        if inline
+            && !ctype.starts_with("image/")
+            && ctype != "application/pdf"
+            && part.attachment_name().is_none()
+        {
+            skipped.push(format!("partie insérée sans nom ({ctype})"));
             continue;
         }
         let name = part
