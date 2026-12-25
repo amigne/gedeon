@@ -159,3 +159,19 @@ test('no forced return after an action if the user has left (#218)', async ({ pa
 	await page.getByRole('dialog').getByRole('button', { name: 'Supprimer définitivement' }).click();
 	await stays(release, '/purge');
 });
+
+test('the refusal of an AI suggestion stays displayed (#219)', async ({ page }) => {
+	const id = await addDocument(page);
+	await page.route('**/api/v1/ai/status', (r) =>
+		r.fulfill({ json: { enabled: true, reread: false, provider: 'Test', model: 'test' } })
+	);
+	await page.route(`**/api/v1/documents/${id}/ai-suggest`, (r) =>
+		r.fulfill({ status: 409, json: { error: 'conflict', message: 'Refus simulé' } })
+	);
+	await page.goto(`/documents/${id}`);
+	const reload = page.waitForResponse((r) => r.url().endsWith(`/documents/${id}/ai-suggest`));
+	await page.getByRole('button', { name: 'Proposer un classement par l’IA' }).click();
+	await reload;
+	await page.waitForTimeout(500);
+	await expect(page.getByText('Refus simulé')).toBeVisible();
+});
