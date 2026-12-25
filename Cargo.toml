@@ -4,7 +4,7 @@ members = ["crates/gedeon-core", "crates/gedeon-server", "crates/gedeon-migrate-
 exclude = ["tools/embed-bench"]
 
 [workspace.package]
-version = "0.0.7"
+version = "0.0.8-dev"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/amigne/gedeon"
