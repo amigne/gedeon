@@ -39,7 +39,7 @@ struct Overview {
 
 async fn overview(State(s): State<AppState>, _: Admin) -> ApiResult<Json<Overview>> {
     let cfg = &s.backup;
-    let (archives, unavailable) = match backup::list(&cfg.dir).await {
+    let (archives, unavailable) = match backup::list_all(&cfg.dir).await {
         Ok(a) => (a, false),
         Err(e) => {
             tracing::warn!(erreur = %e, "lecture du dossier des sauvegardes");

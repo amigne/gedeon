@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::ai::reread;
 use crate::documents::{self, Incoming, IngestOptions, Update};
 use crate::extract::Tools;
 use crate::folders;
@@ -121,7 +122,11 @@ pub async fn split(
         ));
     }
     let source = storage.file_path(&doc.storage_path, &file.stored_name)?;
+    if storage.sha256(&source).await?.as_slice() != file.sha256.as_slice() {
+        return Err(documents::altered(&file.original_name));
+    }
     let work = storage.work_dir().await?;
+    let mut created = Vec::new();
     let result = async {
         let pages = match file.page_count {
             Some(n) => usize::try_from(n).unwrap_or(0),
@@ -145,7 +150,6 @@ pub async fn split(
                 .fetch_one(pool)
                 .await?;
         let n = parts.len();
-        let mut created = Vec::with_capacity(n);
         for (i, (part, (a, b))) in parts.iter().zip(&ranges).enumerate() {
             let pages = if a == b {
                 format!("page-{a}")
@@ -170,21 +174,45 @@ pub async fn split(
                 .await?,
             );
         }
-        Ok::<_, Error>(created)
+        // Les morceaux d'un même scan forment un envoi (celui de l'original s'il en a un).
+        match doc.shipment_id {
+            Some(_) => shipments::join(pool, storage, id, &created).await?,
+            None => {
+                shipments::group(pool, storage, &created).await?;
+            }
+        }
+        documents::trash(pool, storage, id).await
     }
     .await;
     storage.remove_work_dir(&work).await;
-    let created = result?;
-
-    // Les morceaux d'un même scan forment un envoi (celui de l'original s'il en a un).
-    match doc.shipment_id {
-        Some(_) => shipments::join(pool, storage, id, &created).await?,
-        None => {
-            shipments::group(pool, storage, &created).await?;
+    if let Err(e) = result {
+        // Tout ou rien : les morceaux déjà créés sont effacés (issue #182).
+        if original_kept(pool, id, &e).await {
+            for part in created {
+                documents::discard_created(pool, storage, part).await;
+            }
+            let _ = shipments::cleanup(pool, storage).await;
         }
+        return Err(e);
     }
-    documents::trash(pool, storage, id).await?;
     Ok(SplitResult { documents: created })
+}
+
+/// Après une découpe en échec : l'original est-il resté tel quel ? Non s'il est parti à la
+/// corbeille avant l'erreur, s'il n'existe plus, ou si la base ne répond pas : les morceaux
+/// sont alors gardés.
+async fn original_kept(pool: &PgPool, id: Uuid, e: &Error) -> bool {
+    let trashed: std::result::Result<Option<bool>, _> =
+        sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM documents WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await;
+    match trashed {
+        Ok(Some(false)) => true,
+        // Mis à la corbeille par quelqu'un d'autre (autre découpe simultanée…).
+        Ok(Some(true)) => matches!(e, Error::NotFound),
+        Ok(None) | Err(_) => false,
+    }
 }
 
 /// Pages relues d'un morceau (`a` à `b`, base 1), renumérotées à partir de 1.
@@ -244,13 +272,29 @@ pub async fn detach_file(
     .await?;
     if let Err(e) = documents::remove_file(pool, storage, id, file_id).await {
         // Retrait refusé (retrait simultané d'un autre fichier, dernier fichier) : la
-        // copie ne doit pas rester comme un document de plus.
-        let _ = documents::purge(pool, storage, new_id).await;
+        // copie ne doit pas rester comme un document de plus (issue #176). Mais si le
+        // fichier a quitté le document avant l'erreur, elle est le seul exemplaire.
+        let refused = matches!(e, Error::Validation(_));
+        if refused || still_there(pool, id, file_id).await {
+            documents::discard_created(pool, storage, new_id).await;
+        }
         return Err(e);
     }
     // Reçu avec le document d'origine : même envoi.
     shipments::join(pool, storage, id, &[new_id]).await?;
     Ok(new_id)
+}
+
+/// Le fichier est-il toujours dans ce document ? Non, si la base ne répond pas.
+async fn still_there(pool: &PgPool, id: Uuid, file_id: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM document_files WHERE id = $1 AND document_id = $2)",
+    )
+    .bind(file_id)
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false)
 }
 
 /// Retire un fichier d'un document sans l'effacer (issue #65) : il devient un
@@ -312,37 +356,106 @@ pub async fn merge(
         docs.push(d);
     }
 
-    // 1. Copie des fichiers dans la cible.
-    let mut incoming = Vec::new();
+    // Copies préparées hors verrou (des centaines de Mo peut-être), puis contrôlées.
+    let mut merged = Vec::with_capacity(docs.len());
     for d in &docs {
+        let mut copies = Vec::with_capacity(d.files.len());
         for f in &d.files {
-            incoming.push(Incoming::copy_of(pool, storage, &d.storage_path, f).await?);
+            copies.push(Incoming::copy_of(pool, storage, &d.storage_path, f).await?);
         }
+        merged.push((d.summary.id, copies));
     }
-    documents::add_files(pool, storage, target, incoming, true).await?;
 
-    // 2. Étiquettes, dossiers et notes. Les étiquettes reprises deviennent des
-    //    valeurs finales de la cible (fusion demandée par un humain, F-64).
+    // Tout ou rien : fichiers, étiquettes, dossiers, notes et suppression des sources.
+    let rel_dir = target_doc.storage_path.as_str();
+    let mut placed = Vec::new();
+    let mut deleted = Vec::new();
     let mut tx = pool.begin().await?;
+    let done = merge_locked(
+        &mut tx,
+        storage,
+        (target, rel_dir),
+        merged,
+        &mut placed,
+        &mut deleted,
+    )
+    .await;
+    let done = match done {
+        Ok(()) => tx.commit().await.map_err(Error::from),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    };
+    if let Err(e) = done {
+        for id in sources {
+            documents::undo_delete(pool, storage, *id).await;
+        }
+        documents::discard_placed(pool, storage, target, rel_dir, &placed).await;
+        return Err(e);
+    }
+    for d in deleted {
+        d.finish(storage).await;
+    }
+    // Envois réduits à un seul document : dissous.
+    shipments::cleanup(pool, storage).await?;
+    documents::sync_metadata(pool, storage, target).await?;
+    documents::get(pool, target).await
+}
+
+/// Fusion proprement dite. Les documents sont verrouillés, puis relus : ce qui a été
+/// modifié depuis le début de la demande est pris en compte, ou la fait refuser (#211).
+async fn merge_locked(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    storage: &Storage,
+    (target, rel_dir): (Uuid, &str),
+    merged: Vec<(Uuid, Vec<Incoming>)>,
+    placed: &mut Vec<String>,
+    deleted: &mut Vec<documents::Deleted>,
+) -> Result<()> {
+    let sources: Vec<Uuid> = merged.iter().map(|(id, _)| *id).collect();
+    // Toujours dans le même ordre : deux fusions croisées ne se bloquent pas.
+    sqlx::query("SELECT 1 FROM documents WHERE id = $1 OR id = ANY($2) ORDER BY id FOR UPDATE")
+        .bind(target)
+        .bind(&sources)
+        .execute(&mut **tx)
+        .await?;
+    let target_doc = documents::Locked::read(tx, target).await?;
+    reread::none_running(tx, target, &sources).await?;
+    let mut docs = Vec::with_capacity(sources.len());
+    for (id, copies) in merged {
+        let d = documents::Locked::read(tx, id).await?;
+        let before = reread::page_total(tx, target).await?;
+        let files = documents::append_copies(
+            tx,
+            storage,
+            (target, rel_dir),
+            (id, &d.title),
+            copies,
+            placed,
+        )
+        .await?;
+        reread::hand_over(tx, (id, target), &files, before).await?;
+        docs.push(d);
+    }
+
+    // Les étiquettes reprises deviennent des valeurs finales de la cible (fusion demandée
+    // par un humain, F-64).
     let mut merged_tags: Vec<(crate::candidates::Key, crate::candidates::Val)> = Vec::new();
-    for d in &docs {
-        for t in &d.summary.tag_ids {
-            let key = crate::candidates::Key::Tag(*t);
-            if !target_doc.summary.tag_ids.contains(t)
-                && !merged_tags.iter().any(|(k, _)| *k == key)
-            {
-                merged_tags.push((key, crate::candidates::Val::Tag(true)));
-            }
+    for t in docs.iter().flat_map(|d| &d.tag_ids) {
+        let key = crate::candidates::Key::Tag(*t);
+        if !target_doc.tag_ids.contains(t) && !merged_tags.iter().any(|(k, _)| *k == key) {
+            merged_tags.push((key, crate::candidates::Val::Tag(true)));
         }
     }
-    crate::candidates::add_human(&mut tx, target, &merged_tags, None, "merge").await?;
+    crate::candidates::add_human(tx, target, &merged_tags, None, "merge").await?;
     sqlx::query(
         "INSERT INTO document_tags (document_id, tag_id)
          SELECT $1, tag_id FROM document_tags WHERE document_id = ANY($2) ON CONFLICT DO NOTHING",
     )
     .bind(target)
-    .bind(sources)
-    .execute(&mut *tx)
+    .bind(&sources)
+    .execute(&mut **tx)
     .await?;
     sqlx::query(
         "INSERT INTO folder_documents (folder_id, document_id, position)
@@ -350,14 +463,14 @@ pub async fn merge(
          ON CONFLICT DO NOTHING",
     )
     .bind(target)
-    .bind(sources)
-    .execute(&mut *tx)
+    .bind(&sources)
+    .execute(&mut **tx)
     .await?;
     // Identifiants d'origine (migration) et liens libres des sources : repris par la cible.
     sqlx::query("UPDATE document_external_refs SET document_id = $1 WHERE document_id = ANY($2)")
         .bind(target)
-        .bind(sources)
-        .execute(&mut *tx)
+        .bind(&sources)
+        .execute(&mut **tx)
         .await?;
     sqlx::query(
         "INSERT INTO document_links (a_id, b_id, note)
@@ -369,13 +482,13 @@ pub async fn merge(
          ON CONFLICT (a_id, b_id) DO NOTHING",
     )
     .bind(target)
-    .bind(sources)
-    .execute(&mut *tx)
+    .bind(&sources)
+    .execute(&mut **tx)
     .await?;
     let extra: Vec<String> = docs
         .iter()
         .filter(|d| !d.notes.trim().is_empty())
-        .map(|d| format!("[{}] {}", d.summary.title, d.notes.trim()))
+        .map(|d| format!("[{}] {}", d.title, d.notes.trim()))
         .collect();
     if !extra.is_empty() {
         let notes = [target_doc.notes.trim().to_owned()]
@@ -387,17 +500,14 @@ pub async fn merge(
         sqlx::query("UPDATE documents SET notes = $2 WHERE id = $1")
             .bind(target)
             .bind(notes)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
-    tx.commit().await?;
-
-    // 3. Suppression des sources (leurs fichiers sont désormais dans la cible).
-    for s in sources {
-        documents::delete_now(pool, storage, *s).await?;
+    // Leurs fichiers sont désormais dans la cible.
+    for s in &sources {
+        deleted.push(documents::delete_locked(tx, storage, *s).await?);
     }
-    documents::sync_metadata(pool, storage, target).await?;
-    documents::get(pool, target).await
+    Ok(())
 }
 
 // --- Modification en lot -------------------------------------------------------------
@@ -449,32 +559,11 @@ pub async fn bulk_update(
     let mut out = BulkResult::default();
     let mut updated = Vec::with_capacity(req.ids.len());
     for id in &req.ids {
-        let doc = match documents::get(pool, *id).await {
-            Ok(d) => d,
-            Err(Error::NotFound) => continue,
-            Err(e) => return Err(e),
-        };
-        let tag_ids = if req.add_tag_ids.is_empty() && req.remove_tag_ids.is_empty() {
-            None
-        } else {
-            let mut tags: Vec<Uuid> = doc
-                .summary
-                .tag_ids
-                .iter()
-                .copied()
-                .filter(|t| !req.remove_tag_ids.contains(t))
-                .collect();
-            for t in &req.add_tag_ids {
-                if !tags.contains(t) {
-                    tags.push(*t);
-                }
-            }
-            Some(tags)
-        };
         let upd = Update {
             category_id: req.category_id,
             correspondent_id: req.correspondent_id,
-            tag_ids,
+            add_tag_ids: req.add_tag_ids.clone(),
+            remove_tag_ids: req.remove_tag_ids.clone(),
             ..Default::default()
         };
         match documents::update(pool, storage, *id, upd, actor).await {
@@ -482,11 +571,19 @@ pub async fn bulk_update(
                 out.updated += 1;
                 updated.push(*id);
             }
-            Err(Error::Validation(message)) => out.errors.push(BulkError {
-                id: *id,
-                title: doc.summary.title.clone(),
-                message,
-            }),
+            Err(Error::NotFound) => {}
+            Err(Error::Validation(message)) => {
+                let title: String = sqlx::query_scalar("SELECT title FROM documents WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(pool)
+                    .await?
+                    .unwrap_or_default();
+                out.errors.push(BulkError {
+                    id: *id,
+                    title,
+                    message,
+                });
+            }
             Err(e) => return Err(e),
         }
     }

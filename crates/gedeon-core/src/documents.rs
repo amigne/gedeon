@@ -779,11 +779,17 @@ fn dedupe_terms(q: &str) -> String {
         })
         .filter(|t| !t.is_empty())
         .collect();
-    // « OR » sépare des groupes de termes, tous exigés dans un groupe.
-    let groups: Vec<&[&str]> = terms.split(|t| t.eq_ignore_ascii_case("or")).collect();
-    if groups.iter().any(|g| g.is_empty()) {
-        // « or » en début ou en fin est un mot, pas un opérateur.
-        return q.to_owned();
+    // « OR » sépare des groupes de termes, tous exigés dans un groupe. Comme pour
+    // PostgreSQL, c'est un simple mot là où un terme est attendu (en début de recherche ou
+    // après un autre « or ») et en fin de recherche (issue #191).
+    let mut groups: Vec<Vec<&str>> = vec![Vec::new()];
+    for (i, term) in terms.iter().enumerate() {
+        let expected = groups.last().is_none_or(Vec::is_empty);
+        if term.eq_ignore_ascii_case("or") && !expected && i + 1 < terms.len() {
+            groups.push(Vec::new());
+        } else if let Some(group) = groups.last_mut() {
+            group.push(term);
+        }
     }
     let mut seen_groups = HashSet::new();
     groups
@@ -1260,6 +1266,8 @@ pub struct Incoming {
     /// Texte déjà extrait ou importé, et pages relues par l'IA, à reporter sur la copie.
     text: String,
     reread: Value,
+    /// Fichier enregistré dont celui-ci est la copie.
+    from: Option<Uuid>,
 }
 
 /// Type d'un fichier enregistré.
@@ -1279,6 +1287,7 @@ impl Incoming {
             kind: None,
             text: String::new(),
             reread: serde_json::json!({}),
+            from: None,
         }
     }
 
@@ -1302,9 +1311,14 @@ impl Incoming {
                 .fetch_optional(pool)
                 .await?
                 .ok_or(Error::NotFound)?;
+        let staged = storage.stage_copy(&path).await?;
+        if staged.sha256.as_slice() != file.sha256.as_slice() {
+            staged.discard().await;
+            return Err(altered(&file.original_name));
+        }
         Ok(Self {
             original_name: file.original_name.clone(),
-            staged: storage.stage_copy(&path).await?,
+            staged,
             kind: Some(Kind {
                 mime: file.mime_type.clone(),
                 ext: file
@@ -1316,8 +1330,17 @@ impl Incoming {
             }),
             text,
             reread,
+            from: Some(file.id),
         })
     }
+}
+
+/// Fichier dont le contenu ne correspond plus à l'empreinte enregistrée : le copier lui en
+/// donnerait une nouvelle, et l'altération ne se verrait plus (issue #215).
+pub(crate) fn altered(name: &str) -> Error {
+    Error::Conflict(format!(
+        "« {name} » a été modifié ou abîmé sur le disque (empreinte différente) : rien n'a été          changé. Reprenez ce fichier dans une sauvegarde"
+    ))
 }
 
 #[derive(Debug, Serialize)]
@@ -1459,7 +1482,7 @@ async fn screen(
     Ok(accepted)
 }
 
-/// Place les fichiers sur disque puis les enregistre en base.
+/// Place les fichiers sur disque puis les enregistre en base. Retourne leurs identifiants.
 async fn attach(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     storage: &Storage,
@@ -1468,20 +1491,23 @@ async fn attach(
     first_position: usize,
     files: Vec<Accepted>,
     placed: &mut Vec<String>,
-) -> Result<()> {
+) -> Result<Vec<Uuid>> {
+    let mut ids = Vec::with_capacity(files.len());
     for (i, f) in files.into_iter().enumerate() {
         let position = first_position + i;
         let stored = storage::stored_name(position, &f.original_name, &f.kind.ext);
         let size = i64::try_from(f.staged.size).unwrap_or(i64::MAX);
         let sha = f.staged.sha256;
-        storage.commit(f.staged, rel_dir, &stored).await?;
+        let stored = storage.commit(f.staged, rel_dir, &stored).await?;
         placed.push(stored.clone());
+        let id = Uuid::now_v7();
+        ids.push(id);
         sqlx::query(
             "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
                                          mime_type, size, sha256, charset, text_content, reread)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
-        .bind(Uuid::now_v7())
+        .bind(id)
         .bind(document_id)
         .bind(i32::try_from(position).unwrap_or(i32::MAX))
         .bind(f.original_name.chars().take(255).collect::<String>())
@@ -1495,7 +1521,7 @@ async fn attach(
         .execute(&mut **tx)
         .await?;
     }
-    Ok(())
+    Ok(ids)
 }
 
 /// Crée un document à partir d'un ou plusieurs fichiers.
@@ -1543,33 +1569,41 @@ pub async fn ingest_with_companions(
     });
     let title = given.unwrap_or_else(|| crate::titles::default_title(&accepted[0].original_name));
 
-    let mut tx = pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO documents (id, title, storage_path, source, created_by, created_at, updated_at,
-                                title_source)
-         VALUES ($1, $2, $3, $4, $5, $6, $6, $7)",
-    )
-    .bind(id)
-    .bind(&title)
-    .bind(&rel_dir)
-    .bind(opts.source)
-    .bind(opts.created_by)
-    .bind(now)
-    .bind(title_source.as_str())
-    .execute(&mut *tx)
-    .await?;
-    let mut placed = Vec::new();
-    let result = attach(&mut tx, storage, id, &rel_dir, 0, accepted, &mut placed).await;
-    match result {
-        Ok(()) => {
-            jobs::enqueue(&mut *tx, jobs::PROCESS_DOCUMENT, id, opts.priority).await?;
-            tx.commit().await?
-        }
-        Err(e) => {
-            drop(tx);
+    let created = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO documents (id, title, storage_path, source, created_by, created_at,
+                                    updated_at, title_source)
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $7)",
+        )
+        .bind(id)
+        .bind(&title)
+        .bind(&rel_dir)
+        .bind(opts.source)
+        .bind(opts.created_by)
+        .bind(now)
+        .bind(title_source.as_str())
+        .execute(&mut *tx)
+        .await?;
+        attach(&mut tx, storage, id, &rel_dir, 0, accepted, &mut Vec::new()).await?;
+        jobs::enqueue(&mut *tx, jobs::PROCESS_DOCUMENT, id, opts.priority).await?;
+        tx.commit().await?;
+        Ok::<_, Error>(())
+    }
+    .await;
+    if let Err(e) = created {
+        // Aucun fichier orphelin (issue #182), sauf si la base connaît le document
+        // (validation dont la réponse s'est perdue) ou ne répond pas.
+        let known = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM documents WHERE id = $1)")
+            .bind(id)
+            .fetch_one(pool)
+            .await;
+        if matches!(known, Ok(false)) {
             storage.remove_document_dir(&rel_dir).await?;
-            return Err(e);
+        } else {
+            tracing::warn!(document = %id, "fichiers d'un dépôt en échec laissés sur le disque");
         }
+        return Err(e);
     }
     sync_metadata(pool, storage, id).await?;
     out.document = Some(get(pool, id).await?);
@@ -1596,43 +1630,148 @@ pub async fn add_files(
     }
     let accepted = screen(pool, files, allow_duplicates, &mut out).await?;
     if !accepted.is_empty() {
-        let next = doc.files.iter().map(|f| f.position + 1).max().unwrap_or(0);
-        let mut tx = pool.begin().await?;
         let mut placed = Vec::new();
-        let first = usize::try_from(next).unwrap_or(0);
-        if let Err(e) = attach(
-            &mut tx,
-            storage,
-            id,
-            &doc.storage_path,
-            first,
-            accepted,
-            &mut placed,
-        )
-        .await
-        {
-            drop(tx);
-            for name in placed {
-                storage.remove_file(&doc.storage_path, &name).await?;
-            }
+        if let Err(e) = append(pool, storage, &doc, accepted, &mut placed).await {
+            discard_placed(pool, storage, id, &doc.storage_path, &placed).await;
             return Err(e);
         }
-        sqlx::query("UPDATE documents SET updated_at = now() WHERE id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        jobs::enqueue(
-            &mut *tx,
-            jobs::PROCESS_DOCUMENT,
-            id,
-            jobs::PRIORITY_INTERACTIVE,
-        )
-        .await?;
-        tx.commit().await?;
         sync_metadata(pool, storage, id).await?;
     }
     out.document = Some(get(pool, id).await?);
     Ok(out)
+}
+
+/// Ajoute les fichiers à la suite de ceux du document. Celui-ci est verrouillé avant le
+/// choix des positions et des noms : deux ajouts simultanés se suivent (issue #212).
+async fn append(
+    pool: &PgPool,
+    storage: &Storage,
+    doc: &Detail,
+    files: Vec<Accepted>,
+    placed: &mut Vec<String>,
+) -> Result<()> {
+    let id = doc.summary.id;
+    let mut tx = pool.begin().await?;
+    Locked::read(&mut tx, id).await?;
+    append_locked(&mut tx, storage, id, &doc.storage_path, files, placed).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Ajoute les fichiers à un document déjà verrouillé et demande son traitement.
+/// Retourne leurs identifiants.
+async fn append_locked(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    storage: &Storage,
+    id: Uuid,
+    rel_dir: &str,
+    files: Vec<Accepted>,
+    placed: &mut Vec<String>,
+) -> Result<Vec<Uuid>> {
+    let next: i32 = sqlx::query_scalar(
+        "SELECT coalesce(max(position) + 1, 0) FROM document_files WHERE document_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let first = usize::try_from(next).unwrap_or(0);
+    let ids = attach(tx, storage, id, rel_dir, first, files, placed).await?;
+    sqlx::query("UPDATE documents SET updated_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    jobs::enqueue(
+        &mut **tx,
+        jobs::PROCESS_DOCUMENT,
+        id,
+        jobs::PRIORITY_INTERACTIVE,
+    )
+    .await?;
+    Ok(ids)
+}
+
+/// Ajoute à `target` les copies des fichiers de `source`, tous deux verrouillés. Refusé si
+/// les fichiers de `source` ne sont plus ceux qui ont été copiés : il va être supprimé, un
+/// fichier ajouté entre-temps serait perdu (issue #211). Retourne chaque fichier copié et sa
+/// copie.
+pub(crate) async fn append_copies(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    storage: &Storage,
+    (target, rel_dir): (Uuid, &str),
+    (source, title): (Uuid, &str),
+    copies: Vec<Incoming>,
+    placed: &mut Vec<String>,
+) -> Result<Vec<(Uuid, Uuid)>> {
+    // Verrouillés aussi : une relecture appliquée au même moment attend.
+    let now: Vec<(Uuid, String, Value)> = sqlx::query_as(
+        "SELECT id, text_content, reread FROM document_files WHERE document_id = $1
+         ORDER BY position FOR UPDATE",
+    )
+    .bind(source)
+    .fetch_all(&mut **tx)
+    .await?;
+    let same =
+        now.len() == copies.len() && now.iter().zip(&copies).all(|(f, c)| c.from == Some(f.0));
+    if !same {
+        return Err(Error::Conflict(format!(
+            "les fichiers de « {title} » ont changé pendant la fusion : rien n'a été modifié, \
+             recommencez"
+        )));
+    }
+    let old: Vec<Uuid> = now.iter().map(|f| f.0).collect();
+    let files = copies
+        .into_iter()
+        .zip(now)
+        .filter_map(|(c, (_, text, reread))| {
+            Some(Accepted {
+                original_name: c.original_name,
+                staged: c.staged,
+                kind: c.kind?,
+                text,
+                reread,
+            })
+        })
+        .collect();
+    let new = append_locked(tx, storage, target, rel_dir, files, placed).await?;
+    // Nombre de pages repris sans attendre le traitement : les pages des relectures sont
+    // numérotées d'après lui.
+    sqlx::query(
+        "UPDATE document_files n SET page_count = o.page_count
+         FROM unnest($1::uuid[], $2::uuid[]) AS c (old, new)
+         JOIN document_files o ON o.id = c.old
+         WHERE n.id = c.new",
+    )
+    .bind(&old)
+    .bind(&new)
+    .execute(&mut **tx)
+    .await?;
+    Ok(old.into_iter().zip(new).collect())
+}
+
+/// Retire du disque des fichiers placés par une opération annulée. Ceux que la base
+/// connaît sont gardés (validation dont la réponse s'est perdue) ; sans réponse de la
+/// base, tous le sont.
+pub(crate) async fn discard_placed(
+    pool: &PgPool,
+    storage: &Storage,
+    id: Uuid,
+    rel_dir: &str,
+    placed: &[String],
+) {
+    let known: std::result::Result<Vec<String>, _> =
+        sqlx::query_scalar("SELECT stored_name FROM document_files WHERE document_id = $1")
+            .bind(id)
+            .fetch_all(pool)
+            .await;
+    let Ok(known) = known else {
+        tracing::warn!(document = %id, "fichiers d'une opération annulée laissés sur le disque");
+        return;
+    };
+    for name in placed.iter().filter(|n| !known.contains(n)) {
+        if let Err(e) = storage.remove_file(rel_dir, name).await {
+            tracing::warn!(document = %id, fichier = %name, erreur = %e, "fichier non retiré");
+        }
+    }
 }
 
 /// Retire un fichier d'un document (au moins un fichier doit rester).
@@ -1757,6 +1896,61 @@ pub struct Update {
     pub fields: Option<HashMap<Uuid, Value>>,
     /// Remplace l'ensemble des étiquettes.
     pub tag_ids: Option<Vec<Uuid>>,
+    /// Étiquettes à ajouter ou à retirer, sans toucher aux autres.
+    #[serde(default)]
+    pub add_tag_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub remove_tag_ids: Vec<Uuid>,
+}
+
+/// Valeurs d'un document lues sous verrou : jusqu'à la fin de la transaction, aucune
+/// autre modification ne peut s'intercaler (issue #167).
+#[derive(sqlx::FromRow)]
+pub(crate) struct Locked {
+    pub title: String,
+    title_source: String,
+    pub notes: String,
+    status: Status,
+    deleted_at: Option<DateTime<Utc>>,
+    category_id: Option<Uuid>,
+    correspondent_id: Option<Uuid>,
+    document_date: Option<NaiveDate>,
+    #[sqlx(skip)]
+    pub tag_ids: Vec<Uuid>,
+    #[sqlx(skip)]
+    fields: Vec<(Uuid, Value)>,
+}
+
+impl Locked {
+    pub async fn read(db: &mut sqlx::PgConnection, id: Uuid) -> Result<Self> {
+        let mut d = sqlx::query_as::<_, Self>(
+            "SELECT title, title_source, notes, status, deleted_at, category_id,
+                    correspondent_id, document_date
+             FROM documents WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or(Error::NotFound)?;
+        if d.deleted_at.is_some() {
+            return Err(Error::Validation(
+                "le document est dans la corbeille".into(),
+            ));
+        }
+        // Requêtes distinctes, après l'obtention du verrou : elles voient ce qu'a
+        // enregistré la modification attendue.
+        d.tag_ids = sqlx::query_scalar("SELECT tag_id FROM document_tags WHERE document_id = $1")
+            .bind(id)
+            .fetch_all(&mut *db)
+            .await?;
+        d.fields = sqlx::query_as(
+            "SELECT field_id, value FROM document_field_values WHERE document_id = $1",
+        )
+        .bind(id)
+        .fetch_all(&mut *db)
+        .await?;
+        Ok(d)
+    }
 }
 
 fn not_in_trash(d: &Detail) -> Result<()> {
@@ -1785,20 +1979,29 @@ pub async fn update(
     actor: &crate::audit::Actor,
 ) -> Result<Detail> {
     use crate::candidates::{self, Key, Val};
-    let current = get(pool, id).await?;
-    not_in_trash(&current)?;
-    let title = match &upd.title {
+    let new_title = match &upd.title {
         Some(t) => {
             let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
             if t.is_empty() || t.chars().count() > 300 {
                 return Err(Error::Validation("titre : 1 à 300 caractères".into()));
             }
-            t
+            Some(t)
         }
-        None => current.summary.title.clone(),
+        None => None,
     };
+    let all_fields: HashMap<Uuid, Field> = match &upd.fields {
+        Some(_) => catalog::list_fields(pool)
+            .await?
+            .into_iter()
+            .map(|f| (f.id, f))
+            .collect(),
+        None => HashMap::new(),
+    };
+    let mut tx = pool.begin().await?;
+    let current = Locked::read(&mut tx, id).await?;
+    let title = new_title.unwrap_or_else(|| current.title.clone());
     // Titre modifié par un humain : il n'est plus remplacé par le modèle (issue #91).
-    let title_source = if title == current.summary.title {
+    let title_source = if title == current.title {
         current.title_source.clone()
     } else {
         crate::titles::Source::User.as_str().to_owned()
@@ -1808,31 +2011,22 @@ pub async fn update(
     // Valeurs modifiées : candidats humains.
     let mut human: Vec<(Key, Val)> = Vec::new();
     if let Some(c) = upd.category_id
-        && c != current.summary.category_id
+        && c != current.category_id
     {
         human.push((Key::Category, c.map_or(Val::None, Val::Id)));
     }
     if let Some(c) = upd.correspondent_id
-        && c != current.summary.correspondent_id
+        && c != current.correspondent_id
     {
         human.push((Key::Correspondent, c.map_or(Val::None, Val::Id)));
     }
     if let Some(d) = upd.document_date
-        && d != current.summary.document_date
+        && d != current.document_date
     {
         human.push((Key::Date, d.map_or(Val::None, Val::Date)));
     }
     if let Some(new_values) = &upd.fields {
-        let all_fields: HashMap<Uuid, Field> = catalog::list_fields(pool)
-            .await?
-            .into_iter()
-            .map(|f| (f.id, f))
-            .collect();
-        let values: HashMap<Uuid, &Value> = current
-            .fields
-            .iter()
-            .map(|f| (f.field_id, &f.value))
-            .collect();
+        let values: HashMap<Uuid, &Value> = current.fields.iter().map(|(f, v)| (*f, v)).collect();
         for (field_id, raw) in new_values {
             let field = all_fields
                 .get(field_id)
@@ -1856,19 +2050,31 @@ pub async fn update(
     }
     if let Some(tags) = &upd.tag_ids {
         for t in tags {
-            if !current.summary.tag_ids.contains(t) {
+            if !current.tag_ids.contains(t) {
                 human.push((Key::Tag(*t), Val::Tag(true)));
             }
         }
-        for t in &current.summary.tag_ids {
+        for t in &current.tag_ids {
             if !tags.contains(t) {
                 human.push((Key::Tag(*t), Val::Tag(false)));
             }
         }
     }
 
-    let confirmed = current.summary.status == Status::Confirmed;
-    let mut tx = pool.begin().await?;
+    for t in &upd.add_tag_ids {
+        let known = current.tag_ids.contains(t) || human.iter().any(|(k, _)| *k == Key::Tag(*t));
+        if !known && !upd.remove_tag_ids.contains(t) {
+            human.push((Key::Tag(*t), Val::Tag(true)));
+        }
+    }
+    for t in &upd.remove_tag_ids {
+        human.retain(|(k, _)| *k != Key::Tag(*t));
+        if current.tag_ids.contains(t) {
+            human.push((Key::Tag(*t), Val::Tag(false)));
+        }
+    }
+
+    let confirmed = current.status == Status::Confirmed;
     sqlx::query(
         "UPDATE documents SET title = $2, notes = $3, title_source = $4, updated_at = now()
          WHERE id = $1",
@@ -1978,26 +2184,22 @@ async fn write_human(
 
 /// Champs obligatoires manquants pour confirmer : catégorie, puis champs
 /// obligatoires de la catégorie.
-async fn check_confirmable(pool: &PgPool, d: &Detail) -> Result<()> {
-    let Some(cat_id) = d.summary.category_id else {
+async fn check_confirmable(db: &mut sqlx::PgConnection, d: &Locked) -> Result<()> {
+    let Some(category) = d.category_id else {
         return Err(Error::Validation(
             "un document confirmé doit avoir une catégorie".into(),
         ));
     };
-    let category = catalog::get_category(pool, cat_id)
-        .await
-        .map_err(|_| Error::Validation("catégorie inconnue".into()))?;
-    let all_fields: HashMap<Uuid, Field> = catalog::list_fields(pool)
-        .await?
-        .into_iter()
-        .map(|f| (f.id, f))
-        .collect();
-    let missing: Vec<&str> = category
-        .fields
-        .iter()
-        .filter(|cf| cf.required && !d.fields.iter().any(|v| v.field_id == cf.field_id))
-        .filter_map(|cf| all_fields.get(&cf.field_id).map(|f| f.name.as_str()))
-        .collect();
+    let present: Vec<Uuid> = d.fields.iter().map(|(f, _)| *f).collect();
+    let missing: Vec<String> = sqlx::query_scalar(
+        "SELECT f.name FROM category_fields cf JOIN custom_fields f ON f.id = cf.field_id
+         WHERE cf.category_id = $1 AND cf.required AND NOT (cf.field_id = ANY($2))
+         ORDER BY cf.position",
+    )
+    .bind(category)
+    .bind(&present)
+    .fetch_all(db)
+    .await?;
     if !missing.is_empty() {
         return Err(Error::Validation(format!(
             "champs obligatoires manquants : {}",
@@ -2017,46 +2219,27 @@ pub async fn confirm(
     actor: &crate::audit::Actor,
 ) -> Result<Status> {
     use crate::candidates::{self, Key, Val};
-    let d = get(pool, id).await?;
-    not_in_trash(&d)?;
-    if d.summary.status == Status::Confirmed {
-        return Ok(Status::Confirmed);
-    }
-    check_confirmable(pool, &d).await?;
     let mut tx = pool.begin().await?;
-    let status: Status =
-        sqlx::query_scalar("SELECT status FROM documents WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let d = Locked::read(&mut tx, id).await?;
+    let status = d.status;
     if status == Status::Confirmed {
         return Ok(status);
     }
+    check_confirmable(&mut tx, &d).await?;
     let active = candidates::active(&mut tx, id).await?;
     let mut finals: Vec<(Key, Val)> = vec![
-        (
-            Key::Category,
-            d.summary.category_id.map_or(Val::None, Val::Id),
-        ),
+        (Key::Category, d.category_id.map_or(Val::None, Val::Id)),
         (
             Key::Correspondent,
-            d.summary.correspondent_id.map_or(Val::None, Val::Id),
+            d.correspondent_id.map_or(Val::None, Val::Id),
         ),
-        (
-            Key::Date,
-            d.summary.document_date.map_or(Val::None, Val::Date),
-        ),
+        (Key::Date, d.document_date.map_or(Val::None, Val::Date)),
     ];
-    finals.extend(
-        d.summary
-            .tag_ids
-            .iter()
-            .map(|t| (Key::Tag(*t), Val::Tag(true))),
-    );
+    finals.extend(d.tag_ids.iter().map(|t| (Key::Tag(*t), Val::Tag(true))));
     finals.extend(
         d.fields
             .iter()
-            .map(|f| (Key::Custom(f.field_id), Val::Json(f.value.clone()))),
+            .map(|(f, v)| (Key::Custom(*f), Val::Json(v.clone()))),
     );
     // Valeur déjà fixée par un humain : gardée telle quelle.
     finals.retain(|(k, v)| {
@@ -2096,15 +2279,11 @@ pub async fn confirm(
     // Document à contrôler : valeurs automatiques comparées aux valeurs confirmées.
     if status == Status::Sample {
         let finals = crate::sampling::Finals {
-            category: d.summary.category_id,
-            correspondent: d.summary.correspondent_id,
-            date: d.summary.document_date,
-            tags: d.summary.tag_ids.clone(),
-            fields: d
-                .fields
-                .iter()
-                .map(|f| (f.field_id, f.value.clone()))
-                .collect(),
+            category: d.category_id,
+            correspondent: d.correspondent_id,
+            date: d.document_date,
+            tags: d.tag_ids.clone(),
+            fields: d.fields.iter().cloned().collect(),
         };
         crate::sampling::checked(pool, id, &finals, actor).await?;
     }
@@ -2238,52 +2417,137 @@ pub async fn restore(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
 }
 
 /// Supprime définitivement un document de la corbeille (base et fichiers).
+///
+/// Le dossier est d'abord écarté dans `tmp/`, puis effacé une fois la suppression
+/// enregistrée : en cas d'échec avant, le document reste dans la corbeille avec ses
+/// fichiers ; après, rien ne reste parmi les documents et [`sweep_purged`] efface le
+/// reliquat (issue #166).
 pub async fn purge(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
-    let file_ids: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM document_files WHERE document_id = $1")
+    let mut tx = pool.begin().await?;
+    let trashed: bool =
+        sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM documents WHERE id = $1 FOR UPDATE")
             .bind(id)
-            .fetch_all(pool)
-            .await?;
-    let rel: Option<String> = sqlx::query_scalar(
-        "DELETE FROM documents WHERE id = $1 AND deleted_at IS NOT NULL RETURNING storage_path",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    let rel = rel.ok_or(Error::NotFound)?;
-    for f in file_ids {
-        storage.remove_thumbnail(f).await;
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(false);
+    if !trashed {
+        return Err(Error::NotFound);
     }
-    storage.remove_document_dir(&rel).await?;
+    let purged = delete_locked(&mut tx, storage, id).await?;
+    if let Err(e) = tx.commit().await {
+        undo_delete(pool, storage, id).await;
+        return Err(e.into());
+    }
+    purged.finish(storage).await;
     // Envoi réduit à un seul document : dissous.
     crate::shipments::cleanup(pool, storage).await
 }
 
-/// Supprime immédiatement un document et ses fichiers (après une fusion, par exemple).
-pub async fn delete_now(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
-    sqlx::query("UPDATE documents SET deleted_at = coalesce(deleted_at, now()) WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
-    purge(pool, storage, id).await
+/// Efface un document tout juste créé par une opération qui n'a pas abouti. À la
+/// différence de [`purge`], il n'est pas dans la corbeille.
+pub(crate) async fn discard_created(pool: &PgPool, storage: &Storage, id: Uuid) {
+    let discarded = async {
+        let mut tx = pool.begin().await?;
+        let deleted = delete_locked(&mut tx, storage, id).await?;
+        tx.commit().await?;
+        Ok::<_, Error>(deleted)
+    }
+    .await;
+    match discarded {
+        Ok(d) => d.finish(storage).await,
+        Err(e) => {
+            tracing::warn!(document = %id, erreur = %e, "copie d'une opération annulée non effacée");
+            undo_delete(pool, storage, id).await;
+        }
+    }
 }
 
-/// Vide la corbeille : purge tous les documents qui s'y trouvent. Un document restauré
-/// entre-temps est épargné. Retourne le nombre de documents supprimés.
+/// Document supprimé dans une transaction, dossier écarté : [`Self::finish`] une fois la
+/// transaction validée, [`undo_delete`] si elle est annulée.
+pub(crate) struct Deleted {
+    id: Uuid,
+    file_ids: Vec<Uuid>,
+}
+
+/// Supprime un document verrouillé et écarte son dossier.
+pub(crate) async fn delete_locked(
+    db: &mut sqlx::PgConnection,
+    storage: &Storage,
+    id: Uuid,
+) -> Result<Deleted> {
+    let file_ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM document_files WHERE document_id = $1")
+            .bind(id)
+            .fetch_all(&mut *db)
+            .await?;
+    let rel: String =
+        sqlx::query_scalar("DELETE FROM documents WHERE id = $1 RETURNING storage_path")
+            .bind(id)
+            .fetch_optional(&mut *db)
+            .await?
+            .ok_or(Error::NotFound)?;
+    storage.set_aside(id, &rel).await?;
+    Ok(Deleted { id, file_ids })
+}
+
+impl Deleted {
+    pub async fn finish(self, storage: &Storage) {
+        for f in self.file_ids {
+            storage.remove_thumbnail(f).await;
+        }
+        if let Err(e) = storage.remove_set_aside(self.id).await {
+            tracing::warn!(document = %self.id, erreur = %e, "fichiers d'un document supprimé effacés plus tard");
+        }
+    }
+}
+
+/// Suppression annulée, ou validation sans réponse : seule la base fait foi.
+pub(crate) async fn undo_delete(pool: &PgPool, storage: &Storage, id: Uuid) {
+    if let Err(e) = settle_purged(pool, storage, id).await {
+        tracing::warn!(document = %id, erreur = %e, "suppression interrompue, reprise plus tard");
+    }
+}
+
+/// Termine une suppression interrompue : dossier remis en place si le document existe
+/// encore, effacé sinon. Une purge en cours garde le document verrouillé : attendue.
+async fn settle_purged(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let rel: Option<String> =
+        sqlx::query_scalar("SELECT storage_path FROM documents WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match rel {
+        Some(rel) => storage.put_back(id, &rel).await?,
+        None => storage.remove_set_aside(id).await?,
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Reprend les suppressions définitives interrompues (arrêt brutal, fichier impossible à
+/// effacer). Retourne le nombre de dossiers réglés ; un échec n'arrête pas les autres.
+pub async fn sweep_purged(pool: &PgPool, storage: &Storage) -> Result<u64> {
+    let mut settled = 0;
+    for id in storage.list_set_aside().await? {
+        match settle_purged(pool, storage, id).await {
+            Ok(()) => settled += 1,
+            Err(e) => {
+                tracing::warn!(document = %id, erreur = %e, "suppression de fichiers en échec");
+            }
+        }
+    }
+    Ok(settled)
+}
+
+/// Vide la corbeille : purge tous les documents qui s'y trouvent. Retourne le nombre de
+/// documents supprimés.
 pub async fn empty_trash(pool: &PgPool, storage: &Storage) -> Result<u64> {
     let ids: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM documents WHERE deleted_at IS NOT NULL")
             .fetch_all(pool)
             .await?;
-    let mut purged = 0;
-    for id in ids {
-        match purge(pool, storage, id).await {
-            Ok(()) => purged += 1,
-            Err(Error::NotFound) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(purged)
+    purge_all(pool, storage, &ids).await
 }
 
 /// Purge les documents restés dans la corbeille plus de `days` jours.
@@ -2292,10 +2556,20 @@ pub async fn purge_expired(pool: &PgPool, storage: &Storage, days: i64) -> Resul
         .bind(Utc::now() - Duration::days(days.max(1)))
         .fetch_all(pool)
         .await?;
-    for id in &ids {
-        purge(pool, storage, *id).await?;
+    purge_all(pool, storage, &ids).await
+}
+
+/// Purge ces documents ; ceux restaurés ou supprimés entre-temps sont passés (issue #182).
+async fn purge_all(pool: &PgPool, storage: &Storage, ids: &[Uuid]) -> Result<u64> {
+    let mut purged = 0;
+    for id in ids {
+        match purge(pool, storage, *id).await {
+            Ok(()) => purged += 1,
+            Err(Error::NotFound) => {}
+            Err(e) => return Err(e),
+        }
     }
-    Ok(ids.len() as u64)
+    Ok(purged)
 }
 
 /// Fait attendre l'indexation des documents, pas les recherches. Si une indexation dure
@@ -2599,7 +2873,29 @@ pub async fn refresh_content(pool: &PgPool, storage: &Storage, id: Uuid) -> Resu
     sync_metadata(pool, storage, id).await
 }
 
+/// Une écriture de `metadata.json` à la fois par processus : chacune tient une connexion
+/// (verrou) et en demande une autre ; plusieurs de front épuiseraient la réserve.
+static METADATA_WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// Met à jour l'index de recherche et `metadata.json`. Les écritures d'un même document se
+/// suivent, serveur et worker compris : la dernière décrit bien l'état enregistré
+/// (issue #179).
 pub async fn sync_metadata(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
+    let _turn = METADATA_WRITES
+        .acquire()
+        .await
+        .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+    let mut lock = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('metadata:' || $1::text, 0))")
+        .bind(id)
+        .execute(&mut *lock)
+        .await?;
+    write_metadata(pool, storage, id).await?;
+    lock.commit().await?;
+    Ok(())
+}
+
+async fn write_metadata(pool: &PgPool, storage: &Storage, id: Uuid) -> Result<()> {
     let rel: String = sqlx::query_scalar("SELECT storage_path FROM documents WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
@@ -2655,8 +2951,13 @@ mod tests {
             ("\"le bail\" bail \"Le bail\"", "\"le bail\" bail"),
             // « OR » : répétitions retirées dans chaque groupe, puis entre les groupes.
             ("a b a or c c OR b a", "a b OR c"),
-            ("or bail bail", "or bail bail"),
-            ("bail bail or", "bail bail or"),
+            // « or » en tête, en fin ou après un autre « or » : un mot (#191).
+            ("or bail bail", "or bail"),
+            ("bail bail or", "bail or"),
+            ("or or bail bail", "or OR bail"),
+            ("bail or or loyer loyer", "bail OR or loyer"),
+            ("or", "or"),
+            ("", ""),
             ("\"a or a\" b", "\"a or a\" b"),
         ] {
             assert_eq!(dedupe_terms(q), expected, "{q}");

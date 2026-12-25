@@ -27,6 +27,6 @@ Relisez les images avant de les committer : les dates et quelques valeurs change
 
 ## Wiki
 
-À chaque `push` sur `master` qui touche `docs/users/`, le workflow `wiki.yml` publie ces pages dans le [wiki du dépôt](https://github.com/amigne/gedeon/wiki). Le wiki est un miroir : une modification faite dans le wiki est écrasée à la publication suivante.
+À chaque version (`push` sur `master`), le workflow `wiki.yml` publie ces pages dans le [wiki du dépôt](https://github.com/amigne/gedeon/wiki). Le wiki est un miroir : une modification faite dans le wiki est écrasée à la publication suivante.
 
-Une seule fois, au départ, le wiki doit être activé dans les réglages du dépôt GitHub (**Settings › General › Features › Wikis**) et une première page créée à la main.
+Une seule fois, au départ, le wiki doit être activé dans les réglages du dépôt GitHub (**Settings › General › Features › Wikis**) et une première page créée à la main : sans elle, le dépôt du wiki n'existe pas et la publication échoue. Son contenu est remplacé à la publication suivante, ou tout de suite en lançant le workflow **Wiki** sur `master` (**Actions › Wiki › Run workflow**).

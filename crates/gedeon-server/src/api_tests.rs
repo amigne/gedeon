@@ -505,7 +505,7 @@ async fn verrou_par_adresse_hors_appareil_connu(pool: PgPool) {
     );
 
     // Changement de mot de passe : appareils connus et compteurs oubliés.
-    accounts::set_password(&pool, bob.id, "un autre mot de passe solide".into())
+    accounts::set_password(&pool, bob.id, "un autre mot de passe solide".into(), None)
         .await
         .unwrap();
     assert!(
@@ -2572,7 +2572,18 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
     put("copie.txt", b"Lettre de la commune.");
     put("page.html", b"<html><script>alert(1)</script></html>");
     put(".cache", b"ignored");
-    std::fs::write(scan.join("en-cours.pdf"), b"%PDF-1.4 en cours").unwrap(); // trop récent
+    // Fichier en cours d'écriture pendant toute la relève, quelle que soit sa durée.
+    let writing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let writer = {
+        let (path, writing) = (scan.join("en-cours.pdf"), writing.clone());
+        std::fs::write(&path, b"%PDF-1.4 en cours").unwrap();
+        std::thread::spawn(move || {
+            while writing.load(std::sync::atomic::Ordering::Relaxed) {
+                std::fs::write(&path, b"%PDF-1.4 en cours").unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })
+    };
     // Lien symbolique vers un fichier hors du dossier : jamais suivi, laissé en place.
     std::fs::write(inbox.path().join("secret.txt"), b"Hors du dossier.").unwrap();
     std::os::unix::fs::symlink(inbox.path().join("secret.txt"), scan.join("lien.txt")).unwrap();
@@ -2591,6 +2602,8 @@ async fn sources_dossier_surveille_et_imap(pool: PgPool) {
         1,
         "la source IMAP désactivée n'est pas relevée"
     );
+    writing.store(false, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
     let src = c.get("/sources").await;
     let folder = src
         .body
@@ -3663,7 +3676,96 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
         ("DELETE", format!("/sources/{id}"), true),
         ("POST", format!("/sources/{id}/run"), true),
         ("POST", "/backups/run".into(), true),
+        ("POST", "/documents/confirm".into(), true),
+        ("POST", format!("/documents/{id}/confirm"), true),
+        ("POST", format!("/documents/{id}/unconfirm"), true),
+        ("POST", format!("/documents/{id}/title/generate"), true),
+        ("POST", "/rules/reapply".into(), true),
+        ("PUT", "/settings/classification".into(), true),
+        ("POST", "/settings/classification/resume".into(), true),
+        ("PUT", "/settings/title".into(), true),
+        ("POST", "/settings/title/apply".into(), true),
+        ("POST", "/settings/ai/usage/reset".into(), true),
     ]
+}
+
+/// Routes modifiant l'état déclarées dans le code (`routes/*.rs`, préfixes de `app.rs`),
+/// identifiants remplacés par `{}`.
+fn declared_mutating_routes() -> std::collections::BTreeSet<(String, String)> {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let app = std::fs::read_to_string(src.join("app.rs")).unwrap();
+    // `.nest("/users", routes::users::router())` ; `.merge(…)` : pas de préfixe.
+    let prefix = |module: &str| {
+        let before = app.split(&format!("routes::{module}::router(")).next();
+        let before = before.filter(|b| b.len() < app.len());
+        let call = before
+            .unwrap_or_else(|| panic!("routes::{module} : non monté dans app.rs"))
+            .trim_end();
+        match call.rsplit_once("nest(") {
+            Some((_, arg)) if !arg.contains("merge(") => arg.split('"').nth(1).unwrap().to_owned(),
+            _ => String::new(),
+        }
+    };
+    let mut found = std::collections::BTreeSet::new();
+    for file in std::fs::read_dir(src.join("routes")).unwrap() {
+        let path = file.unwrap().path();
+        let module = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for route in text.split(".route(").skip(1) {
+            // Arguments de `.route(…)`, jusqu'à sa parenthèse fermante.
+            let mut depth = 1;
+            let end = route.find(|c| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth == 0
+            });
+            let args = &route[..end.unwrap()];
+            let (url, handlers) = args.trim_start()[1..].split_once('"').unwrap();
+            for method in ["post", "put", "patch", "delete"] {
+                let call = format!("{method}(");
+                let mut calls = handlers.match_indices(&call);
+                if calls.any(|(i, _)| {
+                    !handlers[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                }) {
+                    let url = if url == "/" { "" } else { url };
+                    found.insert((
+                        method.to_uppercase(),
+                        generic(&format!("{}{url}", prefix(&module))),
+                    ));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Chemin dont les identifiants (`{id}`, UUID, nombre) sont remplacés par `{}`.
+fn generic(path: &str) -> String {
+    path.split('/')
+        .map(|s| {
+            let id = s.starts_with('{')
+                || uuid::Uuid::parse_str(s).is_ok()
+                || (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+            if id { "{}" } else { s }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Une route ajoutée au code sans l'être à [`mutating_routes`] fait échouer ce test (#163).
+#[test]
+fn toutes_les_routes_de_modification_sont_controlees() {
+    let checked: std::collections::BTreeSet<(String, String)> = mutating_routes()
+        .into_iter()
+        .map(|(m, p, _)| (m.to_owned(), generic(&p)))
+        .collect();
+    let mut declared = declared_mutating_routes();
+    assert!(declared.len() > 70, "routes mal lues : {declared:?}");
+    // Seule route ouverte sans session.
+    assert!(declared.remove(&("POST".into(), "/auth/login".into())));
+    let missing: Vec<_> = declared.difference(&checked).collect();
+    assert!(missing.is_empty(), "routes non contrôlées : {missing:?}");
+    let stale: Vec<_> = checked.difference(&declared).collect();
+    assert!(stale.is_empty(), "routes disparues : {stale:?}");
 }
 
 /// Contrôle d'accès systématique : sans session (401), sans jeton CSRF (403) et,
@@ -5281,6 +5383,13 @@ async fn rappels_d_echeances_par_e_mail(pool: PgPool) {
             .unwrap(),
         0
     );
+    // La suite ne concerne que l'admin : un lundi parmi les jours suivants enverrait
+    // aussi le récapitulatif hebdomadaire de lea (selon le jour où le test s'exécute).
+    sqlx::query("UPDATE users SET deadline_digest = 'off' WHERE username = 'lea'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
     // Lendemain : rien de nouveau pour l'admin (déjà rappelé), donc pas de message.
     let tomorrow = (today + chrono::Duration::days(1))
         .and_hms_opt(8, 0, 0)
@@ -10394,6 +10503,12 @@ async fn copies_de_fichiers_sans_perte_et_restauration(pool: PgPool) {
     .unwrap();
     let old = b"ancien\x00\x01\x02";
     std::fs::write(dir.path().join("documents").join(path).join(stored), old).unwrap();
+    sqlx::query("UPDATE document_files SET sha256 = sha256($2) WHERE document_id = $1::uuid")
+        .bind(&ids[1])
+        .bind(old.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
     let m = c
         .post(
             &format!("/documents/{}/merge", ids[0]),
@@ -10728,4 +10843,1244 @@ async fn archive_abandonnee_supprimee(pool: PgPool) {
     assert!(work.exists());
     drop(a);
     assert!(!work.exists());
+}
+
+/// Purge : si le dossier ne peut pas être écarté, le document reste dans la corbeille ;
+/// s'il ne peut pas être effacé ensuite, il n'est plus parmi les documents et le worker
+/// termine plus tard (issue #166).
+#[sqlx::test(migrations = "../../migrations")]
+async fn purge_interrompue_sans_fichiers_orphelins(pool: PgPool) {
+    use std::os::unix::fs::PermissionsExt;
+    let chmod = |p: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    user(&pool, "admin", Role::Admin).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("admin", PASSWORD, None).await;
+    let r = c.upload("/documents", &[("a.pdf", PDF)], &[]).await;
+    let id = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    c.send("DELETE", &format!("/documents/{id}"), None, true)
+        .await;
+    let rel: String = sqlx::query_scalar("SELECT storage_path FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let doc_dir = dir.path().join("documents").join(&rel);
+    let month = doc_dir.parent().unwrap().to_owned();
+
+    // Déplacement impossible : rien n'est supprimé.
+    chmod(&month, 0o500);
+    let path = format!("/documents/{id}/purge");
+    let r = c.send("DELETE", &path, None, true).await;
+    chmod(&month, 0o700);
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(c.get("/documents?trash=true").await.body["total"], 1);
+    assert_eq!(std::fs::read(doc_dir.join("01-a.pdf")).unwrap(), PDF);
+
+    // Effacement impossible après la suppression en base.
+    let locked = doc_dir.join("verrou");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("x"), b"x").unwrap();
+    chmod(&locked, 0o500);
+    let r = c.send("DELETE", &path, None, true).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+    assert_eq!(c.get("/documents?trash=true").await.body["total"], 0);
+    assert!(!doc_dir.exists());
+    let aside = dir.path().join(format!("tmp/purge-{id}"));
+    assert!(aside.exists());
+    let sweep = || gedeon_core::documents::sweep_purged(&pool, &storage);
+    assert_eq!(sweep().await.unwrap(), 0);
+    chmod(&aside.join("verrou"), 0o700);
+    assert_eq!(sweep().await.unwrap(), 1);
+    assert!(!aside.exists());
+
+    // Arrêt brutal avant la validation en base : fichiers remis en place.
+    let r = c.upload("/documents", &[("b.png", PNG)], &[]).await;
+    let id = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let before = files_on_disk(dir.path());
+    let rel: String = sqlx::query_scalar("SELECT storage_path FROM documents WHERE id = $1::uuid")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    storage.set_aside(id.parse().unwrap(), &rel).await.unwrap();
+    assert_eq!(sweep().await.unwrap(), 1);
+    assert_eq!(files_on_disk(dir.path()), before);
+}
+
+/// Lance `f` pendant qu'une autre transaction tient le document `id`, qu'elle modifie avec
+/// `sql` (paramètre : le document), puis libère : `f` doit tenir compte de la modification.
+async fn pendant_une_modification<F>(pool: &PgPool, id: &str, sql: &str, f: F) -> F::Output
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send,
+{
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM documents WHERE id = $1::uuid FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let task = tokio::spawn(f);
+    // `f` attend le verrou (constaté dans pg_locks, sans délai fixe).
+    for _ in 0..500 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+                            AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting || task.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    sqlx::query(sql).bind(id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    task.await.unwrap()
+}
+
+/// Modification et validation tiennent compte de ce qui vient d'être enregistré par
+/// ailleurs (issue #167).
+#[sqlx::test(migrations = "../../migrations")]
+async fn modifications_simultanees_d_une_fiche(pool: PgPool) {
+    use gedeon_core::documents::{self, Update};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let r = c.upload("/documents", &[("a.pdf", PDF)], &[]).await;
+    let id = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let uid: uuid::Uuid = id.parse().unwrap();
+    let actor = gedeon_core::audit::Actor::default();
+
+    // Titre et notes : seul le champ envoyé change.
+    let (p, s, a) = (pool.clone(), storage.clone(), actor.clone());
+    let d = pendant_une_modification(
+        &pool,
+        &id,
+        "UPDATE documents SET notes = 'note voisine' WHERE id = $1::uuid",
+        async move {
+            let upd = Update {
+                title: Some("Nouveau titre".into()),
+                ..Default::default()
+            };
+            documents::update(&p, &s, uid, upd, &a).await
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(d.summary.title, "Nouveau titre");
+    assert_eq!(d.notes, "note voisine");
+
+    // Validation : les valeurs finales sont celles en base, pas celles lues avant.
+    let categories = c.get("/categories").await.body;
+    let (first, second) = (
+        categories[0]["id"].as_str().unwrap().to_owned(),
+        categories[1]["id"].as_str().unwrap().to_owned(),
+    );
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({ "category_id": first })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let (p, s, a) = (pool.clone(), storage.clone(), actor.clone());
+    pendant_une_modification(
+        &pool,
+        &id,
+        &format!("UPDATE documents SET category_id = '{second}' WHERE id = $1::uuid"),
+        async move { documents::confirm(&p, &s, uid, &a).await },
+    )
+    .await
+    .unwrap();
+    let d = c.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(d["status"], "confirmed");
+    assert_eq!(d["category_id"], second.as_str());
+    let human = active_candidates(&d, "category");
+    assert_eq!(human.len(), 1, "{human:?}");
+    assert_eq!(human[0]["value"], second.as_str());
+
+    // Étiquettes ajoutées ou retirées : les autres restent.
+    let mut tags = Vec::new();
+    for name in ["un", "deux", "trois"] {
+        let t = c
+            .post("/tags", json!({ "name": name, "color": "#112233" }))
+            .await;
+        tags.push(t.body["id"].as_str().unwrap().to_owned());
+    }
+    for body in [
+        json!({ "add_tag_ids": [tags[0], tags[1]] }),
+        json!({ "add_tag_ids": [tags[2]], "remove_tag_ids": [tags[0]] }),
+    ] {
+        let r = c
+            .send("PATCH", &format!("/documents/{id}"), Some(body), true)
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    let d = c.get(&format!("/documents/{id}")).await.body;
+    let mut got: Vec<&str> = d["tag_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_str().unwrap())
+        .collect();
+    got.sort_unstable();
+    let mut want = vec![tags[1].as_str(), tags[2].as_str()];
+    want.sort_unstable();
+    assert_eq!(got, want);
+}
+
+/// Fichier abîmé sur le disque : ni fusionné, ni détaché, ni découpé (issue #215).
+#[sqlx::test(migrations = "../../migrations")]
+async fn fichier_abime_jamais_copie(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let r = c
+        .upload("/documents", &[("a.pdf", PDF), ("b.png", PNG)], &[])
+        .await;
+    let ids: Vec<String> = (0..2)
+        .map(|i| r.body["documents"][i]["id"].as_str().unwrap().to_owned())
+        .collect();
+    let two = c
+        .upload(
+            "/documents",
+            &[("c.txt", b"un"), ("d.txt", b"deux")],
+            &[("mode", "single")],
+        )
+        .await;
+    let two = &two.body["documents"][0];
+    assert_eq!(two["files"].as_array().unwrap().len(), 2, "{two}");
+    for name in ["01-a.pdf", "01-c.txt"] {
+        let path = files_on_disk(dir.path())
+            .into_iter()
+            .find(|f| f.ends_with(name))
+            .unwrap();
+        std::fs::write(dir.path().join(path), b"%PDF-1.4 abime").unwrap();
+    }
+    let before = files_on_disk(dir.path());
+    let calls = [
+        (
+            format!("/documents/{}/merge", ids[1]),
+            json!({ "source_ids": [ids[0]] }),
+        ),
+        (
+            format!("/documents/{}/split", ids[0]),
+            json!({ "after_pages": [1] }),
+        ),
+        (
+            format!(
+                "/documents/{}/files/{}/detach",
+                two["id"].as_str().unwrap(),
+                two["files"][0]["id"].as_str().unwrap()
+            ),
+            json!({}),
+        ),
+    ];
+    for (path, body) in calls {
+        let r = c.post(&path, body).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{path} : {}", r.body);
+        assert!(
+            r.body["message"].as_str().unwrap().contains("empreinte"),
+            "{}",
+            r.body
+        );
+    }
+    assert_eq!(files_on_disk(dir.path()), before);
+    assert_eq!(c.get("/documents").await.body["total"], 3);
+}
+
+/// Ajouts simultanés de fichiers de même nom : chacun a sa position et son fichier
+/// (issue #212).
+#[sqlx::test(migrations = "../../migrations")]
+async fn ajouts_simultanes_de_fichiers(pool: PgPool) {
+    use gedeon_core::documents::{self, Incoming};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let r = c.upload("/documents", &[("a.pdf", PDF)], &[]).await;
+    let id = r.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let uid: uuid::Uuid = id.parse().unwrap();
+
+    let mut tasks = Vec::new();
+    for i in 0..4 {
+        let (pool, storage) = (pool.clone(), storage.clone());
+        tasks.push(tokio::spawn(async move {
+            let staged = storage
+                .stage_bytes(format!("%PDF-1.4 {i}").as_bytes(), 1024)
+                .await
+                .unwrap();
+            let files = vec![Incoming::new("page.pdf", staged)];
+            documents::add_files(&pool, &storage, uid, files, false).await
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap().unwrap();
+    }
+    let d = c.get(&format!("/documents/{id}")).await.body;
+    let files = d["files"].as_array().unwrap();
+    let positions: Vec<i64> = files
+        .iter()
+        .map(|f| f["position"].as_i64().unwrap())
+        .collect();
+    assert_eq!(positions, [0, 1, 2, 3, 4]);
+    let mut contents = std::collections::HashSet::new();
+    for f in files {
+        let name = f["stored_name"].as_str().unwrap();
+        let path = files_on_disk(dir.path())
+            .into_iter()
+            .find(|p| p.ends_with(name))
+            .unwrap();
+        contents.insert(std::fs::read(dir.path().join(path)).unwrap());
+    }
+    assert_eq!(contents.len(), 5);
+
+    // Document jeté pendant l'ajout : refusé, aucun fichier laissé.
+    let staged = storage.stage_bytes(b"%PDF-1.4 x", 1024).await.unwrap();
+    let before = files_on_disk(dir.path())
+        .into_iter()
+        .filter(|f| f.starts_with("documents"))
+        .count();
+    let (p, s) = (pool.clone(), storage.clone());
+    let r = pendant_une_modification(
+        &pool,
+        &id,
+        "UPDATE documents SET deleted_at = now() WHERE id = $1::uuid",
+        async move {
+            documents::add_files(&p, &s, uid, vec![Incoming::new("x.pdf", staged)], false).await
+        },
+    )
+    .await;
+    assert!(r.is_err());
+    assert_eq!(files_on_disk(dir.path()).len(), before);
+}
+
+/// Fusion pendant une modification : un fichier ajouté à la source n'est pas perdu, des
+/// notes saisies dans la cible sont gardées (issue #211).
+#[sqlx::test(migrations = "../../migrations")]
+async fn fusion_pendant_une_modification(pool: PgPool) {
+    use gedeon_core::organize;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let r = c
+        .upload("/documents", &[("a.pdf", PDF), ("b.png", PNG)], &[])
+        .await;
+    let ids: Vec<String> = (0..2)
+        .map(|i| r.body["documents"][i]["id"].as_str().unwrap().to_owned())
+        .collect();
+    let (target, source): (uuid::Uuid, uuid::Uuid) =
+        (ids[0].parse().unwrap(), ids[1].parse().unwrap());
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{}", ids[1]),
+            Some(json!({ "notes": "Au dos" })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let before = files_on_disk(dir.path());
+
+    let (p, s) = (pool.clone(), storage.clone());
+    let r = pendant_une_modification(
+        &pool,
+        &ids[1],
+        "INSERT INTO document_files (id, document_id, position, original_name, stored_name,
+             mime_type, size, sha256)
+         SELECT gen_random_uuid(), document_id, 1, 'ajout.pdf', '02-ajout.pdf', mime_type, size, sha256
+         FROM document_files WHERE document_id = $1::uuid",
+        async move { organize::merge(&p, &s, target, &[source]).await },
+    )
+    .await;
+    assert!(
+        matches!(&r, Err(gedeon_core::Error::Conflict(m)) if m.contains("recommencez")),
+        "{:?}",
+        r.err()
+    );
+    // Rien n'a changé, ni en base ni sur le disque.
+    assert_eq!(files_on_disk(dir.path()), before);
+    let files: Vec<i64> = sqlx::query_scalar(
+        "SELECT count(*) FROM document_files GROUP BY document_id ORDER BY document_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(files, [1, 2]);
+    sqlx::query("DELETE FROM document_files WHERE stored_name = '02-ajout.pdf'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (p, s) = (pool.clone(), storage.clone());
+    let d = pendant_une_modification(
+        &pool,
+        &ids[0],
+        "UPDATE documents SET notes = 'note voisine' WHERE id = $1::uuid",
+        async move { organize::merge(&p, &s, target, &[source]).await },
+    )
+    .await
+    .unwrap();
+    assert!(
+        d.notes.starts_with("note voisine") && d.notes.contains("Au dos"),
+        "{}",
+        d.notes
+    );
+    assert_eq!(d.files.len(), 2);
+    let names: Vec<String> = files_on_disk(dir.path());
+    assert!(names.iter().any(|f| f.ends_with("02-b.png")), "{names:?}");
+    assert!(!names.iter().any(|f| f.contains(&ids[1])), "{names:?}");
+}
+
+/// Worker tué à chaque sauvegarde : échec enregistré, puis alerte de retard même si aucune
+/// sauvegarde n'a jamais réussi (issue #171).
+#[sqlx::test(migrations = "../../migrations")]
+async fn sauvegarde_interrompue_ou_jamais_reussie(pool: PgPool) {
+    use gedeon_core::{alerts, backup};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path().join("data"));
+    storage.init().await.unwrap();
+    // Aucun horaire : seules les demandes explicites lancent une sauvegarde.
+    let config = backup_config(
+        &dir.path().join("data"),
+        &dir.path().join("backups"),
+        &backup::generate_key().public_key,
+        &gedeon_core::crypto::SecretBox::generate_base64(),
+    );
+    let run = || backup::run_if_due(&pool, &storage, &config, None, "0.0.0");
+    let keys = || async {
+        let mut k: Vec<String> = alerts::current(&pool, true)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| i.key)
+            .collect();
+        k.sort();
+        k
+    };
+    // Jamais tentée : rien à signaler.
+    assert!(keys().await.is_empty());
+
+    // Tentative en cours quand le worker est tué, trois jours plus tôt.
+    sqlx::query(
+        "UPDATE backup_state SET last_run_at = now() - interval '3 days',
+             first_run_at = now() - interval '3 days', running_since = now() - interval '3 days'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(keys().await, ["backup:stale"]);
+    assert!(run().await.unwrap().is_none());
+    let st = backup::state(&pool).await.unwrap();
+    assert!(st.last_error.unwrap().contains("interrompue"));
+    assert!(st.running_since.is_none());
+    assert_eq!(keys().await, ["backup:failed", "backup:stale"]);
+
+    // Sauvegarde réussie : plus rien à signaler.
+    backup::request_run(&pool).await.unwrap();
+    assert!(run().await.unwrap().is_some());
+    let st = backup::state(&pool).await.unwrap();
+    assert!(st.running_since.is_none() && st.last_error.is_none());
+    assert!(keys().await.is_empty());
+}
+
+/// Nouveau traitement : l'ancienne version OCR reste sur le disque tant que la nouvelle
+/// n'est pas enregistrée en base (#205).
+#[sqlx::test(migrations = "../../migrations")]
+async fn ancienne_version_ocr_supprimee_apres_enregistrement(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let up = c
+        .upload("/documents", &[("note.txt", b"Une note.")], &[])
+        .await;
+    let id: uuid::Uuid = up.body["documents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let rel: String = sqlx::query_scalar("SELECT storage_path FROM documents WHERE id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let old = dir
+        .path()
+        .join("documents")
+        .join(rel)
+        .join("ancien.ocr.pdf");
+    std::fs::write(&old, PDF).unwrap();
+    sqlx::query("UPDATE document_files SET ocr_name = 'ancien.ocr.pdf'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Enregistrement du résultat impossible.
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'refusé'; END $$;
+         CREATE TRIGGER refuse BEFORE UPDATE OF ocr_name ON document_files
+           FOR EACH ROW EXECUTE FUNCTION refuse();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    run_worker_once(&pool, dir.path()).await;
+    let name = || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT ocr_name FROM document_files")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(name().await.as_deref(), Some("ancien.ocr.pdf"));
+    assert!(old.exists(), "version encore inscrite en base supprimée");
+
+    sqlx::raw_sql("DROP TRIGGER refuse ON document_files; DELETE FROM jobs;")
+        .execute(&pool)
+        .await
+        .unwrap();
+    gedeon_core::processing::reprocess(&pool, id).await.unwrap();
+    run_worker_once(&pool, dir.path()).await;
+    assert_eq!(name().await.as_deref(), Some("01-note.ocr.pdf"));
+    assert!(!old.exists());
+}
+
+/// Archives incomplètes : affichées, la moins abîmée gardée avec la dernière, toutes
+/// supprimées au retour à la normale (#231).
+#[sqlx::test(migrations = "../../migrations")]
+async fn archives_incompletes_listees_puis_supprimees(pool: PgPool) {
+    use gedeon_core::{backup, storage::Storage};
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let backups = root.path().join("backups");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&backups).unwrap();
+    user(&pool, "admin", Role::Admin).await;
+    let config = backup_config(
+        &data,
+        &backups,
+        &backup::generate_key().public_key,
+        &gedeon_core::crypto::SecretBox::generate_base64(),
+    );
+    let mut state = test_state_with_storage(pool.clone(), &data);
+    state.backup = std::sync::Arc::new(config.backup.clone());
+    let mut c = Client::with_state(state);
+    c.login("admin", PASSWORD, None).await;
+    c.upload("/documents", &[("lettre.pdf", PDF)], &[]).await;
+    let storage = Storage::new(&data);
+    let pdf = files_on_disk(&data)
+        .into_iter()
+        .find(|f| f.ends_with(".pdf"))
+        .unwrap();
+    let away = root.path().join("ailleurs.pdf");
+    std::fs::rename(data.join(&pdf), &away).unwrap();
+
+    // Déjà présentes : une plus abîmée, et une à qui il manque autant que la prochaine.
+    let worse = "gedeon-20260101-030000-incomplete-7.tar.zst.age";
+    let same = "gedeon-20260102-030000-incomplete-1.tar.zst.age";
+    let good = "gedeon-20251231-030000.tar.zst.age";
+    for n in [worse, same, good] {
+        std::fs::write(backups.join(n), "x").unwrap();
+    }
+    let run = || backup::create(&pool, &storage, &config, None, "test");
+    run().await.err().unwrap();
+    let kept = files_on_disk(&backups);
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(kept.iter().any(|n| n == good));
+    let last = kept.iter().find(|n| *n != good).unwrap().clone();
+    assert!(last.ends_with("-incomplete-1.tar.zst.age"), "{last}");
+
+    // Une meilleure archive n'est pas remplacée par une pire : les deux restent. Celle de
+    // la 0.0.6, au nombre inconnu, est tenue pour la meilleure.
+    std::fs::remove_file(backups.join(&last)).unwrap();
+    let old = "gedeon-20260103-030000-incomplete.tar.zst.age";
+    std::fs::write(backups.join(old), "x").unwrap();
+    std::fs::write(backups.join(worse), "x").unwrap();
+    run().await.err().unwrap();
+    let body = c.get("/backups").await.body;
+    let shown: Vec<(&str, bool, Option<i64>)> = body["archives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            (
+                a["name"].as_str().unwrap(),
+                a["incomplete"].as_bool().unwrap(),
+                a["missing_files"].as_i64(),
+            )
+        })
+        .collect();
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    assert_eq!((shown[0].1, shown[0].2), (true, Some(1)));
+    assert_eq!(shown[1], (old, true, None));
+    assert_eq!(shown[2], (good, false, None));
+
+    // Fichier revenu : la sauvegarde réussit, les archives incomplètes disparaissent.
+    std::fs::rename(&away, data.join(&pdf)).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    run().await.unwrap();
+    let all = backup::list_all(&backups).await.unwrap();
+    assert!(all.iter().all(|a| !a.incomplete), "{all:?}");
+}
+
+/// Source « dossier surveillé » relevée dans `root`, avec son sous-dossier `scan`.
+async fn folder_source(
+    pool: &PgPool,
+    data: &std::path::Path,
+    root: &std::path::Path,
+) -> (uuid::Uuid, gedeon_core::sources::Runner) {
+    use gedeon_core::sources::{self, Runner, SourceInput, SourceKind};
+    let secrets = gedeon_core::crypto::SecretBox::from_bytes([7; 32]);
+    std::fs::create_dir_all(root.join("scan")).unwrap();
+    let storage = gedeon_core::storage::Storage::new(data);
+    storage.init().await.unwrap();
+    let src = sources::create(
+        pool,
+        &secrets,
+        &SourceInput {
+            kind: SourceKind::Folder,
+            name: "Scanner".into(),
+            enabled: true,
+            settings: json!({ "path": "scan" }),
+            password: None,
+            tag_ids: vec![],
+            interval_secs: None,
+            trusted_authserv_id: None,
+            require_authenticated_sender: true,
+        },
+    )
+    .await
+    .unwrap();
+    let config = gedeon_core::config::SourcesConfig {
+        watch_root: root.to_path_buf(),
+        ..Default::default()
+    };
+    let runner = Runner::new(pool.clone(), storage, secrets, config, 1024 * 1024);
+    (src.id, runner)
+}
+
+/// Écrit un fichier daté de `offset` secondes (négatif : dans le passé).
+fn write_dated(path: &std::path::Path, data: &str, offset: i64) {
+    std::fs::write(path, data).unwrap();
+    let delta = std::time::Duration::from_secs(offset.unsigned_abs());
+    let now = std::time::SystemTime::now();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(if offset < 0 { now - delta } else { now + delta })
+        .unwrap();
+}
+
+/// Dossier surveillé : fichier daté dans le futur importé, fichier illisible signalé (#168).
+#[sqlx::test(migrations = "../../migrations")]
+async fn dossier_surveille_date_future_et_illisible(pool: PgPool) {
+    use std::os::unix::fs::PermissionsExt;
+    let (data, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (id, runner) = folder_source(&pool, data.path(), root.path()).await;
+    let scan = root.path().join("scan");
+    write_dated(&scan.join("futur.txt"), "Lettre du futur.", 86_400);
+    let locked = scan.join("prive.txt");
+    write_dated(&locked, "Lettre illisible.", -60);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(runner.run_due().await.unwrap(), 1);
+    let src = gedeon_core::sources::get(&pool, id).await.unwrap();
+    assert_eq!(src.last_report["imported"], 1, "{:?}", src.last_report);
+    assert!(!scan.join("futur.txt").exists());
+    let error = src.last_error.unwrap_or_default();
+    assert!(error.contains("prive.txt"), "{error}");
+    assert!(locked.exists());
+}
+
+/// Dossier en lecture seule : tous les fichiers sont importés, 100 par relève, au lieu des
+/// 100 plus récents à chaque fois ; l'erreur dit qu'il en reste (#232).
+#[sqlx::test(migrations = "../../migrations")]
+async fn dossier_surveille_en_lecture_seule(pool: PgPool) {
+    use std::os::unix::fs::PermissionsExt;
+    let (data, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (id, runner) = folder_source(&pool, data.path(), root.path()).await;
+    let scan = root.path().join("scan");
+    for i in 0..105 {
+        write_dated(
+            &scan.join(format!("lettre-{i}.txt")),
+            &format!("Lettre {i}."),
+            -60,
+        );
+    }
+    let chmod = |mode| {
+        std::fs::set_permissions(&scan, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    chmod(0o500);
+    runner.run_due().await.unwrap();
+    assert_eq!(table_count(&pool, "documents").await, 100);
+    let error = |pool: PgPool| async move {
+        gedeon_core::sources::get(&pool, id)
+            .await
+            .unwrap()
+            .last_error
+            .unwrap_or_default()
+    };
+    let e = error(pool.clone()).await;
+    assert!(e.contains("non retiré du dossier"), "{e}");
+    assert!(e.contains("5 élément(s) en attente"), "{e}");
+
+    gedeon_core::sources::request_run(&pool, id).await.unwrap();
+    runner.run_due().await.unwrap();
+    assert_eq!(table_count(&pool, "documents").await, 105);
+    assert!(!error(pool.clone()).await.is_empty());
+
+    // Droits rétablis : le dossier se vide en deux relèves.
+    chmod(0o700);
+    for _ in 0..2 {
+        gedeon_core::sources::request_run(&pool, id).await.unwrap();
+        runner.run_due().await.unwrap();
+    }
+    assert_eq!(error(pool.clone()).await, "");
+    let left: Vec<_> = std::fs::read_dir(&scan)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["doublons"]);
+}
+
+/// Boîte IMAP relevée sur le faux serveur `imap` ; messages acceptés de `example.org`,
+/// marqués lus une fois traités.
+async fn imap_source(
+    pool: &PgPool,
+    data: &std::path::Path,
+    imap: &gedeon_core::mail::testing::FakeImap,
+) -> (uuid::Uuid, gedeon_core::sources::Runner) {
+    use gedeon_core::sources::{self, Runner, SourceInput, SourceKind};
+    let secrets = gedeon_core::crypto::SecretBox::from_bytes([7; 32]);
+    let storage = gedeon_core::storage::Storage::new(data);
+    storage.init().await.unwrap();
+    let src = sources::create(
+        pool,
+        &secrets,
+        &SourceInput {
+            kind: SourceKind::Imap,
+            name: "Courriel".into(),
+            enabled: true,
+            settings: json!({ "host": "localhost", "port": imap.port, "username": "ged",
+                              "allowed_senders": ["@example.org"], "after": "mark_read",
+                              "keep_body": true }),
+            password: Some("x".into()),
+            tag_ids: vec![],
+            interval_secs: None,
+            trusted_authserv_id: None,
+            require_authenticated_sender: false,
+        },
+    )
+    .await
+    .unwrap();
+    let config = gedeon_core::config::SourcesConfig {
+        imap_ca_file: Some(imap.ca_file.clone()),
+        ..Default::default()
+    };
+    let runner = Runner::new(pool.clone(), storage, secrets, config, 1024 * 1024);
+    (src.id, runner)
+}
+
+fn plain_mail(from: &str, subject: &str, body: &str) -> String {
+    format!(
+        "From: {from}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n"
+    )
+}
+
+/// Objet contenant un caractère nul : le rapport est enregistré et le message importé (#170).
+#[sqlx::test(migrations = "../../migrations")]
+async fn imap_objet_avec_caractere_nul(pool: PgPool) {
+    let data = tempfile::tempdir().unwrap();
+    let imap = gedeon_core::mail::testing::FakeImap::start().await;
+    let (id, runner) = imap_source(&pool, data.path(), &imap).await;
+    let subject = "=?utf-8?Q?Of=00fre?=";
+    imap.put(1, &plain_mail("pub@example.com", subject, "Publicité."));
+    imap.put(2, &plain_mail("ami@example.org", subject, "Bonjour."));
+    assert_eq!(runner.run_due().await.unwrap(), 1);
+    let src = gedeon_core::sources::get(&pool, id).await.unwrap();
+    assert_eq!(src.last_error, None);
+    assert_eq!(src.last_report["ignored"], 1, "{}", src.last_report);
+    assert_eq!(src.last_report["imported"], 1);
+    assert!(
+        src.last_report["events"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("Offre")
+    );
+    let notes: String = sqlx::query_scalar("SELECT notes FROM documents")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(notes.ends_with("Objet : Offre"), "{notes}");
+    assert!(imap.unseen().is_empty());
+}
+
+/// Refuse en base, comme une donnée invalide, les fichiers nommés « Panne… ».
+async fn refuse_failing_files(pool: &PgPool) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'donnée refusée' USING ERRCODE = '22000'; END $$;
+         CREATE TRIGGER refuse BEFORE INSERT ON document_files
+           FOR EACH ROW WHEN (NEW.original_name LIKE 'Panne%') EXECUTE FUNCTION refuse();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// 100 messages en erreur permanente : les suivants sont quand même relevés (#201).
+#[sqlx::test(migrations = "../../migrations")]
+async fn imap_messages_en_erreur_ne_bloquent_pas_les_suivants(pool: PgPool) {
+    let data = tempfile::tempdir().unwrap();
+    let imap = gedeon_core::mail::testing::FakeImap::start().await;
+    let (id, runner) = imap_source(&pool, data.path(), &imap).await;
+    refuse_failing_files(&pool).await;
+    for uid in 1..=100 {
+        let body = format!("Message {uid}.");
+        imap.put(uid, &plain_mail("ami@example.org", "Panne", &body));
+    }
+    imap.put(101, &plain_mail("ami@example.org", "Lettre", "Bonjour."));
+    runner.run_due().await.unwrap();
+    assert_eq!(table_count(&pool, "documents").await, 0);
+    let error = gedeon_core::sources::get(&pool, id)
+        .await
+        .unwrap()
+        .last_error
+        .unwrap();
+    assert!(error.contains("1 élément(s) en attente"), "{error}");
+
+    gedeon_core::sources::request_run(&pool, id).await.unwrap();
+    runner.run_due().await.unwrap();
+    assert_eq!(table_count(&pool, "documents").await, 1);
+    // Les messages en erreur restent non lus, pour un nouvel essai.
+    assert_eq!(imap.unseen().len(), 100);
+}
+
+/// Message en erreur, puis panne de la source : deux incidents distincts (#204).
+#[sqlx::test(migrations = "../../migrations")]
+async fn panne_de_source_signalee_malgre_un_message_en_erreur(pool: PgPool) {
+    use gedeon_core::sources;
+    let data = tempfile::tempdir().unwrap();
+    let imap = gedeon_core::mail::testing::FakeImap::start().await;
+    let (id, runner) = imap_source(&pool, data.path(), &imap).await;
+    refuse_failing_files(&pool).await;
+    imap.put(1, &plain_mail("ami@example.org", "Panne", "Bonjour."));
+    let run = || async {
+        sources::request_run(&pool, id).await.unwrap();
+        runner.run_due().await.unwrap();
+        sources::get(&pool, id).await.unwrap()
+    };
+    let age = || async {
+        sqlx::query(
+            "UPDATE sources SET last_ok_at = last_ok_at - interval '2 hours',
+                    item_error_since = item_error_since - interval '2 hours'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    let keys = || async {
+        let all = gedeon_core::alerts::current(&pool, false).await.unwrap();
+        all.into_iter().map(|i| i.key).collect::<Vec<_>>()
+    };
+    let (outage, item) = (format!("source:{id}"), format!("source-items:{id}"));
+
+    let src = run().await;
+    assert!(src.last_error.unwrap().contains("message 1 non importé"));
+    assert!(src.last_ok_at.is_some(), "la relève elle-même a réussi");
+    assert!(keys().await.is_empty(), "erreur trop récente");
+    // Relève peu fréquente : l'ancienneté de la dernière réussite n'en fait pas une panne.
+    age().await;
+    assert_eq!(keys().await, std::slice::from_ref(&item));
+    run().await;
+    assert_eq!(keys().await, std::slice::from_ref(&item));
+
+    // Le serveur ne répond plus.
+    drop(imap);
+    let src = run().await;
+    assert!(!src.last_error.unwrap().contains("message 1"));
+    age().await;
+    assert_eq!(keys().await, [outage, item]);
+
+    // Retour à la normale : plus rien.
+    let back = gedeon_core::mail::testing::FakeImap::start().await;
+    sqlx::query("UPDATE sources SET settings = jsonb_set(settings, '{port}', to_jsonb($1))")
+        .bind(i32::from(back.port))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let config = gedeon_core::config::SourcesConfig {
+        imap_ca_file: Some(back.ca_file.clone()),
+        ..Default::default()
+    };
+    let runner = sources::Runner::new(
+        pool.clone(),
+        gedeon_core::storage::Storage::new(data.path()),
+        gedeon_core::crypto::SecretBox::from_bytes([7; 32]),
+        config,
+        1024 * 1024,
+    );
+    sources::request_run(&pool, id).await.unwrap();
+    runner.run_due().await.unwrap();
+    assert_eq!(sources::get(&pool, id).await.unwrap().last_error, None);
+    assert!(keys().await.is_empty());
+}
+
+/// `gedeon user reset-totp` ferme les sessions du compte, comme la route
+/// d'administration (#162).
+#[sqlx::test(migrations = "../../migrations")]
+async fn commande_reset_totp_ferme_les_sessions(pool: PgPool) {
+    user(&pool, "alice", Role::Editor).await;
+    user(&pool, "bob", Role::Editor).await;
+    let (mut a, mut b) = (Client::new(&pool), Client::new(&pool));
+    a.login("alice", PASSWORD, None).await;
+    b.login("bob", PASSWORD, None).await;
+    sqlx::query("UPDATE users SET totp_secret = 'x' WHERE username = 'alice'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cmd = crate::cli::UserCommand::ResetTotp {
+        username: "alice".into(),
+    };
+    crate::cli::run_user(&pool, cmd).await.unwrap();
+    assert_eq!(a.get("/auth/me").await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(b.get("/auth/me").await.status, StatusCode::OK);
+    let secret: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT totp_secret FROM users WHERE username = 'alice'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(secret.is_none());
+}
+
+/// Changement de mot de passe : tout ou rien, et une connexion en cours avec l'ancien mot de
+/// passe n'obtient pas de session (#165).
+#[sqlx::test(migrations = "../../migrations")]
+async fn mot_de_passe_et_sessions_changes_ensemble(pool: PgPool) {
+    use gedeon_core::{accounts, sessions};
+    let new = "un autre mot de passe solide";
+    user(&pool, "alice", Role::Editor).await;
+    let mut a = Client::new(&pool);
+    a.login("alice", PASSWORD, None).await;
+    let read = || async {
+        let u = accounts::find_by_username(&pool, "alice").await.unwrap();
+        u.unwrap()
+    };
+    let before = read().await;
+
+    // Fermeture des sessions impossible : le mot de passe ne change pas non plus.
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'refusé'; END $$;
+         CREATE TRIGGER refuse BEFORE DELETE ON sessions
+           FOR EACH ROW EXECUTE FUNCTION refuse();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = accounts::set_password(&pool, before.id, new.into(), None).await;
+    assert!(r.is_err());
+    assert_eq!(read().await.password_hash, before.password_hash);
+    sqlx::raw_sql("DROP TRIGGER refuse ON sessions;")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Connexion dont le mot de passe a été vérifié avant le changement, et qui crée sa
+    // session pendant celui-ci : elle attend, puis est refusée.
+    let policy = sessions::SessionPolicy {
+        idle: chrono::Duration::hours(1),
+        absolute: chrono::Duration::hours(1),
+    };
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("UPDATE users SET password_hash = 'nouveau' WHERE id = $1")
+        .bind(before.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (opened, ()) = tokio::join!(
+        sessions::create(&pool, &before, None, None, policy),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            tx.commit().await.unwrap();
+        }
+    );
+    assert!(opened.unwrap().is_none());
+
+    accounts::set_password(&pool, before.id, new.into(), None)
+        .await
+        .unwrap();
+    assert_eq!(a.get("/auth/me").await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(table_count(&pool, "sessions").await, 0);
+    assert_eq!(a.login("alice", new, None).await.status, StatusCode::OK);
+}
+
+/// Détachement en échec : la copie ne reste pas comme un document de plus, sauf si elle est
+/// devenue le seul exemplaire du fichier (#176).
+#[sqlx::test(migrations = "../../migrations")]
+async fn detachement_en_echec_sans_copie(pool: PgPool) {
+    use gedeon_core::organize;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let r = c
+        .upload(
+            "/documents",
+            &[("a.pdf", PDF), ("b.png", PNG)],
+            &[("mode", "single")],
+        )
+        .await;
+    let doc = &r.body["documents"][0];
+    let id: uuid::Uuid = doc["id"].as_str().unwrap().parse().unwrap();
+    let file: uuid::Uuid = doc["files"][1]["id"].as_str().unwrap().parse().unwrap();
+    let before = files_on_disk(dir.path());
+
+    // Retrait du fichier d'origine refusé par la base.
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'retrait refusé' USING ERRCODE = '22000'; END $$;
+         CREATE TRIGGER refuse BEFORE DELETE ON document_files
+           FOR EACH ROW WHEN (OLD.id = '{file}') EXECUTE FUNCTION refuse();"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        organize::detach_file(&pool, &storage, id, file, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(table_count(&pool, "documents").await, 1);
+    assert_eq!(files_on_disk(dir.path()), before);
+
+    // Échec après le retrait (remise en file du document d'origine) : copie gardée.
+    sqlx::raw_sql(&format!(
+        "DROP TRIGGER refuse ON document_files;
+         DELETE FROM jobs;
+         CREATE TRIGGER refuse BEFORE INSERT ON jobs
+           FOR EACH ROW WHEN (NEW.document_id = '{id}') EXECUTE FUNCTION refuse();"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        organize::detach_file(&pool, &storage, id, file, None)
+            .await
+            .is_err()
+    );
+    let files: Vec<i64> =
+        sqlx::query_scalar("SELECT count(*) FROM document_files GROUP BY document_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(files, [1, 1]);
+}
+
+/// Découpe ou dépôt en échec : ni morceau ni fichier laissés (#182).
+#[sqlx::test(migrations = "../../migrations")]
+async fn decoupe_et_depot_en_echec_sans_reste(pool: PgPool) {
+    use gedeon_core::organize;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let r = c.upload("/documents", &[("scan.pdf", PDF)], &[]).await;
+    let id: uuid::Uuid = r.body["documents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    sqlx::query("UPDATE document_files SET page_count = 3")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    gedeon_core::extract::testing::fake_pdf_tools(bin.path());
+    let mut tools =
+        gedeon_core::extract::Tools::new(&gedeon_core::config::ProcessingConfig::default())
+            .unwrap();
+    tools.fake_tools = Some(bin.path().to_owned());
+    let req = organize::SplitRequest {
+        after_pages: vec![1, 2],
+    };
+    let before = files_on_disk(dir.path());
+
+    // Troisième morceau refusé à la mise en file, puis original impossible à écarter.
+    for trigger in [
+        "CREATE TRIGGER refuse BEFORE INSERT ON jobs FOR EACH ROW
+           WHEN (NEW.kind = 'process_document') EXECUTE FUNCTION refuse()",
+        "CREATE TRIGGER refuse BEFORE UPDATE ON documents FOR EACH ROW
+           WHEN (NEW.deleted_at IS NOT NULL) EXECUTE FUNCTION refuse()",
+    ] {
+        sqlx::raw_sql(
+            "CREATE OR REPLACE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN
+                 IF TG_TABLE_NAME = 'documents' OR (SELECT count(*) FROM documents) >= 4 THEN
+                   RAISE EXCEPTION 'refusé' USING ERRCODE = '22000';
+                 END IF;
+                 RETURN NEW;
+               END $$",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(trigger).execute(&pool).await.unwrap();
+        let r = organize::split(&pool, &storage, &tools, id, &req, None).await;
+        assert!(r.is_err(), "{trigger}");
+        assert_eq!(table_count(&pool, "documents").await, 1, "{trigger}");
+        assert_eq!(files_on_disk(dir.path()), before, "{trigger}");
+        sqlx::raw_sql("DROP FUNCTION refuse CASCADE")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    // Sans panne : trois morceaux, original à la corbeille.
+    let out = organize::split(&pool, &storage, &tools, id, &req, None)
+        .await
+        .unwrap();
+    assert_eq!(out.documents.len(), 3);
+    assert_eq!(table_count(&pool, "documents").await, 4);
+}
+
+/// La purge automatique passe un document supprimé entre-temps (#182).
+#[sqlx::test(migrations = "../../migrations")]
+async fn purge_automatique_passe_les_documents_disparus(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = gedeon_core::storage::Storage::new(dir.path());
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    c.upload(
+        "/documents",
+        &[
+            ("a.txt", b"Premier texte"),
+            ("b.txt", b"Autre texte"),
+            ("c.txt", b"Dernier texte"),
+        ],
+        &[],
+    )
+    .await;
+    // Le document « b » disparaît pendant la purge du premier.
+    sqlx::raw_sql(
+        "UPDATE documents SET deleted_at = now() - interval '90 days';
+         CREATE FUNCTION disparait() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN DELETE FROM documents WHERE title = 'b'; RETURN NULL; END $$;
+         CREATE TRIGGER disparait AFTER DELETE ON documents
+           FOR EACH ROW WHEN (OLD.title = 'a') EXECUTE FUNCTION disparait();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let purged = gedeon_core::documents::purge_expired(&pool, &storage, 30)
+        .await
+        .unwrap();
+    assert_eq!(purged, 2);
+    assert_eq!(table_count(&pool, "documents").await, 0);
+}
+
+/// Fusion : les relectures par l'IA prêtes à valider sont reprises par la cible ; une
+/// relecture en cours fait attendre (#214).
+#[sqlx::test(migrations = "../../migrations")]
+async fn fusion_garde_les_relectures_a_valider(pool: PgPool) {
+    let dir = tempfile::tempdir().unwrap();
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::with_storage(&pool, dir.path());
+    c.login("alice", PASSWORD, None).await;
+    let texts = [("a", "a1\u{c}a2"), ("b", "b1\u{c}b2"), ("d", "d1")];
+    let ids = docs_with_text(&pool, &mut c, &texts).await;
+    let mut rereads = Vec::new();
+    for ((id, (name, text)), page) in ids.iter().zip(texts).zip([1, 2, 1]) {
+        let file: uuid::Uuid = sqlx::query_scalar(
+            "UPDATE document_files SET text_content = $2, page_count = $3
+             WHERE document_id = $1::uuid RETURNING id",
+        )
+        .bind(id)
+        .bind(text)
+        .bind(i32::try_from(text.split('\u{c}').count()).unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let p = json!({ "number": page, "file_id": file, "page": page });
+        let mut done = p.clone();
+        done["text"] = json!(format!("{name} relu"));
+        let rid: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO ai_rereads (id, document_id, status, pages, result, cost_micros)
+             VALUES (gen_random_uuid(), $1::uuid, 'ready', $2, $3, 10) RETURNING id",
+        )
+        .bind(id)
+        .bind(json!([p]))
+        .bind(json!([done]))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        rereads.push(rid);
+    }
+    let merge = format!("/documents/{}/merge", ids[0]);
+    let sources = json!({ "source_ids": [ids[1], ids[2]] });
+
+    // Relecture en cours pour une source : fusion refusée, rien n'est modifié.
+    let status = "UPDATE ai_rereads SET status = $2 WHERE id = $1";
+    for s in ["queued", "ready"] {
+        sqlx::query(status)
+            .bind(rereads[2])
+            .bind(s)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r = c.post(&merge, sources.clone()).await;
+        if s == "queued" {
+            assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+            assert_eq!(table_count(&pool, "documents").await, 3);
+        } else {
+            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        }
+    }
+
+    // Une seule relecture à valider, pages numérotées dans le document réuni.
+    let path = format!("/documents/{}/reread", ids[0]);
+    let latest = c.get(&path).await.body["latest"].clone();
+    assert_eq!(latest["status"], "ready");
+    assert_eq!(latest["cost_micros"], 30);
+    let numbers = |key: &str| -> Vec<u64> {
+        let pages = latest[key].as_array().unwrap();
+        pages
+            .iter()
+            .map(|p| p["number"].as_u64().unwrap())
+            .collect()
+    };
+    assert_eq!(numbers("pages"), [1, 4, 5]);
+    assert_eq!(numbers("result"), [1, 4, 5]);
+    let r = c
+        .post(
+            &format!("{path}/{}/apply", latest["id"].as_str().unwrap()),
+            json!({}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["pages"], json!([1, 4, 5]));
+    let d = c.get(&format!("/documents/{}", ids[0])).await;
+    let content = d.body["content"].as_str().unwrap();
+    for t in ["a relu", "a2", "b1", "b relu", "d relu"] {
+        assert!(content.contains(t), "{t} : {content}");
+    }
 }

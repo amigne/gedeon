@@ -41,6 +41,12 @@ const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// sans mieux protéger l'hôte. La limite `mem_limit` du conteneur (compose.yaml)
 /// reste le dernier rempart.
 const TOOL_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Place que la découpe d'un PDF peut occuper dans le dossier de travail : 1 Gio, ou trois
+/// fois l'original s'il est plus gros. Les ressources partagées (polices, images) sont
+/// recopiées dans chaque page extraite (issue #190).
+const MAX_SPLIT_BYTES: u64 = 1024 * 1024 * 1024;
+/// Pages extraites entre deux contrôles de la place occupée, au plus.
+const SPLIT_BATCH: u64 = 50;
 /// Rendu pour la QR-facture : nombre maximal de pixels. Une page A4 à 250 dpi en
 /// compte 6 millions, une page A3 12 millions : leur rendu est inchangé ; une
 /// `MediaBox` de plusieurs mètres est rendue à une résolution réduite.
@@ -53,6 +59,9 @@ pub struct Tools {
     languages: String,
     timeout: Duration,
     min_chars_per_page: usize,
+    /// Dossier de faux outils, pour les tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub fake_tools: Option<PathBuf>,
 }
 
 /// Résultat de l'extraction d'un fichier, produit dans le dossier de travail.
@@ -74,6 +83,8 @@ impl Tools {
             languages: config.languages()?.to_owned(),
             timeout: Duration::from_secs(config.timeout_secs.max(10)),
             min_chars_per_page: config.min_chars_per_page,
+            #[cfg(any(test, feature = "testing"))]
+            fake_tools: None,
         })
     }
 
@@ -100,6 +111,10 @@ impl Tools {
             // Groupe de processus propre : ocrmypdf lance Tesseract, Ghostscript…
             .process_group(0)
             .kill_on_drop(true);
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(dir) = &self.fake_tools {
+            cmd.env("PATH", format!("{}:/usr/bin:/bin", dir.display()));
+        }
         cmd
     }
 
@@ -389,32 +404,78 @@ impl Tools {
     }
 
     /// Découpe un PDF en morceaux de pages consécutives (`ranges` : bornes incluses,
-    /// base 1). Retourne un PDF par morceau, dans l'ordre.
+    /// base 1). Retourne un PDF par morceau, dans l'ordre. Refusé si les pages extraites
+    /// prennent trop de place (voir [`MAX_SPLIT_BYTES`]).
     pub async fn split_pdf(
         &self,
         work: &Path,
         pdf: &Path,
         ranges: &[(usize, usize)],
     ) -> Result<Vec<PathBuf>> {
+        let size = tokio::fs::metadata(pdf).await?.len();
+        let limit = MAX_SPLIT_BYTES.max(size.saturating_mul(3));
+        self.split_pdf_within(work, pdf, ranges, limit).await
+    }
+
+    async fn split_pdf_within(
+        &self,
+        work: &Path,
+        pdf: &Path,
+        ranges: &[(usize, usize)],
+        limit: u64,
+    ) -> Result<Vec<PathBuf>> {
+        // Une page extraite peut peser autant que l'original : un lot reste sous la limite.
+        let size = tokio::fs::metadata(pdf).await?.len().max(1);
+        let batch = usize::try_from((limit / size).clamp(1, SPLIT_BATCH)).unwrap_or(1);
         let pages_dir = work.join("pages");
-        tokio::fs::create_dir_all(&pages_dir).await?;
         let pattern = pages_dir.join("p-%d.pdf");
-        self.run(work, "pdfseparate", &[pdf.as_os_str(), pattern.as_os_str()])
-            .await?;
+        let mut used = 0u64;
         let mut parts = Vec::new();
-        for (i, (a, b)) in ranges.iter().enumerate() {
+        for (i, &(a, b)) in ranges.iter().enumerate() {
+            tokio::fs::create_dir_all(&pages_dir).await?;
+            let mut pages = Vec::new();
+            let mut pages_size = 0u64;
+            for first in (a..=b).step_by(batch) {
+                let last = b.min(first + batch - 1);
+                let (f, l) = (first.to_string(), last.to_string());
+                self.run(
+                    work,
+                    "pdfseparate",
+                    &[
+                        "-f".as_ref(),
+                        f.as_ref(),
+                        "-l".as_ref(),
+                        l.as_ref(),
+                        pdf.as_os_str(),
+                        pattern.as_os_str(),
+                    ],
+                )
+                .await?;
+                for p in first..=last {
+                    let page = pages_dir.join(format!("p-{p}.pdf"));
+                    pages_size += tokio::fs::metadata(&page).await?.len();
+                    pages.push(page);
+                }
+                // Le morceau réuni pèse à peu près autant que ses pages.
+                if used + 2 * pages_size > limit {
+                    return Err(Error::Validation(format!(
+                        "découpage refusé : les pages extraites de ce PDF prendraient plus de \
+                         {} Mo sur le disque",
+                        limit / 1_000_000
+                    )));
+                }
+            }
             let out = work.join(format!("part-{}.pdf", i + 1));
-            let inputs: Vec<PathBuf> = (*a..=*b)
-                .map(|p| pages_dir.join(format!("p-{p}.pdf")))
-                .collect();
-            if inputs.len() == 1 {
-                tokio::fs::copy(&inputs[0], &out).await?;
+            if let [page] = pages.as_slice() {
+                tokio::fs::rename(page, &out).await?;
             } else {
-                let mut args: Vec<&std::ffi::OsStr> =
-                    inputs.iter().map(|p| p.as_os_str()).collect();
+                let mut args: Vec<&std::ffi::OsStr> = pages.iter().map(|p| p.as_os_str()).collect();
                 args.push(out.as_os_str());
                 self.run(work, "pdfunite", &args).await?;
             }
+            // Pages supprimées dès leur réunion : seuls les morceaux s'accumulent.
+            tokio::fs::remove_dir_all(&pages_dir).await?;
+            used += tokio::fs::metadata(&out).await?.len();
             parts.push(out);
         }
         Ok(parts)
@@ -645,6 +706,34 @@ impl Drop for ProcessGroup {
     }
 }
 
+/// Faux outils pour les tests.
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// Écrit dans `dir` de faux `pdfseparate` et `pdfunite` : une page est l'original suivi
+    /// de « page N », un morceau la suite de ses pages.
+    pub fn fake_pdf_tools(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        for (name, script) in [
+            (
+                "pdfseparate",
+                "f=$2; l=$4; src=$5\nfor p in $(seq $f $l); do\n  \
+                 { cat \"$src\"; echo \"page $p\"; } > \"$(printf \"$6\" $p)\"\ndone\n",
+            ),
+            (
+                "pdfunite",
+                "n=$(($# - 1)); for out; do :; done\ncat \"${@:1:n}\" > \"$out\"\n",
+            ),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/bash\n{script}")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,6 +763,7 @@ mod tests {
             languages: "fra".into(),
             timeout: Duration::from_millis(500),
             min_chars_per_page: 0,
+            fake_tools: None,
         };
         // Le shell lance un sous-processus qui écrirait un témoin après 2 s.
         let marker = work.path().join("temoin");
@@ -690,11 +780,46 @@ mod tests {
         );
     }
 
+    /// Faux `pdfseparate` et `pdfunite` : chaque page reprend tout l'original, comme un PDF
+    /// aux ressources partagées.
+    #[tokio::test]
+    async fn decoupe_sous_une_place_limitee() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        crate::extract::testing::fake_pdf_tools(&bin);
+        let mut t = tools();
+        t.fake_tools = Some(bin);
+        let pdf = dir.path().join("source.pdf");
+        std::fs::write(&pdf, "x".repeat(1000)).unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+
+        let ranges = [(1, 1), (2, 120)];
+        let parts = t.split_pdf(&work, &pdf, &ranges).await.unwrap();
+        let text = std::fs::read_to_string(&parts[1]).unwrap();
+        assert!(text.contains("page 2\n") && text.ends_with("page 120\n"));
+        assert_eq!(text.matches("page ").count(), 119);
+        assert!(!work.join("pages").exists());
+
+        // Même découpe, place insuffisante : refus avant d'avoir tout extrait.
+        for p in parts {
+            std::fs::remove_file(p).unwrap();
+        }
+        let e = t
+            .split_pdf_within(&work, &pdf, &ranges, 20_000)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("découpage refusé"), "{e}");
+        let pages = std::fs::read_dir(work.join("pages")).unwrap().count();
+        assert!(pages <= 20, "{pages} pages extraites");
+    }
+
     fn tools() -> Tools {
         Tools {
             languages: "fra".into(),
             timeout: Duration::from_secs(900),
             min_chars_per_page: 0,
+            fake_tools: None,
         }
     }
 

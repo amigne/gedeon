@@ -4,6 +4,73 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
+## [Non publié]
+
+### Corrigé
+
+- Suppression définitive : si elle échoue, le document reste dans la corbeille avec ses
+  fichiers. Des fichiers impossibles à effacer ne restent plus parmi les documents ; le
+  worker réessaie toutes les heures (issue #166).
+- Modification simultanée d'une fiche : enregistrer ou valider n'annule plus ce qu'une
+  autre personne ou le traitement vient de modifier. La fiche n'envoie que les champs
+  changés (issue #167).
+- Lancer une commande `gedeon` pendant un dépôt ne fait plus échouer celui-ci. Les
+  téléversements abandonnés sont supprimés par le worker après 24 heures (issue #173).
+- Fusion, détachement et découpage : un fichier abîmé sur le disque est refusé au lieu
+  d'être copié avec une nouvelle empreinte (issue #215).
+- `metadata.json` : deux écritures simultanées pour un même document n'échouent plus, et
+  le fichier décrit toujours le dernier état (issue #179).
+- Ajouts simultanés de fichiers au même document : tous sont gardés, à la suite, même
+  s'ils portent le même nom (issue #212).
+- Fusion : elle s'applique en entier ou pas du tout. Si un fichier est ajouté à l'un des
+  documents pendant la fusion, elle est refusée au lieu de le perdre (issue #211).
+- Sauvegarde : une sauvegarde interrompue par un arrêt brutal du worker est signalée comme
+  un échec, et l'alerte « aucune sauvegarde réussie depuis plus de deux jours » part aussi
+  si aucune n'a jamais réussi (issue #171).
+- `gedeon backup` lancé à la main affiche et journalise l'empreinte SHA-256 de l'archive,
+  comme la sauvegarde planifiée (issue #172).
+- Nouveau traitement d'un fichier : l'ancienne version OCR n'est supprimée qu'une fois la
+  nouvelle enregistrée. Un arrêt entre les deux ne fait plus signaler un faux fichier
+  manquant par la sauvegarde (issue #205).
+- Restauration : `--key-out` et `--config-out` qui désignent le même fichier écrit de deux
+  façons (`cle` et `./cle`) sont refusés avant l'import, et non après (issue #236).
+- Sauvegarde incomplète : l'archive est signalée dans la liste des archives, avec le nombre
+  de fichiers manquants. Une archive à qui il en manque davantage ne remplace plus la
+  précédente (issue #231).
+- Dossier surveillé : un fichier que Gedeon ne peut pas lire met la source en erreur au lieu
+  d'être ignoré en silence. Un fichier daté dans le futur est importé (issue #168).
+- Dossier surveillé en lecture seule : tous les fichiers sont importés, 100 par relève, et
+  non plus seulement les 100 plus récents. L'erreur indique combien attendent encore
+  (issue #232).
+- Boîte IMAP : un objet de message contenant un caractère nul ne fait plus perdre le
+  rapport de relève (issue #170).
+- Boîte IMAP : cent messages en erreur permanente n'empêchent plus de relever les suivants
+  (issue #201).
+- Alerte de source : un message ou un fichier en erreur a sa propre alerte. Il ne masque
+  plus une vraie panne de la source survenue ensuite (issue #204).
+- `gedeon user reset-totp` ferme les sessions du compte, comme la réinitialisation depuis
+  l'interface (issue #162).
+- Changement de mot de passe : le mot de passe et la fermeture des sessions sont
+  enregistrés ensemble. Une connexion en cours avec l'ancien mot de passe est refusée
+  (issue #165).
+- CI : l'audit des dépendances de l'interface porte sur toutes les dépendances ; il n'en
+  contrôlait aucune (issue #184).
+- Publication d'une version : refusée si le commit étiqueté n'est pas sur `master` ou si la
+  CI n'y a pas réussi (issue #228).
+- Guide de l'utilisateur : publié dans le wiki à chaque version, même s'il n'a pas changé
+  (issue #238).
+- Recherche : les mots répétés sont aussi retirés quand elle commence ou finit par « or »
+  (issue #191).
+- Découpage d'un PDF : la place occupée sur le disque pendant l'opération est limitée à
+  1 Gio, ou trois fois la taille de l'original (issue #190).
+- Détachement d'un fichier qui échoue : la copie déjà créée ne reste plus comme un document
+  de plus (issue #176).
+- Échecs partiels (issue #182) : une découpe qui échoue ne laisse plus de morceaux, un dépôt
+  plus de fichiers sans document ; la purge automatique de la corbeille ne s'arrête plus à un
+  document déjà supprimé.
+- Fusion : une relecture par l'IA prête à valider n'est plus perdue avec le document réuni ;
+  la fusion attend la fin d'une relecture en cours (issue #214).
+
 ## [0.0.6] - 2026-12-24
 
 ### Remarques de mise à jour

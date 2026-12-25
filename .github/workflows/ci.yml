@@ -1,8 +1,9 @@
 name: CI
 
+# Branches de développement (dev-X.Y.Z) et branches d'issues (issue-N-…) comprises.
 on:
   push:
-    branches: [master, dev]
+    branches: [master, dev, "dev-*", "issue-*", "ci-*"]
   pull_request:
 
 permissions:
@@ -87,7 +88,8 @@ jobs:
       - run: pnpm run lint:texts
       - run: pnpm run check
       - run: pnpm run build
-      - run: pnpm audit --prod
+      # Complet : l'interface n'a que des devDependencies, dont le code compilé est servi.
+      - run: pnpm audit
       - run: pnpm audit
         working-directory: e2e
       # Guide de l'utilisateur : même plan dans les deux langues, liens et images valides.

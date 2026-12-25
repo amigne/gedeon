@@ -1,7 +1,8 @@
-//! Faux serveur SMTP pour les tests : écoute sur 127.0.0.1 (port choisi par le
+//! Faux serveurs SMTP et IMAP pour les tests : écoute sur 127.0.0.1 (port choisi par le
 //! système), avec un certificat généré à la volée, et conserve les messages reçus.
 //! Aucun accès au réseau.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -64,6 +65,28 @@ impl Received {
     }
 }
 
+/// Certificat généré à la volée : dossier qui le contient, fichier PEM et accepteur TLS.
+fn tls() -> (tempfile::TempDir, PathBuf, TlsAcceptor) {
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()])
+        .expect("certificat de test");
+    let dir = tempfile::tempdir().expect("dossier temporaire");
+    let ca_file = dir.path().join("ca.pem");
+    std::fs::write(&ca_file, cert.cert.pem()).expect("écriture du certificat");
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+    let chain = vec![CertificateDer::from(cert.cert.der().to_vec())];
+    // ring : même fournisseur que le client (voir sources.rs).
+    #[allow(deprecated)]
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("versions TLS")
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .expect("configuration TLS");
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    (dir, ca_file, acceptor)
+}
+
 pub struct FakeSmtp {
     pub port: u16,
     /// Certificat de l'autorité (PEM) à déclarer comme `ca_file` du client.
@@ -84,23 +107,7 @@ impl Drop for FakeSmtp {
 impl FakeSmtp {
     /// Démarre le serveur ; `reject` : code de refus renvoyé à `MAIL FROM` (ex. 550).
     pub async fn start(mode: Mode, reject: Option<u16>) -> Self {
-        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()])
-            .expect("certificat de test");
-        let dir = tempfile::tempdir().expect("dossier temporaire");
-        let ca_file = dir.path().join("ca.pem");
-        std::fs::write(&ca_file, cert.cert.pem()).expect("écriture du certificat");
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
-        let chain = vec![CertificateDer::from(cert.cert.der().to_vec())];
-        // ring : même fournisseur que le client (voir sources.rs).
-        #[allow(deprecated)]
-        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-        let config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("versions TLS")
-            .with_no_client_auth()
-            .with_single_cert(chain, key)
-            .expect("configuration TLS");
-        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let (dir, ca_file, acceptor) = tls();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("écoute");
         let port = listener.local_addr().unwrap().port();
         let received = Arc::new(Mutex::new(Vec::new()));
@@ -255,5 +262,126 @@ async fn dialog<S: AsyncRead + AsyncWrite + Unpin>(
             "250 ok\r\n".into()
         };
         s.get_mut().write_all(reply.as_bytes()).await?;
+    }
+}
+
+/// Faux serveur IMAP, en TLS sur 127.0.0.1 : une boîte, juste ce qu'il faut à la relève.
+pub struct FakeImap {
+    pub port: u16,
+    /// Certificat de l'autorité (PEM), pour `sources.imap_ca_file`.
+    pub ca_file: PathBuf,
+    /// Messages par UID : contenu, et déjà lu ou non.
+    pub messages: Arc<Mutex<BTreeMap<u32, (String, bool)>>>,
+    _dir: tempfile::TempDir,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FakeImap {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl FakeImap {
+    pub async fn start() -> Self {
+        let (dir, ca_file, acceptor) = tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("écoute");
+        let port = listener.local_addr().unwrap().port();
+        let messages = Arc::new(Mutex::new(BTreeMap::new()));
+        let shared = messages.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let (acceptor, shared) = (acceptor.clone(), shared.clone());
+                tokio::spawn(async move {
+                    if let Ok(stream) = acceptor.accept(tcp).await {
+                        let _ = imap_dialog(stream, shared).await;
+                    }
+                });
+            }
+        });
+        Self {
+            port,
+            ca_file,
+            messages,
+            _dir: dir,
+            task,
+        }
+    }
+
+    pub fn put(&self, uid: u32, message: &str) {
+        self.messages
+            .lock()
+            .unwrap()
+            .insert(uid, (message.to_owned(), false));
+    }
+
+    /// UID des messages non lus.
+    pub fn unseen(&self) -> Vec<u32> {
+        let all = self.messages.lock().unwrap();
+        all.iter().filter(|(_, m)| !m.1).map(|(u, _)| *u).collect()
+    }
+}
+
+async fn imap_dialog<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    messages: Arc<Mutex<BTreeMap<u32, (String, bool)>>>,
+) -> std::io::Result<()> {
+    let mut s = BufReader::new(stream);
+    s.get_mut().write_all(b"* OK fake\r\n").await?;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if s.read_line(&mut line).await? == 0 {
+            return Ok(());
+        }
+        let (tag, command) = line.trim_end().split_once(' ').unwrap_or_default();
+        let upper = command.to_ascii_uppercase();
+        let uid = |prefix: &str| -> Option<u32> {
+            upper.strip_prefix(prefix)?.split(' ').next()?.parse().ok()
+        };
+        let data = {
+            let mut all = messages.lock().unwrap();
+            if upper.starts_with("SELECT") {
+                format!("* {} EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n", all.len())
+            } else if upper.starts_with("CAPABILITY") {
+                "* CAPABILITY IMAP4rev1 UIDPLUS\r\n".into()
+            } else if upper.starts_with("UID SEARCH") {
+                let unseen: String = all
+                    .iter()
+                    .filter(|(_, m)| !m.1)
+                    .map(|(u, _)| format!(" {u}"))
+                    .collect();
+                format!("* SEARCH{unseen}\r\n")
+            } else if let Some(uid) = uid("UID FETCH ") {
+                match all.get(&uid) {
+                    Some((m, _)) if upper.contains("SIZE") => {
+                        format!("* {uid} FETCH (UID {uid} RFC822.SIZE {})\r\n", m.len())
+                    }
+                    Some((m, _)) => {
+                        format!(
+                            "* {uid} FETCH (UID {uid} BODY[] {{{}}}\r\n{m})\r\n",
+                            m.len()
+                        )
+                    }
+                    None => String::new(),
+                }
+            } else {
+                if let Some(uid) = uid("UID STORE ")
+                    && upper.contains("\\SEEN")
+                    && let Some(m) = all.get_mut(&uid)
+                {
+                    m.1 = true;
+                }
+                String::new()
+            }
+        };
+        let reply = format!("{data}{tag} OK done\r\n");
+        s.get_mut().write_all(reply.as_bytes()).await?;
+        if upper == "LOGOUT" {
+            return Ok(());
+        }
     }
 }

@@ -65,7 +65,7 @@ Pour réunir des documents arrivés séparément, cochez-les dans la liste, puis
 
 ![Confirmation d'une fusion](../images/fr/fusion.png)
 
-Les fichiers rejoignent le premier document de la liste, avec les étiquettes, dossiers et notes des autres. Depuis une fiche, le champ **Fusionner avec un autre document** fait de même.
+Les fichiers rejoignent le premier document de la liste, avec les étiquettes, dossiers et notes des autres. Depuis une fiche, le champ **Fusionner avec un autre document** fait de même. Une relecture par l'IA prête à valider est reprise aussi ; si elle est encore en cours, attendez qu'elle soit terminée.
 
 La section **Fichiers** permet aussi d'ajouter un fichier, de le **détacher** (il devient un document à part) ou de le retirer.
 

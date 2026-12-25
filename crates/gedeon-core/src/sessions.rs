@@ -51,31 +51,35 @@ impl std::fmt::Debug for Session {
     }
 }
 
-/// Ouvre une session et retourne le jeton à confier au navigateur.
+/// Ouvre une session et retourne le jeton à confier au navigateur. `user` : compte tel que
+/// lu pour vérifier le mot de passe. `None` si le mot de passe a changé ou si le compte a été
+/// désactivé depuis (issue #165) ; `FOR SHARE` attend la fin d'un changement en cours.
 pub async fn create(
     pool: &PgPool,
-    user_id: Uuid,
+    user: &User,
     ip: Option<IpAddr>,
     user_agent: Option<&str>,
     policy: SessionPolicy,
-) -> Result<(String, Session)> {
+) -> Result<Option<(String, Session)>> {
     let token = random_token();
     let user_agent = user_agent.map(|ua| ua.chars().take(512).collect::<String>());
     let session = sqlx::query_as::<_, Session>(
         "INSERT INTO sessions (id, token_hash, user_id, csrf_token, ip, user_agent, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         SELECT $1, $2, u.id, $4, $5, $6, $7 FROM users u
+         WHERE u.id = $3 AND u.password_hash = $8 AND NOT u.disabled FOR SHARE
          RETURNING id, user_id, csrf_token, ip, user_agent, created_at, last_seen_at, expires_at",
     )
     .bind(Uuid::now_v7())
     .bind(sha256(token.as_bytes()).as_slice())
-    .bind(user_id)
+    .bind(user.id)
     .bind(random_token())
     .bind(ip)
     .bind(user_agent)
     .bind(Utc::now() + policy.absolute)
-    .fetch_one(pool)
+    .bind(&user.password_hash)
+    .fetch_optional(pool)
     .await?;
-    Ok((token, session))
+    Ok(session.map(|s| (token, s)))
 }
 
 /// Retrouve la session valide associée à `token` et son compte (actif).
@@ -179,12 +183,16 @@ pub async fn delete_owned(pool: &PgPool, id: Uuid, user_id: Uuid) -> Result<bool
 }
 
 /// Ferme toutes les sessions d'un compte, sauf éventuellement `except`.
-pub async fn delete_for_user(pool: &PgPool, user_id: Uuid, except: Option<Uuid>) -> Result<u64> {
+pub async fn delete_for_user<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    user_id: Uuid,
+    except: Option<Uuid>,
+) -> Result<u64> {
     Ok(
         sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND id IS DISTINCT FROM $2")
             .bind(user_id)
             .bind(except)
-            .execute(pool)
+            .execute(db)
             .await?
             .rows_affected(),
     )
