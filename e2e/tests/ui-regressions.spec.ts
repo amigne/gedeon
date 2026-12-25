@@ -242,3 +242,17 @@ test('after a refusal, the list of users shows the actual role (#227)', async ({
 	await expect(page.getByRole('alert')).toHaveText('Refus simulé');
 	await expect(role).toHaveValue('reader');
 });
+
+test('files with the same name, duplicates or rejected, are all reported (#183)', async ({ page }) => {
+	const word = unique('SameName');
+	const text = { name: `${word}.txt`, mimeType: 'text/plain', buffer: Buffer.from(word) };
+	const binary = { name: `${word}.bin`, mimeType: 'application/octet-stream', buffer: Buffer.from([0, 1, 2, 255]) };
+	const input = page.locator('.dropzone input[type="file"]');
+	await page.goto('/');
+	await input.setInputFiles(text);
+	await expect(page.getByText('1 document ajouté')).toBeVisible();
+	await input.setInputFiles([text, text, binary, binary]);
+	const report = page.locator('.report');
+	await expect(report.getByText(`${word}.txt`, { exact: true })).toHaveCount(2);
+	await expect(report.getByText(`${word}.bin`, { exact: true })).toHaveCount(2);
+});
