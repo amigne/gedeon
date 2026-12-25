@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
@@ -16,6 +17,8 @@
 	} from '#lib';
 
 	let id = $derived(page.params.id as string);
+	let alive = true;
+	onDestroy(() => (alive = false));
 	let emailOpen = $state(false);
 	let canWrite = $derived(session.user?.role !== 'reader');
 	let folder = $state<FolderDetail | null>(null);
@@ -82,7 +85,7 @@
 		if (!ok) return;
 		try {
 			await api.delete(`/folders/${id}`);
-			goto('/dossiers');
+			if (alive) goto('/dossiers');
 		} catch (e) {
 			error = errorMessage(e);
 		}
