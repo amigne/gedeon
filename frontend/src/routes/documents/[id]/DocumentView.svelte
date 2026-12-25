@@ -62,7 +62,13 @@
 	async function goNext(skipCurrent: boolean) {
 		if (!mode) return;
 		if (skipCurrent) queue.skip(mode, id);
-		const r = await queue.next(mode, id);
+		let r: Awaited<ReturnType<typeof queue.next>>;
+		try {
+			r = await queue.next(mode, id);
+		} catch (e) {
+			error = m.doc_next_failed({ reason: errorMessage(e) });
+			return;
+		}
 		if (!alive) return;
 		if (r.id) goto(queue.queueUrl(mode, r.id));
 		else goto(`/documents${query({ status: mode, done: mode })}`);

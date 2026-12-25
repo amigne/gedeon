@@ -1204,6 +1204,7 @@
 		}
 	],
 	"doc_skip": "Passer",
+	"doc_next_failed": "Le document suivant n’a pas pu être chargé : {reason}",
 	"doc_quit": "Quitter",
 	"doc_back": "← Documents",
 	"doc_in_trash_since": "Ce document est dans la corbeille depuis le {date}.",
