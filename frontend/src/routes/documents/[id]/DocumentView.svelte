@@ -436,6 +436,7 @@
 		splitting = true;
 	}
 	function splitDone(r: SplitResult) {
+		if (!alive) return;
 		splitting = false;
 		if (r.documents[0]) goto(mode ? queue.queueUrl(mode, r.documents[0]) : `/documents/${r.documents[0]}`);
 	}
@@ -618,7 +619,7 @@
 		if (!ok) return;
 		try {
 			await api.delete(`/documents/${id}/purge`);
-			goto('/documents?trash=true');
+			if (alive) goto('/documents?trash=true');
 		} catch (e) {
 			error = errorMessage(e);
 		}

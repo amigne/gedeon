@@ -120,3 +120,42 @@ test('splitting offers to save the unsaved input first (#217)', async ({ page })
 	const saved = await (await page.request.get(`/api/v1/documents/${id}`)).json();
 	expect(saved.title).toBe('Title before splitting');
 });
+
+/** Holds the answer to a request until `release` is called; it is then `json`. */
+async function hold(page: Page, url: string, method: string, json: unknown) {
+	let release = () => {};
+	const held = new Promise<void>((r) => (release = r));
+	await page.route(url, async (route) => {
+		if (route.request().method() !== method) return route.fallback();
+		await held;
+		await route.fulfill({ json });
+	});
+	return release;
+}
+
+test('no forced return after an action if the user has left (#218)', async ({ page }) => {
+	const id = await addDocument(page);
+	const other = await addDocument(page);
+	const stays = async (release: () => void, url: string) => {
+		await follow(page, '/dossiers');
+		const answered = page.waitForResponse((r) => r.url().includes(url));
+		release();
+		await (await answered).finished();
+		await page.waitForTimeout(300);
+		await expect(page).toHaveURL('/dossiers');
+	};
+
+	await openTwoPages(page, id);
+	await page.getByRole('button', { name: 'Découper…' }).click();
+	await page.getByRole('button', { name: 'Couper après la page 1' }).click();
+	let release = await hold(page, `**/api/v1/documents/${id}/split`, 'POST', { documents: [other] });
+	await page.getByRole('button', { name: /^Découper en/ }).click();
+	await stays(release, '/split');
+
+	await page.request.delete(`/api/v1/documents/${other}`, { headers });
+	await page.goto(`/documents/${other}`);
+	release = await hold(page, `**/api/v1/documents/${other}/purge`, 'DELETE', {});
+	await page.getByRole('button', { name: 'Supprimer définitivement' }).click();
+	await page.getByRole('dialog').getByRole('button', { name: 'Supprimer définitivement' }).click();
+	await stays(release, '/purge');
+});
