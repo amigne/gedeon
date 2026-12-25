@@ -25,7 +25,7 @@ On the document page, the **Deadlines** section lets you act.
 ![Deadline on a document page](../images/en/echeances-fiche.png)
 
 - **Mark as done** removes it from the lists and reminders. **Reopen** brings it back.
-- **Postpone…** sets a new reminder date, without changing the document's own date. **Cancel postponement** goes back to the original date.
+- **Postpone…** sets a new deadline date, without changing the one recorded on the document. The reminder follows the new date, with the same notice. **Cancel postponement** goes back to the original date.
 
 ## Receiving reminders
 
