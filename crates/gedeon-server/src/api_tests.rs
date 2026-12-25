@@ -5383,6 +5383,13 @@ async fn rappels_d_echeances_par_e_mail(pool: PgPool) {
             .unwrap(),
         0
     );
+    // La suite ne concerne que l'admin : un lundi parmi les jours suivants enverrait
+    // aussi le récapitulatif hebdomadaire de lea (selon le jour où le test s'exécute).
+    sqlx::query("UPDATE users SET deadline_digest = 'off' WHERE username = 'lea'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
     // Lendemain : rien de nouveau pour l'admin (déjà rappelé), donc pas de message.
     let tomorrow = (today + chrono::Duration::days(1))
         .and_hms_opt(8, 0, 0)
