@@ -4,7 +4,16 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
-## [Non publié]
+## [0.0.7] - 2026-12-25
+
+### Remarques de mise à jour
+
+- Dossier surveillé en lecture seule : les fichiers laissés de côté jusqu'ici (au-delà des
+  100 plus récents) sont importés après la mise à jour, 100 par relève.
+- De nouvelles alertes peuvent apparaître pour des problèmes qui existaient déjà : fichier
+  illisible dans un dossier surveillé, sauvegarde qui n'a jamais réussi.
+- Fusion de documents : refusée tant qu'une relecture par l'IA est en cours pour l'un d'eux,
+  pendant une heure au plus.
 
 ### Corrigé
 
