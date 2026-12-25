@@ -106,6 +106,9 @@ DATABASE_URL=postgres://gedeon:dev@localhost:55432/gedeon cargo test --locked
 (cd frontend && pnpm run lint)
 (cd e2e && pnpm install --frozen-lockfile && pnpm run lint)
 
+# Secrets in the commits, whole history (needs Docker)
+./scripts/secrets.sh
+
 # Known vulnerabilities in the dependencies
 cargo audit
 (cd frontend && pnpm audit)
