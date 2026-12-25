@@ -8,10 +8,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use gedeon_core::accounts::{self, NewUser, Role};
 use gedeon_core::config::ServerConfig;
+use gedeon_core::storage::Storage;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
+use uuid::Uuid;
 
 use crate::app::{router, tests::test_state, tests::test_state_with_storage};
 
@@ -4945,6 +4947,126 @@ async fn courriel_recu_corps_joint_au_document(pool: PgPool) {
     {
         assert!(!e.is_infrastructure(), "{e}");
     }
+}
+
+/// IMAP source and runner used by the tests of interrupted imports.
+async fn mail_source(
+    pool: &PgPool,
+    storage: Storage,
+    tag_ids: Vec<Uuid>,
+) -> (
+    gedeon_core::sources::Runner,
+    gedeon_core::sources::Source,
+    gedeon_core::sources::ImapSettings,
+) {
+    use gedeon_core::sources::{self, Runner, SourceInput, SourceKind};
+    let secrets = gedeon_core::crypto::SecretBox::from_bytes([7; 32]);
+    let runner = Runner::new(
+        pool.clone(),
+        storage,
+        secrets.clone(),
+        Default::default(),
+        1024 * 1024,
+    );
+    let input = SourceInput {
+        kind: SourceKind::Imap,
+        name: "Mailbox".into(),
+        enabled: false,
+        settings: json!({ "host": "imap.example.org", "username": "ged",
+                          "allowed_senders": ["@example.org"], "keep_body": false }),
+        password: Some("x".into()),
+        tag_ids,
+        interval_secs: None,
+        trusted_authserv_id: None,
+        require_authenticated_sender: false,
+    };
+    let src = sources::create(pool, &secrets, &input).await.unwrap();
+    let settings = serde_json::from_value(src.settings.clone()).unwrap();
+    (runner, src, settings)
+}
+
+/// Message with the given raw MIME parts (headers, blank line, content).
+fn raw_mail(subject: &str, parts: &[String]) -> Vec<u8> {
+    let mut m = format!(
+        "From: Scanner <scan@example.org>\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n"
+    );
+    for p in parts {
+        m.push_str(&format!("--b\r\n{p}\r\n"));
+    }
+    m.push_str("--b--\r\n");
+    m.into_bytes()
+}
+
+fn text_attachment(name: &str, content: &str) -> String {
+    format!(
+        "Content-Type: text/plain; name=\"{name}\"\r\n\
+         Content-Disposition: attachment; filename=\"{name}\"\r\n\r\n{content}"
+    )
+}
+
+/// Makes the database refuse some rows, as an interruption would.
+async fn refuse(pool: &PgPool, event: &str, condition: &str) {
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION test_refuse() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$;
+         CREATE TRIGGER test_refuse BEFORE {event} FOR EACH ROW WHEN ({condition})
+         EXECUTE FUNCTION test_refuse();"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn accept_again(pool: &PgPool) {
+    sqlx::raw_sql("DROP FUNCTION test_refuse CASCADE")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// An error while the tags of the source are added leaves no document without them: the retry
+/// imports it whole (#203).
+#[sqlx::test(migrations = "../../migrations")]
+async fn source_tags_and_notes_survive_an_error(pool: PgPool) {
+    use gedeon_core::sources::Report;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path());
+    storage.init().await.unwrap();
+    let tag: Uuid = sqlx::query_scalar(
+        "INSERT INTO tags (id, name) VALUES (gen_random_uuid(), 'Arrival') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (runner, src, settings) = mail_source(&pool, storage, vec![tag]).await;
+    let raw = raw_mail("Invoice", &[text_attachment("invoice.txt", "Invoice 1")]);
+
+    refuse(&pool, "INSERT ON document_tags", "true").await;
+    let r = runner
+        .import_message(&src, &settings, &raw, &mut Report::default())
+        .await;
+    assert!(r.is_err());
+    assert_eq!(table_count(&pool, "documents").await, 0);
+    accept_again(&pool).await;
+
+    let mut report = Report::default();
+    runner
+        .import_message(&src, &settings, &raw, &mut report)
+        .await
+        .unwrap();
+    assert_eq!((report.imported, report.duplicates), (1, 0));
+    let (notes, tags, candidates): (String, Vec<Uuid>, i64) = sqlx::query_as(
+        "SELECT notes, ARRAY(SELECT tag_id FROM document_tags WHERE document_id = d.id),
+                (SELECT count(*) FROM document_candidates WHERE document_id = d.id AND tag_id = $1)
+         FROM documents d",
+    )
+    .bind(tag)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(notes.contains("scan@example.org"), "{notes}");
+    assert_eq!((tags, candidates), (vec![tag], 1));
 }
 
 // --- V2.2 : échéances --------------------------------------------------------------
@@ -9991,7 +10113,7 @@ async fn f64_ia_document_migre(pool: PgPool) {
 async fn secrets_rechiffres_et_lies_a_leur_emplacement(pool: PgPool) {
     use gedeon_core::crypto::{SecretBox, Slot};
     use gedeon_core::db::{Reseal, reseal_secrets};
-    let secrets = SecretBox::from_bytes([7; 32]);
+    let secrets = gedeon_core::crypto::SecretBox::from_bytes([7; 32]);
     let alice = user(&pool, "alice", Role::Admin).await;
     let bob = user(&pool, "bob", Role::Editor).await;
     // État laissé par une version antérieure (ou une sauvegarde restaurée).

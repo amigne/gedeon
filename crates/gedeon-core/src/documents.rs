@@ -1375,6 +1375,57 @@ pub struct IngestOptions<'a> {
     /// Origine du titre donné ; `None` : `user` si un titre est donné, sinon `file`
     /// (titre tiré du nom du premier fichier).
     pub title_source: Option<crate::titles::Source>,
+    /// What an automatic source adds to the document.
+    pub arrival: Option<Arrival<'a>>,
+}
+
+/// Tags and notes given by an automatic source. They are saved in the same transaction as the
+/// document: after an error, a retry would find a duplicate and could not add them (issue #203).
+pub struct Arrival<'a> {
+    pub source_name: &'a str,
+    pub tag_ids: &'a [Uuid],
+    pub notes: &'a str,
+}
+
+impl Arrival<'_> {
+    async fn save(&self, tx: &mut sqlx::Transaction<'_, Postgres>, id: Uuid) -> Result<()> {
+        use crate::candidates::{self, Key, New, Source, Val};
+        if !self.notes.is_empty() {
+            sqlx::query("UPDATE documents SET notes = $2 WHERE id = $1")
+                .bind(id)
+                .bind(self.notes)
+                .execute(&mut **tx)
+                .await?;
+        }
+        // A tag deleted since the source was read is left out.
+        let tags: Vec<Uuid> = sqlx::query_scalar(
+            "INSERT INTO document_tags (document_id, tag_id)
+             SELECT $1, id FROM tags WHERE id = ANY($2) RETURNING tag_id",
+        )
+        .bind(id)
+        .bind(self.tag_ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        if tags.is_empty() {
+            return Ok(());
+        }
+        // Candidates (F-06, F-64), with the confidence set for arrivals.
+        let arrival = candidates::pct(candidates::settings(&mut **tx).await?.conf_arrival);
+        let new: Vec<_> = tags
+            .into_iter()
+            .map(|t| {
+                New::new(
+                    Key::Tag(t),
+                    Val::Tag(true),
+                    Source::Import,
+                    "arrival",
+                    arrival,
+                )
+                .because(format!("source « {} »", self.source_name))
+            })
+            .collect();
+        candidates::add(tx, id, &new).await
+    }
 }
 
 struct Accepted {
@@ -1585,6 +1636,9 @@ pub async fn ingest_with_companions(
         .bind(title_source.as_str())
         .execute(&mut *tx)
         .await?;
+        if let Some(arrival) = &opts.arrival {
+            arrival.save(&mut tx, id).await?;
+        }
         attach(&mut tx, storage, id, &rel_dir, 0, accepted, &mut Vec::new()).await?;
         jobs::enqueue(&mut *tx, jobs::PROCESS_DOCUMENT, id, opts.priority).await?;
         tx.commit().await?;

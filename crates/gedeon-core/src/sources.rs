@@ -794,52 +794,17 @@ impl Runner {
                 allow_duplicates: false,
                 priority: PRIORITY_SOURCE,
                 title_source: None,
+                arrival: Some(documents::Arrival {
+                    source_name: &src.name,
+                    tag_ids: &src.tag_ids,
+                    notes,
+                }),
             },
         )
         .await?;
         if let Some(doc) = ingested.document {
-            let id = doc.summary.id;
-            if !src.tag_ids.is_empty() {
-                sqlx::query(
-                    "INSERT INTO document_tags (document_id, tag_id)
-                     SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING",
-                )
-                .bind(id)
-                .bind(&src.tag_ids)
-                .execute(&self.pool)
-                .await?;
-                // Étiquettes fixées par la source d'arrivée : candidats (F-06, F-64),
-                // à la confiance réglée.
-                let arrival = crate::candidates::pct(
-                    crate::candidates::settings(&self.pool).await?.conf_arrival,
-                );
-                let new: Vec<_> = src
-                    .tag_ids
-                    .iter()
-                    .map(|t| {
-                        crate::candidates::New::new(
-                            crate::candidates::Key::Tag(*t),
-                            crate::candidates::Val::Tag(true),
-                            crate::candidates::Source::Import,
-                            "arrival",
-                            arrival,
-                        )
-                        .because(format!("source « {} »", src.name))
-                    })
-                    .collect();
-                let mut conn = self.pool.acquire().await?;
-                crate::candidates::add(&mut conn, id, &new).await?;
-            }
-            if !notes.is_empty() {
-                sqlx::query("UPDATE documents SET notes = $2 WHERE id = $1")
-                    .bind(id)
-                    .bind(notes)
-                    .execute(&self.pool)
-                    .await?;
-            }
-            documents::sync_metadata(&self.pool, &self.storage, id).await?;
             return Ok(Outcome::Imported {
-                id,
+                id: doc.summary.id,
                 complete: ingested.rejected.is_empty(),
             });
         }
