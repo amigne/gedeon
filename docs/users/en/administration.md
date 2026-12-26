@@ -2,7 +2,7 @@
 
 # Administration
 
-These pages are for administrators only. Installation, updates and restoring are done on the server: see the [operations documentation](../../exploitation.md) (in French).
+These pages are for administrators only. Installation, updates and restoring are done on the server: see the [Operations](exploitation.md) guide.
 
 ## Users
 
@@ -32,7 +32,7 @@ The page shows when backups take place, the last success, the last failure and t
 
 ![Backups](../images/en/sauvegardes.png)
 
-Archives are encrypted and must be copied off the server. Setting up and restoring are described in [Backup and restore](../../sauvegarde.md) (in French).
+Archives are encrypted and must be copied off the server. Setting up and restoring are described in [Backup and restore](sauvegarde.md).
 
 ## E-mail
 

@@ -1075,7 +1075,7 @@
 	"backup_incomplete": "incomplète",
 	"backup_incomplete_n": "incomplète, fichiers manquants : {n}",
 	"backup_no_archive": "Aucune archive.",
-	"backup_restore": "Restauration : `gedeon restore --identity <clé privée> <archive>` dans une installation neuve (voir docs/sauvegarde.md). La clé privée ne doit jamais être sur ce serveur.",
+	"backup_restore": "Restauration : `gedeon restore --identity <clé privée> <archive>` dans une installation neuve (voir docs/users/fr/sauvegarde.md). La clé privée ne doit jamais être sur ce serveur.",
 	"reread_percent": "{n} %",
 	"reread_requested": "Relecture demandée : le texte relu s’affichera ici pour validation.",
 	"reread_applied": "Texte relu appliqué : la recherche et la classification l’utilisent désormais.",

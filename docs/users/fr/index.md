@@ -22,6 +22,16 @@ Gedeon range les documents du foyer : factures, contrats, courriers, attestation
 12. [Administration](administration.md) : comptes, journal, réglages
 13. [Repères](reperes.md) : version, aide, vocabulaire
 
+### Pour les administrateurs
+
+1. [Installation](installation.md) : machine virtuelle Debian, Docker Compose, HTTPS
+2. [Exploitation](exploitation.md) : mises à jour, surveillance, e-mails, comptes, dépannage
+3. [Sauvegarde, restauration et reconstruction](sauvegarde.md)
+4. [Valeurs candidates et auto-confirmation](classement-automatique.md) : fonctionnement et réglages
+5. [Recherche par le sens](recherche-par-le-sens.md) : activation, ressources
+6. [Exploitation de l'IA](ia-exploitation.md) : données envoyées, coût, plafond
+7. [Migration depuis Mayan EDMS](migration-mayan.md)
+
 ## En bref
 
 | Je veux… | Où aller |
@@ -32,4 +42,4 @@ Gedeon range les documents du foyer : factures, contrats, courriers, attestation
 | Payer une QR-facture | **Afficher le QR de paiement** sur la fiche : [Traitement](traitement.md#payer-une-qr-facture) |
 | Envoyer un document à quelqu'un | **Envoyer par e-mail…** sur la fiche : [Consultation et export](consultation.md#envoyer-par-e-mail) |
 
-L'installation et l'entretien du serveur sont décrits dans la [documentation d'exploitation](../../exploitation.md). Les documents visibles sur les captures d'écran sont fictifs.
+Les documents visibles sur les captures d'écran sont fictifs.

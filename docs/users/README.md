@@ -1,6 +1,6 @@
 # Documentation utilisateur
 
-Guide de l'interface web, en deux langues : [français](fr/index.md) (langue de référence) et [anglais](en/index.md). La documentation d'exploitation (installation, sauvegarde, migration) reste dans [`docs/`](../).
+Guide de l'interface web et de l'administration du serveur (installation, exploitation, sauvegarde, migration), en deux langues : [français](fr/index.md) (langue de référence) et [anglais](en/index.md). Dans [`docs/`](../), des pages courtes occupent les anciens emplacements des guides d'administration et renvoient ici : des migrations SQL publiées et des liens externes les citent.
 
 ## Organisation
 

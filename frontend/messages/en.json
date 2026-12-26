@@ -1075,7 +1075,7 @@
 	"backup_incomplete": "incomplete",
 	"backup_incomplete_n": "incomplete, missing files: {n}",
 	"backup_no_archive": "No archives.",
-	"backup_restore": "Restoring: `gedeon restore --identity <private key> <archive>` in a fresh installation (see docs/sauvegarde.md). The private key must never be on this server.",
+	"backup_restore": "Restoring: `gedeon restore --identity <private key> <archive>` in a fresh installation (see docs/users/en/sauvegarde.md). The private key must never be on this server.",
 	"reread_percent": "{n}%",
 	"reread_requested": "Re-read requested: the new text will appear here for you to confirm.",
 	"reread_applied": "Re-read text applied: search and classification now use it.",

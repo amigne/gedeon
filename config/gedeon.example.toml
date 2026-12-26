@@ -91,7 +91,7 @@ keep_monthly = 12
 # Recherche par le sens (en plus du plein texte). Désactivée par défaut. Une fois
 # activée, le worker télécharge le modèle une seule fois (voyage-4-nano, ONNX 4 bits,
 # environ 250 Mo), vérifie son empreinte SHA-256, puis vectorise les documents en tâche
-# de fond. Aucun texte ne sort de la machine. Voir docs/exploitation.md.
+# de fond. Aucun texte ne sort de la machine. Voir docs/users/fr/recherche-par-le-sens.md.
 enabled = false
 # Dossier du modèle (par défaut : « models » sous le dossier des données).
 # model_dir = "/data/models"
