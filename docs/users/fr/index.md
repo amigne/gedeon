@@ -9,18 +9,19 @@ Gedeon range les documents du foyer : factures, contrats, courriers, attestation
 ## Sommaire
 
 1. [Premiers pas](premiers-pas.md) : se connecter, l'accueil, les rôles
-2. [Arrivée des documents](arrivee.md) : dépôt, dossier surveillé, boîte e-mail, doublons
-3. [Traitement](traitement.md) : lecture du texte, date, QR-factures
-4. [Classement](classement.md) : valider, contrôler, découper, fusionner, modifier en lot
-5. [Catalogue](catalogue.md) : catégories, champs, correspondants, étiquettes, règles
-6. [Dossiers et liens](dossiers.md)
-7. [Recherche](recherche.md) : mots, filtres, recherches enregistrées, corbeille
-8. [Consultation et export](consultation.md) : aperçu, téléchargement, envoi par e-mail
-9. [Échéances et rappels](echeances.md)
-10. [Intelligence artificielle](ia.md) : propositions, relecture, recherche par le sens
-11. [Mon compte](compte.md) : langue, mot de passe, double authentification
-12. [Administration](administration.md) : comptes, journal, réglages
-13. [Repères](reperes.md) : version, aide, vocabulaire
+2. [Tutoriel](tutoriel.md) : votre premier document, du dépôt à la recherche
+3. [Arrivée des documents](arrivee.md) : dépôt, dossier surveillé, boîte e-mail, doublons
+4. [Traitement](traitement.md) : lecture du texte, date, QR-factures
+5. [Classement](classement.md) : valider, contrôler, découper, fusionner, modifier en lot
+6. [Catalogue](catalogue.md) : catégories, champs, correspondants, étiquettes, règles
+7. [Dossiers et liens](dossiers.md)
+8. [Recherche](recherche.md) : mots, filtres, recherches enregistrées, corbeille
+9. [Consultation et export](consultation.md) : aperçu, téléchargement, envoi par e-mail
+10. [Échéances et rappels](echeances.md)
+11. [Intelligence artificielle](ia.md) : propositions, relecture, recherche par le sens
+12. [Mon compte](compte.md) : langue, mot de passe, double authentification
+13. [Administration](administration.md) : comptes, journal, réglages
+14. [Repères](reperes.md) : version, aide, vocabulaire
 
 ### Pour les administrateurs
 

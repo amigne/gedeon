@@ -20,7 +20,7 @@ Guide de l'interface web et de l'administration du serveur (installation, exploi
 Le script demande Docker et pnpm. Il construit l'image de Gedeon, démarre une pile éphémère sur `127.0.0.1:8099`, la remplit, prend toutes les captures en français puis en anglais, les copie dans `images/` et détruit la pile. Avec `GEDEON_IMAGE=gedeon:e2e`, il réutilise une image déjà construite.
 
 - Jeu de données : `e2e/captures/foyer.ts` (personnes, entreprises et documents inventés).
-- Scénario et noms des images : `e2e/captures/captures.spec.ts`. La fenêtre fait 1200 pixels de large ; chaque capture est cadrée sur la zone utile.
+- Scénario et noms des images : `e2e/captures/captures.spec.ts`, et `e2e/captures/0-tutorial.spec.ts` pour le tutoriel, pris en premier sur une instance vide. La fenêtre fait 1200 pixels de large ; chaque capture est cadrée sur la zone utile.
 - L'IA et l'envoi d'e-mails sont simulés par les mêmes faux serveurs que les tests de bout en bout : rien ne sort de la machine.
 
 Relisez les images avant de les committer : les dates et quelques valeurs changent à chaque passage.

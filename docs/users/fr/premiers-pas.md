@@ -2,6 +2,8 @@
 
 # Premiers pas
 
+Pour un premier essai pas à pas, suivez le [tutoriel](tutoriel.md).
+
 ## Se connecter
 
 Ouvrez l'adresse de votre instance, puis saisissez votre identifiant et votre mot de passe. L'administrateur vous les donne à la création du compte.

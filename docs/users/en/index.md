@@ -9,18 +9,19 @@ Gedeon files your household documents: bills, contracts, letters, certificates. 
 ## Contents
 
 1. [Getting started](premiers-pas.md): signing in, the home page, roles
-2. [Adding documents](arrivee.md): upload, watched folder, mailbox, duplicates
-3. [Processing](traitement.md): text reading, date, QR-bills
-4. [Filing](classement.md): confirm, check, split, merge, edit in bulk
-5. [Catalogue](catalogue.md): categories, fields, correspondents, tags, rules
-6. [Folders and links](dossiers.md)
-7. [Search](recherche.md): words, filters, saved searches, trash
-8. [Viewing and exporting](consultation.md): preview, download, send by e-mail
-9. [Deadlines and reminders](echeances.md)
-10. [Artificial intelligence](ia.md): suggestions, re-reading, semantic search
-11. [My account](compte.md): language, password, two-factor authentication
-12. [Administration](administration.md): accounts, audit log, settings
-13. [Reference](reperes.md): version, help, vocabulary
+2. [Tutorial](tutoriel.md): your first document, from upload to search
+3. [Adding documents](arrivee.md): upload, watched folder, mailbox, duplicates
+4. [Processing](traitement.md): text reading, date, QR-bills
+5. [Filing](classement.md): confirm, check, split, merge, edit in bulk
+6. [Catalogue](catalogue.md): categories, fields, correspondents, tags, rules
+7. [Folders and links](dossiers.md)
+8. [Search](recherche.md): words, filters, saved searches, trash
+9. [Viewing and exporting](consultation.md): preview, download, send by e-mail
+10. [Deadlines and reminders](echeances.md)
+11. [Artificial intelligence](ia.md): suggestions, re-reading, semantic search
+12. [My account](compte.md): language, password, two-factor authentication
+13. [Administration](administration.md): accounts, audit log, settings
+14. [Reference](reperes.md): version, help, vocabulary
 
 ### For administrators
 
