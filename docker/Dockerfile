@@ -26,7 +26,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && cp target/release/gedeon target/release/gedeon-migrate-mayan /usr/local/bin/
 
 # --- Image finale -------------------------------------------------------------
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 # util-linux (essentiel, déjà présent) : `prlimit` borne la mémoire et le temps de calcul
 # des outils d'OCR ; nommé ici pour que la dépendance reste visible.
 RUN apt-get update \

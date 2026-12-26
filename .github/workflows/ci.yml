@@ -6,6 +6,10 @@ on:
   push:
     branches: [master, dev, "dev-*", "issue/*", "issue-*", "ci-*"]
   pull_request:
+  # Every week, on the published branch: new advisories apply to unchanged code too. GitHub
+  # notifies the maintainer of a failure.
+  schedule:
+    - cron: "41 4 * * 1"
 
 permissions:
   contents: read
@@ -67,6 +71,8 @@ jobs:
       - run: cargo install cargo-audit --version 0.23.0 --locked
       # Avis ignorés et justification : .cargo/audit.toml
       - run: cargo audit
+      - run: cargo audit
+        working-directory: tools/embed-bench
 
   frontend:
     runs-on: ubuntu-latest
@@ -169,6 +175,8 @@ jobs:
           load: true
           tags: gedeon:ci
           cache-from: type=gha
+          # The weekly run installs the packages of the day, as a release does.
+          no-cache: ${{ github.event_name == 'schedule' }}
           cache-to: type=gha,mode=max
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -186,3 +194,5 @@ jobs:
       - run: ./scripts/test-upgrade-db.sh
         env:
           GEDEON_IMAGE: gedeon:ci
+      # Last, so that a new advisory does not hide the result of the tests.
+      - run: ./scripts/scan-image.sh gedeon:ci

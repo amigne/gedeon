@@ -114,6 +114,7 @@ DATABASE_URL=postgres://gedeon:dev@localhost:55432/gedeon cargo test --locked
 
 # Known vulnerabilities in the dependencies
 cargo audit
+(cd tools/embed-bench && cargo audit)
 (cd frontend && pnpm audit)
 (cd e2e && pnpm audit)
 
@@ -122,6 +123,9 @@ python3 scripts/docs-users.py check
 
 # End-to-end tests, on a temporary stack that is destroyed afterwards
 ./scripts/e2e.sh
+
+# Known vulnerabilities in the image (needs Docker)
+./scripts/scan-image.sh gedeon:e2e
 
 # Upgrade of a database created by an earlier version
 GEDEON_IMAGE=gedeon:e2e ./scripts/test-upgrade-db.sh
