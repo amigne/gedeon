@@ -3,14 +3,17 @@
 
 Usage: check-sarif.py <directory>
 
-Prints only their number: the CI logs are public, the details are in the Security tab of the
+The false positives listed in .github/codeql-accepted.json are left out, up to their number in each
+file. Prints only numbers: the CI logs are public, the details are in the Security tab of the
 repository.
 """
 
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
+ACCEPTED = Path(__file__).resolve().parent.parent / ".github/codeql-accepted.json"
 MEDIUM = 4.0  # CVSS
 
 
@@ -35,7 +38,8 @@ def findings(report):
         for result in run["results"]:
             rule = result.get("ruleId") or result.get("rule", {}).get("id")
             if severity(rules.get(rule)) >= MEDIUM:
-                yield rule
+                location = result["locations"][0]["physicalLocation"]
+                yield rule, location["artifactLocation"]["uri"]
 
 
 def main():
@@ -44,8 +48,14 @@ def main():
     reports = sorted(Path(sys.argv[1]).glob("*.sarif"))
     if not reports:
         sys.exit(f"No SARIF report in {sys.argv[1]}")
-    count = sum(len(list(findings(json.loads(r.read_text())))) for r in reports)
-    print(f"Critical, high or medium findings: {count}")
+    found = Counter(f for r in reports for f in findings(json.loads(r.read_text())))
+    total = sum(found.values())
+    for entry in json.loads(ACCEPTED.read_text()):
+        key = (entry["rule"], entry["path"])
+        # Without a number, for files that hold only tests: any number.
+        found[key] -= min(found[key], entry.get("count", found[key]))
+    count = sum(found.values())
+    print(f"Critical, high or medium findings: {count}, and {total - count} accepted")
     if count:
         sys.exit("See the Security tab of the repository.")
 

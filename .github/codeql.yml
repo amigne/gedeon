@@ -1,6 +1,7 @@
 # CodeQL configuration (.github/workflows/codeql.yml).
 #
-# Accepted false positives go in `query-filters`, each with its reason. There is none today.
+# Accepted false positives go in codeql-accepted.json, each with its file, number and reason: every
+# rule stays active, and a new finding fails the workflow.
 name: Gedeon
 queries:
   - uses: security-extended
