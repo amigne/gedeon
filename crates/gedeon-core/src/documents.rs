@@ -2025,6 +2025,17 @@ fn fk_error(e: Error) -> Error {
     }
 }
 
+/// Most tags in one list of a request: the lists are compared with one another.
+pub const MAX_TAGS: usize = 500;
+
+/// Refuses lists of tags that are too long.
+pub fn check_tag_count(lists: &[&[Uuid]]) -> Result<()> {
+    if lists.iter().any(|l| l.len() > MAX_TAGS) {
+        return Err(Error::Validation(format!("{MAX_TAGS} étiquettes au plus")));
+    }
+    Ok(())
+}
+
 pub async fn update(
     pool: &PgPool,
     storage: &Storage,
@@ -2033,6 +2044,11 @@ pub async fn update(
     actor: &crate::audit::Actor,
 ) -> Result<Detail> {
     use crate::candidates::{self, Key, Val};
+    check_tag_count(&[
+        upd.tag_ids.as_deref().unwrap_or_default(),
+        &upd.add_tag_ids,
+        &upd.remove_tag_ids,
+    ])?;
     let new_title = match &upd.title {
         Some(t) => {
             let t = t.split_whitespace().collect::<Vec<_>>().join(" ");

@@ -81,6 +81,8 @@ services:
     # Plafond de mémoire : un dépassement tue le serveur web (redémarré aussitôt) au
     # lieu de laisser l'OOM-killer de l'hôte choisir, PostgreSQL compris.
     mem_limit: ${GEDEON_APP_MEM_LIMIT:-1g}
+    # The web server waits up to 25 s for the changes in progress.
+    stop_grace_period: 30s
     volumes:
       - ${GEDEON_DATA_DIR:-./data}:/data
       - ${GEDEON_INBOX_DIR:-./inbox}:/inbox

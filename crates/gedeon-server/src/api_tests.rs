@@ -12349,3 +12349,99 @@ async fn fusion_garde_les_relectures_a_valider(pool: PgPool) {
         assert!(content.contains(t), "{t} : {content}");
     }
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn login_request_size_is_limited(pool: PgPool) {
+    user(&pool, "alice", Role::Reader).await;
+    let mut c = Client::new(&pool);
+    let r = c.login("alice", &"x".repeat(20 * 1024), None).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let r = c.login("alice", PASSWORD, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+/// Lists and texts of a request are bounded before any costly work.
+#[sqlx::test(migrations = "../../migrations")]
+async fn request_lists_are_bounded(pool: PgPool) {
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("alice", PASSWORD, None).await;
+    let up = c
+        .upload("/documents", &[("a.txt", b"Texte fictif.")], &[])
+        .await;
+    assert_eq!(up.status, StatusCode::CREATED, "{}", up.body);
+    let id = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let ids = |n: usize| -> Vec<uuid::Uuid> { (0..n).map(|_| uuid::Uuid::now_v7()).collect() };
+
+    let r = c
+        .post(
+            &format!("/documents/{id}/merge"),
+            json!({ "source_ids": ids(501) }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    for list in ["tag_ids", "add_tag_ids", "remove_tag_ids"] {
+        let r = c
+            .send(
+                "PATCH",
+                &format!("/documents/{id}"),
+                Some(json!({ list: ids(501) })),
+                true,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{list}: {}", r.body);
+    }
+    for list in ["add_tag_ids", "remove_tag_ids"] {
+        let r = c
+            .post("/documents/bulk", json!({ "ids": [id], list: ids(501) }))
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{list}: {}", r.body);
+    }
+
+    let aliases: Vec<String> = (0..501).map(|i| format!("Alias {i}")).collect();
+    let r = c
+        .post(
+            "/correspondents",
+            json!({ "name": "Exemple SA", "aliases": aliases }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let folder = c.post("/folders", json!({ "title": "Dossier" })).await;
+    assert!(folder.status.is_success(), "{}", folder.body);
+    let folder = folder.body["id"].as_str().unwrap().to_owned();
+    let r = c
+        .post(
+            &format!("/folders/{folder}/documents"),
+            json!({ "document_ids": ids(501) }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(r.body["message"], "500 documents au plus");
+
+    // Only the uploads accept a large body.
+    let large = "x".repeat(3 * 1024 * 1024);
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({ "notes": large })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    for path in ["/documents".to_owned(), format!("/documents/{id}/files")] {
+        // Each file is under the limit of a file, their total over that of the other requests.
+        let texts = ["1", "2", "3"].map(|n| format!("{path} {n} {}", &large[..900 * 1024]));
+        let files = texts.each_ref().map(|t| ("grand.txt", t.as_bytes()));
+        let r = c.upload(&path, &files, &[]).await;
+        assert!(r.status.is_success(), "{path}: {}", r.body);
+        let r = c
+            .upload(
+                &path,
+                &[("b.txt", b"Autre texte.")],
+                &[("title", &large[..5000])],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{path}: {}", r.body);
+    }
+}

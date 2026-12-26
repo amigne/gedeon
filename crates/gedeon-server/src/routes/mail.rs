@@ -187,16 +187,17 @@ async fn send_documents(
         }
         (None, true) => return Err(Error::Validation("aucun document sélectionné".into()).into()),
     };
-    let mut unique = Vec::with_capacity(ids.len());
+    let mut unique = Vec::new();
     for id in ids {
-        if !unique.contains(&id) {
-            unique.push(id);
+        if unique.contains(&id) {
+            continue;
         }
-    }
-    if unique.len() > MAX_DOCUMENTS {
-        return Err(
-            Error::Validation(format!("{MAX_DOCUMENTS} documents au plus par envoi")).into(),
-        );
+        if unique.len() == MAX_DOCUMENTS {
+            return Err(
+                Error::Validation(format!("{MAX_DOCUMENTS} documents au plus par envoi")).into(),
+            );
+        }
+        unique.push(id);
     }
     let trashed: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM documents WHERE id = ANY($1) AND deleted_at IS NOT NULL",

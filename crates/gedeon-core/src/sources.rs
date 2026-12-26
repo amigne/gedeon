@@ -291,6 +291,12 @@ fn normalize(kind: SourceKind, settings: &Value) -> Result<Value> {
                     "le dossier de destination doit différer du dossier relevé".into(),
                 ));
             }
+            const MAX_SENDERS: usize = 100;
+            let bad_count = || {
+                Error::Validation(format!(
+                    "indiquez de 1 à {MAX_SENDERS} expéditeurs autorisés"
+                ))
+            };
             let mut senders = Vec::new();
             for a in &s.allowed_senders {
                 let a = a.trim().to_lowercase();
@@ -307,14 +313,16 @@ fn normalize(kind: SourceKind, settings: &Value) -> Result<Value> {
                         "expéditeur invalide : « {a} » (adresse complète ou @domaine)"
                     )));
                 }
-                if !senders.contains(&a) {
-                    senders.push(a);
+                if senders.contains(&a) {
+                    continue;
                 }
+                if senders.len() == MAX_SENDERS {
+                    return Err(bad_count());
+                }
+                senders.push(a);
             }
-            if senders.is_empty() || senders.len() > 100 {
-                return Err(Error::Validation(
-                    "indiquez de 1 à 100 expéditeurs autorisés".into(),
-                ));
+            if senders.is_empty() {
+                return Err(bad_count());
             }
             s.allowed_senders = senders;
             Ok(serde_json::to_value(s).map_err(json)?)
@@ -2347,6 +2355,12 @@ mod tests {
         assert_eq!(v["allowed_senders"][0], "scan@example.org");
         let no_senders = serde_json::json!({ "host": "imap.example.org", "username": "ged", "allowed_senders": [] });
         assert!(normalize(SourceKind::Imap, &no_senders).is_err());
+        let senders =
+            |n: usize| -> Vec<String> { (0..n).map(|i| format!("a{i}@example.org")).collect() };
+        for (n, accepted) in [(100, true), (101, false)] {
+            let v = serde_json::json!({ "host": "imap.example.org", "username": "ged", "allowed_senders": senders(n) });
+            assert_eq!(normalize(SourceKind::Imap, &v).is_ok(), accepted, "{n}");
+        }
         let bad_host = serde_json::json!({ "host": "imap example", "username": "ged", "allowed_senders": ["a@b.ch"] });
         assert!(normalize(SourceKind::Imap, &bad_host).is_err());
         let extra = serde_json::json!({ "host": "a.ch", "username": "g", "allowed_senders": ["a@b.ch"], "tls": false });

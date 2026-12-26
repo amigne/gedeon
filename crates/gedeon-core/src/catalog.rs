@@ -522,20 +522,20 @@ pub async fn list_correspondents(pool: &PgPool) -> Result<Vec<Correspondent>> {
     )
     .fetch_all(pool)
     .await?;
-    let aliases: Vec<(Uuid, String)> = sqlx::query_as(
+    let rows_aliases: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT correspondent_id, alias FROM correspondent_aliases ORDER BY lower(alias)",
     )
     .fetch_all(pool)
     .await?;
+    let mut aliases: HashMap<Uuid, Vec<String>> = HashMap::new();
+    for (id, alias) in rows_aliases {
+        aliases.entry(id).or_default().push(alias);
+    }
     Ok(rows
         .into_iter()
         .map(
             |(id, name, notes, document_count, auto_created)| Correspondent {
-                aliases: aliases
-                    .iter()
-                    .filter(|(c, _)| *c == id)
-                    .map(|(_, a)| a.clone())
-                    .collect(),
+                aliases: aliases.remove(&id).unwrap_or_default(),
                 id,
                 name,
                 notes,
@@ -554,15 +554,23 @@ pub async fn get_correspondent(pool: &PgPool, id: Uuid) -> Result<Correspondent>
         .ok_or(Error::NotFound)
 }
 
+/// Most aliases of a correspondent.
+const MAX_ALIASES: usize = 500;
+
 async fn set_aliases(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
     aliases: &[String],
 ) -> Result<()> {
-    sqlx::query("DELETE FROM correspondent_aliases WHERE correspondent_id = $1")
+    let former = sqlx::query("DELETE FROM correspondent_aliases WHERE correspondent_id = $1")
         .bind(id)
         .execute(&mut **tx)
-        .await?;
+        .await?
+        .rows_affected();
+    // A merge can leave more aliases than that: they can be kept or reduced.
+    if aliases.len() > MAX_ALIASES && aliases.len() as u64 > former {
+        return Err(Error::Validation(format!("{MAX_ALIASES} alias au plus")));
+    }
     let taken = other_names(tx, id).await?;
     for raw in aliases {
         let alias = clean_name(raw, 200, "alias")?;

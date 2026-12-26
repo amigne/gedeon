@@ -1,6 +1,6 @@
 //! Connexion, déconnexion, compte courant, mot de passe, sessions et 2FA.
 
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -21,9 +21,15 @@ use crate::auth::{
 };
 use crate::error::{ApiError, ApiResult};
 
+/// Largest login request: a name, a password and a code.
+const LOGIN_MAX_BYTES: usize = 16 * 1024;
+
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/login", post(login))
+        .route(
+            "/login",
+            post(login).layer(DefaultBodyLimit::max(LOGIN_MAX_BYTES)),
+        )
         .route("/logout", post(logout))
         .route("/me", get(me))
         .route("/language", put(set_language))

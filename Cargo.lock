@@ -1646,7 +1646,9 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "clap",
+ "futures-util",
  "gedeon-core",
+ "http-body",
  "http-body-util",
  "image",
  "qrcode",
@@ -4647,6 +4649,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]

@@ -1,7 +1,7 @@
 //! Documents : liste, dépôt, consultation, classement, fichiers, corbeille, liens.
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -19,15 +19,19 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::auth::{Admin, Auth, Writer};
 use crate::error::{ApiError, ApiResult};
+use crate::requests::{Form, Part};
 
-pub fn router(max_request_bytes: usize) -> Router<AppState> {
+/// `max_upload_bytes` applies to the uploads only: they are written to disk as they arrive.
+/// The other requests are read into memory and keep the default limit (2 MB).
+pub fn router(max_upload_bytes: usize) -> Router<AppState> {
+    let upload_limit = DefaultBodyLimit::max(max_upload_bytes);
     Router::new()
-        .route("/", get(list).post(upload))
+        .route("/", get(list).post(upload).layer(upload_limit))
         .route("/{id}", get(read).patch(update).delete(trash))
         .route("/{id}/restore", post(restore))
         .route("/{id}/purge", delete(purge))
         .route("/trash/empty", post(empty_trash))
-        .route("/{id}/files", post(add_files))
+        .route("/{id}/files", post(add_files).layer(upload_limit))
         .route("/{id}/files/{file_id}", delete(remove_file))
         .route("/{id}/files/{file_id}/content", get(content))
         .route("/{id}/files/{file_id}/thumbnail", get(thumbnail))
@@ -46,7 +50,6 @@ pub fn router(max_request_bytes: usize) -> Router<AppState> {
         .route("/archive", get(archive_selection))
         .route("/{id}/links", post(link))
         .route("/{id}/links/{other}", delete(unlink))
-        .layer(DefaultBodyLimit::max(max_request_bytes))
 }
 
 async fn list(
@@ -144,9 +147,30 @@ struct UploadForm {
 }
 
 const MAX_FILES_PER_UPLOAD: usize = 200;
+/// Parts of a form: the files and a few options.
+const MAX_PARTS: usize = MAX_FILES_PER_UPLOAD + 50;
 
-/// Lit le formulaire multipart en écrivant chaque fichier dans la zone temporaire.
-async fn read_form(s: &AppState, mut mp: Multipart) -> ApiResult<UploadForm> {
+/// Text field of the form: short, unlike the files of the same request.
+async fn short_text(mut part: Part<'_>) -> ApiResult<String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = part
+        .chunk()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("formulaire invalide : {}", e.body_text())))?
+    {
+        if bytes.len() + chunk.len() > 4096 {
+            return Err(ApiError::bad_request(
+                "formulaire invalide : texte trop long",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| ApiError::bad_request("formulaire invalide : texte illisible"))
+}
+
+/// Reads the multipart form and writes each file to the temporary area.
+async fn read_form(s: &AppState, mut parts: Form) -> ApiResult<UploadForm> {
     let mut form = UploadForm {
         files: Vec::new(),
         title: None,
@@ -156,20 +180,28 @@ async fn read_form(s: &AppState, mut mp: Multipart) -> ApiResult<UploadForm> {
     let bad = |e: axum::extract::multipart::MultipartError| {
         ApiError::bad_request(format!("formulaire invalide : {}", e.body_text()))
     };
-    while let Some(mut field) = mp.next_field().await.map_err(bad)? {
-        match field.name() {
+    let mut count = 0;
+    while let Some(mut part) = parts.next_part().await.map_err(bad)? {
+        count += 1;
+        if count > MAX_PARTS {
+            return Err(ApiError::bad_request(
+                "formulaire invalide : trop de parties",
+            ));
+        }
+        match part.field.name() {
             Some("files") => {
                 if form.files.len() >= MAX_FILES_PER_UPLOAD {
                     return Err(ApiError::bad_request("200 fichiers au maximum par envoi"));
                 }
-                let name: String = field
+                let name: String = part
+                    .field
                     .file_name()
                     .unwrap_or("fichier")
                     .chars()
                     .take(255)
                     .collect();
                 let mut up = s.storage.begin_upload(s.max_file_bytes).await?;
-                while let Some(chunk) = field.chunk().await.map_err(bad)? {
+                while let Some(chunk) = part.chunk().await.map_err(bad)? {
                     up.write(&chunk).await.map_err(|e| match e {
                         gedeon_core::Error::Validation(m) => ApiError::new(
                             StatusCode::PAYLOAD_TOO_LARGE,
@@ -181,12 +213,10 @@ async fn read_form(s: &AppState, mut mp: Multipart) -> ApiResult<UploadForm> {
                 }
                 form.files.push(Incoming::new(name, up.finish().await?));
             }
-            Some("title") => form.title = Some(field.text().await.map_err(bad)?),
-            Some("mode") => form.single = field.text().await.map_err(bad)? == "single",
-            Some("allow_duplicates") => {
-                form.allow_duplicates = field.text().await.map_err(bad)? == "true"
-            }
-            _ => {}
+            Some("title") => form.title = Some(short_text(part).await?),
+            Some("mode") => form.single = short_text(part).await? == "single",
+            Some("allow_duplicates") => form.allow_duplicates = short_text(part).await? == "true",
+            _ => while part.chunk().await.map_err(bad)?.is_some() {},
         }
     }
     if form.files.is_empty() {
@@ -214,9 +244,9 @@ impl UploadResult {
 async fn upload(
     State(s): State<AppState>,
     Writer(auth): Writer,
-    mp: Multipart,
+    form: Form,
 ) -> ApiResult<(StatusCode, Json<UploadResult>)> {
-    let form = read_form(&s, mp).await?;
+    let form = read_form(&s, form).await?;
     let groups: Vec<Vec<Incoming>> = if form.single {
         vec![form.files]
     } else {
@@ -263,9 +293,9 @@ async fn add_files(
     State(s): State<AppState>,
     _: Writer,
     Path(id): Path<Uuid>,
-    mp: Multipart,
+    form: Form,
 ) -> ApiResult<Json<UploadResult>> {
-    let form = read_form(&s, mp).await?;
+    let form = read_form(&s, form).await?;
     let ingested =
         documents::add_files(&s.pool, &s.storage, id, form.files, form.allow_duplicates).await?;
     let mut result = UploadResult::default();
