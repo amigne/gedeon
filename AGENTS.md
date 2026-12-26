@@ -138,6 +138,8 @@ GEDEON_IMAGE=gedeon:e2e ./scripts/test-upgrade-db.sh
   are.
 - Add a new migration instead. Its number must be greater than that of the last one, which may be
   later than today's date.
+- The migrations added during a version are merged into a single one before its release (see
+  [Releases](#releases)).
 
 ## Security
 
@@ -161,17 +163,36 @@ GEDEON_IMAGE=gedeon:e2e ./scripts/test-upgrade-db.sh
 Publishing is always the maintainer's decision. Once all the issues of `X.Y.Z` are done and the
 decision is made:
 
-1. audit the quality and security of the whole project. Each finding becomes an issue (or a
+1. merge the database migrations added since the previous release into a single one (see
+   [Consolidating the migrations](#consolidating-the-migrations)). Skip this step if there is at
+   most one;
+2. audit the quality and security of the whole project. Each finding becomes an issue (or a
    private advisory): critical, high and medium ones target `X.Y.Z`, low ones the next version;
-2. handle the issues that target `X.Y.Z`, then audit again, until nothing new is found;
-3. merge `dev-X.Y.Z` into `dev` with a PR;
-4. open and handle an issue that prepares the release in `dev`: `CHANGELOG.md`, version without
+3. handle the issues that target `X.Y.Z`, then start again at step 1, until the audit finds nothing
+   new;
+4. merge `dev-X.Y.Z` into `dev` with a PR. If its CI fails, fix the problem with an issue, then go
+   back to step 1;
+5. open and handle an issue that prepares the release in `dev`: `CHANGELOG.md`, version without
    `-dev`, default image in `compose.yaml`, version named in the README and the guides;
-5. merge `dev` into `master` with a PR;
-6. once the CI of `master` is green, tag that commit `vX.Y.Z` and push the tag. `release.yml`
+6. merge `dev` into `master` with a PR. If its CI fails, fix the problem with an issue, then open the
+   PR again, or go back to step 1 if the fix adds a migration;
+7. once the CI of `master` is green, tag that commit `vX.Y.Z` and push the tag. `release.yml`
    checks the tag, then publishes the image and the GitHub release;
-7. check that `wiki.yml`, started by the push to `master`, has published the user documentation in
+8. check that `wiki.yml`, started by the push to `master`, has published the user documentation in
    the wiki.
+
+### Consolidating the migrations
+
+This is an issue like any other.
+
+- All the migrations added since the previous release become a single one. Migrations published in a
+  release or a hotfix are never modified.
+- The new migration gives the same schema and makes the same changes to the data as those it
+  replaces. Test it on a new installation and on an upgrade from the previous release.
+- Test instances that already applied some of the former migrations are corrected, schema and
+  migration history, without losing data. Ask the maintainer for the list of these instances, and
+  never write their addresses in the repository. Deleting data or resetting an instance needs the
+  maintainer's explicit agreement. Production instances are not concerned.
 
 ## Hotfixes
 
