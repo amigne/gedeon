@@ -1,6 +1,6 @@
 {
 	"name": "gedeon-e2e",
-	"version": "0.0.8-dev",
+	"version": "0.0.8",
 	"private": true,
 	"type": "module",
 	"description": "Tests de bout en bout de Gedeon (navigateur), lancés par scripts/e2e.sh",
