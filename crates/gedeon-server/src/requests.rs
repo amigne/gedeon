@@ -462,7 +462,7 @@ mod tests {
             .await
             .expect("the connection is closed")
             .unwrap();
-        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+        assert!(answer.starts_with("HTTP/1.1 400"));
         assert!(requests.tasks.is_empty());
 
         // A complete body is received as before.
@@ -475,8 +475,8 @@ mod tests {
             .unwrap();
         let mut answer = String::new();
         client.read_to_string(&mut answer).await.unwrap();
-        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-        assert!(answer.ends_with("\r\n\r\n3"), "{answer}");
+        assert!(answer.starts_with("HTTP/1.1 200"));
+        assert!(answer.ends_with("\r\n\r\n3"));
     }
 
     #[tokio::test]
