@@ -134,6 +134,16 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: e2e
 
+  # Secrets, in the whole history: a value removed by a later commit is still public.
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: ./scripts/secrets.sh
+
   # Image Docker et tests de bout en bout dans un navigateur, sur cette image.
   e2e:
     runs-on: ubuntu-latest
