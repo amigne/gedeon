@@ -291,6 +291,12 @@ fn normalize(kind: SourceKind, settings: &Value) -> Result<Value> {
                     "le dossier de destination doit différer du dossier relevé".into(),
                 ));
             }
+            const MAX_SENDERS: usize = 100;
+            let bad_count = || {
+                Error::Validation(format!(
+                    "indiquez de 1 à {MAX_SENDERS} expéditeurs autorisés"
+                ))
+            };
             let mut senders = Vec::new();
             for a in &s.allowed_senders {
                 let a = a.trim().to_lowercase();
@@ -307,14 +313,16 @@ fn normalize(kind: SourceKind, settings: &Value) -> Result<Value> {
                         "expéditeur invalide : « {a} » (adresse complète ou @domaine)"
                     )));
                 }
-                if !senders.contains(&a) {
-                    senders.push(a);
+                if senders.contains(&a) {
+                    continue;
                 }
+                if senders.len() == MAX_SENDERS {
+                    return Err(bad_count());
+                }
+                senders.push(a);
             }
-            if senders.is_empty() || senders.len() > 100 {
-                return Err(Error::Validation(
-                    "indiquez de 1 à 100 expéditeurs autorisés".into(),
-                ));
+            if senders.is_empty() {
+                return Err(bad_count());
             }
             s.allowed_senders = senders;
             Ok(serde_json::to_value(s).map_err(json)?)
@@ -565,6 +573,8 @@ enum Outcome {
         complete: bool,
     },
     Duplicate {
+        /// Document that already contains the file.
+        id: Uuid,
         why: String,
         /// Le document qui le contient est dans la corbeille : il sera purgé.
         in_trash: bool,
@@ -794,57 +804,23 @@ impl Runner {
                 allow_duplicates: false,
                 priority: PRIORITY_SOURCE,
                 title_source: None,
+                arrival: Some(documents::Arrival {
+                    source_name: &src.name,
+                    tag_ids: &src.tag_ids,
+                    notes,
+                }),
             },
         )
         .await?;
         if let Some(doc) = ingested.document {
-            let id = doc.summary.id;
-            if !src.tag_ids.is_empty() {
-                sqlx::query(
-                    "INSERT INTO document_tags (document_id, tag_id)
-                     SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING",
-                )
-                .bind(id)
-                .bind(&src.tag_ids)
-                .execute(&self.pool)
-                .await?;
-                // Étiquettes fixées par la source d'arrivée : candidats (F-06, F-64),
-                // à la confiance réglée.
-                let arrival = crate::candidates::pct(
-                    crate::candidates::settings(&self.pool).await?.conf_arrival,
-                );
-                let new: Vec<_> = src
-                    .tag_ids
-                    .iter()
-                    .map(|t| {
-                        crate::candidates::New::new(
-                            crate::candidates::Key::Tag(*t),
-                            crate::candidates::Val::Tag(true),
-                            crate::candidates::Source::Import,
-                            "arrival",
-                            arrival,
-                        )
-                        .because(format!("source « {} »", src.name))
-                    })
-                    .collect();
-                let mut conn = self.pool.acquire().await?;
-                crate::candidates::add(&mut conn, id, &new).await?;
-            }
-            if !notes.is_empty() {
-                sqlx::query("UPDATE documents SET notes = $2 WHERE id = $1")
-                    .bind(id)
-                    .bind(notes)
-                    .execute(&self.pool)
-                    .await?;
-            }
-            documents::sync_metadata(&self.pool, &self.storage, id).await?;
             return Ok(Outcome::Imported {
-                id,
+                id: doc.summary.id,
                 complete: ingested.rejected.is_empty(),
             });
         }
         if let Some(d) = ingested.duplicates.first() {
             return Ok(Outcome::Duplicate {
+                id: d.document_id,
                 why: format!(
                     "{name} : déjà présent dans « {} »{}",
                     d.title,
@@ -1193,7 +1169,7 @@ impl Runner {
             src.require_authenticated_sender,
         );
         let sender = mail.from.clone().unwrap_or_default();
-        let mut complete = !mail.skipped;
+        let mut complete = mail.skipped.is_empty();
         if let Some(why) = &mail.spoofed {
             // L'adresse « From » se falsifie : le verdict du serveur de réception prime.
             report.ignored += 1;
@@ -1212,6 +1188,9 @@ impl Runner {
                 mail.subject
             ));
             return Ok(Received::Ignored);
+        }
+        for what in &mail.skipped {
+            report.event(format!("« {} » : {what}, non importé", mail.subject));
         }
         let notes = format!(
             "Reçu par e-mail de {sender}{}\nObjet : {}",
@@ -1249,8 +1228,10 @@ impl Runner {
         // Texte à conserver : le message ne quitte la boîte que s'il est enregistré.
         let mut body_saved = body.is_none();
         let attached_count = items.iter().filter(|i| !i.2).count();
-        // Documents créés depuis ce courriel : un envoi s'il y en a plusieurs.
+        // Documents created from this message: a shipment if there are several.
         let mut created = Vec::new();
+        // Files already there: maybe imported from this same message by an interrupted attempt.
+        let mut present = Vec::new();
         for (index, (name, data, is_body)) in items.into_iter().enumerate() {
             if data.len() as u64 > self.max_file_bytes {
                 complete = false;
@@ -1287,7 +1268,8 @@ impl Runner {
                     body_saved |= is_body || (joined && *complete);
                 }
                 // Seul exemplaire dans la corbeille : gardé dans la boîte (issue #193).
-                Outcome::Duplicate { in_trash, .. } => {
+                Outcome::Duplicate { id, in_trash, .. } => {
+                    present.push(*id);
                     complete &= !in_trash;
                     body_saved |= is_body;
                 }
@@ -1311,8 +1293,10 @@ impl Runner {
                         &notes,
                     )
                     .await?;
-                if let Outcome::Imported { id, .. } = outcome {
-                    created.push(id);
+                match &outcome {
+                    Outcome::Imported { id, .. } => created.push(*id),
+                    Outcome::Duplicate { id, .. } => present.push(*id),
+                    Outcome::Rejected(_) => {}
                 }
                 body_saved |= matches!(
                     outcome,
@@ -1325,12 +1309,42 @@ impl Runner {
                 report.record(outcome);
             }
         }
-        shipments::group(&self.pool, &self.storage, &created).await?;
+        self.group_message(created, &present, &notes).await?;
         Ok(if complete && body_saved {
             Received::Complete
         } else {
             Received::Partial
         })
+    }
+
+    /// Groups the documents of a message into a shipment, including those an interrupted
+    /// attempt had already created from it (issue #202): same origin and same notes (sender,
+    /// date and subject). A document whose notes were changed since then is left alone.
+    async fn group_message(&self, created: Vec<Uuid>, present: &[Uuid], notes: &str) -> Result<()> {
+        let earlier: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id, shipment_id FROM documents
+             WHERE id = ANY($1) AND id <> ALL($2) AND source = 'email' AND notes = $3
+               AND deleted_at IS NULL
+             ORDER BY created_at",
+        )
+        .bind(present)
+        .bind(&created)
+        .bind(notes)
+        .fetch_all(&self.pool)
+        .await?;
+        let grouped = earlier.iter().find(|(_, shipment)| shipment.is_some());
+        match grouped {
+            // Nothing new, and the message was already grouped: a choice made since then (a
+            // document taken out of the shipment) is kept.
+            Some(_) if created.is_empty() => Ok(()),
+            Some((of, _)) => shipments::join(&self.pool, &self.storage, *of, &created).await,
+            None => {
+                let ids: Vec<Uuid> = earlier.iter().map(|(id, _)| *id).chain(created).collect();
+                shipments::group(&self.pool, &self.storage, &ids)
+                    .await
+                    .map(|_| ())
+            }
+        }
     }
 
     async fn connect_tls(
@@ -1562,9 +1576,9 @@ struct Mail {
     date: Option<String>,
     body: String,
     attachments: Vec<(String, Vec<u8>)>,
-    /// Pièces écartées sans être proposées à l'import (message transféré, pièce insérée
-    /// d'un type inattendu) ; les petites images de signature n'en sont pas.
-    skipped: bool,
+    /// Parts left out without being offered for import, as shown in the report (forwarded
+    /// message, unnamed inline part). Small signature images are not listed.
+    skipped: Vec<String>,
 }
 
 /// Analyse un message. `trusted` : identifiant du serveur de réception de confiance
@@ -1581,7 +1595,7 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
             date: None,
             body: String::new(),
             attachments: Vec::new(),
-            skipped: true,
+            skipped: vec!["message illisible".into()],
         };
     };
     let from = msg
@@ -1616,8 +1630,16 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
     let date = msg
         .date()
         .map(|d| format!("{:04}-{:02}-{:02}", d.year, d.month, d.day));
-    // Toutes les parties de texte (texte, pièce jointe, texte…), dans l'ordre (issue #194).
+    // The parser only looks at the name given by `Content-Type`: a text file named by
+    // `Content-Disposition` alone is an attachment, not the text of the message (issue #233).
+    let is_file = |id: u32| {
+        msg.part(id)
+            .and_then(|p| p.content_disposition())
+            .is_some_and(|d| d.attribute("filename").is_some())
+    };
+    // All the text parts (text, attachment, text…), in order (issue #194).
     let mut body = (0..msg.text_body_count())
+        .filter(|&i| !is_file(msg.text_body[i]))
         .filter_map(|i| msg.body_text(i))
         .filter(|t| !t.trim().is_empty())
         .collect::<Vec<_>>()
@@ -1625,6 +1647,7 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
     // Partie texte vide à côté du vrai texte en HTML (issue #229).
     if body.is_empty() {
         body = (0..msg.html_body_count())
+            .filter(|&i| !is_file(msg.html_body[i]))
             .filter_map(|i| msg.body_html(i))
             .map(|h| mail_parser::decoders::html::html_to_text(&h))
             .filter(|t| !t.trim().is_empty())
@@ -1632,11 +1655,20 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
             .join("\n\n");
     }
     let mut attachments = Vec::new();
-    let mut skipped = false;
-    for (i, part) in msg.attachments().enumerate() {
+    let mut skipped = Vec::new();
+    let mut ids = msg.attachments.clone();
+    ids.extend(
+        msg.text_body
+            .iter()
+            .chain(&msg.html_body)
+            .filter(|&&id| is_file(id)),
+    );
+    ids.sort_unstable();
+    ids.dedup();
+    for (i, part) in ids.iter().filter_map(|&id| msg.part(id)).enumerate() {
         if part.is_message() {
-            skipped = true;
-            continue; // message transféré en pièce jointe : non traité
+            skipped.push("message transféré en pièce jointe".into());
+            continue;
         }
         let inline = part
             .content_disposition()
@@ -1653,8 +1685,14 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
         {
             continue;
         }
-        if inline && !ctype.starts_with("image/") && ctype != "application/pdf" {
-            skipped = true;
+        // Unexpected declared type (a PDF sent as `application/octet-stream`…): a named part is
+        // a file, and its actual content decides at import. Without a name, it is left out.
+        if inline
+            && !ctype.starts_with("image/")
+            && ctype != "application/pdf"
+            && part.attachment_name().is_none()
+        {
+            skipped.push(format!("partie insérée sans nom ({ctype})"));
             continue;
         }
         let name = part
@@ -2317,6 +2355,12 @@ mod tests {
         assert_eq!(v["allowed_senders"][0], "scan@example.org");
         let no_senders = serde_json::json!({ "host": "imap.example.org", "username": "ged", "allowed_senders": [] });
         assert!(normalize(SourceKind::Imap, &no_senders).is_err());
+        let senders =
+            |n: usize| -> Vec<String> { (0..n).map(|i| format!("a{i}@example.org")).collect() };
+        for (n, accepted) in [(100, true), (101, false)] {
+            let v = serde_json::json!({ "host": "imap.example.org", "username": "ged", "allowed_senders": senders(n) });
+            assert_eq!(normalize(SourceKind::Imap, &v).is_ok(), accepted, "{n}");
+        }
         let bad_host = serde_json::json!({ "host": "imap example", "username": "ged", "allowed_senders": ["a@b.ch"] });
         assert!(normalize(SourceKind::Imap, &bad_host).is_err());
         let extra = serde_json::json!({ "host": "a.ch", "username": "g", "allowed_senders": ["a@b.ch"], "tls": false });

@@ -6,21 +6,21 @@
 # Variables facultatives (fichier .env, modèle commenté : cp .env.example .env) :
 #   GEDEON_IMAGE     image à utiliser (par défaut : l'image publiée de cette version,
 #                    ghcr.io/amigne/gedeon:X.Y.Z ; image construite depuis les sources :
-#                    voir « Construire l'image » dans docs/exploitation.md)
+#                    voir « Construire l'image » dans docs/users/fr/exploitation.md)
 #   GEDEON_PORT      adresse et port d'écoute sur l'hôte (par défaut : 127.0.0.1:8080,
 #                    accessible seulement par un reverse proxy local qui fournit HTTPS ;
-#                    voir docs/installation.md avant d'exposer directement le port)
+#                    voir docs/users/fr/installation.md avant d'exposer directement le port)
 #   GEDEON_DATA_DIR  dossier des documents sur l'hôte (par défaut : ./data)
 #   GEDEON_INBOX_DIR dossiers surveillés (scanner…) sur l'hôte (par défaut : ./inbox)
 #   GEDEON_BACKUP_DIR archives de sauvegarde sur l'hôte (par défaut : ./backups)
 #   GEDEON_BACKUP_RECIPIENTS clés publiques age (age1pq1… ou age1…, séparées par des virgules) ;
-#                    sans clé, aucune sauvegarde (voir docs/sauvegarde.md)
+#                    sans clé, aucune sauvegarde (voir docs/users/fr/sauvegarde.md)
 #   GEDEON_BACKUP_TIME heure de la sauvegarde quotidienne (par défaut : 03:00)
 #   TZ               fuseau horaire (par défaut : UTC, ex. Europe/Zurich)
 #   GEDEON_UID/GID   propriétaire des fichiers sur l'hôte (par défaut : 1000)
 #   GEDEON_APP_MEM_LIMIT    mémoire maximale du serveur web (par défaut : 1g)
 #   GEDEON_WORKER_MEM_LIMIT mémoire maximale du worker, OCR compris (par défaut : 4g)
-#                    voir docs/exploitation.md, « Limites de mémoire »
+#                    voir docs/users/fr/exploitation.md, « Limites de mémoire »
 #
 # Premier administrateur :
 #   docker compose run --rm app user create --role admin <identifiant>
@@ -29,7 +29,7 @@ name: gedeon
 
 x-gedeon: &gedeon
   # Relevée à chaque version (vérifié par .github/workflows/release.yml).
-  image: ${GEDEON_IMAGE:-ghcr.io/amigne/gedeon:0.0.7}
+  image: ${GEDEON_IMAGE:-ghcr.io/amigne/gedeon:0.0.8}
   # Les fichiers créés dans GEDEON_DATA_DIR appartiennent à cet utilisateur de l'hôte.
   user: "${GEDEON_UID:-1000}:${GEDEON_GID:-1000}"
   environment:
@@ -81,6 +81,8 @@ services:
     # Plafond de mémoire : un dépassement tue le serveur web (redémarré aussitôt) au
     # lieu de laisser l'OOM-killer de l'hôte choisir, PostgreSQL compris.
     mem_limit: ${GEDEON_APP_MEM_LIMIT:-1g}
+    # The web server waits up to 25 s for the changes in progress.
+    stop_grace_period: 30s
     volumes:
       - ${GEDEON_DATA_DIR:-./data}:/data
       - ${GEDEON_INBOX_DIR:-./inbox}:/inbox

@@ -79,7 +79,7 @@ Les principes de travail de la V1 restent valables : voir [plan-v1.md](plan-v1.m
   - un réglage pour revenir au plein texte seul ;
   - les extraits surlignés restent ceux du plein texte.
 - La similarité entre documents alimente les suggestions de classement de la V1 (F-13).
-- Décisions de l'utilisateur : poids téléchargés depuis `onnx-community/voyage-4-nano-ONNX` à une révision figée et vérifiés par SHA-256, rien n'est publié par le projet ; modèle permanent dans le worker, à la demande dans le serveur web (libéré après 10 minutes), basse priorité, désactivé par défaut. Détails : [exploitation](exploitation.md#recherche-par-le-sens).
+- Décisions de l'utilisateur : poids téléchargés depuis `onnx-community/voyage-4-nano-ONNX` à une révision figée et vérifiés par SHA-256, rien n'est publié par le projet ; modèle permanent dans le worker, à la demande dans le serveur web (libéré après 10 minutes), basse priorité, désactivé par défaut. Détails : [exploitation](users/fr/recherche-par-le-sens.md).
 
 ### V2.4 — Classification assistée par IA
 
@@ -93,7 +93,7 @@ Les principes de travail de la V1 restent valables : voir [plan-v1.md](plan-v1.m
   - Les propositions passent par l'écran de revue. Les règles de la V1 priment ; l'IA complète.
 - Suivi : nombre d'appels, tokens et coût estimé par mois, dans **Paramètres**.
 - Tests : fournisseur simulé, réponses malformées, refus, quota dépassé, panne.
-- Réalisé : Anthropic seul (Mistral, OpenAI, compatible OpenAI prévus derrière la même interface), Claude Haiku 5.5 en effort `low`, réponse structurée validée strictement, catalogue mis en cache, plafond jamais dépassé par réservation du coût maximal. Détails : [exploitation](exploitation.md#classification-par-lia).
+- Réalisé : Anthropic seul (Mistral, OpenAI, compatible OpenAI prévus derrière la même interface), Claude Haiku 5.5 en effort `low`, réponse structurée validée strictement, catalogue mis en cache, plafond jamais dépassé par réservation du coût maximal. Détails : [exploitation](users/fr/ia-exploitation.md#classification-par-lia).
 
 ### V2.5 — Relecture par IA et reprise du fonds migré
 
@@ -108,7 +108,7 @@ Les principes de travail de la V1 restent valables : voir [plan-v1.md](plan-v1.m
   - Lots de taille limitée, suivi et reprise après interruption.
   - Les résultats sont lus par identifiant de requête, car ils arrivent dans un ordre quelconque.
   - Les écarts avec le classement existant alimentent l'écran de revue.
-- Réalisé : détection par heuristique sur le texte (pas de TSV Tesseract ni de prétraitement OCRmyPDF, reportés), relecture en un appel (texte des pages et proposition), texte relu validé page par page et réversible ; reprise par lots de 100 enchaînés avec réservation du coût, reprise après redémarrage, annulation, documents migrés marqués « écart avec l'IA » sans modification. Détails : [exploitation](exploitation.md#relecture-des-pages-par-lia) et [reprise](exploitation.md#reprise-du-fonds-migré-par-lia).
+- Réalisé : détection par heuristique sur le texte (pas de TSV Tesseract ni de prétraitement OCRmyPDF, reportés), relecture en un appel (texte des pages et proposition), texte relu validé page par page et réversible ; reprise par lots de 100 enchaînés avec réservation du coût, reprise après redémarrage, annulation, documents migrés marqués « écart avec l'IA » sans modification. Détails : [exploitation](users/fr/ia-exploitation.md#relecture-des-pages-par-lia) et [reprise](users/fr/ia-exploitation.md#reproposer-par-lots).
 
 ### V2.6 — Release V2
 

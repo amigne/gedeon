@@ -51,6 +51,7 @@ async fn new_document_from(
             allow_duplicates: true,
             priority: jobs::PRIORITY_INTERACTIVE,
             title_source: Some(title_source),
+            arrival: None,
         },
     )
     .await?;
@@ -324,6 +325,11 @@ pub async fn merge(
     target: Uuid,
     sources: &[Uuid],
 ) -> Result<documents::Detail> {
+    if sources.len() > MAX_BULK {
+        return Err(Error::Validation(format!(
+            "fusion : {MAX_BULK} documents au plus"
+        )));
+    }
     let mut seen = Vec::new();
     for s in sources {
         if *s == target || seen.contains(s) {
@@ -556,6 +562,7 @@ pub async fn bulk_update(
             "sélection : 1 à {MAX_BULK} documents"
         )));
     }
+    documents::check_tag_count(&[&req.add_tag_ids, &req.remove_tag_ids])?;
     let mut out = BulkResult::default();
     let mut updated = Vec::with_capacity(req.ids.len());
     for id in &req.ids {

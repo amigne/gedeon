@@ -14,7 +14,7 @@ Le texte lu se déplie en bas de la fiche :
 
 ![Texte extrait d'un document](../images/fr/texte-extrait.png)
 
-Si des pages semblent mal lues, la fiche et la liste affichent « lecture douteuse ». Une page peut alors être [relue par l'IA](ia.md#faire-relire-une-page-mal-lue).
+Si des pages semblent mal lues, la fiche affiche « lecture douteuse ». Dans la liste, le filtre **Lecture douteuse** (**Plus de filtres**) retrouve ces documents. Une page peut alors être [relue par l'IA](ia.md#faire-relire-une-page-mal-lue).
 
 Si le traitement échoue, la fiche en donne la raison. **Relancer le traitement** recommence.
 

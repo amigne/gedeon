@@ -49,6 +49,7 @@ export const saved = new SavedState();
 
 /** Paramètres de liste normalisés (sans pagination), pour comparer et enregistrer. */
 export function listQuery(params: { entries(): IterableIterator<[string, string]> }): string {
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local, never read again after the return
 	const p = new URLSearchParams();
 	for (const [k, v] of [...params.entries()].sort(([a], [b]) => a.localeCompare(b))) {
 		if (v !== '' && k !== 'offset' && k !== 'done') p.append(k, v);

@@ -1,0 +1,11 @@
+# Lint rules for the Python scripts (scripts/, e2e/, tools/), run by scripts/lint.sh.
+line-length = 125
+target-version = "py312"
+
+[lint]
+# pycodestyle, Pyflakes, isort, pyupgrade, bugbear, simplify, bandit.
+select = ["E", "W", "F", "I", "UP", "B", "SIM", "S"]
+
+[lint.per-file-ignores]
+# Random noise drawn on fictitious pages, from a fixed seed.
+"scripts/essai-reel-pages.py" = ["S311"]

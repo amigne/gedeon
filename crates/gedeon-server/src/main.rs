@@ -8,9 +8,9 @@ mod busy;
 mod cli;
 mod error;
 mod frontend;
+mod requests;
 mod routes;
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -282,17 +282,13 @@ async fn serve(config: Config, pool: sqlx::PgPool) -> anyhow::Result<()> {
         .init()
         .await
         .with_context(|| format!("dossier de données {}", config.storage.data_dir.display()))?;
+    let requests = state.requests.clone();
     let router = app::router(state, frontend, &config.server);
     let listener = tokio::net::TcpListener::bind(config.server.bind)
         .await
         .with_context(|| format!("écoute sur {}", config.server.bind))?;
     tracing::info!(adresse = %config.server.bind, "serveur démarré");
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    requests::serve(listener, router, requests, shutdown_signal()).await?;
     tracing::info!("serveur arrêté");
     Ok(())
 }
@@ -626,7 +622,7 @@ async fn maintain(
     }
 }
 
-/// Attend Ctrl+C ou SIGTERM (arrêt du conteneur).
+/// Waits for Ctrl+C or SIGTERM (the container stops).
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;

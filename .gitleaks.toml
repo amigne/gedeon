@@ -1,0 +1,7 @@
+# Secret detection (scripts/secrets.sh): the default rules of Gitleaks.
+#
+# Accepted false positives go here, each with its reason: an [[allowlists]] entry as narrow as
+# possible (a rule and a path, or the exact value of an example). There is none today: the test
+# data are not mistaken for secrets.
+[extend]
+useDefault = true

@@ -15,7 +15,7 @@ COPY frontend/ ./
 RUN pnpm run build
 
 # --- Backend ------------------------------------------------------------------
-FROM rust:1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS backend
+FROM rust:1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS backend
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
@@ -26,7 +26,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && cp target/release/gedeon target/release/gedeon-migrate-mayan /usr/local/bin/
 
 # --- Image finale -------------------------------------------------------------
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 # util-linux (essentiel, déjà présent) : `prlimit` borne la mémoire et le temps de calcul
 # des outils d'OCR ; nommé ici pour que la dépendance reste visible.
 RUN apt-get update \
@@ -43,7 +43,8 @@ COPY --from=frontend /front/build /usr/share/gedeon/frontend
 ENV GEDEON_SERVER__FRONTEND_DIR=/usr/share/gedeon/frontend \
     GEDEON_STORAGE__DATA_DIR=/data
 
-USER gedeon
+# User gedeon, by number: the host can check that it is not root without reading the image.
+USER 10001
 EXPOSE 8080
 VOLUME ["/data"]
 ENTRYPOINT ["/usr/bin/tini", "--", "gedeon"]

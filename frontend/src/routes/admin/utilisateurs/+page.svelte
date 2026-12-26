@@ -36,19 +36,24 @@
 		}
 	}
 
-	async function act(promise: Promise<unknown>, text: string) {
+	async function act(promise: Promise<unknown>, text: string): Promise<boolean> {
 		error = '';
 		try {
 			await promise;
 			notice = text;
 			load();
+			return true;
 		} catch (e) {
 			fail(e);
+			return false;
 		}
 	}
 
-	function setRole(u: User, role: Role) {
-		act(api.patch(`/users/${u.id}`, { role }), m.users_role_changed({ name: u.display_name }));
+	async function setRole(u: User, select: HTMLSelectElement) {
+		const role = select.value as Role;
+		const done = await act(api.patch(`/users/${u.id}`, { role }), m.users_role_changed({ name: u.display_name }));
+		// Refused: the list shows the actual role again.
+		if (!done) select.value = u.role;
 	}
 
 	function toggleDisabled(u: User) {
@@ -137,7 +142,7 @@
 					<td>
 						<select
 							value={u.role}
-							onchange={(e) => setRole(u, (e.currentTarget as HTMLSelectElement).value as Role)}
+							onchange={(e) => setRole(u, e.currentTarget)}
 							aria-label={m.users_role()}
 						>
 							{#each Object.entries(roleLabels) as [value, label] (value)}

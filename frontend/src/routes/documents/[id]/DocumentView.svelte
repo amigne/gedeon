@@ -62,7 +62,13 @@
 	async function goNext(skipCurrent: boolean) {
 		if (!mode) return;
 		if (skipCurrent) queue.skip(mode, id);
-		const r = await queue.next(mode, id);
+		let r: Awaited<ReturnType<typeof queue.next>>;
+		try {
+			r = await queue.next(mode, id);
+		} catch (e) {
+			error = m.doc_next_failed({ reason: errorMessage(e) });
+			return;
+		}
 		if (!alive) return;
 		if (r.id) goto(queue.queueUrl(mode, r.id));
 		else goto(`/documents${query({ status: mode, done: mode })}`);
@@ -245,7 +251,10 @@
 	}
 
 	// Pendant le traitement, la fiche se met à jour ; les saisies en cours ne sont pas écrasées.
+	// `attempt`: the next check is scheduled even if this one failed or changed nothing.
+	let attempt = $state(0);
 	$effect(() => {
+		void attempt;
 		if (doc?.processing !== 'pending') return;
 		const t = setTimeout(async () => {
 			try {
@@ -253,8 +262,9 @@
 				if (d.processing !== 'pending' && dirty) notice = m.doc_processing_done();
 				refresh(d);
 			} catch {
-				/* nouvel essai au prochain passage */
+				/* tried again below */
 			}
+			attempt++;
 		}, 3000);
 		return () => clearTimeout(t);
 	});
@@ -377,6 +387,7 @@
 
 	// --- Origine (références externes) ---
 	function originGroups(refs: { system: string; external_id: string }[] | undefined): [string, string[]][] {
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local, never read again after the return
 		const bySystem = new Map<string, string[]>();
 		for (const r of refs ?? []) bySystem.set(r.system, [...(bySystem.get(r.system) ?? []), r.external_id]);
 		return [...bySystem];
@@ -400,8 +411,9 @@
 			notice = dirty ? m.doc_ai_received_dirty() : m.doc_ai_received({ cost: formatDollars(r.cost_micros, 4) });
 			refresh(d);
 		} catch (e) {
+			// The reload clears the message: shown afterwards.
+			await load();
 			error = errorMessage(e);
-			load();
 		} finally {
 			aiBusy = false;
 		}
@@ -422,7 +434,21 @@
 	let canSplit = $derived(
 		!!doc && doc.files.length === 1 && doc.files[0].mime_type === 'application/pdf' && (doc.files[0].page_count ?? 0) > 1
 	);
+	/** The parts take the saved values: unsaved input is saved first, if the user agrees. */
+	async function openSplit(cuts: number[]) {
+		if (dirty) {
+			const ok = await ask({
+				title: m.doc_split_unsaved_title(),
+				message: m.doc_split_unsaved_message(),
+				confirmLabel: m.doc_split_save()
+			});
+			if (!ok || !(await save()) || dirty) return;
+		}
+		splitCuts = cuts;
+		splitting = true;
+	}
 	function splitDone(r: SplitResult) {
+		if (!alive) return;
 		splitting = false;
 		if (r.documents[0]) goto(mode ? queue.queueUrl(mode, r.documents[0]) : `/documents/${r.documents[0]}`);
 	}
@@ -605,7 +631,7 @@
 		if (!ok) return;
 		try {
 			await api.delete(`/documents/${id}/purge`);
-			goto('/documents?trash=true');
+			if (alive) goto('/documents?trash=true');
 		} catch (e) {
 			error = errorMessage(e);
 		}
@@ -708,7 +734,6 @@
 			documentId={id}
 			fileId={doc.files[0].id}
 			pages={doc.files[0].page_count ?? 0}
-			title={doc.title}
 			initialCuts={splitCuts}
 			ondone={splitDone}
 			oncancel={() => (splitting = false)}
@@ -790,10 +815,8 @@
 					<span>{m.doc_split_proposed({ pages: doc.split_after.join(', ') })}</span>
 					<button
 						class="secondary small"
-						onclick={() => {
-							splitCuts = doc?.split_after ?? [];
-							splitting = true;
-						}}>{m.doc_view_split()}</button
+						disabled={saving}
+						onclick={() => openSplit(doc?.split_after ?? [])}>{m.doc_view_split()}</button
 					>
 				</div>
 			{/if}
@@ -1103,11 +1126,8 @@
 					{#if canSplit}
 						<button
 							class="secondary small"
-							onclick={() => {
-								splitCuts = [];
-								splitting = true;
-							}}
-							disabled={doc.processing === 'pending'}>{m.doc_split()}</button
+							onclick={() => openSplit([])}
+							disabled={saving || doc.processing === 'pending'}>{m.doc_split()}</button
 						>
 					{/if}
 					<input bind:this={fileInput} type="file" multiple hidden onchange={(e) => addFiles(e.currentTarget.files)} />

@@ -6,6 +6,7 @@
 // 2. Code : aucune chaîne qui ressemble à du texte (majuscule initiale, accent, espace
 //    typographique). Exception ponctuelle : commentaire `texte-ok` sur la ligne.
 // 3. Catalogues : mêmes clés, mêmes paramètres et aucune clé inutilisée.
+// 4. Audit log: every action recorded by the server has a label.
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse } from 'svelte/compiler';
@@ -111,6 +112,20 @@ for (const k of new Set([...Object.keys(fr), ...Object.keys(en)])) {
 		if (empty(en[k])) at('en', 'est vide');
 	}
 	if (!new RegExp(`\\bm\\.${k}\\b`).test(allCode)) at('fr', "n'est pas utilisée");
+}
+
+// Every action recorded in the audit log has a label. The actions are the string literals of the
+// server that look like one; file and header names in the tests look alike.
+const crates = join(root, '../crates');
+const labelled = readFileSync(join(src, 'lib/auditLabels.ts'), 'utf8');
+const families = [...new Set([...labelled.matchAll(/'([a-z]+)\.[a-z_]+'/g)].map((x) => x[1]))].join('|');
+const NOT_ACTIONS = /\.(pdf|txt|png|jpg|json|html|mailfrom)$/;
+for (const entry of readdirSync(crates, { recursive: true, withFileTypes: true })) {
+	if (!entry.isFile() || !entry.name.endsWith('.rs') || entry.name === 'api_tests.rs') continue;
+	const code = readFileSync(join(entry.parentPath, entry.name), 'utf8');
+	for (const [, action] of code.matchAll(new RegExp(`"((?:${families})\\.[a-z_]+)"`, 'g')))
+		if (!NOT_ACTIONS.test(action) && !labelled.includes(`'${action}'`))
+			problems.push(`src/lib/auditLabels.ts : « ${action} » (${entry.name}) manque`);
 }
 
 if (problems.length) {

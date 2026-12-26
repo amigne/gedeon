@@ -97,7 +97,7 @@ export function textPdf(lines: string[], drawing: string[] = []): Buffer {
 
 /** Identifiant unique pour isoler les données d'un scénario. */
 export function unique(prefix: string): string {
-	return `${prefix}${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+	return `${prefix}${Date.now().toString(36)}${crypto.randomUUID().slice(0, 6)}`;
 }
 
 /**

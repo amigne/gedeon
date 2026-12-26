@@ -318,6 +318,7 @@
 	let tagMerge = $state('');
 	let tagFilter = $state('');
 	let tagGroups = $derived.by(() => {
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local, never read again after the return
 		const groups = new Map<string, Tag[]>();
 		const f = tagFilter.trim().toLowerCase();
 		for (const t of catalog.tags) {

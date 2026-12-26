@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
@@ -16,6 +17,8 @@
 	} from '#lib';
 
 	let id = $derived(page.params.id as string);
+	let alive = true;
+	onDestroy(() => (alive = false));
 	let emailOpen = $state(false);
 	let canWrite = $derived(session.user?.role !== 'reader');
 	let folder = $state<FolderDetail | null>(null);
@@ -28,7 +31,6 @@
 	async function load() {
 		try {
 			folder = await api.get<FolderDetail>(`/folders/${id}`);
-			form = { title: folder.title, folder_date: folder.folder_date ?? '', notes: folder.notes };
 		} catch (e) {
 			error = errorMessage(e);
 		}
@@ -39,8 +41,16 @@
 	});
 	$effect(() => {
 		void id;
+		editing = false;
 		load();
 	});
+
+	/** The form is filled when it opens only: a reload keeps the input in progress. */
+	function edit() {
+		if (!folder) return;
+		form = { title: folder.title, folder_date: folder.folder_date ?? '', notes: folder.notes };
+		editing = true;
+	}
 
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
@@ -75,7 +85,7 @@
 		if (!ok) return;
 		try {
 			await api.delete(`/folders/${id}`);
-			goto('/dossiers');
+			if (alive) goto('/dossiers');
 		} catch (e) {
 			error = errorMessage(e);
 		}
@@ -108,7 +118,7 @@
 			<h1>{folder.title}</h1>
 			{#if canWrite}
 				<div class="row">
-					<button class="secondary" onclick={() => (editing = true)}>{m.common_edit()}</button>
+					<button class="secondary" onclick={edit}>{m.common_edit()}</button>
 					<button class="danger" onclick={remove}>{m.common_delete()}</button>
 				</div>
 			{/if}

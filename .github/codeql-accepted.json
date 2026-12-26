@@ -1,0 +1,90 @@
+[
+  {
+    "rule": "rust/hard-coded-cryptographic-value",
+    "path": "crates/gedeon-server/src/api_tests.rs",
+    "reason": "Test code: keys and passwords of temporary databases."
+  },
+  {
+    "rule": "rust/unsafe-deserialization",
+    "path": "crates/gedeon-server/src/api_tests.rs",
+    "reason": "Test code: answers of the server under test."
+  },
+  {
+    "rule": "rust/hard-coded-cryptographic-value",
+    "path": "crates/gedeon-server/src/app.rs",
+    "count": 3,
+    "reason": "Test module: key of the test state."
+  },
+  {
+    "rule": "rust/hard-coded-cryptographic-value",
+    "path": "crates/gedeon-core/src/crypto.rs",
+    "count": 6,
+    "reason": "Test module: keys and texts of the encryption tests."
+  },
+  {
+    "rule": "rust/hard-coded-cryptographic-value",
+    "path": "crates/gedeon-core/src/ai/anthropic.rs",
+    "count": 1,
+    "reason": "Test module: fictitious API key."
+  },
+  {
+    "rule": "rust/hard-coded-cryptographic-value",
+    "path": "crates/gedeon-core/src/password.rs",
+    "count": 8,
+    "reason": "Test module, and the dummy hash checked when an account does not exist, so that the time to answer does not reveal it."
+  },
+  {
+    "rule": "rust/path-injection",
+    "path": "crates/gedeon-core/src/storage.rs",
+    "count": 6,
+    "reason": "The paths are built from UUIDs and page numbers, already parsed, or go through `document_dir` and `file_path`, which refuse any path that leaves the root."
+  },
+  {
+    "rule": "rust/path-injection",
+    "path": "crates/gedeon-server/src/routes/documents.rs",
+    "count": 3,
+    "reason": "Thumbnails: the paths are built from the UUID of a file found in the database and a page number."
+  },
+  {
+    "rule": "rust/unsafe-deserialization",
+    "path": "crates/gedeon-core/src/sources.rs",
+    "count": 2,
+    "reason": "JSON read into plain structures, whose fields are checked just after."
+  },
+  {
+    "rule": "rust/cleartext-logging",
+    "path": "crates/gedeon-server/src/cli.rs",
+    "count": 7,
+    "reason": "Output of the command line, not a log: user names, and the private backup key that `keygen` is asked to print."
+  },
+  {
+    "rule": "rust/uncontrolled-allocation-size",
+    "path": "crates/gedeon-core/src/organize.rs",
+    "count": 1,
+    "reason": "The number of documents is limited just before (`MAX_BULK`)."
+  },
+  {
+    "rule": "rust/uncontrolled-allocation-size",
+    "path": "crates/gedeon-server/src/routes/mail.rs",
+    "count": 1,
+    "reason": "As long as a list already in memory, limited by the size of the request."
+  },
+  {
+    "rule": "py/polynomial-redos",
+    "path": "e2e/fake-ai.py",
+    "count": 1,
+    "reason": "Test server, which only reads the texts of the tests."
+  },
+  {
+    "rule": "py/insecure-protocol",
+    "path": "e2e/fake-smtp.py",
+    "count": 1,
+    "reason": "Test server on the loopback interface."
+  },
+  {
+    "rule": "js/regex/missing-regexp-anchor",
+    "path": "e2e/tests/parcours.spec.ts",
+    "count": 1,
+    "reason": "Test that checks a displayed link; nothing is authorized by it."
+  }
+]

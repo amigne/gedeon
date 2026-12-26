@@ -25,6 +25,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::auth::LoginLimiter;
 use crate::frontend::{self, Frontend};
+use crate::requests::{REQUEST_TIMEOUT, Requests, to_completion};
 use crate::routes;
 
 #[derive(Clone)]
@@ -55,6 +56,8 @@ pub struct AppState {
     pub busy: crate::busy::Busy,
     /// Envois d'e-mails simultanés, tous comptes confondus (pièces jointes en mémoire).
     pub mail_slots: Arc<tokio::sync::Semaphore>,
+    /// Changes in progress, waited for when the server stops.
+    pub requests: Requests,
 }
 
 impl AppState {
@@ -75,6 +78,7 @@ impl AppState {
             render_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             busy: crate::busy::Busy::default(),
             mail_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            requests: Requests::default(),
             backup: Arc::new(config.backup.clone()),
             mailer: Mailer::new(config.security.secret_box()?, config.smtp.ca_file.clone()),
             ai: gedeon_core::ai::Ai::new(config.security.secret_box()?, &config.ai)?,
@@ -111,7 +115,10 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         .merge(routes::ai::router())
         .merge(routes::deadlines::router())
         .fallback(api_not_found)
-        .layer(axum::middleware::from_fn(to_completion))
+        .layer(axum::middleware::from_fn_with_state(
+            state.requests.clone(),
+            to_completion,
+        ))
         // Les réponses de l'API contiennent des données personnelles : jamais en cache.
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
@@ -152,7 +159,7 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
     ))
     .layer(TimeoutLayer::with_status_code(
         StatusCode::REQUEST_TIMEOUT,
-        Duration::from_secs(300),
+        REQUEST_TIMEOUT,
     ))
     .layer(security_header(header::CONTENT_SECURITY_POLICY, &csp))
     .layer(security_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
@@ -167,29 +174,6 @@ pub fn router(state: AppState, frontend: Option<Frontend>, config: &ServerConfig
         "same-origin",
     ))
     .layer(TraceLayer::new_for_http())
-}
-
-/// Mène à son terme une requête de modification, même si le client coupe la connexion ou
-/// si le délai de réponse est dépassé : un e-mail parti est toujours journalisé et compté,
-/// un dossier de travail toujours supprimé (issues #143 et #144). Une lecture, elle, peut
-/// être abandonnée.
-async fn to_completion(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    use axum::http::Method;
-    use axum::response::IntoResponse;
-    use tracing::Instrument;
-    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
-        return next.run(req).await;
-    }
-    match tokio::spawn(next.run(req).in_current_span()).await {
-        Ok(res) => res,
-        Err(e) => {
-            tracing::error!(erreur = %e, "requête interrompue");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
 }
 
 fn security_header(name: HeaderName, value: &str) -> SetResponseHeaderLayer<HeaderValue> {
@@ -248,6 +232,7 @@ pub mod tests {
             render_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             busy: crate::busy::Busy::default(),
             mail_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            requests: Requests::default(),
             backup: Arc::new(Default::default()),
             mailer: Mailer::new(SecretBox::from_bytes([7; 32]), None),
             semantic: None,
@@ -277,34 +262,6 @@ pub mod tests {
         app.oneshot(Request::get(path).body(Body::empty()).unwrap())
             .await
             .unwrap()
-    }
-
-    /// Client parti : une modification va jusqu'au bout, une lecture s'arrête (#144).
-    #[tokio::test]
-    async fn modification_menee_a_son_terme() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tower::ServiceExt;
-        let done = Arc::new(AtomicUsize::new(0));
-        let d = done.clone();
-        let slow = move || async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            d.fetch_add(1, Ordering::SeqCst);
-        };
-        let app = Router::new()
-            .route("/", get(slow.clone()).post(slow))
-            .layer(axum::middleware::from_fn(to_completion));
-        for method in ["GET", "POST"] {
-            let req = axum::http::Request::builder()
-                .method(method)
-                .uri("/")
-                .body(axum::body::Body::empty())
-                .unwrap();
-            let cut =
-                tokio::time::timeout(Duration::from_millis(20), app.clone().oneshot(req)).await;
-            assert!(cut.is_err());
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(done.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -25,7 +25,7 @@ Sur la fiche du document, la section **Échéances** permet d'agir.
 ![Échéance sur la fiche d'un document](../images/fr/echeances-fiche.png)
 
 - **Marquer traitée** la retire des listes et des rappels. **Rouvrir** la rétablit.
-- **Reporter…** fixe une nouvelle date de rappel, sans changer celle du document. **Annuler le report** revient à la date d'origine.
+- **Reporter…** fixe une nouvelle date d'échéance, sans changer celle inscrite sur le document. Le rappel suit la nouvelle date, avec la même avance. **Annuler le report** revient à la date d'origine.
 
 ## Recevoir les rappels
 

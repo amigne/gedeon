@@ -13,7 +13,7 @@
 ## Getting help
 
 1. Ask your instance's administrator about a locked account, a setting or a lost document.
-2. The [troubleshooting section](../../exploitation.md#dépannage) of the operations documentation (in French) covers server problems.
+2. The [troubleshooting section](exploitation.md#troubleshooting) of the operations guide covers server problems.
 3. Report a defect or suggest an idea in the [project's issues](https://github.com/amigne/gedeon/issues). They are public: include no documents or personal data, and give the version shown in the footer.
 
 ## Vocabulary

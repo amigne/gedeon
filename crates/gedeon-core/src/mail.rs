@@ -244,6 +244,11 @@ pub fn parse_recipients(raw: &[String]) -> Result<Vec<Address>> {
                 .iter()
                 .any(|o| AsRef::<str>::as_ref(o).eq_ignore_ascii_case(a.as_ref()))
             {
+                if out.len() == MAX_RECIPIENTS {
+                    return Err(Error::Validation(format!(
+                        "{MAX_RECIPIENTS} destinataires au plus"
+                    )));
+                }
                 out.push(a);
             }
         }
@@ -252,11 +257,6 @@ pub fn parse_recipients(raw: &[String]) -> Result<Vec<Address>> {
         return Err(Error::Validation(
             "indiquez au moins un destinataire".into(),
         ));
-    }
-    if out.len() > MAX_RECIPIENTS {
-        return Err(Error::Validation(format!(
-            "{MAX_RECIPIENTS} destinataires au plus"
-        )));
     }
     Ok(out)
 }
@@ -530,6 +530,12 @@ mod tests {
         assert!(parse_recipients(&[]).is_err());
         let many: Vec<String> = (0..11).map(|i| format!("u{i}@example.org")).collect();
         assert!(parse_recipients(&many).is_err());
+        let ten: Vec<String> = (0..MAX_RECIPIENTS)
+            .map(|i| format!("a{i}@example.org"))
+            .collect();
+        assert_eq!(parse_recipients(&ten).unwrap().len(), MAX_RECIPIENTS);
+        let twice = [ten.clone(), ten].concat();
+        assert_eq!(parse_recipients(&twice).unwrap().len(), MAX_RECIPIENTS);
     }
 
     #[test]

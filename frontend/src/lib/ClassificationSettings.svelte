@@ -167,7 +167,8 @@
 		if (!ok) return;
 		error = '';
 		try {
-			fill(await api.post<Settings>('/settings/classification/resume', {}));
+			// Only the suspension changes: the settings being edited stay in the form.
+			data = await api.post<Settings>('/settings/classification/resume', {});
 			notice = m.classif_resumed();
 			loadStats();
 		} catch (e) {

@@ -4,6 +4,60 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
+## [0.0.8] - 2026-12-26
+
+From this version on, this changelog is written in English.
+
+### Upgrade notes
+
+- No database change since 0.0.7.
+- The administration guides have moved to the user guide, in French and in English:
+  `docs/users/fr/` and `docs/users/en/`. They are also published in the wiki.
+- IMAP mailbox with "delete after import": a message with a part that could not be imported
+  stays in the mailbox and is reported, where that part used to be ignored.
+
+### Added
+
+- Tutorial with screenshots, in French and in English (issue #295).
+- Installation, operations, backup and Mayan migration guides in English (issue #296).
+- Audit log: every action has a readable label (issue #185).
+
+### Fixed
+
+- IMAP mailbox: a named inline part of an unexpected type is imported according to its actual
+  content; a part left out is reported (issue #174).
+- IMAP mailbox: a text file named only by `Content-Disposition` is treated as an attachment,
+  not as the text of the message (issue #233).
+- IMAP mailbox: the attachments of a message stay grouped when the import is retried after an
+  error (issue #202).
+- Sources: the tags and notes of a source are saved together with the document, so an error
+  just after the import no longer loses them (issue #203).
+- Upload: files with the same name no longer make the page lose the report of the upload
+  (issue #183).
+- Splitting a document offers to save the changes in progress instead of losing them
+  (issue #217).
+- Document page and list: the end of an action no longer changes the page after the user has
+  left (issue #218).
+- Document page: the error of a refused AI suggestion stays displayed (issue #219), and the
+  processing is still tracked after a network error (issue #221).
+- Continuous filing: a message is shown when the next document cannot be fetched (issue #220).
+- Confirmation dialogs close when the page changes (issue #222).
+- Folder: removing a document no longer clears the input in progress (issue #223).
+- Filing settings: "Resume" keeps the settings that are not saved yet (issue #224).
+- My account, audit log and users: errors are shown, and the list keeps the actual role after a
+  refused change (issues #225, #226, #227).
+- User guide: where doubtful reading is shown, and what postponing a deadline does (issues #186,
+  #187).
+
+### Development
+
+- Development rules in `AGENTS.md`; the version is held by `VERSION` and checked in CI (issues
+  #287, #288, #323).
+- CI: linting of the interface, scripts, Dockerfile and workflows (issue #290), CodeQL (issue
+  #291), secret detection (issue #292), scan of the image and of all dependencies, also every
+  week (issue #293), unit tests of the interface (issue #294), Dependabot for Cargo and npm
+  (issue #289).
+
 ## [0.0.7] - 2026-12-25
 
 ### Remarques de mise à jour
@@ -302,11 +356,11 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   version (`ghcr.io/amigne/gedeon:X.Y.Z`). Si vous construisiez avec
   `docker compose up -d --build`, construisez l'image à part (`docker build -t gedeon:local
   -f docker/Dockerfile .`) et indiquez `GEDEON_IMAGE=gedeon:local` dans `.env`
-  ([docs/exploitation.md](docs/exploitation.md#construire-limage)).
+  ([docs/exploitation.md](docs/users/fr/exploitation.md#construire-limage)).
 - L'image de la base est désormais fixée par sa version et son empreinte
   (`pgvector/pgvector:1.0.0-pg18-trixie@sha256:…`, la même image que celle de la 0.0.2).
   Récupérez le nouveau `compose.yaml` ; si vous fixez l'image de `db` vous-même, voir
-  [docs/exploitation.md](docs/exploitation.md#image-de-la-base-fixée-par-son-empreinte-mise-à-jour-de-pgvector).
+  [docs/exploitation.md](docs/users/fr/exploitation.md#image-de-la-base-fixée-par-son-empreinte-mise-à-jour-de-pgvector).
 - Deux migrations, instantanées. La seconde crée les **envois** et y convertit les
   dossiers créés par le découpage d'un scan : dossiers sans notes, d'au moins deux
   documents, tous issus d'un découpage, et absents des recherches enregistrées. Le titre
@@ -316,7 +370,7 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   (`classé` → `confirmé`, `à classer` et `à vérifier` → `non confirmé`), reconstitue les
   candidates à partir des valeurs, suggestions et propositions existantes, puis supprime
   les anciennes colonnes. Sauvegardez avant la mise à jour. Détails :
-  [docs/exploitation.md](docs/exploitation.md#passage-au-modèle-des-candidats-migration-irréversible).
+  [docs/exploitation.md](docs/users/fr/classement-automatique.md#passage-au-modèle-des-candidats-migration-irréversible).
 - Le créancier d'une QR-facture n'est plus reconnu « contenu dans » un nom : seul un nom
   ou un alias identique (sans accents, casse ni espaces) correspond ; sinon le
   correspondant est créé. Ajoutez des alias si besoin.
@@ -325,7 +379,7 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   cookie, `__Host-gedeon_device`, valable un an. Une activation de la double
   authentification commencée avant la mise à jour est à recommencer. Derrière un reverse
   proxy, vérifiez qu'il écrase ou complète l'en-tête `X-Forwarded-For` (voir
-  [docs/installation.md](docs/installation.md)).
+  [docs/installation.md](docs/users/fr/installation.md)).
 - **Fichiers texte** : une migration instantanée ajoute la colonne `charset` à
   `document_files`. Un fichier texte qui contient un caractère de contrôle (séquences
   d'échappement d'un journal coloré, par exemple) au-delà de ses 8 premiers Kio, ou
@@ -339,7 +393,7 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   ignoré avec son motif dans le rapport de la source. Si un expéditeur légitime est
   refusé, décochez **Exiger un expéditeur authentifié** dans les réglages de la boîte
   (**Paramètres › Sources** ; réglage par boîte, activé par défaut, y compris pour les
-  boîtes existantes ; [docs/installation.md](docs/installation.md)). Modifier le serveur, le port ou
+  boîtes existantes ; [docs/installation.md](docs/users/fr/installation.md)). Modifier le serveur, le port ou
   l'identifiant d'une boîte IMAP demande désormais de ressaisir son mot de passe.
 - **Limites de mémoire** : récupérez le nouveau `compose.yaml`. Il plafonne la mémoire
   du serveur web à 1 Go et celle du worker à 4 Go (`mem_limit`), et le nombre de
@@ -348,7 +402,7 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   `GEDEON_APP_MEM_LIMIT` et `GEDEON_WORKER_MEM_LIMIT` dans `.env` (par exemple
   `GEDEON_WORKER_MEM_LIMIT=6g`), puis `docker compose up -d`. Gardez au moins 2,5 Go
   pour le worker, 400 Mo de plus avec la recherche par le sens. Détails :
-  [docs/exploitation.md](docs/exploitation.md#limites-de-mémoire-et-de-processus).
+  [docs/exploitation.md](docs/users/fr/exploitation.md#limites-de-mémoire-et-de-processus).
 - Les images de plus de 100 Mpx ne sont plus analysées : leur traitement échoue avec
   « image trop grande ». Réduisez leur résolution et déposez-les de nouveau.
 - **Secrets rechiffrés au premier démarrage** : une migration ajoute la table
@@ -365,7 +419,7 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   envoie désormais `Strict-Transport-Security: max-age=31536000`. Un navigateur qui a vu
   cet en-tête refusera HTTP pour ce nom d'hôte pendant un an : ne repassez pas une
   instance en HTTP sous le même nom. Un en-tête posé par votre reverse proxy reste
-  prioritaire. Détails : [docs/installation.md](docs/installation.md#5-https).
+  prioritaire. Détails : [docs/installation.md](docs/users/fr/installation.md#5-https).
 - **Boîtes IMAP** : une migration ajoute le réglage facultatif « serveur de confiance ».
   Renseignez-le pour chaque boîte (identifiant écrit par votre serveur de messagerie au
   début de l'en-tête `Authentication-Results`, par ex. `mx.example.ch`). Désormais, un
@@ -499,7 +553,7 @@ changements incompatibles : ils sont signalés dans les remarques de mise à jou
   conservé par fichier. Le HTML reste refusé. Les fichiers texte déjà stockés reçoivent
   leur rendu au prochain retraitement. Relancer `gedeon-migrate-mayan` importe les
   fichiers texte qui avaient échoué. Voir
-  [docs/exploitation.md](docs/exploitation.md#formats-acceptés).
+  [docs/exploitation.md](docs/users/fr/exploitation.md#formats-acceptés).
 - Mise à jour automatique de l'extension pgvector au démarrage (`ALTER EXTENSION vector
   UPDATE`) quand l'image de la base en apporte une version plus récente ; testée par
   `scripts/test-upgrade-db.sh` depuis pgvector 0.8.1.
@@ -772,7 +826,7 @@ Première version de la V2.
 
 ### Remarques de mise à jour
 
-Procédure complète : [mise à jour de la 0.0.1 vers la 0.0.2](docs/exploitation.md#mise-à-jour-de-la-001-vers-la-002).
+Procédure complète : [mise à jour de la 0.0.1 vers la 0.0.2](docs/users/fr/exploitation.md#mise-à-jour-de-la-001-vers-la-002).
 
 - **Sauvegardez avant** (`docker compose run --rm worker backup`), et copiez la
   sauvegarde hors du serveur : un retour à la 0.0.1 passe par sa restauration.
@@ -934,6 +988,6 @@ Première version publiée.
 
 ### Documentation
 
-- [Installation](docs/installation.md), [exploitation](docs/exploitation.md),
-  [sauvegarde](docs/sauvegarde.md), [migration depuis Mayan](docs/migration-mayan.md),
+- [Installation](docs/users/fr/installation.md), [exploitation](docs/users/fr/exploitation.md),
+  [sauvegarde](docs/users/fr/sauvegarde.md), [migration depuis Mayan](docs/users/fr/migration-mayan.md),
   [sécurité](SECURITY.md).
