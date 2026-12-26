@@ -8,7 +8,9 @@
 # Produit page1.jpg (ticket thermique pâli), page2.jpg (facture de travers, floue) et le texte
 # lu par Tesseract (page1.txt, page2.txt), qui sert de « texte précédent ».
 import random
+
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
 random.seed(7)
 mono = "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Regular.otf"
 sans = "/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf"
@@ -18,9 +20,9 @@ def page(lines, font, size, w, h, fg, bg):
     d = ImageDraw.Draw(img)
     f = ImageFont.truetype(font, size)
     y = 60
-    for l in lines:
-        # Impression thermique inégale : certaines lignes plus pâles.
-        d.text((50 + random.randint(-3, 3), y), l, fill=fg + random.randint(0, 50), font=f)
+    for line in lines:
+        # Uneven thermal printing: some lines are paler.
+        d.text((50 + random.randint(-3, 3), y), line, fill=fg + random.randint(0, 50), font=f)
         y += int(size * 1.45)
     return img
 

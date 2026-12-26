@@ -99,6 +99,41 @@ jobs:
       - run: python3 scripts/docs-users.py check
         working-directory: .
 
+  # Scripts, Dockerfile, workflows (tools pinned in tools/checks/compose.yaml), TypeScript and
+  # Svelte.
+  lint:
+    runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.DOCKERHUB_USERNAME != ''
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - run: ./scripts/lint.sh
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: ${{ !cancelled() }}
+        with:
+          package_json_file: frontend/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: ${{ !cancelled() }}
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: |
+            frontend/pnpm-lock.yaml
+            e2e/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile && pnpm run lint
+        if: ${{ !cancelled() }}
+        working-directory: frontend
+      - run: pnpm install --frozen-lockfile && pnpm run lint
+        if: ${{ !cancelled() }}
+        working-directory: e2e
+
   # Image Docker et tests de bout en bout dans un navigateur, sur cette image.
   e2e:
     runs-on: ubuntu-latest

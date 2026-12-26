@@ -51,11 +51,9 @@ def onnx_embed(path, tok, output=None):
         enc = tok(text, return_tensors="np")
         feeds = {"input_ids": enc["input_ids"].astype(np.int64),
                  "attention_mask": enc["attention_mask"].astype(np.int64)}
-        out = dict(zip(names, session.run(None, feeds)))
-        if output == "sentence":
-            v = out["sentence_embedding"][0]
-        else:
-            v = out["last_hidden_state"][0].mean(0)
+        out = dict(zip(names, session.run(None, feeds), strict=True))
+        sentence = output == "sentence"
+        v = out["sentence_embedding"][0] if sentence else out["last_hidden_state"][0].mean(0)
         vectors.append(v / np.linalg.norm(v))
     return np.stack(vectors)
 

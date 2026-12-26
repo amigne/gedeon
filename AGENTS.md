@@ -85,6 +85,7 @@ next one and report it.
 "All the tests" means unit, integration and end-to-end tests, linting, static analysis, security
 analysis, dependency analysis and secret detection. They must all pass, with no finding of
 critical, high or medium severity. The CI (`.github/workflows/ci.yml`) is the reference.
+An ignored lint rule is justified next to where it is ignored.
 
 The README explains how to start a development database. From the root of the repository:
 
@@ -99,6 +100,11 @@ DATABASE_URL=postgres://gedeon:dev@localhost:55432/gedeon cargo test --locked
 
 # Interface: texts, types, build
 (cd frontend && pnpm install --frozen-lockfile && pnpm run lint:texts && pnpm run check && pnpm run build)
+
+# Lint: shell and Python scripts, Dockerfile, workflows (needs Docker), then TypeScript, Svelte
+./scripts/lint.sh
+(cd frontend && pnpm run lint)
+(cd e2e && pnpm install --frozen-lockfile && pnpm run lint)
 
 # Known vulnerabilities in the dependencies
 cargo audit

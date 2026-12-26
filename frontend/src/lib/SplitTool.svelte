@@ -7,7 +7,6 @@
 		documentId,
 		fileId,
 		pages,
-		title,
 		initialCuts = [],
 		ondone,
 		oncancel
@@ -15,17 +14,13 @@
 		documentId: string;
 		fileId: string;
 		pages: number;
-		title: string;
 		/** Coupures proposées (par l'IA), modifiables. */
 		initialCuts?: number[];
 		ondone: (r: SplitResult) => void;
 		oncancel: () => void;
 	} = $props();
 
-	let cuts = $state<number[]>([]);
-	$effect(() => {
-		cuts = initialCuts.filter((c) => c >= 1 && c < pages);
-	});
+	let cuts = $derived(initialCuts.filter((c) => c >= 1 && c < pages));
 	let busy = $state(false);
 	let error = $state('');
 

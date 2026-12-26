@@ -43,7 +43,8 @@ COPY --from=frontend /front/build /usr/share/gedeon/frontend
 ENV GEDEON_SERVER__FRONTEND_DIR=/usr/share/gedeon/frontend \
     GEDEON_STORAGE__DATA_DIR=/data
 
-USER gedeon
+# User gedeon, by number: the host can check that it is not root without reading the image.
+USER 10001
 EXPOSE 8080
 VOLUME ["/data"]
 ENTRYPOINT ["/usr/bin/tini", "--", "gedeon"]
