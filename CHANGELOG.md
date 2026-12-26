@@ -4,6 +4,60 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
+## [0.0.8] - 2026-12-26
+
+From this version on, this changelog is written in English.
+
+### Upgrade notes
+
+- No database change since 0.0.7.
+- The administration guides have moved to the user guide, in French and in English:
+  `docs/users/fr/` and `docs/users/en/`. They are also published in the wiki.
+- IMAP mailbox with "delete after import": a message with a part that could not be imported
+  stays in the mailbox and is reported, where that part used to be ignored.
+
+### Added
+
+- Tutorial with screenshots, in French and in English (issue #295).
+- Installation, operations, backup and Mayan migration guides in English (issue #296).
+- Audit log: every action has a readable label (issue #185).
+
+### Fixed
+
+- IMAP mailbox: a named inline part of an unexpected type is imported according to its actual
+  content; a part left out is reported (issue #174).
+- IMAP mailbox: a text file named only by `Content-Disposition` is treated as an attachment,
+  not as the text of the message (issue #233).
+- IMAP mailbox: the attachments of a message stay grouped when the import is retried after an
+  error (issue #202).
+- Sources: the tags and notes of a source are saved together with the document, so an error
+  just after the import no longer loses them (issue #203).
+- Upload: files with the same name no longer make the page lose the report of the upload
+  (issue #183).
+- Splitting a document offers to save the changes in progress instead of losing them
+  (issue #217).
+- Document page and list: the end of an action no longer changes the page after the user has
+  left (issue #218).
+- Document page: the error of a refused AI suggestion stays displayed (issue #219), and the
+  processing is still tracked after a network error (issue #221).
+- Continuous filing: a message is shown when the next document cannot be fetched (issue #220).
+- Confirmation dialogs close when the page changes (issue #222).
+- Folder: removing a document no longer clears the input in progress (issue #223).
+- Filing settings: "Resume" keeps the settings that are not saved yet (issue #224).
+- My account, audit log and users: errors are shown, and the list keeps the actual role after a
+  refused change (issues #225, #226, #227).
+- User guide: where doubtful reading is shown, and what postponing a deadline does (issues #186,
+  #187).
+
+### Development
+
+- Development rules in `AGENTS.md`; the version is held by `VERSION` and checked in CI (issues
+  #287, #288, #323).
+- CI: linting of the interface, scripts, Dockerfile and workflows (issue #290), CodeQL (issue
+  #291), secret detection (issue #292), scan of the image and of all dependencies, also every
+  week (issue #293), unit tests of the interface (issue #294), Dependabot for Cargo and npm
+  (issue #289).
+
 ## [0.0.7] - 2026-12-25
 
 ### Remarques de mise à jour
