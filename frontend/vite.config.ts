@@ -1,7 +1,8 @@
 import { paraglideVitePlugin } from '@inlang/paraglide-js';
 import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
-import { defineConfig, type Plugin } from 'vite';
+import type { Plugin } from 'vite';
+import { defineConfig } from 'vitest/config';
 
 /**
  * La CSP de Gedeon n'autorise aucun style en ligne (`style-src 'self'`) : un attribut
@@ -56,6 +57,8 @@ export default defineConfig({
 			adapter: adapter({ fallback: 'index.html' })
 		})
 	],
+	// Unit tests (pnpm run test): the logic of src/lib that needs no component.
+	test: { environment: 'jsdom', include: ['tests/**/*.test.ts'], restoreMocks: true, unstubGlobals: true },
 	server: {
 		// En développement, l'API est servie par `gedeon serve` sur le port 8080.
 		proxy: {

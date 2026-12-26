@@ -87,6 +87,9 @@ analysis, dependency analysis and secret detection. They must all pass, with no 
 critical, high or medium severity. The CI (`.github/workflows/ci.yml`) is the reference.
 An ignored lint rule is justified next to where it is ignored.
 
+A fix in the logic of `frontend/src/lib/` that needs no component comes with a unit test, in
+`frontend/tests/`.
+
 The README explains how to start a development database. From the root of the repository:
 
 ```sh
@@ -98,8 +101,8 @@ cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 DATABASE_URL=postgres://gedeon:dev@localhost:55432/gedeon cargo test --locked
 
-# Interface: texts, types, build
-(cd frontend && pnpm install --frozen-lockfile && pnpm run lint:texts && pnpm run check && pnpm run build)
+# Interface: texts, types, unit tests, build
+(cd frontend && pnpm install --frozen-lockfile && pnpm run lint:texts && pnpm run check && pnpm run test && pnpm run build)
 
 # Lint: shell and Python scripts, Dockerfile, workflows (needs Docker), then TypeScript, Svelte
 ./scripts/lint.sh
