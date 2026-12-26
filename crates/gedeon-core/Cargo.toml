@@ -31,7 +31,7 @@ ort-sys = { version = "=2.0.0-rc.15", default-features = false, features = ["tls
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "thread"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
-tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 rqrr = "0.11.0"
 # Repérage des QR-codes que rqrr ne trouve pas (issue #136) : lecture des QR-codes seule.
 rxing = { version = "0.9.4", default-features = false, features = ["encoding_rs", "decoders", "qrcode"] }
