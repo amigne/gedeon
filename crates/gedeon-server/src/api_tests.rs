@@ -5161,6 +5161,57 @@ async fn inline_parts_are_imported_or_reported(pool: PgPool) {
     }
 }
 
+/// A text file named by `Content-Disposition` only is an attachment, not the text of the
+/// message (#233).
+#[sqlx::test(migrations = "../../migrations")]
+async fn text_file_named_by_disposition_only(pool: PgPool) {
+    use gedeon_core::sources::{Received, Report};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path());
+    storage.init().await.unwrap();
+    let (runner, src, mut settings) = mail_source(&pool, storage, vec![]).await;
+    for (keep_body, name) in [(false, "first"), (true, "second")] {
+        settings.keep_body = keep_body;
+        let raw = raw_mail(
+            "Text file",
+            &[
+                format!("Content-Type: text/plain\r\n\r\nHello {name}"),
+                format!(
+                    "Content-Type: text/plain\r\n\
+                     Content-Disposition: inline; filename=\"{name}.txt\"\r\n\r\nContent of {name}"
+                ),
+            ],
+        );
+        let mut report = Report::default();
+        let received = runner
+            .import_message(&src, &settings, &raw, &mut report)
+            .await
+            .unwrap();
+        assert_eq!(
+            (received, report.imported),
+            (Received::Complete, 1),
+            "{:?}",
+            report.events
+        );
+        let files: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT f.original_name, f.size FROM document_files f
+             JOIN documents d ON d.id = f.document_id WHERE d.title = $1 ORDER BY f.position",
+        )
+        .bind(name)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let mut expected = vec![(
+            format!("{name}.txt"),
+            format!("Content of {name}").len() as i64,
+        )];
+        if keep_body {
+            expected.push(("message.txt".into(), format!("Hello {name}").len() as i64));
+        }
+        assert_eq!(files, expected);
+    }
+}
+
 // --- V2.2 : échéances --------------------------------------------------------------
 
 const DEADLINE_FIELD: &str = "00000000-0000-7000-8000-000000000205";
