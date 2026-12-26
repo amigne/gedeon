@@ -17,7 +17,7 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 ort-sys = { version = "=2.0.0-rc.15", default-features = false, features = ["tls-rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 
 [profile.release]
 debug = false
