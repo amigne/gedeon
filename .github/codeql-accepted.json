@@ -86,17 +86,5 @@
     "path": "e2e/tests/parcours.spec.ts",
     "count": 1,
     "reason": "Test that checks a displayed link; nothing is authorized by it."
-  },
-  {
-    "rule": "js/insecure-randomness",
-    "path": "e2e/tests/parcours.spec.ts",
-    "count": 1,
-    "reason": "Unique name of a test account."
-  },
-  {
-    "rule": "js/insecure-randomness",
-    "path": "e2e/tests/ui-regressions.spec.ts",
-    "count": 1,
-    "reason": "Unique name of a test account."
   }
 ]
