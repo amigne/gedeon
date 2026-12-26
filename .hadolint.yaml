@@ -1,0 +1,5 @@
+# Lint of docker/Dockerfile, run by scripts/lint.sh.
+ignored:
+  # Debian package versions are not pinned: a pinned version disappears from the mirrors at the
+  # next security update, which the image must receive. The base image is pinned by digest.
+  - DL3008

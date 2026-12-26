@@ -2,7 +2,7 @@
 
 # Administration
 
-Ces pages sont réservées aux administrateurs. L'installation, les mises à jour et la restauration se font sur le serveur : voir la [documentation d'exploitation](../../exploitation.md).
+Ces pages sont réservées aux administrateurs. L'installation, les mises à jour et la restauration se font sur le serveur : voir la [documentation d'exploitation](exploitation.md).
 
 ## Utilisateurs
 
@@ -32,7 +32,7 @@ La page indique quand ont lieu les sauvegardes, la dernière réussite, le derni
 
 ![Sauvegardes](../images/fr/sauvegardes.png)
 
-Les archives sont chiffrées et doivent être copiées hors du serveur. La mise en place et la restauration sont décrites dans [Sauvegarde et restauration](../../sauvegarde.md).
+Les archives sont chiffrées et doivent être copiées hors du serveur. La mise en place et la restauration sont décrites dans [Sauvegarde et restauration](sauvegarde.md).
 
 ## E-mail
 

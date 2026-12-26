@@ -31,7 +31,7 @@ node_modules/
 /secrets/
 /inbox/
 
-# Personnalisation locale du déploiement (docs/installation.md)
+# Personnalisation locale du déploiement (docs/users/fr/installation.md)
 /compose.override.yaml
 /Caddyfile
 /restore/

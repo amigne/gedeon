@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { tick, untrack } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import type { Snapshot } from './$types';
 	import {
@@ -162,6 +162,8 @@
 	}
 
 	// --- Champ personnalisé ---
+	// Its properties are bound to inputs: a $derived object would not be deeply reactive.
+	// eslint-disable-next-line svelte/prefer-writable-derived
 	let fieldDraft = $state({ id: '', op: 'eq', value: '' });
 	$effect(() => {
 		fieldDraft = { id: filters.field_id, op: filters.field_op || 'eq', value: filters.field_value };
@@ -466,10 +468,7 @@
 		return () => clearTimeout(t);
 	});
 
-	let search = $state('');
-	$effect(() => {
-		search = filters.q;
-	});
+	let search = $derived(filters.q);
 	function submitSearch(e: SubmitEvent) {
 		e.preventDefault();
 		setFilter({ q: search.trim() });
@@ -478,8 +477,12 @@
 	// --- Classement enchaîné ---
 	async function startQueue(mode: queue.QueueMode) {
 		queue.resetQueue(mode);
-		const r = await queue.next(mode);
-		if (r.id) goto(queue.queueUrl(mode, r.id));
+		try {
+			const r = await queue.next(mode);
+			if (r.id && alive) goto(queue.queueUrl(mode, r.id));
+		} catch (e) {
+			error = errorMessage(e);
+		}
 	}
 
 	// --- Sélection et modification en lot (F-25) ---
@@ -541,6 +544,10 @@
 		}
 	}
 
+	// Left before the answer: the page the user chose stays displayed.
+	let alive = true;
+	onDestroy(() => (alive = false));
+
 	async function mergeSelected() {
 		const docs = items.filter((d) => selected.has(d.id));
 		if (docs.length < 2) return;
@@ -557,7 +564,7 @@
 			const d = await api.post<DocumentDetail>(`/documents/${target.id}/merge`, {
 				source_ids: sources.map((x) => x.id)
 			});
-			goto(`/documents/${d.id}`);
+			if (alive) goto(`/documents/${d.id}`);
 		} catch (e) {
 			error = errorMessage(e);
 		} finally {

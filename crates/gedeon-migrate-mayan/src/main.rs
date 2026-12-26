@@ -1,4 +1,4 @@
-//! Outil de migration Mayan EDMS → Gedeon (voir docs/migration-mayan.md).
+//! Migration tool from Mayan EDMS to Gedeon (see docs/users/en/migration-mayan.md).
 
 use std::path::PathBuf;
 use std::sync::Arc;

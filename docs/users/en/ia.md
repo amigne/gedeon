@@ -48,4 +48,4 @@ When it is on, the **By meaning** box appears in the list during a search. Untic
 
 ![Semantic search status](../images/en/recherche-sens.png)
 
-It is turned on in the server configuration: see the [operations documentation](../../exploitation.md) (in French).
+It is turned on in the server configuration: see the [Semantic search](recherche-par-le-sens.md) guide.

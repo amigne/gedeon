@@ -48,4 +48,4 @@ Quand elle est active, la case **Par le sens** apparaît dans la liste pendant u
 
 ![État de la recherche par le sens](../images/fr/recherche-sens.png)
 
-L'activation se fait dans la configuration du serveur : voir la [documentation d'exploitation](../../exploitation.md).
+L'activation se fait dans la configuration du serveur : voir [Recherche par le sens](recherche-par-le-sens.md).

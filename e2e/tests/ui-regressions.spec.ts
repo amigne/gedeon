@@ -1,0 +1,258 @@
+// Regressions of the interface: input kept, errors shown, late answers ignored. The API answers
+// that are hard to provoke are simulated in the browser.
+import { expect, type Page, test } from '@playwright/test';
+import { textPdf, unique } from './fixtures';
+
+const ADMIN = process.env.GEDEON_E2E_USER ?? 'e2e';
+const PASSWORD = process.env.GEDEON_E2E_PASSWORD ?? '';
+
+let headers: Record<string, string> = {};
+
+test.beforeEach(async ({ page }) => {
+	await page.goto('/connexion');
+	await page.getByLabel('Identifiant').fill(ADMIN);
+	await page.getByLabel('Mot de passe').fill(PASSWORD);
+	await page.getByRole('button', { name: 'Se connecter' }).click();
+	await expect(page.getByRole('button', { name: 'Déconnexion' })).toBeVisible();
+	headers = { 'x-csrf-token': (await (await page.request.get('/api/v1/auth/me')).json()).csrf_token };
+});
+
+/** Follows an internal link without reloading the page. */
+async function follow(page: Page, url: string) {
+	await expect(page.locator('main')).toBeVisible();
+	await page.evaluate((href) => {
+		const a = document.createElement('a');
+		a.href = href;
+		document.querySelector('main')!.append(a);
+		a.click();
+	}, url);
+	await expect(page).toHaveURL(url);
+}
+
+/** Adds a one-page PDF and waits for its processing. */
+async function addDocument(page: Page): Promise<string> {
+	const word = unique('Regression');
+	const up = await page.request.post('/api/v1/documents', {
+		headers,
+		multipart: { files: { name: `${word}.pdf`, mimeType: 'application/pdf', buffer: textPdf([word]) } }
+	});
+	const id = (await up.json()).documents[0].id;
+	await expect
+		.poll(async () => (await (await page.request.get(`/api/v1/documents/${id}`)).json()).processing, { timeout: 60_000 })
+		.not.toBe('pending');
+	return id;
+}
+
+async function addFolder(page: Page, ids: string[] = []) {
+	const title = unique('Dossier');
+	const folder = await (await page.request.post('/api/v1/folders', { headers, data: { title } })).json();
+	if (ids.length)
+		await page.request.post(`/api/v1/folders/${folder.id}/documents`, { headers, data: { document_ids: ids } });
+	return { id: folder.id as string, title };
+}
+
+test('a confirmation dialog is cancelled when navigating back (#222)', async ({ page }) => {
+	const folder = await addFolder(page);
+	await page.goto('/dossiers');
+	await follow(page, `/dossiers/${folder.id}`);
+	await page.getByRole('button', { name: 'Supprimer', exact: true }).click();
+	await expect(page.getByRole('dialog')).toBeVisible();
+	await page.goBack();
+	await expect(page).toHaveURL('/dossiers');
+	await expect(page.getByRole('dialog')).toBeHidden();
+	expect((await page.request.get(`/api/v1/folders/${folder.id}`)).status()).toBe(200);
+});
+
+test('removing a document from a folder keeps the input in progress; Cancel restores (#223)', async ({ page }) => {
+	const folder = await addFolder(page, [await addDocument(page)]);
+	await page.goto(`/dossiers/${folder.id}`);
+	const title = page.getByLabel('Titre');
+	await page.getByRole('button', { name: 'Modifier', exact: true }).click();
+	await title.fill('Unsaved title');
+	await page.getByRole('button', { name: 'Retirer', exact: true }).click();
+	await expect(page.getByRole('button', { name: 'Retirer', exact: true })).toHaveCount(0);
+	await expect(title).toHaveValue('Unsaved title');
+	await page.getByRole('button', { name: 'Annuler', exact: true }).click();
+	await page.getByRole('button', { name: 'Modifier', exact: true }).click();
+	await expect(title).toHaveValue(folder.title);
+});
+
+test('resuming auto-confirmation keeps the unsaved settings (#224)', async ({ page }) => {
+	const settings = await (await page.request.get('/api/v1/settings/classification')).json();
+	await page.route('**/api/v1/settings/classification', (r) =>
+		r.fulfill({ json: { ...settings, suspended_at: '2026-12-01T08:00:00Z' } })
+	);
+	await page.route('**/api/v1/settings/classification/resume', (r) => r.fulfill({ json: settings }));
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'Classement automatique' }).click();
+	const field = page.getByLabel('Garde-fou : erreurs tolérées (%)');
+	await field.fill('17');
+	await page.getByRole('button', { name: 'Reprendre l’auto-confirmation' }).click();
+	await page.getByRole('dialog').getByRole('button', { name: 'Reprendre', exact: true }).click();
+	await expect(page.getByText('Auto-confirmation reprise.')).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Reprendre l’auto-confirmation' })).toHaveCount(0);
+	await expect(field).toHaveValue('17');
+});
+
+/** Opens the page of a document shown as a two-page PDF, which can therefore be split. */
+async function openTwoPages(page: Page, id: string) {
+	await page.route(`**/api/v1/documents/${id}`, async (route) => {
+		const res = await route.fetch();
+		const doc = await res.json();
+		if (doc.files) doc.files[0].page_count = 2;
+		await route.fulfill({ response: res, json: doc });
+	});
+	await page.goto(`/documents/${id}`);
+}
+
+test('splitting offers to save the unsaved input first (#217)', async ({ page }) => {
+	const id = await addDocument(page);
+	await openTwoPages(page, id);
+	const title = page.getByLabel('Titre');
+	const dialog = page.getByRole('dialog');
+	await title.fill('Title before splitting');
+	await page.getByRole('button', { name: 'Découper…' }).click();
+	await dialog.getByRole('button', { name: 'Annuler' }).click();
+	await expect(title).toHaveValue('Title before splitting');
+	await page.getByRole('button', { name: 'Découper…' }).click();
+	await dialog.getByRole('button', { name: 'Enregistrer et continuer' }).click();
+	await expect(page.getByRole('heading', { name: 'Découper le document' })).toBeVisible();
+	const saved = await (await page.request.get(`/api/v1/documents/${id}`)).json();
+	expect(saved.title).toBe('Title before splitting');
+});
+
+/** Holds the answer to a request until `release` is called; it is then `json`. */
+async function hold(page: Page, url: string, method: string, json: unknown) {
+	let release = () => {};
+	const held = new Promise<void>((r) => (release = r));
+	await page.route(url, async (route) => {
+		if (route.request().method() !== method) return route.fallback();
+		await held;
+		await route.fulfill({ json });
+	});
+	return release;
+}
+
+test('no forced return after an action if the user has left (#218)', async ({ page }) => {
+	const id = await addDocument(page);
+	const other = await addDocument(page);
+	const stays = async (release: () => void, url: string) => {
+		await follow(page, '/dossiers');
+		const answered = page.waitForResponse((r) => r.url().includes(url));
+		release();
+		await (await answered).finished();
+		await page.waitForTimeout(300);
+		await expect(page).toHaveURL('/dossiers');
+	};
+
+	await openTwoPages(page, id);
+	await page.getByRole('button', { name: 'Découper…' }).click();
+	await page.getByRole('button', { name: 'Couper après la page 1' }).click();
+	let release = await hold(page, `**/api/v1/documents/${id}/split`, 'POST', { documents: [other] });
+	await page.getByRole('button', { name: /^Découper en/ }).click();
+	await stays(release, '/split');
+
+	await page.request.delete(`/api/v1/documents/${other}`, { headers });
+	await page.goto(`/documents/${other}`);
+	release = await hold(page, `**/api/v1/documents/${other}/purge`, 'DELETE', {});
+	await page.getByRole('button', { name: 'Supprimer définitivement' }).click();
+	await page.getByRole('dialog').getByRole('button', { name: 'Supprimer définitivement' }).click();
+	await stays(release, '/purge');
+});
+
+test('the refusal of an AI suggestion stays displayed (#219)', async ({ page }) => {
+	const id = await addDocument(page);
+	await page.route('**/api/v1/ai/status', (r) =>
+		r.fulfill({ json: { enabled: true, reread: false, provider: 'Test', model: 'test' } })
+	);
+	await page.route(`**/api/v1/documents/${id}/ai-suggest`, (r) =>
+		r.fulfill({ status: 409, json: { error: 'conflict', message: 'Refus simulé' } })
+	);
+	await page.goto(`/documents/${id}`);
+	const reload = page.waitForResponse((r) => r.url().endsWith(`/documents/${id}/ai-suggest`));
+	await page.getByRole('button', { name: 'Proposer un classement par l’IA' }).click();
+	await reload;
+	await page.waitForTimeout(500);
+	await expect(page.getByText('Refus simulé')).toBeVisible();
+});
+
+test('continuous filing reports that the next document cannot be fetched (#220)', async ({ page }) => {
+	const id = await addDocument(page);
+	const categories = await (await page.request.get('/api/v1/categories')).json();
+	await page.request.patch(`/api/v1/documents/${id}`, { headers, data: { category_id: categories[0].id } });
+	await page.goto(`/documents/${id}?file=unconfirmed`);
+	await expect(page.getByLabel('Titre')).not.toHaveValue('');
+	await page.route('**/api/v1/documents?*', (r) => r.abort());
+	await page.getByRole('button', { name: 'Valider et suivant' }).click();
+	await expect(page.getByText('Document validé.')).toBeVisible();
+	await expect(page.getByText('Le document suivant n’a pas pu être chargé')).toBeVisible();
+});
+
+test('processing status is still tracked after a network error (#221)', async ({ page }) => {
+	const id = await addDocument(page);
+	let calls = 0;
+	await page.route(`**/api/v1/documents/${id}`, async (route) => {
+		calls++;
+		if (calls === 2) return route.abort();
+		const res = await route.fetch();
+		const doc = await res.json();
+		await route.fulfill({ response: res, json: calls === 1 ? { ...doc, processing: 'pending' } : doc });
+	});
+	await page.goto(`/documents/${id}`);
+	await expect(page.getByLabel('Titre')).toBeVisible();
+	await expect.poll(() => calls, { timeout: 15_000 }).toBeGreaterThanOrEqual(3);
+});
+
+test('a session that cannot be closed is reported (#225)', async ({ page, playwright, baseURL }) => {
+	// A second session of the same account.
+	const other = await playwright.request.newContext({ baseURL });
+	await other.post('/api/v1/auth/login', { data: { username: ADMIN, password: PASSWORD } });
+	await page.route('**/api/v1/auth/sessions/*', (r) =>
+		r.fulfill({ status: 500, json: { error: 'internal', message: 'Échec simulé' } })
+	);
+	await page.goto('/compte');
+	await page.getByRole('button', { name: 'Fermer', exact: true }).first().click();
+	await expect(page.getByRole('alert').filter({ hasText: 'Échec simulé' })).toBeVisible();
+	await other.dispose();
+});
+
+test('the audit log reports an error and can be loaded again (#226)', async ({ page }) => {
+	await page.route('**/api/v1/audit?*', (r) => r.abort());
+	await page.goto('/admin/journal');
+	await expect(page.getByRole('alert')).toBeVisible();
+	await page.unroute('**/api/v1/audit?*');
+	await page.getByRole('button', { name: 'Réessayer' }).click();
+	await expect(page.getByRole('cell', { name: ADMIN, exact: true }).first()).toBeVisible();
+	await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('after a refusal, the list of users shows the actual role (#227)', async ({ page }) => {
+	const username = unique('role');
+	const created = await page.request.post('/api/v1/users', {
+		headers,
+		data: { username, display_name: username, email: null, role: 'reader', password: 'a long enough e2e passphrase' }
+	});
+	expect(created.ok()).toBe(true);
+	await page.route('**/api/v1/users/*', (r) =>
+		r.fulfill({ status: 409, json: { error: 'conflict', message: 'Refus simulé' } })
+	);
+	await page.goto('/admin/utilisateurs');
+	const role = page.getByRole('row').filter({ hasText: username }).getByLabel('Rôle');
+	await role.selectOption('editor');
+	await expect(page.getByRole('alert')).toHaveText('Refus simulé');
+	await expect(role).toHaveValue('reader');
+});
+
+test('files with the same name, duplicates or rejected, are all reported (#183)', async ({ page }) => {
+	const word = unique('SameName');
+	const text = { name: `${word}.txt`, mimeType: 'text/plain', buffer: Buffer.from(word) };
+	const binary = { name: `${word}.bin`, mimeType: 'application/octet-stream', buffer: Buffer.from([0, 1, 2, 255]) };
+	const input = page.locator('.dropzone input[type="file"]');
+	await page.goto('/');
+	await input.setInputFiles(text);
+	await expect(page.getByText('1 document ajouté')).toBeVisible();
+	await input.setInputFiles([text, text, binary, binary]);
+	const report = page.locator('.report');
+	await expect(report.getByText(`${word}.txt`, { exact: true })).toHaveCount(2);
+	await expect(report.getByText(`${word}.bin`, { exact: true })).toHaveCount(2);
+});

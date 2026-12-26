@@ -119,13 +119,23 @@
 
 	// --- Sessions ---
 	let sessions = $state<SessionInfo[]>([]);
+	let sessionsError = $state('');
 
 	async function loadSessions() {
-		sessions = await api.get<SessionInfo[]>('/auth/sessions');
+		try {
+			sessions = await api.get<SessionInfo[]>('/auth/sessions');
+		} catch (e) {
+			sessionsError = message(e);
+		}
 	}
 
 	async function closeSession(id: string) {
-		await api.delete(`/auth/sessions/${id}`);
+		sessionsError = '';
+		try {
+			await api.delete(`/auth/sessions/${id}`);
+		} catch (e) {
+			sessionsError = message(e);
+		}
 		loadSessions();
 	}
 
@@ -226,6 +236,8 @@
 			</form>
 		{:else if setup}
 			<p>{m.account_totp_scan()}</p>
+			<!-- SVG drawn by the server (qrcode crate), without any text from the user. -->
+			<!-- eslint-disable-next-line svelte/no-at-html-tags -->
 			<div class="qr">{@html setup.qr_svg}</div>
 			<p class="muted">{m.account_totp_key()} <code>{setup.secret}</code></p>
 			<form onsubmit={confirmTotp} class="row">
@@ -257,6 +269,7 @@
 
 	<section class="card">
 		<h2>{m.account_sessions()}</h2>
+		{#if sessionsError}<p class="error" role="alert">{sessionsError}</p>{/if}
 		<div class="table-wrap">
 			<table>
 				<thead><tr><th>{m.account_device()}</th><th>{m.account_address()}</th><th>{m.account_last_seen()}</th><th></th></tr></thead>

@@ -347,7 +347,7 @@ Il ne protège pas contre :
 
 ## Recommandations de déploiement
 
-Voir [docs/installation.md](docs/installation.md) :
+Voir [Installation](docs/users/fr/installation.md) :
 
 - HTTPS obligatoire ;
 - pas d'exposition sur Internet, utilisez un VPN ;

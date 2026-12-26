@@ -8,10 +8,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use gedeon_core::accounts::{self, NewUser, Role};
 use gedeon_core::config::ServerConfig;
+use gedeon_core::storage::Storage;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
+use uuid::Uuid;
 
 use crate::app::{router, tests::test_state, tests::test_state_with_storage};
 
@@ -4944,6 +4946,269 @@ async fn courriel_recu_corps_joint_au_document(pool: PgPool) {
         .await
     {
         assert!(!e.is_infrastructure(), "{e}");
+    }
+}
+
+/// IMAP source and runner used by the tests of interrupted imports.
+async fn mail_source(
+    pool: &PgPool,
+    storage: Storage,
+    tag_ids: Vec<Uuid>,
+) -> (
+    gedeon_core::sources::Runner,
+    gedeon_core::sources::Source,
+    gedeon_core::sources::ImapSettings,
+) {
+    use gedeon_core::sources::{self, Runner, SourceInput, SourceKind};
+    let secrets = gedeon_core::crypto::SecretBox::from_bytes([7; 32]);
+    let runner = Runner::new(
+        pool.clone(),
+        storage,
+        secrets.clone(),
+        Default::default(),
+        1024 * 1024,
+    );
+    let input = SourceInput {
+        kind: SourceKind::Imap,
+        name: "Mailbox".into(),
+        enabled: false,
+        settings: json!({ "host": "imap.example.org", "username": "ged",
+                          "allowed_senders": ["@example.org"], "keep_body": false }),
+        password: Some("x".into()),
+        tag_ids,
+        interval_secs: None,
+        trusted_authserv_id: None,
+        require_authenticated_sender: false,
+    };
+    let src = sources::create(pool, &secrets, &input).await.unwrap();
+    let settings = serde_json::from_value(src.settings.clone()).unwrap();
+    (runner, src, settings)
+}
+
+/// Message with the given raw MIME parts (headers, blank line, content).
+fn raw_mail(subject: &str, parts: &[String]) -> Vec<u8> {
+    let mut m = format!(
+        "From: Scanner <scan@example.org>\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n"
+    );
+    for p in parts {
+        m.push_str(&format!("--b\r\n{p}\r\n"));
+    }
+    m.push_str("--b--\r\n");
+    m.into_bytes()
+}
+
+fn text_attachment(name: &str, content: &str) -> String {
+    format!(
+        "Content-Type: text/plain; name=\"{name}\"\r\n\
+         Content-Disposition: attachment; filename=\"{name}\"\r\n\r\n{content}"
+    )
+}
+
+/// Makes the database refuse some rows, as an interruption would.
+async fn refuse(pool: &PgPool, event: &str, condition: &str) {
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION test_refuse() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$;
+         CREATE TRIGGER test_refuse BEFORE {event} FOR EACH ROW WHEN ({condition})
+         EXECUTE FUNCTION test_refuse();"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn accept_again(pool: &PgPool) {
+    sqlx::raw_sql("DROP FUNCTION test_refuse CASCADE")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// An error while the tags of the source are added leaves no document without them: the retry
+/// imports it whole (#203).
+#[sqlx::test(migrations = "../../migrations")]
+async fn source_tags_and_notes_survive_an_error(pool: PgPool) {
+    use gedeon_core::sources::Report;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path());
+    storage.init().await.unwrap();
+    let tag: Uuid = sqlx::query_scalar(
+        "INSERT INTO tags (id, name) VALUES (gen_random_uuid(), 'Arrival') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (runner, src, settings) = mail_source(&pool, storage, vec![tag]).await;
+    let raw = raw_mail("Invoice", &[text_attachment("invoice.txt", "Invoice 1")]);
+
+    refuse(&pool, "INSERT ON document_tags", "true").await;
+    let r = runner
+        .import_message(&src, &settings, &raw, &mut Report::default())
+        .await;
+    assert!(r.is_err());
+    assert_eq!(table_count(&pool, "documents").await, 0);
+    accept_again(&pool).await;
+
+    let mut report = Report::default();
+    runner
+        .import_message(&src, &settings, &raw, &mut report)
+        .await
+        .unwrap();
+    assert_eq!((report.imported, report.duplicates), (1, 0));
+    let (notes, tags, candidates): (String, Vec<Uuid>, i64) = sqlx::query_as(
+        "SELECT notes, ARRAY(SELECT tag_id FROM document_tags WHERE document_id = d.id),
+                (SELECT count(*) FROM document_candidates WHERE document_id = d.id AND tag_id = $1)
+         FROM documents d",
+    )
+    .bind(tag)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(notes.contains("scan@example.org"), "{notes}");
+    assert_eq!((tags, candidates), (vec![tag], 1));
+}
+
+/// Error on the second attachment: after the retry, both documents are in the same shipment
+/// (#202).
+#[sqlx::test(migrations = "../../migrations")]
+async fn attachments_are_grouped_after_a_retry(pool: PgPool) {
+    use gedeon_core::sources::Report;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path());
+    storage.init().await.unwrap();
+    let (runner, src, settings) = mail_source(&pool, storage, vec![]).await;
+    let raw = raw_mail(
+        "Two files",
+        &[
+            text_attachment("one.txt", "First file"),
+            text_attachment("two.txt", "Second file"),
+        ],
+    );
+    let import = || async {
+        let mut report = Report::default();
+        let r = runner
+            .import_message(&src, &settings, &raw, &mut report)
+            .await;
+        (r.is_ok(), report.imported, report.duplicates)
+    };
+    let shipments = || async {
+        sqlx::query_scalar::<_, Option<Uuid>>("SELECT shipment_id FROM documents ORDER BY title")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+
+    refuse(&pool, "INSERT ON documents", "NEW.title = 'two'").await;
+    assert_eq!(import().await, (false, 1, 0));
+    accept_again(&pool).await;
+    assert_eq!(shipments().await, [None]);
+
+    assert_eq!(import().await, (true, 1, 1));
+    let grouped = shipments().await;
+    assert_eq!(grouped.len(), 2);
+    assert!(
+        grouped[0].is_some() && grouped[0] == grouped[1],
+        "{grouped:?}"
+    );
+
+    // Received once more: nothing changes.
+    assert_eq!(import().await, (true, 0, 2));
+    assert_eq!(shipments().await, grouped);
+}
+
+/// Inline parts: a named file is imported whatever its declared type; a part left out is
+/// reported (#174).
+#[sqlx::test(migrations = "../../migrations")]
+async fn inline_parts_are_imported_or_reported(pool: PgPool) {
+    use gedeon_core::sources::{Received, Report};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path());
+    storage.init().await.unwrap();
+    let (runner, src, settings) = mail_source(&pool, storage, vec![]).await;
+    let part = |name: &str| {
+        format!(
+            "Content-Type: application/octet-stream\r\nContent-Disposition: inline{name}\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n\
+             JVBERi0xLjQKMSAwIG9iajw8Pj5lbmRvYmoKdHJhaWxlcjw8Pj4KJSVFT0YK"
+        )
+    };
+    for (name, expected, imported) in [
+        ("; filename=\"invoice.pdf\"", Received::Complete, 1),
+        ("", Received::Partial, 0),
+    ] {
+        let mut report = Report::default();
+        let received = runner
+            .import_message(
+                &src,
+                &settings,
+                &raw_mail("Inline", &[part(name)]),
+                &mut report,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (received, report.imported),
+            (expected, imported),
+            "{:?}",
+            report.events
+        );
+        let told = report
+            .events
+            .iter()
+            .any(|e| e.contains("partie insérée sans nom"));
+        assert_eq!(told, name.is_empty(), "{:?}", report.events);
+    }
+}
+
+/// A text file named by `Content-Disposition` only is an attachment, not the text of the
+/// message (#233).
+#[sqlx::test(migrations = "../../migrations")]
+async fn text_file_named_by_disposition_only(pool: PgPool) {
+    use gedeon_core::sources::{Received, Report};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(dir.path());
+    storage.init().await.unwrap();
+    let (runner, src, mut settings) = mail_source(&pool, storage, vec![]).await;
+    for (keep_body, name) in [(false, "first"), (true, "second")] {
+        settings.keep_body = keep_body;
+        let raw = raw_mail(
+            "Text file",
+            &[
+                format!("Content-Type: text/plain\r\n\r\nHello {name}"),
+                format!(
+                    "Content-Type: text/plain\r\n\
+                     Content-Disposition: inline; filename=\"{name}.txt\"\r\n\r\nContent of {name}"
+                ),
+            ],
+        );
+        let mut report = Report::default();
+        let received = runner
+            .import_message(&src, &settings, &raw, &mut report)
+            .await
+            .unwrap();
+        assert_eq!(
+            (received, report.imported),
+            (Received::Complete, 1),
+            "{:?}",
+            report.events
+        );
+        let files: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT f.original_name, f.size FROM document_files f
+             JOIN documents d ON d.id = f.document_id WHERE d.title = $1 ORDER BY f.position",
+        )
+        .bind(name)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let mut expected = vec![(
+            format!("{name}.txt"),
+            format!("Content of {name}").len() as i64,
+        )];
+        if keep_body {
+            expected.push(("message.txt".into(), format!("Hello {name}").len() as i64));
+        }
+        assert_eq!(files, expected);
     }
 }
 
@@ -9991,7 +10256,7 @@ async fn f64_ia_document_migre(pool: PgPool) {
 async fn secrets_rechiffres_et_lies_a_leur_emplacement(pool: PgPool) {
     use gedeon_core::crypto::{SecretBox, Slot};
     use gedeon_core::db::{Reseal, reseal_secrets};
-    let secrets = SecretBox::from_bytes([7; 32]);
+    let secrets = gedeon_core::crypto::SecretBox::from_bytes([7; 32]);
     let alice = user(&pool, "alice", Role::Admin).await;
     let bob = user(&pool, "bob", Role::Editor).await;
     // État laissé par une version antérieure (ou une sauvegarde restaurée).
@@ -12082,5 +12347,101 @@ async fn fusion_garde_les_relectures_a_valider(pool: PgPool) {
     let content = d.body["content"].as_str().unwrap();
     for t in ["a relu", "a2", "b1", "b relu", "d relu"] {
         assert!(content.contains(t), "{t} : {content}");
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn login_request_size_is_limited(pool: PgPool) {
+    user(&pool, "alice", Role::Reader).await;
+    let mut c = Client::new(&pool);
+    let r = c.login("alice", &"x".repeat(20 * 1024), None).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let r = c.login("alice", PASSWORD, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+/// Lists and texts of a request are bounded before any costly work.
+#[sqlx::test(migrations = "../../migrations")]
+async fn request_lists_are_bounded(pool: PgPool) {
+    user(&pool, "alice", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("alice", PASSWORD, None).await;
+    let up = c
+        .upload("/documents", &[("a.txt", b"Texte fictif.")], &[])
+        .await;
+    assert_eq!(up.status, StatusCode::CREATED, "{}", up.body);
+    let id = up.body["documents"][0]["id"].as_str().unwrap().to_owned();
+    let ids = |n: usize| -> Vec<uuid::Uuid> { (0..n).map(|_| uuid::Uuid::now_v7()).collect() };
+
+    let r = c
+        .post(
+            &format!("/documents/{id}/merge"),
+            json!({ "source_ids": ids(501) }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    for list in ["tag_ids", "add_tag_ids", "remove_tag_ids"] {
+        let r = c
+            .send(
+                "PATCH",
+                &format!("/documents/{id}"),
+                Some(json!({ list: ids(501) })),
+                true,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{list}: {}", r.body);
+    }
+    for list in ["add_tag_ids", "remove_tag_ids"] {
+        let r = c
+            .post("/documents/bulk", json!({ "ids": [id], list: ids(501) }))
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{list}: {}", r.body);
+    }
+
+    let aliases: Vec<String> = (0..501).map(|i| format!("Alias {i}")).collect();
+    let r = c
+        .post(
+            "/correspondents",
+            json!({ "name": "Exemple SA", "aliases": aliases }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let folder = c.post("/folders", json!({ "title": "Dossier" })).await;
+    assert!(folder.status.is_success(), "{}", folder.body);
+    let folder = folder.body["id"].as_str().unwrap().to_owned();
+    let r = c
+        .post(
+            &format!("/folders/{folder}/documents"),
+            json!({ "document_ids": ids(501) }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(r.body["message"], "500 documents au plus");
+
+    // Only the uploads accept a large body.
+    let large = "x".repeat(3 * 1024 * 1024);
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({ "notes": large })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    for path in ["/documents".to_owned(), format!("/documents/{id}/files")] {
+        // Each file is under the limit of a file, their total over that of the other requests.
+        let texts = ["1", "2", "3"].map(|n| format!("{path} {n} {}", &large[..900 * 1024]));
+        let files = texts.each_ref().map(|t| ("grand.txt", t.as_bytes()));
+        let r = c.upload(&path, &files, &[]).await;
+        assert!(r.status.is_success(), "{path}: {}", r.body);
+        let r = c
+            .upload(
+                &path,
+                &[("b.txt", b"Autre texte.")],
+                &[("title", &large[..5000])],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{path}: {}", r.body);
     }
 }

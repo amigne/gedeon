@@ -160,6 +160,7 @@ vector=$(psql -c "SELECT e.extversion || ' ' || a.default_version FROM pg_extens
 distance=$(psql -c "SELECT round(('[1,0]'::halfvec <=> '[0,1]'::halfvec)::numeric, 3)")
 echo "   vector $old_version, inchangé par la nouvelle image ($stale), puis $vector ; distance $distance"
 [ "$old_version" = "$stale" ] || { echo "ÉCHEC : version inattendue" >&2; exit 1; }
+# shellcheck disable=SC2086 # two words: installed and available versions
 set -- $vector
 [ "$1" = "$2" ] || { echo "ÉCHEC : extension vector non mise à jour ($1, attendu $2)" >&2; exit 1; }
 [ "$old_version" != "$1" ] || echo "   (même version de pgvector des deux côtés : rien à mettre à jour)"

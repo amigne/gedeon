@@ -2,6 +2,8 @@
 
 # Getting started
 
+For a first try, step by step, follow the [tutorial](tutoriel.md).
+
 ## Signing in
 
 Open the address of your instance, then enter your username and password. The administrator gives them to you when the account is created.

@@ -13,7 +13,7 @@
 ## Trouver de l'aide
 
 1. Demandez à l'administrateur de votre instance pour un compte bloqué, un réglage ou un document perdu.
-2. Le [dépannage](../../exploitation.md#dépannage) de la documentation d'exploitation traite les problèmes du serveur.
+2. Le [dépannage](exploitation.md#dépannage) de la documentation d'exploitation traite les problèmes du serveur.
 3. Signalez un défaut ou proposez une idée dans les [tickets du projet](https://github.com/amigne/gedeon/issues). Ils sont publics : n'y mettez aucun document ni donnée personnelle, et indiquez la version affichée en pied de page.
 
 ## Vocabulaire

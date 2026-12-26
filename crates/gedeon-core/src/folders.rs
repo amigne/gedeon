@@ -168,6 +168,10 @@ pub async fn add_documents(
     id: Uuid,
     document_ids: &[Uuid],
 ) -> Result<()> {
+    let max = crate::organize::MAX_BULK;
+    if document_ids.len() > max {
+        return Err(Error::Validation(format!("{max} documents au plus")));
+    }
     let mut tx = pool.begin().await?;
     let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM folders WHERE id = $1)")
         .bind(id)

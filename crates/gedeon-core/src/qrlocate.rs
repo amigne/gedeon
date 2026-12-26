@@ -12,14 +12,15 @@ use rxing::common::{BitMatrix, DetectorRXingResult, HybridBinarizer};
 use rxing::qrcode::cpp_port::detector::{FindFinderPatterns, GenerateFinderPatternSets, SampleQR};
 use rxing::{Binarizer, Luma8LuminanceSource};
 
-/// Taille minimale d'un module, en pixels : à 250 ppp, ceux d'une QR-facture (46 mm)
-/// en font au moins 3,8. Écarte aussi d'emblée les images piégées les plus lentes : au
-/// pire, 16 Mpx de repères de cette taille demandent 6 secondes.
+/// Minimum size of a module, in pixels: at 250 dpi, those of a QR-bill (46 mm) are at least
+/// 3.8 pixels wide. Also rules out the slowest hostile images. Searching for the patterns is
+/// not covered by [`MAX_TIME`]: with it, the worst case measured is about 11 seconds per page
+/// (16 Mpx filled with patterns of this size).
 const MIN_MODULE: u32 = 3;
 /// Repères (carrés d'angle) examinés au plus, les plus grands d'abord : une page
 /// ordinaire en compte quelques dizaines, une image piégée des dizaines de milliers.
 const MAX_PATTERNS: usize = 200;
-/// Durée maximale de l'examen des repères trouvés.
+/// Maximum time spent examining the patterns found, once the search is over.
 const MAX_TIME: Duration = Duration::from_secs(5);
 
 /// Premier code de l'image pour lequel `read` rend une valeur.
