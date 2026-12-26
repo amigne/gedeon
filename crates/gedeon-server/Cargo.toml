@@ -36,7 +36,7 @@ age = { version = "0.13.0", default-features = false, features = ["legacy"] }
 http-body-util = "0.1.5"
 image = { version = "0.25.9", default-features = false }
 tempfile = "3.27.0"
-totp-rs = "5.7.2"
+totp-rs = "6.0.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 tower = { version = "0.5.3", features = ["util"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
