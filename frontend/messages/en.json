@@ -154,6 +154,7 @@
 			}
 		}
 	],
+	"nav_menu": "Menu",
 	"nav_settings": "Settings",
 	"nav_users": "Users",
 	"nav_audit": "Audit log",
