@@ -7362,6 +7362,73 @@ fn reread_answer(pages: &[(u32, &str)]) -> String {
     v.to_string()
 }
 
+/// A document that arrives while a batch holds the budget waits for the AI: its job does not
+/// fail, nothing is queued as long as the batch runs, and it is caught up afterwards (#336).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_document_waits_while_a_batch_holds_the_budget(pool: PgPool) {
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    let state = ai_state(&pool, &fake.url);
+    let mut a = Client::with_state(state.clone());
+    a.login("admin", PASSWORD, None).await;
+    let (cat, _, _, _) = ai_catalog(&pool, &mut a).await;
+    let settings = ai_settings(true, Some(AI_KEY), 500);
+    let r = a.send("PUT", "/settings/ai", Some(settings), true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let ids = docs_with_text(&pool, &mut a, &[("Nouveau", "Facture EDL")]).await;
+    let id: uuid::Uuid = ids[0].parse().unwrap();
+    let batch = uuid::Uuid::now_v7();
+    sqlx::query(
+        "WITH run AS (INSERT INTO ai_backfills (id, filters, total)
+                      VALUES (gen_random_uuid(), '{}', 1) RETURNING id)
+         INSERT INTO ai_batches (id, backfill_id, status, month, model, catalog_sha,
+                                 reserved_micros, requests)
+         SELECT $1, id, 'submitted', $2, 'model', 'sha', 4999999, 1 FROM run",
+    )
+    .bind(batch)
+    .bind(gedeon_core::ai::current_month())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    gedeon_core::ai::after_processing(&pool, id, gedeon_core::jobs::PRIORITY_BACKGROUND)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let p = gedeon_core::processing::Processor::new(
+        pool.clone(),
+        gedeon_core::storage::Storage::new(dir.path()),
+        &Default::default(),
+    )
+    .unwrap()
+    .with_ai(state.ai.clone());
+    // Even the last try of the job does not give up.
+    let mut job = gedeon_core::jobs::claim(&pool).await.unwrap().unwrap();
+    job.attempts = job.max_attempts;
+    p.run(&job).await.unwrap();
+    gedeon_core::jobs::complete(&pool, job.id).await.unwrap();
+    assert!(fake.take().messages.is_empty());
+    let d = a.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(d["ai_pending"], true);
+    assert_eq!(d["status"], "unconfirmed");
+    assert_eq!(a.get("/settings/ai/usage").await.body["capped"], false);
+    // No tight loop: nothing is queued while the batch runs.
+    assert_eq!(gedeon_core::ai::catch_up(&pool).await.unwrap(), 0);
+
+    sqlx::query("UPDATE ai_batches SET status = 'collected' WHERE id = $1")
+        .bind(batch)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(gedeon_core::ai::catch_up(&pool).await.unwrap(), 1);
+    fake.push(fake_ai::answer(AI_ANSWER));
+    let job = gedeon_core::jobs::claim(&pool).await.unwrap().unwrap();
+    p.run(&job).await.unwrap();
+    let d = a.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(d["ai_pending"], false);
+    assert_eq!(proposed(&d, "category", None), cat.as_str());
+}
+
 /// A re-read that does not fit under the cap is refused alone: the month is not suspended,
 /// and the suggestions, much cheaper, go on (#339).
 #[sqlx::test(migrations = "../../migrations")]
