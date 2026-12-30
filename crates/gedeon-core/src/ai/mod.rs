@@ -712,11 +712,27 @@ pub(super) async fn settle_expired(tx: &mut sqlx::PgConnection) -> Result<()> {
     Ok(())
 }
 
-/// Réserve le coût maximal d'un appel. `None` : plafond atteint (le mois est alors
-/// marqué comme suspendu). Si seules les réservations en cours (appels, lots non
-/// relevés) empêchent l'appel, erreur passagère sans suspendre le mois : elles
-/// seront régularisées au coût réel, souvent bien plus bas.
-async fn reserve(pool: &PgPool, month: &str, cost: i64, budget: i64) -> Result<Option<Uuid>> {
+/// What to do with the month when a call does not fit under the cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverBudget {
+    /// The cap is reached: the month is marked as suspended.
+    Suspend,
+    /// Only this call is refused: it costs more than the others, which may still fit
+    /// (re-read of many pages, issue #339).
+    Refuse,
+}
+
+/// Reserves the maximum cost of a call. `None`: it does not fit under the cap (see
+/// [`OverBudget`]). If only the current reservations (calls, batches not collected yet)
+/// prevent the call, transient error without suspending the month: they will be settled at
+/// their actual cost, often much lower.
+async fn reserve(
+    pool: &PgPool,
+    month: &str,
+    cost: i64,
+    budget: i64,
+    over: OverBudget,
+) -> Result<Option<Uuid>> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('gedeon:ai_budget'))")
         .execute(&mut *tx)
@@ -756,13 +772,15 @@ async fn reserve(pool: &PgPool, month: &str, cost: i64, budget: i64) -> Result<O
         ));
     }
     if capped || spent + reserved + cost > budget {
-        sqlx::query(
-            "INSERT INTO ai_usage (month, capped_at) VALUES ($1, now())
-             ON CONFLICT (month) DO UPDATE SET capped_at = coalesce(ai_usage.capped_at, now())",
-        )
-        .bind(month)
-        .execute(&mut *tx)
-        .await?;
+        if over == OverBudget::Suspend {
+            sqlx::query(
+                "INSERT INTO ai_usage (month, capped_at) VALUES ($1, now())
+                 ON CONFLICT (month) DO UPDATE SET capped_at = coalesce(ai_usage.capped_at, now())",
+            )
+            .bind(month)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         return Ok(None);
     }
@@ -1027,7 +1045,9 @@ impl Ai {
             INSTRUCTIONS.len() + catalog.text.len() + document.len() + schema.to_string().len();
         let budget = i64::from(s.monthly_budget_cents) * 10_000;
         let max_cost = m.max_cost_micros(prompt_bytes);
-        let Some(reservation) = reserve(pool, &month, max_cost, budget).await? else {
+        let Some(reservation) =
+            reserve(pool, &month, max_cost, budget, OverBudget::Suspend).await?
+        else {
             return Err(permanent(Error::RateLimited(
                 "plafond mensuel de dépense de l'IA atteint : plus de proposition jusqu'au \
                  mois prochain (un administrateur peut relever le plafond dans Paramètres)"

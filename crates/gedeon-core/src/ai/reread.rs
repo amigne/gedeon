@@ -25,7 +25,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    EFFORT, Failure, INSTRUCTIONS, Outcome, PageImage, Provider, Reply, Request, Usage,
+    EFFORT, Failure, INSTRUCTIONS, Outcome, OverBudget, PageImage, Provider, Reply, Request, Usage,
     current_month, model, prompt, record, reserve, row,
 };
 use crate::audit::{self, Actor};
@@ -700,13 +700,14 @@ impl super::Ai {
         let (max, _) = costs(m, &images, chars);
         let month = current_month();
         let budget = i64::from(s.monthly_budget_cents) * 10_000;
-        let Some(reservation) = reserve(pool, &month, max, budget)
+        let Some(reservation) = reserve(pool, &month, max, budget, OverBudget::Refuse)
             .await
             .map_err(|e| (e, true))?
         else {
             return Err(permanent(Error::RateLimited(
-                "plafond mensuel de dépense de l'IA atteint : relecture impossible jusqu'au \
-                 mois prochain (un administrateur peut relever le plafond)"
+                "cette relecture dépasserait le plafond mensuel de dépense de l'IA : \
+                 choisissez moins de pages, ou attendez le mois prochain (un administrateur \
+                 peut relever le plafond)"
                     .into(),
             )));
         };
