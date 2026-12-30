@@ -1354,14 +1354,19 @@
 		gap: 1rem;
 		align-items: start;
 	}
-	@media (max-width: 900px) {
-		.layout {
-			grid-template-columns: 1fr;
-		}
-	}
 	.preview {
 		position: sticky;
 		top: 1rem;
+	}
+	/* Single column: nothing stays fixed, the preview would cover the form below it (#363). */
+	@media (max-width: 900px) {
+		.layout {
+			grid-template-columns: minmax(0, 1fr);
+		}
+		.preview,
+		.queue-bar {
+			position: static;
+		}
 	}
 	.qr-pay {
 		width: 100%;
@@ -1445,7 +1450,7 @@
 	}
 	.qr {
 		display: grid;
-		grid-template-columns: auto 1fr;
+		grid-template-columns: auto minmax(0, 1fr);
 		gap: 0.25rem 0.75rem;
 		margin: 0;
 	}
@@ -1454,6 +1459,7 @@
 	}
 	.qr dd {
 		margin: 0;
+		overflow-wrap: anywhere;
 	}
 	.text summary {
 		cursor: pointer;
