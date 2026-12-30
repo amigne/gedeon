@@ -91,9 +91,11 @@
 		};
 	}
 
+	/** Forms being saved: a second submission is ignored (#345). */
+	const saving = new WeakSet<object>();
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
-		if (!edit) return;
+		if (!edit || saving.has(edit)) return;
 		const f = edit;
 		const settings =
 			f.kind === 'folder'
@@ -122,14 +124,18 @@
 			body.require_authenticated_sender = f.require_authenticated_sender;
 		}
 		error = '';
+		saving.add(f);
 		try {
 			if (f.id) await api.put(`/sources/${f.id}`, body);
 			else await api.post('/sources', body);
-			edit = null;
+			// Another form may be open by now: it stays.
+			if (edit === f) edit = null;
 			notice = m.sources_saved();
 			await load();
 		} catch (err) {
 			error = errorMessage(err);
+		} finally {
+			saving.delete(f);
 		}
 	}
 
