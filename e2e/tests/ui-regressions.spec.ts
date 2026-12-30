@@ -408,3 +408,25 @@ test('upcoming deadlines: the answer for an earlier period is ignored (#345)', a
 	await expect(page.getByText('Newer answer')).toBeVisible();
 	await expect(page.getByText('Older answer')).toHaveCount(0);
 });
+
+test('a value that was not displayed is not confirmed (#338)', async ({ page }) => {
+	const id = await addDocument(page, headers);
+	const url = `/api/v1/documents/${id}`;
+	const categories = await (await page.request.get('/api/v1/categories')).json();
+	await page.request.patch(url, { headers, data: { category_id: categories[0].id, document_date: '2026-03-01' } });
+	await page.goto(`/documents/${id}`);
+	const date = page.getByLabel('Date du document');
+	await expect(date).toHaveValue('2026-03-01');
+	// Changed behind the page, as the worker does.
+	await page.request.patch(url, { headers, data: { document_date: '2026-04-02' } });
+	await page.getByLabel('Titre').fill('Title typed here');
+	const confirm = page.getByRole('button', { name: 'Valider', exact: true });
+	await confirm.click();
+	await expect(page.getByText('Des valeurs ont changé ou se sont ajoutées')).toBeVisible();
+	await expect(date).toHaveValue('2026-04-02');
+	expect((await (await page.request.get(url)).json()).status).not.toBe('confirmed');
+	await confirm.click();
+	await expect(page.getByText('Document validé.')).toBeVisible();
+	const saved = await (await page.request.get(url)).json();
+	expect([saved.status, saved.document_date, saved.title]).toEqual(['confirmed', '2026-04-02', 'Title typed here']);
+});

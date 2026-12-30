@@ -27,7 +27,7 @@ Dans **Documents**, l'onglet **Non confirmé** montre ce qui reste à classer.
 
 ![Écran de classement](../images/fr/classement.png)
 
-- **Valider et suivant** (ou `Ctrl`+`Entrée`) confirme et passe au suivant.
+- **Valider et suivant** (ou `Ctrl`+`Entrée`) confirme et passe au suivant. Seules les valeurs que vous voyez deviennent finales : si Gedeon en a changé ou ajouté entre-temps, il les affiche et vous demande de valider de nouveau.
 - **Passer** laisse le document pour plus tard.
 - **Quitter** revient à la liste.
 

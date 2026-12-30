@@ -25,4 +25,5 @@ export { default as AiSettings } from './AiSettings.svelte';
 export { default as ClassificationSettings } from './ClassificationSettings.svelte';
 export { default as RereadPanel } from './RereadPanel.svelte';
 export { matches, narrows, type ListFilters } from './docList';
+export { displayedValues } from './displayed';
 export { rememberList, listUrl } from './listReturn';

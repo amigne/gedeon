@@ -1207,6 +1207,7 @@
 	"doc_percent": "{n}%",
 	"doc_processing_done": "Processing finished: new suggestions are available.",
 	"doc_processing_restarted": "Processing restarted.",
+	"doc_confirm_changed": "Some values have changed or been added since they were displayed. Check them, then confirm again.",
 	"doc_confirmed": "Document confirmed.",
 	"doc_changes_saved": "Changes saved.",
 	"doc_returned": "Document sent back to be filed.",
