@@ -10,6 +10,7 @@ test.beforeEach(async ({ page }) => {
 	headers = await login(page);
 });
 
+const qrBill = (word: string) => qrBillPdf([word, 'Section paiement', 'Compte / Payable à', 'Robert Schneider AG']);
 const position = (l: Locator) => l.evaluate((e) => getComputedStyle(e).position);
 
 /** Each field of the form, once scrolled to the top of the screen, is what a tap reaches there. */
@@ -40,7 +41,7 @@ test.describe('phone', () => {
 	test.use({ viewport: PHONE, isMobile: true, hasTouch: true });
 
 	test('the preview and the queue bar scroll with the document page (#363)', async ({ page }) => {
-		const id = await addDocument(page, headers, (word) => qrBillPdf([word]));
+		const id = await addDocument(page, headers, qrBill);
 		for (const url of [`/documents/${id}`, `/documents/${id}?file=unconfirmed`]) {
 			await page.goto(url);
 			await expect(page.getByRole('heading', { name: 'QR-facture' })).toBeVisible();
