@@ -55,6 +55,13 @@ test.describe('phone', () => {
 
 	test('no page is wider than the screen; the menu gives access to every entry (#364)', async ({ page }) => {
 		const id = await addDocument(page, headers, qrBill);
+		// An upcoming deadline, shown by the home page and by the document page.
+		const due = new Date(Date.now() + 10 * 86_400_000).toISOString().slice(0, 10);
+		const dated = await page.request.patch(`/api/v1/documents/${id}`, {
+			headers,
+			data: { fields: { '00000000-0000-7000-8000-000000000205': due } }
+		});
+		expect(dated.ok()).toBe(true);
 		const folder = await (
 			await page.request.post('/api/v1/folders', { headers, data: { title: unique('Dossier') } })
 		).json();
