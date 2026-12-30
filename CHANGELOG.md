@@ -16,6 +16,13 @@ From this version on, this changelog is written in English.
 - IMAP mailbox with "delete after import": a message with a part that could not be imported
   stays in the mailbox and is reported, where that part used to be ignored.
 
+### Security
+
+- An unauthenticated client could hold requests open without limit
+  ([GHSA-95mv-rrwx-g669](https://github.com/amigne/gedeon/security/advisories/GHSA-95mv-rrwx-g669)).
+- A user with an account could block the server with oversized lists or forms
+  ([GHSA-92pc-5r8v-4vrm](https://github.com/amigne/gedeon/security/advisories/GHSA-92pc-5r8v-4vrm)).
+
 ### Added
 
 - Tutorial with screenshots, in French and in English (issue #295).
