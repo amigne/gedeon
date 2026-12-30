@@ -10,6 +10,14 @@ The list shows a thumbnail of each document. Clicking the title opens the docume
 
 PDFs, images and text files are shown in the browser. For a DOCX or ODT file, download the original. If a document has several files, tabs let you switch between them.
 
+### On a phone
+
+The page starts with the title, the status and the image of the first page. Tap the image or **View document** to open the whole file in a new tab: the input in progress is kept.
+
+![Document page on a phone](../images/en/fiche-telephone.png)
+
+The form comes next. The other sections (QR-bill, extracted text, files, folders, linked documents…) are folded under their title, with their number of items: tap the title to open them. A section that reports an error or waits for a decision opens by itself.
+
 ## Downloading
 
 The actions are under the preview.

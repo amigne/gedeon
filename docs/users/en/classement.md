@@ -31,6 +31,10 @@ In **Documents**, the **Unconfirmed** tab shows what is left to file.
 - **Skip** leaves the document for later.
 - **Exit** goes back to the list.
 
+On a phone, the image of the document comes before the fields, and the filing bar scrolls with the page. See [On a phone](consultation.md#on-a-phone).
+
+![Filing screen on a phone](../images/en/classement-telephone.png)
+
 ## Suggestions
 
 Under each field, Gedeon shows the candidate values, their source and their confidence. The selected value is highlighted; one click chooses another.
