@@ -752,7 +752,7 @@ async fn pool_losing_a_commit(pool: &PgPool) -> PgPool {
                                 && !lost.swap(true, std::sync::atomic::Ordering::SeqCst)
                             {
                                 // Applied once the server has answered.
-                                db.read(&mut down).await.unwrap();
+                                assert!(db.read(&mut down).await.unwrap() > 0);
                                 return;
                             }
                         }
