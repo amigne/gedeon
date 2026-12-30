@@ -1646,22 +1646,33 @@ pub async fn ingest_with_companions(
     }
     .await;
     if let Err(e) = created {
-        // Aucun fichier orphelin (issue #182), sauf si la base connaît le document
-        // (validation dont la réponse s'est perdue) ou ne répond pas.
-        let known = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM documents WHERE id = $1)")
-            .bind(id)
-            .fetch_one(pool)
-            .await;
-        if matches!(known, Ok(false)) {
-            storage.remove_document_dir(&rel_dir).await?;
-        } else {
-            tracing::warn!(document = %id, "fichiers d'un dépôt en échec laissés sur le disque");
-        }
+        discard_failed_creation(pool, storage, id, &rel_dir).await?;
         return Err(e);
     }
     sync_metadata(pool, storage, id).await?;
     out.document = Some(get(pool, id).await?);
     Ok(out)
+}
+
+/// Deletes the folder of a document whose creation failed, so that no file is orphaned (#182).
+/// It is kept if the database knows the document (the answer to the commit was lost) or does not
+/// answer.
+pub async fn discard_failed_creation(
+    pool: &PgPool,
+    storage: &Storage,
+    id: Uuid,
+    rel_dir: &str,
+) -> Result<()> {
+    let known = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM documents WHERE id = $1)")
+        .bind(id)
+        .fetch_one(pool)
+        .await;
+    if matches!(known, Ok(false)) {
+        storage.remove_document_dir(rel_dir).await?;
+    } else {
+        tracing::warn!(document = %id, "fichiers d'un dépôt en échec laissés sur le disque");
+    }
+    Ok(())
 }
 
 /// Ajoute des fichiers à un document existant.

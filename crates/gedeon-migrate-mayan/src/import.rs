@@ -730,7 +730,9 @@ pub async fn create(
     }
     .await;
     if let Err(e) = result {
-        storage.remove_document_dir(&rel).await.ok();
+        documents::discard_failed_creation(pool, storage, id, &rel)
+            .await
+            .ok();
         return Err(e);
     }
     documents::sync_metadata(pool, storage, id).await?;
