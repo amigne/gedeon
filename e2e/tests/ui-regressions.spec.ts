@@ -1,20 +1,13 @@
 // Regressions of the interface: input kept, errors shown, late answers ignored. The API answers
 // that are hard to provoke are simulated in the browser.
 import { expect, type Page, test } from '@playwright/test';
-import { textPdf, unique } from './fixtures';
-
-const ADMIN = process.env.GEDEON_E2E_USER ?? 'e2e';
-const PASSWORD = process.env.GEDEON_E2E_PASSWORD ?? '';
+import { unique } from './fixtures';
+import { addDocument, ADMIN, login, PASSWORD } from './session';
 
 let headers: Record<string, string> = {};
 
 test.beforeEach(async ({ page }) => {
-	await page.goto('/connexion');
-	await page.getByLabel('Identifiant').fill(ADMIN);
-	await page.getByLabel('Mot de passe').fill(PASSWORD);
-	await page.getByRole('button', { name: 'Se connecter' }).click();
-	await expect(page.getByRole('button', { name: 'Déconnexion' })).toBeVisible();
-	headers = { 'x-csrf-token': (await (await page.request.get('/api/v1/auth/me')).json()).csrf_token };
+	headers = await login(page);
 });
 
 /** Follows an internal link without reloading the page. */
@@ -27,20 +20,6 @@ async function follow(page: Page, url: string) {
 		a.click();
 	}, url);
 	await expect(page).toHaveURL(url);
-}
-
-/** Adds a one-page PDF and waits for its processing. */
-async function addDocument(page: Page): Promise<string> {
-	const word = unique('Regression');
-	const up = await page.request.post('/api/v1/documents', {
-		headers,
-		multipart: { files: { name: `${word}.pdf`, mimeType: 'application/pdf', buffer: textPdf([word]) } }
-	});
-	const id = (await up.json()).documents[0].id;
-	await expect
-		.poll(async () => (await (await page.request.get(`/api/v1/documents/${id}`)).json()).processing, { timeout: 60_000 })
-		.not.toBe('pending');
-	return id;
 }
 
 async function addFolder(page: Page, ids: string[] = []) {
@@ -64,7 +43,7 @@ test('a confirmation dialog is cancelled when navigating back (#222)', async ({ 
 });
 
 test('removing a document from a folder keeps the input in progress; Cancel restores (#223)', async ({ page }) => {
-	const folder = await addFolder(page, [await addDocument(page)]);
+	const folder = await addFolder(page, [await addDocument(page, headers)]);
 	await page.goto(`/dossiers/${folder.id}`);
 	const title = page.getByLabel('Titre');
 	await page.getByRole('button', { name: 'Modifier', exact: true }).click();
@@ -106,7 +85,7 @@ async function openTwoPages(page: Page, id: string) {
 }
 
 test('splitting offers to save the unsaved input first (#217)', async ({ page }) => {
-	const id = await addDocument(page);
+	const id = await addDocument(page, headers);
 	await openTwoPages(page, id);
 	const title = page.getByLabel('Titre');
 	const dialog = page.getByRole('dialog');
@@ -134,8 +113,8 @@ async function hold(page: Page, url: string, method: string, json: unknown) {
 }
 
 test('no forced return after an action if the user has left (#218)', async ({ page }) => {
-	const id = await addDocument(page);
-	const other = await addDocument(page);
+	const id = await addDocument(page, headers);
+	const other = await addDocument(page, headers);
 	const stays = async (release: () => void, url: string) => {
 		await follow(page, '/dossiers');
 		const answered = page.waitForResponse((r) => r.url().includes(url));
@@ -161,7 +140,7 @@ test('no forced return after an action if the user has left (#218)', async ({ pa
 });
 
 test('the refusal of an AI suggestion stays displayed (#219)', async ({ page }) => {
-	const id = await addDocument(page);
+	const id = await addDocument(page, headers);
 	await page.route('**/api/v1/ai/status', (r) =>
 		r.fulfill({ json: { enabled: true, reread: false, provider: 'Test', model: 'test' } })
 	);
@@ -177,7 +156,7 @@ test('the refusal of an AI suggestion stays displayed (#219)', async ({ page }) 
 });
 
 test('continuous filing reports that the next document cannot be fetched (#220)', async ({ page }) => {
-	const id = await addDocument(page);
+	const id = await addDocument(page, headers);
 	const categories = await (await page.request.get('/api/v1/categories')).json();
 	await page.request.patch(`/api/v1/documents/${id}`, { headers, data: { category_id: categories[0].id } });
 	await page.goto(`/documents/${id}?file=unconfirmed`);
@@ -189,7 +168,7 @@ test('continuous filing reports that the next document cannot be fetched (#220)'
 });
 
 test('processing status is still tracked after a network error (#221)', async ({ page }) => {
-	const id = await addDocument(page);
+	const id = await addDocument(page, headers);
 	let calls = 0;
 	await page.route(`**/api/v1/documents/${id}`, async (route) => {
 		calls++;
