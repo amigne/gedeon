@@ -5159,6 +5159,29 @@ async fn inline_parts_are_imported_or_reported(pool: PgPool) {
             .any(|e| e.contains("partie insérée sans nom"));
         assert_eq!(told, name.is_empty(), "{:?}", report.events);
     }
+
+    // A small named image next to a file: the file is imported, the image is reported, and the
+    // message is not complete, so it is never deleted (#333).
+    let image = "Content-Type: image/png\r\nContent-Disposition: inline; filename=\"stamp.png\"\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=";
+    let file = "Content-Type: text/plain\r\n\
+                Content-Disposition: attachment; filename=\"note.txt\"\r\n\r\nA note";
+    let mut report = Report::default();
+    let received = runner
+        .import_message(
+            &src,
+            &settings,
+            &raw_mail("Small image", &[image.into(), file.into()]),
+            &mut report,
+        )
+        .await
+        .unwrap();
+    assert_eq!((received, report.imported), (Received::Partial, 1));
+    assert!(
+        report.events.iter().any(|e| e.contains("« stamp.png »")),
+        "{:?}",
+        report.events
+    );
 }
 
 /// A text file named by `Content-Disposition` only is an attachment, not the text of the
