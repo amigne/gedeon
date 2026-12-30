@@ -62,7 +62,8 @@ Every change starts with an issue, except security fixes (see below).
 - `master` is the published branch, `dev` the development branch, `dev-X.Y.Z` the version in
   progress. `dev-X.Y.Z` is created from `dev`, and its version is then set to `X.Y.Z-dev`.
 - `master` and `dev` are protected, for administrators too: changes go through a PR with a green
-  CI. Renaming a required CI job (`rust`, `audit`, `frontend`, `e2e`) would block every merge.
+  CI. Renaming a required CI job (`rust`, `audit`, `frontend`, `e2e`, `lint` and `secrets` in
+  `ci.yml`, `static-analysis` in `codeql.yml`) would block every merge.
 - Commit subjects and PR titles follow
   [Conventional Commits](https://www.conventionalcommits.org/) and include the issue number, for
   example `feat: add login form (#12)`. This applies to new work: existing history is not
