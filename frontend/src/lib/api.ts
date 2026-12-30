@@ -15,6 +15,8 @@ export interface User {
 	locked: boolean;
 	/** Langue de l'interface ; `null` : celle du navigateur. */
 	language: string | null;
+	/** Period of the upcoming deadlines on the home page, in days; `null`: never chosen. */
+	deadline_days: number | null;
 	created_at: string;
 }
 
