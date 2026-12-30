@@ -36,26 +36,28 @@
 		{#if data.overdue.length === 0 && data.upcoming.length === 0}
 			<p class="muted">{m.deadlines_card_empty()}</p>
 		{:else}
-			<table>
-				<tbody>
-					{#each data.overdue as d (d.document_id + d.field_id)}
-						<tr class="late">
-							<td class="nowrap">{formatDay(d.effective_date)}</td>
-							<td class="nowrap"><strong>{m.deadlines_card_late()}</strong> · {dueLabel(d.effective_date)}</td>
-							<td><a href="/documents/{d.document_id}">{d.title}</a></td>
-							<td class="muted">{d.postponed_to ? m.deadlines_card_postponed({ field: d.field_name }) : d.field_name}</td>
-						</tr>
-					{/each}
-					{#each data.upcoming as d (d.document_id + d.field_id)}
-						<tr>
-							<td class="nowrap">{formatDay(d.effective_date)}</td>
-							<td class="nowrap muted">{dueLabel(d.effective_date)}</td>
-							<td><a href="/documents/{d.document_id}">{d.title}</a></td>
-							<td class="muted">{d.postponed_to ? m.deadlines_card_postponed({ field: d.field_name }) : d.field_name}</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
+			<div class="table-wrap">
+				<table>
+					<tbody>
+						{#each data.overdue as d (d.document_id + d.field_id)}
+							<tr class="late">
+								<td class="nowrap">{formatDay(d.effective_date)}</td>
+								<td class="nowrap"><strong>{m.deadlines_card_late()}</strong> · {dueLabel(d.effective_date)}</td>
+								<td><a href="/documents/{d.document_id}">{d.title}</a></td>
+								<td class="muted">{d.postponed_to ? m.deadlines_card_postponed({ field: d.field_name }) : d.field_name}</td>
+							</tr>
+						{/each}
+						{#each data.upcoming as d (d.document_id + d.field_id)}
+							<tr>
+								<td class="nowrap">{formatDay(d.effective_date)}</td>
+								<td class="nowrap muted">{dueLabel(d.effective_date)}</td>
+								<td><a href="/documents/{d.document_id}">{d.title}</a></td>
+								<td class="muted">{d.postponed_to ? m.deadlines_card_postponed({ field: d.field_name }) : d.field_name}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
 			<p class="muted small">
 				<Rich
 					text={m.deadlines_card_footer()}
@@ -85,5 +87,8 @@
 	}
 	.nowrap {
 		white-space: nowrap;
+	}
+	td a {
+		overflow-wrap: anywhere;
 	}
 </style>
