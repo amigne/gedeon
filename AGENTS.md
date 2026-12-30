@@ -178,8 +178,8 @@ decision is made:
    `-dev`, default image in `compose.yaml`, version named in the README and the guides;
 6. merge `dev` into `master` with a PR. If its CI fails, fix the problem with an issue, then open the
    PR again, or go back to step 1 if the fix adds a migration;
-7. once the CI of `master` is green, tag that commit `vX.Y.Z` and push the tag. `release.yml`
-   checks the tag, then publishes the image and the GitHub release;
+7. once the CI and CodeQL of `master` are green, tag that commit `vX.Y.Z` and push the tag.
+   `release.yml` checks both and the tag, then publishes the image and the GitHub release;
 8. check that `wiki.yml`, started by the push to `master`, has published the user documentation in
    the wiki.
 
