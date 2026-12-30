@@ -235,3 +235,70 @@ test('files with the same name, duplicates or rejected, are all reported (#183)'
 	await expect(report.getByText(`${word}.txt`, { exact: true })).toHaveCount(2);
 	await expect(report.getByText(`${word}.bin`, { exact: true })).toHaveCount(2);
 });
+
+test('an AI preview only counts for the pages it describes (#342)', async ({ page }) => {
+	const id = await addDocument(page, headers);
+	await page.route('**/api/v1/ai/status', (r) =>
+		r.fulfill({ json: { enabled: true, reread: true, provider: 'Test', model: 'test' } })
+	);
+	const pages = [0.9, 0.3, 0.4].map((quality, i) => ({
+		file_id: id,
+		page: i + 1,
+		number: i + 1,
+		quality,
+		renderable: true,
+		reread: false
+	}));
+	await page.route(`**/api/v1/documents/${id}/reread`, (r) => r.fulfill({ json: { pages, latest: null, max_pages: 20 } }));
+	const preview = {
+		pages: [1],
+		bytes: 1000,
+		max_cost_micros: 2000,
+		estimated_cost_micros: 1000,
+		provider: 'Test',
+		model: 'test',
+		notes: []
+	};
+	const url = `**/api/v1/documents/${id}/reread/preview`;
+	await page.route(url, (r) => r.fulfill({ json: preview }));
+	await page.goto(`/documents/${id}`);
+	const send = page.getByRole('button', { name: 'Envoyer pour relecture' });
+	const box = (n: number) => page.getByRole('checkbox', { name: new RegExp(`^Page ${n}`) });
+	await box(1).check();
+	await page.getByRole('button', { name: /^Faire relire 1 page/ }).click();
+	await expect(send).toBeVisible();
+	await page.getByRole('button', { name: 'Choisir les pages douteuses' }).click();
+	await expect(box(2)).toBeChecked();
+	await expect(send).toBeHidden();
+
+	// Pages changed while the preview is prepared: it does not describe them.
+	await page.unroute(url);
+	const release = await hold(page, url, 'POST', preview);
+	await page.getByRole('button', { name: /^Faire relire 2 page/ }).click();
+	await box(3).uncheck();
+	release();
+	await expect(page.getByRole('button', { name: /^Faire relire 1 page/ })).toBeEnabled();
+	await expect(send).toBeHidden();
+});
+
+test('a batch run estimate only counts for its filters (#342)', async ({ page }) => {
+	const estimate = { documents: 3, estimated_cost_micros: 1000, max_cost_micros: 2000, batches: 1, provider: 'Test', model: 'test' };
+	await page.route('**/api/v1/ai/backfill/preview', (r) => r.fulfill({ json: estimate }));
+	await page.route('**/api/v1/settings/ai', async (route) => {
+		const res = await route.fetch();
+		await route.fulfill({ response: res, json: { ...(await res.json()), backfill_enabled: true, has_key: true } });
+	});
+	await page.goto('/parametres');
+	await page.getByRole('button', { name: 'Classification par l’IA' }).click();
+	const start = page.getByRole('button', { name: 'Lancer la reprise' });
+	for (const change of [
+		() => page.getByLabel('Sans catégorie seulement').check(),
+		() => page.getByLabel('Sans catégorie seulement').uncheck(),
+		() => page.locator('.card', { hasText: 'Reproposer par lots' }).locator('input[type=date]').first().fill('2026-01-01')
+	]) {
+		await page.getByRole('button', { name: 'Estimer', exact: true }).click();
+		await expect(start).toBeVisible();
+		await change();
+		await expect(start).toBeHidden();
+	}
+});

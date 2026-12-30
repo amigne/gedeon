@@ -29,7 +29,8 @@
 
 	let st = $state<RereadState | null>(null);
 	let chosen = $state<Record<string, boolean>>({});
-	let preview = $state<RereadPreview | null>(null);
+	/** Preview, with the pages it was made for. */
+	let previewed = $state<{ pages: string; preview: RereadPreview } | null>(null);
 	let keep = $state<Record<number, boolean>>({});
 	let error = $state('');
 	let notice = $state('');
@@ -75,6 +76,9 @@
 	let selection = $derived(
 		(st?.pages ?? []).filter((p) => chosen[key(p)]).map((p) => ({ file_id: p.file_id, page: p.page }))
 	);
+	const keyOf = (pages: typeof selection) => JSON.stringify(pages);
+	// What is sent is what was announced: a preview only counts for the pages it describes (#342).
+	let preview = $derived(previewed?.pages === keyOf(selection) ? previewed.preview : null);
 	let anyReread = $derived((st?.pages ?? []).some((p) => p.reread));
 	let latest = $derived(st?.latest ?? null);
 	let missingPages = $derived(
@@ -102,12 +106,14 @@
 
 	const askPreview = () =>
 		run(async () => {
-			preview = await api.post<RereadPreview>(`/documents/${documentId}/reread/preview`, { pages: selection });
+			const pages = selection;
+			const preview = await api.post<RereadPreview>(`/documents/${documentId}/reread/preview`, { pages });
+			previewed = { pages: keyOf(pages), preview };
 		});
 	const send = () =>
 		run(async () => {
 			await api.post(`/documents/${documentId}/reread`, { pages: selection });
-			preview = null;
+			previewed = null;
 			chosen = {};
 			keep = {};
 			await load();
@@ -210,7 +216,6 @@
 									type="checkbox"
 									bind:checked={chosen[key(p)]}
 									disabled={!p.renderable}
-									onchange={() => (preview = null)}
 								/>
 								{m.reread_page({ n: p.number })}
 								<span class:low={p.quality !== null && p.quality < DOUBTFUL_BELOW} class="muted small"
@@ -251,7 +256,7 @@
 						{/if}
 						<div class="row">
 							<button disabled={busy} onclick={send}>{m.reread_send()}</button>
-							<button class="secondary" onclick={() => (preview = null)}>{m.common_cancel()}</button>
+							<button class="secondary" onclick={() => (previewed = null)}>{m.common_cancel()}</button>
 						</div>
 					</div>
 				{:else}
