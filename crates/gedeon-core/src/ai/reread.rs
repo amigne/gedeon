@@ -25,8 +25,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    EFFORT, Failure, INSTRUCTIONS, Outcome, OverBudget, PageImage, Provider, Reply, Request, Usage,
-    current_month, model, prompt, record, reserve, row,
+    EFFORT, Failure, INSTRUCTIONS, Outcome, OverBudget, PageImage, Provider, Reply, Request,
+    Reservation, Usage, budget_busy, current_month, model, prompt, record, reserve, row,
 };
 use crate::audit::{self, Actor};
 use crate::extract::Tools;
@@ -700,16 +700,20 @@ impl super::Ai {
         let (max, _) = costs(m, &images, chars);
         let month = current_month();
         let budget = i64::from(s.monthly_budget_cents) * 10_000;
-        let Some(reservation) = reserve(pool, &month, max, budget, OverBudget::Refuse)
+        let reservation = match reserve(pool, &month, max, budget, OverBudget::Refuse)
             .await
             .map_err(|e| (e, true))?
-        else {
-            return Err(permanent(Error::RateLimited(
-                "cette relecture dépasserait le plafond mensuel de dépense de l'IA : \
-                 choisissez moins de pages, ou attendez le mois prochain (un administrateur \
-                 peut relever le plafond)"
-                    .into(),
-            )));
+        {
+            Reservation::Granted(id) => id,
+            Reservation::Busy => return Err((budget_busy(), true)),
+            Reservation::Refused => {
+                return Err(permanent(Error::RateLimited(
+                    "cette relecture dépasserait le plafond mensuel de dépense de l'IA : \
+                     choisissez moins de pages, ou attendez le mois prochain (un administrateur \
+                     peut relever le plafond)"
+                        .into(),
+                )));
+            }
         };
 
         let result = match provider {
