@@ -14,10 +14,14 @@
 	let error = $state('');
 
 	$effect(() => {
+		// Period changed before the answer: the older one is ignored (#345).
+		let current = true;
+		error = '';
 		api
 			.get<Upcoming>(`/deadlines?days=${days}`)
-			.then((d) => (data = d))
-			.catch((e) => (error = errorMessage(e)));
+			.then((d) => current && (data = d))
+			.catch((e) => current && (error = errorMessage(e)));
+		return () => (current = false);
 	});
 </script>
 

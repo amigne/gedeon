@@ -333,3 +333,78 @@ test('the e-mail dialog stays open during the sending and keeps the typed subjec
 	await page.keyboard.press('Escape');
 	await expect(dialog).toBeHidden();
 });
+
+test('creating a folder: one request, and no forced opening after leaving (#345)', async ({ page }) => {
+	let requests = 0;
+	page.on('request', (r) => {
+		if (r.method() === 'POST' && r.url().endsWith('/api/v1/folders')) requests++;
+	});
+	const release = await hold(page, '**/api/v1/folders', 'POST', { id: 'created' });
+	await page.goto('/dossiers');
+	await page.getByRole('button', { name: 'Nouveau dossier' }).click();
+	await page.getByLabel('Titre').fill('Folder');
+	await page.getByLabel('Titre').press('Enter');
+	await page.getByLabel('Titre').press('Enter');
+	await expect(page.getByRole('button', { name: 'Créer', exact: true })).toBeDisabled();
+	await follow(page, '/documents');
+	const answered = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/folders'));
+	release();
+	await (await answered).finished();
+	await page.waitForTimeout(300);
+	await expect(page).toHaveURL('/documents');
+	expect(requests).toBe(1);
+});
+
+test('the end of a save only closes the saved form (#345)', async ({ page }) => {
+	await page.goto('/parametres');
+	const name = page.getByLabel('Nom', { exact: true });
+	const cancel = page.getByRole('button', { name: 'Annuler', exact: true });
+	for (const [tab, open, url, saved] of [
+		['Étiquettes', 'Nouvelle étiquette', '**/api/v1/tags', 'Étiquette enregistrée.'],
+		['Sources', 'Nouveau dossier surveillé', '**/api/v1/sources', 'Source enregistrée.']
+	]) {
+		await page.locator('.tabs').getByRole('button', { name: tab, exact: true }).click();
+		let requests = 0;
+		page.on('request', (r) => {
+			if (r.method() === 'POST' && r.url().endsWith(url.slice(2))) requests++;
+		});
+		const release = await hold(page, url, 'POST', {});
+		await page.getByRole('button', { name: open }).click();
+		await name.fill('first');
+		if (tab === 'Sources') await page.getByLabel(/^Sous-dossier/).fill('watched');
+		await name.press('Enter');
+		await name.press('Enter');
+		await cancel.click();
+		await page.getByRole('button', { name: open }).click();
+		await name.fill('second');
+		release();
+		await expect(page.getByText(saved)).toBeVisible();
+		await page.waitForTimeout(300);
+		await expect(name).toHaveValue('second');
+		expect(requests).toBe(1);
+		await cancel.click();
+	}
+});
+
+test('upcoming deadlines: the answer for an earlier period is ignored (#345)', async ({ page }) => {
+	const answer = (title: string) => ({
+		overdue: [],
+		upcoming: [{ document_id: 'd', field_id: 'f', field_name: 'Due', title, effective_date: '2030-01-01', postponed_to: null }],
+		days: 7
+	});
+	const release = await hold(page, '**/api/v1/deadlines?days=7', 'GET', answer('Older answer'));
+	await page.route('**/api/v1/deadlines?days=90', (r) => r.fulfill({ json: answer('Newer answer') }));
+	await page.goto('/');
+	const period = page.getByLabel('Période');
+	const asked = page.waitForRequest((r) => r.url().endsWith('days=7'));
+	await period.selectOption('7');
+	await asked;
+	await period.selectOption('90');
+	await expect(page.getByText('Newer answer')).toBeVisible();
+	const answered = page.waitForResponse((r) => r.url().endsWith('days=7'));
+	release();
+	await (await answered).finished();
+	await page.waitForTimeout(300);
+	await expect(page.getByText('Newer answer')).toBeVisible();
+	await expect(page.getByText('Older answer')).toHaveCount(0);
+});
