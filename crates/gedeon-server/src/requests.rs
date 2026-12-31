@@ -1,8 +1,7 @@
 //! Life cycle of the requests that change something: they run to completion, with a bounded
 //! time to receive their body, and the server waits for them when it stops.
 
-use std::future::{Future, IntoFuture};
-use std::net::SocketAddr;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,18 +11,27 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::multipart::{Field, MultipartError, MultipartRejection};
-use axum::extract::{FromRequest, Multipart, Request, State};
+use axum::extract::{ConnectInfo, FromRequest, Multipart, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use axum::serve::Listener;
 use http_body::{Frame, SizeHint};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 use tokio::time::Sleep;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tower::ServiceExt;
 use tracing::Instrument;
 
 /// Longest time to answer a request, and to receive its body.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Longest wait for the headers of a request, from the opening of the connection or from the
+/// previous answer. Longer than the time a reverse proxy keeps an unused connection (2 minutes
+/// for Caddy): the proxy closes it first, and never sends a request on a closed connection.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(130);
 
 /// Longest wait for the requests in progress when the server stops. Shorter than
 /// `stop_grace_period` in `compose.yaml`, after which the container is killed.
@@ -34,6 +42,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(25);
 pub struct Requests {
     tasks: TaskTracker,
     body_timeout: Duration,
+    header_timeout: Duration,
 }
 
 impl Default for Requests {
@@ -41,6 +50,7 @@ impl Default for Requests {
         Self {
             tasks: TaskTracker::new(),
             body_timeout: REQUEST_TIMEOUT,
+            header_timeout: HEADER_TIMEOUT,
         }
     }
 }
@@ -223,6 +233,51 @@ impl HttpBody for FormBody {
     }
 }
 
+/// Accepts connections until `stopping`, then waits for them to end. `axum::serve` does the same,
+/// without any time limit to receive the headers.
+async fn accept(
+    mut listener: TcpListener,
+    router: Router,
+    header_timeout: Duration,
+    stopping: CancellationToken,
+) {
+    let mut http = hyper::server::conn::http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(header_timeout);
+    let connections = TaskTracker::new();
+    loop {
+        let (stream, address) = tokio::select! {
+            connection = Listener::accept(&mut listener) => connection,
+            () = stopping.cancelled() => break,
+        };
+        let router = router.clone();
+        let service = hyper::service::service_fn(move |mut req: hyper::Request<_>| {
+            req.extensions_mut().insert(ConnectInfo(address));
+            router
+                .clone()
+                .oneshot(req.map(Body::new::<hyper::body::Incoming>))
+        });
+        let connection = http.serve_connection(TokioIo::new(stream), service);
+        let stopping = stopping.clone();
+        connections.spawn(async move {
+            let mut connection = std::pin::pin!(connection);
+            let ended = tokio::select! {
+                ended = connection.as_mut() => ended,
+                () = stopping.cancelled() => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
+            };
+            if let Err(e) = ended {
+                tracing::trace!(erreur = %e, "connexion interrompue");
+            }
+        });
+    }
+    drop(listener);
+    connections.close();
+    connections.wait().await;
+}
+
 /// Serves until `stop`, then waits for the requests in progress, for a bounded time.
 pub async fn serve(
     listener: TcpListener,
@@ -240,23 +295,21 @@ async fn serve_with(
     stop: impl Future<Output = ()>,
     stop_timeout: Duration,
 ) -> anyhow::Result<()> {
-    let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = axum::serve(
+    let stopping = CancellationToken::new();
+    let mut server = tokio::spawn(accept(
         listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async {
-        let _ = stopped.await;
-    });
-    let mut server = tokio::spawn(server.into_future());
+        router,
+        requests.header_timeout,
+        stopping.clone(),
+    ));
     tokio::select! {
-        ended = &mut server => return Ok(ended??),
+        ended = &mut server => return Ok(ended?),
         () = stop => {}
     }
-    let _ = stopping.send(());
+    stopping.cancel();
     requests.tasks.close();
     let end = async {
-        (&mut server).await??;
+        (&mut server).await?;
         // A request whose client has left no longer has a connection.
         requests.tasks.wait().await;
         anyhow::Ok(())
@@ -275,10 +328,10 @@ async fn serve_with(
 mod tests {
     use super::*;
     use axum::routing::{get, post};
+    use std::net::SocketAddr;
     use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
-    use tower::ServiceExt;
 
     fn requests(body_timeout: Duration) -> Requests {
         Requests {
@@ -518,5 +571,58 @@ mod tests {
         stop.send(()).unwrap();
         server.await.unwrap().unwrap();
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Whether the server closes the connection of this client by itself.
+    async fn closed(client: &mut TcpStream) -> bool {
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut rest))
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn headers_are_received_within_a_bounded_time() {
+        let requests = Requests {
+            header_timeout: Duration::from_millis(300),
+            ..Default::default()
+        };
+        let app = Router::new().route(
+            "/",
+            get(|ConnectInfo(client): ConnectInfo<SocketAddr>| async move {
+                // Longer than the limit, which does not apply to the answer.
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                client.to_string()
+            }),
+        );
+        let (address, _stop, _server) = start(app, requests, Duration::from_secs(10)).await;
+
+        let mut silent = TcpStream::connect(address).await.unwrap();
+        let mut partial = TcpStream::connect(address).await.unwrap();
+        partial
+            .write_all(b"GET / HTTP/1.1\r\nHost: te")
+            .await
+            .unwrap();
+        assert!(closed(&mut silent).await);
+        assert!(closed(&mut partial).await);
+
+        // Two requests on the same connection, then nothing more.
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let local = client.local_addr().unwrap().to_string();
+        for _ in 0..2 {
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+                .await
+                .unwrap();
+            let mut answer = String::new();
+            while !answer.ends_with(&local) {
+                let mut part = [0; 1024];
+                let n = client.read(&mut part).await.unwrap();
+                assert!(n > 0, "closed too early: {answer}");
+                answer.push_str(std::str::from_utf8(&part[..n]).unwrap());
+            }
+            assert!(answer.starts_with("HTTP/1.1 200"));
+        }
+        assert!(closed(&mut client).await);
     }
 }
