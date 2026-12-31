@@ -795,3 +795,37 @@ async fn uncertain_commit_keeps_the_file(pool: PgPool) {
     let r = go(&env, &pool, false).await;
     assert_eq!((r.already_imported, r.created), (1, 0), "{}", r.summary());
 }
+
+/// The only identical file is in the trash: the Mayan document is imported as a new one, which
+/// stays when the trash is purged (#332).
+#[sqlx::test(migrations = "../../migrations")]
+async fn identical_file_in_the_trash_is_not_completed(pool: PgPool) {
+    let env = setup().await;
+    env.docs.lock().unwrap().retain(|d| d.id == 4);
+    go(&env, &pool, false).await;
+    let trashed = doc_by_ref(&pool, 4).await;
+    // As if the document had been added by hand, then moved to the trash.
+    for sql in [
+        "DELETE FROM document_external_refs WHERE document_id = $1",
+        "UPDATE documents SET deleted_at = now() WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(trashed).execute(&pool).await.unwrap();
+    }
+
+    let r = go(&env, &pool, true).await;
+    assert_eq!((r.created, r.completed), (1, 0), "{}", r.summary());
+    let r = go(&env, &pool, false).await;
+    assert_eq!((r.created, r.completed), (1, 0), "{}", r.summary());
+    assert_ne!(doc_by_ref(&pool, 4).await, trashed);
+
+    // Once restored, or with another active copy, the existing document is completed as before.
+    let active = doc_by_ref(&pool, 4).await;
+    sqlx::query("DELETE FROM document_external_refs WHERE document_id = $1")
+        .bind(active)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r = go(&env, &pool, false).await;
+    assert_eq!((r.created, r.completed), (0, 1), "{}", r.summary());
+    assert_eq!(doc_by_ref(&pool, 4).await, active);
+}

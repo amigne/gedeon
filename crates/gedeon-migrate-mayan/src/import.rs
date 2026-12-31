@@ -371,9 +371,11 @@ pub async fn existing(
         return Ok(Existing::Deleted);
     }
     let sha = hex(&p.checksum).ok_or_else(|| anyhow!("empreinte invalide"))?;
+    // Not a document in the trash: the Mayan document would disappear with it when the trash is
+    // purged, and later runs would ignore it (#332).
     let doc: Option<Uuid> = sqlx::query_scalar(
         "SELECT f.document_id FROM document_files f JOIN documents d ON d.id = f.document_id
-         WHERE f.sha256 = $1 ORDER BY d.deleted_at NULLS FIRST, d.created_at LIMIT 1",
+         WHERE f.sha256 = $1 AND d.deleted_at IS NULL ORDER BY d.created_at LIMIT 1",
     )
     .bind(&sha)
     .fetch_optional(pool)

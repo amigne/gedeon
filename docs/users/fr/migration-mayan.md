@@ -34,7 +34,7 @@ Tout ce qui est propre à votre installation se trouve dans un **fichier de corr
 Chaque document est importé dans sa propre transaction, et ses identifiants Mayan sont enregistrés en même temps. Relancer la commande :
 
 - ignore les documents déjà importés ;
-- complète un document existant si un nouveau doublon est apparu dans Mayan, ou si le fichier était déjà dans Gedeon : identifiants, étiquettes et dossiers sont ajoutés, rien n'est dupliqué ;
+- complète un document existant si un nouveau doublon est apparu dans Mayan, ou si le fichier était déjà dans Gedeon (hors corbeille) : identifiants, étiquettes et dossiers sont ajoutés, rien n'est dupliqué ;
 - ne réimporte pas un document importé puis supprimé définitivement dans Gedeon ;
 - reprend après une interruption (Ctrl-C : les imports en cours se terminent proprement, puis l'outil s'arrête).
 
