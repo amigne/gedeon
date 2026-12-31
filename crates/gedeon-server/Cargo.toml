@@ -14,6 +14,8 @@ chrono = "0.4.46"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 gedeon-core = { path = "../gedeon-core" }
 http-body = "1.1.0"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 qrcode = { version = "0.15.0", default-features = false, features = ["std", "svg"] }
 rpassword = "7.5.5"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -22,6 +24,7 @@ sha2 = "0.11.0"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "uuid", "chrono", "json", "ipnetwork"] }
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "signal"] }
 tokio-util = { version = "0.7.20", features = ["io", "rt"] }
+tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["fs", "trace", "set-header", "timeout", "limit"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
@@ -38,7 +41,6 @@ image = { version = "0.25.9", default-features = false }
 tempfile = "3.27.0"
 totp-rs = "5.7.2"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
-tower = { version = "0.5.3", features = ["util"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 
 [[bin]]

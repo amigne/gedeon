@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { onDestroy, untrack } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
+	import { MediaQuery } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
@@ -38,6 +39,7 @@
 		QrPayDialog,
 		dialog,
 		DocumentDeadlines,
+		FoldCard,
 		RereadPanel
 	} from '#lib';
 
@@ -48,6 +50,16 @@
 	onDestroy(() => (alive = false));
 	let canWrite = $derived(session.user?.role !== 'reader');
 	let isAdmin = $derived(session.user?.role === 'admin');
+
+	// Layout suited to phones (#365): small screens, and touch screens up to 900 px wide. A narrow
+	// window on a computer keeps the embedded viewer.
+	const phone = new MediaQuery('(max-width: 600px), ((max-width: 900px) and (pointer: coarse))');
+	let messages = $state<HTMLElement>();
+	/** On a phone, the result of an action is shown above the form, maybe out of the screen. */
+	async function revealMessages() {
+		await tick();
+		if (phone.current && (error || notice)) messages?.scrollIntoView({ block: 'nearest' });
+	}
 
 	// Mode « classement enchaîné » (?file=unconfirmed) ou « contrôle » (?file=sample).
 	let mode = $derived.by(() => {
@@ -300,6 +312,15 @@
 		if (file.has_thumbnail) return { kind: 'thumb', url: `/api/v1/documents/${id}/files/${file.id}/thumbnail` };
 		return null;
 	});
+	// Phone: the thumbnail identifies the document, and opens the whole file in a new tab.
+	let openUrl = $derived(
+		preview && preview.kind !== 'thumb'
+			? preview.url
+			: file && ['application/pdf', 'text/plain'].includes(file.mime_type)
+				? fileUrl
+				: ''
+	);
+	let thumbUrl = $derived(file?.has_thumbnail ? `/api/v1/documents/${id}/files/${file.id}/thumbnail` : '');
 	// « ← Documents » : la liste telle qu'on l'a quittée (issue #89).
 	const backUrl = listUrl();
 	let zipUrl = $derived(`/api/v1/documents/archive?ids=${id}`);
@@ -383,6 +404,7 @@
 			return false;
 		} finally {
 			saving = false;
+			revealMessages();
 		}
 	}
 
@@ -427,6 +449,7 @@
 			error = errorMessage(e);
 		} finally {
 			aiBusy = false;
+			revealMessages();
 		}
 	}
 	async function createCorrespondent(n: { name: string; aliases: string[] }) {
@@ -479,6 +502,7 @@
 		} catch (e) {
 			error = errorMessage(e);
 		}
+		revealMessages();
 	}
 
 	let mergeSearch = $state('');
@@ -587,6 +611,7 @@
 			error = errorMessage(e);
 		} finally {
 			if (fileInput) fileInput.value = '';
+			revealMessages();
 		}
 	}
 
@@ -619,6 +644,7 @@
 		} catch (e) {
 			error = errorMessage(e);
 		}
+		revealMessages();
 	}
 
 	// --- Corbeille ---
@@ -704,6 +730,7 @@
 
 <svelte:window onkeydown={queueKey} />
 
+<div class="fiche" class:phone={phone.current}>
 {#if mode}
 	<div class="card queue-bar row">
 		<strong>{mode === 'unconfirmed' ? m.doc_mode_filing() : m.doc_mode_check()}</strong>
@@ -722,10 +749,13 @@
 	<p><a href={backUrl}>{m.doc_back()}</a></p>
 {/if}
 
-{#if error}<p class="error">{error}</p>{/if}
-{#if notice}<p class="success">{notice}</p>{/if}
+{#if !phone.current || !doc || splitting}{@render results()}{/if}
 
 {#if doc}
+	{#if phone.current}
+		<h1>{doc.title}</h1>
+		{@render state(doc)}
+	{/if}
 	{#if doc.deleted_at}
 		<div class="card warn row">
 			<span>{m.doc_in_trash_since({ date: formatDate(doc.deleted_at) })}</span>
@@ -763,7 +793,19 @@
 				</div>
 			{/if}
 			{#if file}
-				{#if preview?.kind === 'frame'}
+				{#if phone.current}
+					{#if openUrl}
+						<a class="open-file" href={openUrl} target="_blank" rel="noopener">
+							{#if thumbUrl}<img src={thumbUrl} alt={file.original_name} />{/if}
+							<span>{m.doc_view_document()}</span>
+						</a>
+					{:else if thumbUrl}
+						<img class="reduced" src={thumbUrl} alt={file.original_name} />
+						<p class="muted small">{m.doc_preview_reduced()}</p>
+					{:else}
+						<p class="muted">{doc.processing === 'pending' ? m.doc_preview_preparing() : m.doc_preview_unavailable()}</p>
+					{/if}
+				{:else if preview?.kind === 'frame'}
 					<iframe src={preview.url} title={file.original_name}></iframe>
 				{:else if preview?.kind === 'img'}
 					<a href={preview.url} target="_blank" rel="noopener" title={m.doc_full_size()}
@@ -808,6 +850,7 @@
 		</div>
 
 		<section class="meta">
+			{#if phone.current}<div class="results" bind:this={messages}>{@render results()}</div>{/if}
 			{#if doc.processing === 'pending'}
 				<div class="card info">{m.doc_processing()}</div>
 			{:else if doc.processing === 'failed'}
@@ -856,13 +899,7 @@
 					{/if}
 				</div>
 			{/if}
-			<div class="state row">
-				<span class="badge state-{doc.status}">{statusLabels[doc.status]}</span>
-				{#if doc.ai_pending}<span class="badge" title={texts.aiPendingHelp}>{texts.aiPending}</span>{/if}
-				{#if (doc.status === 'unconfirmed' || doc.status === 'sample') && blocking.length && !doc.deleted_at}
-					<span class="muted small">{texts.candidates.blocking} {blocking.join(', ')}</span>
-				{/if}
-			</div>
+			{#if !phone.current}{@render state(doc)}{/if}
 			<form class="card" onsubmit={submit}>
 				<label
 					>{m.common_title()}
@@ -1059,8 +1096,7 @@
 			{/if}
 
 			{#if qr}
-				<div class="card">
-					<h2>{m.doc_qr_bill()}</h2>
+				<FoldCard title={m.doc_qr_bill()} fold={phone.current} attention={!qr.payload}>
 					<dl class="qr">
 						<dt>{m.doc_qr_creditor()}</dt>
 						<dd>{qr.creditor.name}<br /><span class="muted">{qr.creditor.address.join(', ')}</span></dd>
@@ -1081,18 +1117,17 @@
 							{m.doc_qr_reprocess()}
 						</p>
 					{/if}
-				</div>
+				</FoldCard>
 			{:else if doc.extracted?.qr_unread && doc.processing !== 'pending'}
-				<div class="card">
-					<h2>{m.doc_qr_bill()}</h2>
+				<FoldCard title={m.doc_qr_bill()} fold={phone.current} attention>
 					<p class="muted small">
 						{m.doc_qr_unread()}
 					</p>
-				</div>
+				</FoldCard>
 			{/if}
 
 			{#if !doc.deleted_at && doc.processing !== 'pending'}
-				<RereadPanel documentId={doc.id} {canWrite} {ai} version={doc.updated_at} onchanged={load} />
+				<RereadPanel documentId={doc.id} fold={phone.current} {canWrite} {ai} version={doc.updated_at} onchanged={load} />
 			{/if}
 
 			{#if doc.content}
@@ -1104,8 +1139,7 @@
 				</details>
 			{/if}
 
-			<div class="card">
-				<h2>{m.doc_files()}</h2>
+			<FoldCard title={m.doc_files()} fold={phone.current} count={doc.files.length} attention={doc.files.some((f) => f.process_error)}>
 				<ul class="plain">
 					{#each doc.files as f, i (f.id)}
 						<li class="row">
@@ -1157,10 +1191,9 @@
 						{/if}
 					</div>
 				{/if}
-			</div>
+			</FoldCard>
 
-			<div class="card">
-				<h2>{m.common_folders()}</h2>
+			<FoldCard title={m.common_folders()} fold={phone.current} count={doc.folders.length}>
 				{#if doc.folders.length}
 					<ul class="plain">
 						{#each doc.folders as f (f.id)}
@@ -1219,11 +1252,10 @@
 						<button class="secondary small" disabled={!folderChoice} onclick={addToFolder}>{m.common_add()}</button>
 					</div>
 				{/if}
-			</div>
+			</FoldCard>
 
 			{#if doc.shipment.length}
-				<div class="card">
-					<h2>{m.doc_shipment()}</h2>
+				<FoldCard title={m.doc_shipment()} fold={phone.current} count={doc.shipment.length}>
 					<p class="muted small">{m.doc_shipment_help()}</p>
 					<ul class="plain">
 						{#each doc.shipment as s (s.id)}
@@ -1241,11 +1273,10 @@
 							>{m.doc_leave_shipment()}</button
 						>
 					{/if}
-				</div>
+				</FoldCard>
 			{/if}
 
-			<div class="card">
-				<h2>{m.doc_linked()}</h2>
+			<FoldCard title={m.doc_linked()} fold={phone.current} count={doc.links.length}>
 				{#if doc.links.length}
 					<ul class="plain">
 						{#each doc.links as l (l.document_id)}
@@ -1277,7 +1308,7 @@
 						{/if}
 					</div>
 				{/if}
-			</div>
+			</FoldCard>
 
 			<p class="muted small">
 				{m.doc_meta({
@@ -1298,6 +1329,22 @@
 {:else if !error}
 	<p class="muted">{m.common_loading()}</p>
 {/if}
+</div>
+
+{#snippet results()}
+	{#if error}<p class="error">{error}</p>{/if}
+	{#if notice}<p class="success">{notice}</p>{/if}
+{/snippet}
+
+{#snippet state(d: DocumentDetail)}
+	<div class="state row">
+		<span class="badge state-{d.status}">{statusLabels[d.status]}</span>
+		{#if d.ai_pending}<span class="badge" title={texts.aiPendingHelp}>{texts.aiPending}</span>{/if}
+		{#if (d.status === 'unconfirmed' || d.status === 'sample') && blocking.length && !d.deleted_at}
+			<span class="muted small">{texts.candidates.blocking} {blocking.join(', ')}</span>
+		{/if}
+	</div>
+{/snippet}
 
 {#snippet cands(field: Candidate['field'], fid?: string)}
 	{@const v = viewOf(field, fid)}
@@ -1378,6 +1425,83 @@
 		.queue-bar {
 			position: static;
 		}
+	}
+	/* Phone (#365): the file is an image that opens it; what follows is easy to tap. */
+	h1 {
+		margin-bottom: 0.5rem;
+		overflow-wrap: anywhere;
+	}
+	.phone :global(.card) {
+		padding: 1rem;
+	}
+	.phone .preview .open-file,
+	.phone .preview .open-file img {
+		display: block;
+		width: auto;
+		max-width: 100%;
+		margin: 0 auto;
+	}
+	.phone .preview .open-file {
+		text-align: center;
+	}
+	.phone .preview img {
+		height: auto;
+		max-height: 38vh;
+	}
+	.phone .open-file span {
+		display: block;
+		padding: 0.6rem;
+		font-weight: 500;
+	}
+	.phone .file-actions {
+		gap: 0 1.25rem;
+		margin-top: 0;
+	}
+	.phone .file-actions a,
+	.phone .plain a,
+	.phone .folder-docs a,
+	.phone .queue-bar a {
+		display: inline-block;
+		padding: 0.6rem 0;
+	}
+	.phone .qr-pay {
+		margin-bottom: 1rem;
+	}
+	.phone :global(button) {
+		min-height: 2.75rem;
+	}
+	.phone :global(summary) {
+		padding: 0.6rem 0;
+	}
+	.phone :global(details.card) {
+		padding-block: 0.4rem;
+	}
+	.phone :global(details.card[open]) {
+		padding-bottom: 1rem;
+	}
+	.phone :global(details.card > summary) {
+		font-size: 1.15rem;
+		font-weight: bold;
+	}
+	.phone :global(details.card > summary h2) {
+		font-size: inherit;
+	}
+	.phone :global(.content > button) {
+		margin: 0 0.4rem 0.6rem 0;
+	}
+	.phone :global(.row),
+	.phone .cands {
+		gap: 0.6rem;
+	}
+	.phone .file-actions.row {
+		gap: 0 1.25rem;
+	}
+	.phone span.cand {
+		padding-block: 0.6rem;
+	}
+	.phone .tag button {
+		min-width: 2.75rem;
+		font-size: 1.1rem;
 	}
 	.qr-pay {
 		width: 100%;
