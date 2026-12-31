@@ -77,6 +77,9 @@ pub struct User {
     /// Langue de l'interface ; `None` : celle du navigateur.
     #[sqlx(default)]
     pub language: Option<String>,
+    /// Period of the upcoming deadlines on the home page; `None`: never chosen.
+    #[sqlx(default)]
+    pub deadline_days: Option<i16>,
     pub password_changed_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -118,6 +121,7 @@ pub struct UserView {
     pub disabled: bool,
     pub locked: bool,
     pub language: Option<String>,
+    pub deadline_days: Option<i16>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -133,6 +137,7 @@ impl From<&User> for UserView {
             disabled: u.disabled,
             locked: u.locked_until.is_some_and(|t| t > Utc::now()),
             language: u.language.clone(),
+            deadline_days: u.deadline_days,
             created_at: u.created_at,
         }
     }
@@ -381,6 +386,25 @@ pub async fn set_language(pool: &PgPool, id: Uuid, language: Option<Language>) -
     sqlx::query("UPDATE users SET language = $2 WHERE id = $1")
         .bind(id)
         .bind(language.map(Language::as_str))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Periods offered for the upcoming deadlines, in days (same list in the database and in the
+/// interface).
+const DEADLINE_PERIODS: [i16; 4] = [7, 30, 90, 365];
+
+/// Saves the period of the upcoming deadlines (issue #366).
+pub async fn set_deadline_days(pool: &PgPool, id: Uuid, days: i16) -> Result<()> {
+    if !DEADLINE_PERIODS.contains(&days) {
+        return Err(Error::Validation(
+            "période des échéances : 7, 30, 90 ou 365 jours".into(),
+        ));
+    }
+    sqlx::query("UPDATE users SET deadline_days = $2 WHERE id = $1")
+        .bind(id)
+        .bind(days)
         .execute(pool)
         .await?;
     Ok(())

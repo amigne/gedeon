@@ -430,3 +430,55 @@ test('a value that was not displayed is not confirmed (#338)', async ({ page }) 
 	const saved = await (await page.request.get(url)).json();
 	expect([saved.status, saved.document_date, saved.title]).toEqual(['confirmed', '2026-04-02', 'Title typed here']);
 });
+
+test('the period of the upcoming deadlines is remembered for the account (#366)', async ({ page }) => {
+	const url = '**/api/v1/auth/deadline-period';
+	const period = page.getByLabel('Période');
+	const save = (days: number) => page.request.put('/api/v1/auth/deadline-period', { headers, data: { days } });
+	await save(30);
+	await page.goto('/');
+	await expect(period).toHaveValue('30');
+	await period.selectOption('365');
+	await expect
+		.poll(async () => (await (await page.request.get('/api/v1/auth/me')).json()).user.deadline_days)
+		.toBe(365);
+	// Opened directly with the saved period.
+	const asked: string[] = [];
+	page.on('request', (r) => {
+		if (r.url().includes('/api/v1/deadlines?')) asked.push(new URL(r.url()).search);
+	});
+	await follow(page, '/dossiers');
+	await follow(page, '/');
+	await expect(period).toHaveValue('365');
+	await page.getByRole('button', { name: 'Déconnexion' }).click();
+	await expect(page).toHaveURL(/connexion/);
+	headers = await login(page);
+	await page.goto('/');
+	await expect(period).toHaveValue('365');
+	expect(new Set(asked)).toEqual(new Set(['?days=365']));
+
+	// Two quick changes: the last one is kept.
+	const sent: number[] = [];
+	await page.route(url, async (route) => {
+		sent.push(route.request().postDataJSON().days);
+		if (sent.length === 1) await new Promise((r) => setTimeout(r, 500));
+		await route.continue();
+	});
+	await period.selectOption('7');
+	await period.selectOption('90');
+	await expect
+		.poll(async () => (await (await page.request.get('/api/v1/auth/me')).json()).user.deadline_days)
+		.toBe(90);
+	expect(sent).toEqual([7, 90]);
+
+	// Not saved: the list follows the choice all the same, and the error is shown.
+	await page.unroute(url);
+	await page.route(url, (r) => r.fulfill({ status: 500, json: { error: 'internal', message: 'Échec simulé' } }));
+	const listed = page.waitForResponse((r) => r.url().endsWith('/deadlines?days=7'));
+	await period.selectOption('7');
+	await listed;
+	await expect(page.getByText('Échec simulé')).toBeVisible();
+	await expect(period).toHaveValue('7');
+	await page.unroute(url);
+	await save(30);
+});

@@ -3734,6 +3734,7 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
         ("POST", format!("/deadlines/{id}/{other}"), true),
         ("PUT", "/account/reminders".into(), false),
         ("PUT", "/auth/language".into(), false),
+        ("PUT", "/auth/deadline-period".into(), false),
         ("POST", "/sources".into(), true),
         ("PUT", format!("/sources/{id}"), true),
         ("DELETE", format!("/sources/{id}"), true),
@@ -10967,6 +10968,43 @@ async fn langue_de_l_interface(pool: PgPool) {
     let mut other = Client::new(&pool);
     other.login("marc", PASSWORD, None).await;
     assert_eq!(me(other.get("/auth/me").await), Value::Null);
+}
+
+/// Period of the upcoming deadlines (#366): kept for each account, readers included.
+#[sqlx::test(migrations = "../../migrations")]
+async fn deadline_period_of_each_account(pool: PgPool) {
+    user(&pool, "lea", Role::Reader).await;
+    user(&pool, "marc", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("lea", PASSWORD, None).await;
+    let period = |r: Reply| r.body["user"]["deadline_days"].clone();
+    assert_eq!(period(c.get("/auth/me").await), Value::Null);
+    let path = "/auth/deadline-period";
+    for days in [7, 30, 90, 365] {
+        let r = c
+            .send("PUT", path, Some(json!({ "days": days })), true)
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+        assert_eq!(period(c.get("/auth/me").await), days);
+    }
+    for body in [
+        json!({ "days": 8 }),
+        json!({ "days": 0 }),
+        json!({ "days": 100_000 }),
+        json!({ "days": null }),
+        json!({}),
+    ] {
+        let r = c.send("PUT", path, Some(body), true).await;
+        assert!(r.status.is_client_error(), "{}", r.body);
+    }
+    assert_eq!(period(c.get("/auth/me").await), 365);
+    // Found again after signing in once more; the other accounts keep their own.
+    let mut again = Client::new(&pool);
+    let r = again.login("lea", PASSWORD, None).await;
+    assert_eq!(period(r), 365);
+    let mut other = Client::new(&pool);
+    other.login("marc", PASSWORD, None).await;
+    assert_eq!(period(other.get("/auth/me").await), Value::Null);
 }
 
 // --- Revue de la 0.0.6 ---------------------------------------------------------------
