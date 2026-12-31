@@ -31,6 +31,10 @@ Dans **Documents**, l'onglet **Non confirmé** montre ce qui reste à classer.
 - **Passer** laisse le document pour plus tard.
 - **Quitter** revient à la liste.
 
+Sur un téléphone, l'image du document précède les champs et la barre de classement défile avec la page. Voir [Sur un téléphone](consultation.md#sur-un-téléphone).
+
+![Écran de classement sur un téléphone](../images/fr/classement-telephone.png)
+
 ## Les propositions
 
 Sous chaque champ, Gedeon affiche les valeurs candidates, leur source et leur confiance. La valeur retenue est mise en évidence ; un clic en choisit une autre.

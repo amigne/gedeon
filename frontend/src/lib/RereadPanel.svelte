@@ -10,18 +10,22 @@
 		type RereadState
 	} from './api';
 	import { formatDollars, formatNumber, formatSize, m } from './i18n';
+	import FoldCard from './FoldCard.svelte';
 	import Rich from './Rich.svelte';
 
 	let {
 		documentId,
 		canWrite,
 		ai,
+		fold,
 		version,
 		onchanged
 	}: {
 		documentId: string;
 		canWrite: boolean;
 		ai: AiStatus | null;
+		/** Folded behind its heading, unless it shows an error or a result to accept. */
+		fold: boolean;
 		/** Change quand la fiche est rechargée. */
 		version: string;
 		onchanged: () => void;
@@ -134,11 +138,14 @@
 </script>
 
 {#if st && (doubtful.length || anyReread || latest || (canWrite && ai?.reread))}
-	<div class="card">
-		<h2>
-			{m.reread_title()}
+	<FoldCard
+		title={m.reread_title()}
+		{fold}
+		attention={!!error || latest?.status === 'failed' || latest?.status === 'ready'}
+	>
+		{#snippet badge()}
 			{#if doubtful.length}<span class="badge warn-badge">{m.reread_doubtful_badge()}</span>{/if}
-		</h2>
+		{/snippet}
 		{#if error}<p class="error">{error}</p>{/if}
 		{#if notice}<p class="success">{notice}</p>{/if}
 		{#if doubtful.length}
@@ -277,7 +284,7 @@
 				<button type="button" class="link" disabled={busy} onclick={revert}>{m.reread_revert()}</button>
 			</p>
 		{/if}
-	</div>
+	</FoldCard>
 {/if}
 
 <style>

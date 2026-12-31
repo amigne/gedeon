@@ -53,6 +53,67 @@ test.describe('phone', () => {
 		await expect(page.locator('.preview')).not.toBeInViewport();
 	});
 
+	/** Title, status and image of the file are visible without scrolling; the page fits in the screen. */
+	async function expectIdentified(page: Page) {
+		await expect(page.getByRole('heading', { level: 1 })).toBeInViewport({ ratio: 1 });
+		await expect(page.locator('.state .badge').first()).toBeInViewport({ ratio: 1 });
+		const image = page.locator('.open-file img');
+		await expect(image).toBeInViewport({ ratio: 1 });
+		await expect.poll(() => image.evaluate((e: HTMLImageElement) => e.naturalWidth)).toBeGreaterThan(0);
+		expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(PHONE.width);
+	}
+
+	test('the document page starts with its title, its status and its image (#365)', async ({ page, context }) => {
+		const id = await addDocument(page, headers, qrBill);
+		await page.goto(`/documents/${id}?file=unconfirmed`);
+		await expectIdentified(page);
+		await page.goto(`/documents/${id}`);
+		await expectIdentified(page);
+
+		// Input in progress is kept when a card is unfolded or folded, and when the file is opened.
+		const title = page.getByLabel('Titre');
+		await title.fill('Input in progress');
+		const folders = page.locator('details.card').filter({ has: page.getByRole('heading', { name: 'Dossiers (0)' }) });
+		await expect(folders.getByText('Dans aucun dossier.')).toBeHidden();
+		await folders.locator('summary').focus();
+		await page.keyboard.press('Enter');
+		await expect(folders.getByText('Dans aucun dossier.')).toBeVisible();
+		await page.keyboard.press('Enter');
+		await expect(folders.getByText('Dans aucun dossier.')).toBeHidden();
+		// Simulated: the browser of the tests has no PDF viewer and would download the file.
+		await context.route('**/content', (r) => r.fulfill({ contentType: 'text/html', body: 'the file' }));
+		const [tab] = await Promise.all([context.waitForEvent('page'), page.locator('.open-file').tap()]);
+		await expect(tab).toHaveURL(new RegExp(`/api/v1/documents/${id}/files/[^/]+/content$`));
+		await tab.close();
+		await expect(title).toHaveValue('Input in progress');
+
+		// The result of an action is brought into the screen.
+		await page.getByRole('button', { name: 'Enregistrer', exact: true }).tap();
+		await expect(page.getByText('Modifications enregistrées.')).toBeInViewport();
+		await expect(page.getByRole('heading', { level: 1 })).toHaveText('Input in progress');
+	});
+
+	test('the image follows the selected file (#365)', async ({ page }) => {
+		const id = await addDocument(page, headers);
+		// A picture of its own: the same one twice would be refused as a duplicate.
+		const word = unique('photo');
+		await page.setContent(`<h1>${word}</h1>`);
+		const picture = { name: `${word}.png`, mimeType: 'image/png', buffer: await page.screenshot() };
+		const added = await page.request.post(`/api/v1/documents/${id}/files`, { headers, multipart: { files: picture } });
+		expect(added.ok()).toBe(true);
+		await expect
+			.poll(async () => (await (await page.request.get(`/api/v1/documents/${id}`)).json()).processing, { timeout: 60_000 })
+			.not.toBe('pending');
+		await page.goto(`/documents/${id}`);
+		const image = page.locator('.open-file img');
+		const first = await image.getAttribute('src');
+		await page.getByRole('button', { name: `2. ${picture.name}` }).tap();
+		await expect(image).toHaveAttribute('alt', picture.name);
+		expect(await image.getAttribute('src')).not.toBe(first);
+		await expectIdentified(page);
+		await expect(page.getByRole('heading', { name: 'Fichiers (2)' })).toBeVisible();
+	});
+
 	test('no page is wider than the screen; the menu gives access to every entry (#364)', async ({ page }) => {
 		const id = await addDocument(page, headers, qrBill);
 		// An upcoming deadline, shown by the home page and by the document page.
@@ -128,6 +189,73 @@ test.describe('phone', () => {
 		await button.tap();
 		await page.getByRole('button', { name: 'Déconnexion' }).tap();
 		await expect(page).toHaveURL('/connexion');
+	});
+});
+
+/** What the document page offers: buttons, links, fields and headings, folded cards included. */
+async function offered(page: Page): Promise<string[]> {
+	return page.locator('.fiche').evaluate((root) => {
+		const names = [...root.querySelectorAll('button, a, input, select, textarea, h2, dt, .muted, .badge')]
+			.filter((e) => !(e as HTMLInputElement).hidden && !e.closest('.open-file'))
+			.map((e) => {
+				const field = e as HTMLInputElement;
+				const name = field.placeholder || field.ariaLabel || field.labels?.[0]?.textContent || e.textContent || '';
+				// The heading of a folded card also gives the number of items.
+				return `${e.tagName} ${name.replace(/\s+/g, ' ').replace(/ \(\d+\) ?$/, '').trim()}`;
+			});
+		return [...new Set(names)].sort();
+	});
+}
+
+test('the phone layout offers everything that the document page does (#365)', async ({ page }) => {
+	const id = await addDocument(page, headers, qrBill);
+	const folder = await (
+		await page.request.post('/api/v1/folders', { headers, data: { title: unique('Dossier') } })
+	).json();
+	await page.request.post(`/api/v1/folders/${folder.id}/documents`, { headers, data: { document_ids: [id] } });
+	await page.request.post(`/api/v1/documents/${id}/links`, { headers, data: { document_id: await addDocument(page, headers) } });
+	const compare = async (url: string, role?: string) => {
+		if (role)
+			await page.route('**/api/v1/auth/me', async (r) => {
+				const res = await r.fetch();
+				const me = await res.json();
+				await r.fulfill({ response: res, json: { ...me, user: { ...me.user, role } } });
+			});
+		await page.setViewportSize({ width: 1280, height: 720 });
+		await page.goto(url);
+		await expect(page.getByLabel('Titre')).not.toHaveValue('');
+		await page.waitForLoadState('networkidle');
+		await expect(page.locator('.preview iframe')).toHaveCount(1);
+		const desktop = await offered(page);
+		await page.setViewportSize(PHONE);
+		await expect(page.locator('.open-file')).toBeVisible();
+		await expect(page.locator('.preview iframe')).toHaveCount(0);
+		expect(await offered(page), `${url} ${role ?? ''}`).toEqual(desktop);
+		await page.unroute('**/api/v1/auth/me');
+	};
+	await compare(`/documents/${id}`);
+	await compare(`/documents/${id}?file=unconfirmed`);
+	await compare(`/documents/${id}`, 'editor');
+	await compare(`/documents/${id}`, 'reader');
+	await page.request.delete(`/api/v1/documents/${id}`, { headers });
+	await compare(`/documents/${id}`);
+});
+
+test('a narrow window on a computer keeps the embedded viewer (#365)', async ({ page }) => {
+	const id = await addDocument(page, headers);
+	await page.setViewportSize({ width: 800, height: 780 });
+	await page.goto(`/documents/${id}`);
+	await expect(page.locator('.preview iframe')).toBeVisible();
+	await expect(page.locator('.open-file')).toHaveCount(0);
+	await expect(page.locator('details.card').filter({ hasText: 'Dossiers' })).toHaveCount(0);
+});
+
+test.describe('phone in landscape', () => {
+	test.use({ viewport: { width: 780, height: 360 }, isMobile: true, hasTouch: true });
+	test('a touch screen up to 900 px wide has the phone layout (#365)', async ({ page }) => {
+		const id = await addDocument(page, headers);
+		await page.goto(`/documents/${id}`);
+		await expect(page.locator('.open-file img')).toBeVisible();
 	});
 });
 
