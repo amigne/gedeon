@@ -302,3 +302,34 @@ test('a batch run estimate only counts for its filters (#342)', async ({ page })
 		await expect(start).toBeHidden();
 	}
 });
+
+test('the e-mail dialog stays open during the sending and keeps the typed subject (#344)', async ({ page }) => {
+	const id = await addDocument(page, headers);
+	// Processing in progress: the page reads the document again every three seconds.
+	let title = 'First title';
+	await page.route(`**/api/v1/documents/${id}`, async (route) => {
+		const res = await route.fetch();
+		await route.fulfill({ response: res, json: { ...(await res.json()), title, processing: 'pending' } });
+	});
+	await page.goto(`/documents/${id}`);
+	await page.getByRole('button', { name: 'Envoyer par e-mail' }).click();
+	const dialog = page.getByRole('dialog');
+	const subject = dialog.getByLabel('Objet');
+	await expect(subject).toHaveValue('First title');
+	await subject.fill('Typed subject');
+	title = 'Second title';
+	await expect(page.getByLabel('Titre')).toHaveValue('Second title', { timeout: 15_000 });
+	await expect(subject).toHaveValue('Typed subject');
+
+	const release = await hold(page, '**/api/v1/email', 'POST', { recipients: ['a@example.org'], files: 1, bytes: 1000 });
+	await dialog.getByLabel(/^Destinataires/).fill('a@example.org');
+	await dialog.getByRole('button', { name: 'Envoyer', exact: true }).click();
+	await expect(dialog.getByRole('button', { name: 'Annuler' })).toBeDisabled();
+	for (let i = 0; i < 3; i++) await page.keyboard.press('Escape');
+	await page.waitForTimeout(300);
+	await expect(dialog).toBeVisible();
+	release();
+	await expect(dialog.getByRole('heading', { name: 'E-mail envoyé' })).toBeVisible();
+	await page.keyboard.press('Escape');
+	await expect(dialog).toBeHidden();
+});
