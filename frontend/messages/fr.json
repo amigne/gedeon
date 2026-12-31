@@ -154,6 +154,7 @@
 			}
 		}
 	],
+	"nav_menu": "Menu",
 	"nav_settings": "Paramètres",
 	"nav_users": "Utilisateurs",
 	"nav_audit": "Journal",

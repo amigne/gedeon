@@ -26,6 +26,10 @@ After 5 failures, signing in is blocked for one minute, then for longer after ea
 - **Users** and **Audit log** are for administrators only.
 - Your name opens [My account](compte.md).
 
+On a phone, these entries are behind the **Menu** button, at the top right. The menu closes after a choice, or when you tap outside it.
+
+![Gedeon menu on a phone](../images/en/menu-telephone.png)
+
 ## The home page
 
 ![Home page](../images/en/accueil.png)

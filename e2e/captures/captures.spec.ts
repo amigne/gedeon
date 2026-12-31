@@ -62,6 +62,12 @@ for (const lang of ['fr', 'en'] as const) {
 			await shot(name);
 			await page.setViewportSize({ width: 1200, height: 800 });
 		};
+		/** The current page in a window as narrow as a phone. */
+		const phone = async (take: () => Promise<void>) => {
+			await page.setViewportSize({ width: 360, height: 640 });
+			await take();
+			await page.setViewportSize({ width: 1200, height: 800 });
+		};
 		const card = (title: string) => page.locator('.card').filter({ has: page.getByRole('heading', { name: title, exact: true }) });
 		const button = (fr: string, en: string) => page.getByRole('button', { name: t(fr, en), exact: true });
 		const doc = async (id: string) => {
@@ -81,6 +87,10 @@ for (const lang of ['fr', 'en'] as const) {
 		await expect(card(t('Échéances à venir', 'Upcoming deadlines')).getByRole('link').first()).toBeVisible();
 		await top('accueil', 980);
 		await shot('menu', page.locator('header'));
+		await phone(async () => {
+			await button('Menu', 'Menu').click();
+			await shot('menu-telephone');
+		});
 		await shot('pied-de-page', page.locator('footer'));
 		await shot('echeances-accueil', card(t('Échéances à venir', 'Upcoming deadlines')));
 
