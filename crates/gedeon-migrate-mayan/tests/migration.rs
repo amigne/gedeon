@@ -720,3 +720,78 @@ async fn corps_de_courriel_en_latin1_repris_a_la_relance(pool: PgPool) {
     assert_eq!(mime, "text/plain");
     assert_eq!(size, i64::try_from(body.len()).unwrap());
 }
+
+/// Pool on the same database through a proxy that loses the answer to the first commit that
+/// creates a document: PostgreSQL applies it, and the client only sees a closed connection.
+async fn pool_losing_a_commit(pool: &PgPool) -> PgPool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let options = (*pool.connect_options()).clone();
+    let server = (options.get_host().to_owned(), options.get_port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let lost = Arc::new(AtomicBool::new(false));
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut db = tokio::net::TcpStream::connect(server.clone())
+                .await
+                .unwrap();
+            let lost = lost.clone();
+            tokio::spawn(async move {
+                let has = |b: &[u8], what: &[u8]| b.windows(what.len()).any(|w| w == what);
+                let mut creates = false;
+                let (mut up, mut down) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+                loop {
+                    tokio::select! {
+                        n = client.read(&mut up) => {
+                            let Ok(n @ 1..) = n else { return };
+                            creates |= has(&up[..n], b"INSERT INTO documents (");
+                            db.write_all(&up[..n]).await.unwrap();
+                            if creates
+                                && has(&up[..n], b"COMMIT")
+                                && !lost.swap(true, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                // Applied once the server has answered.
+                                assert!(db.read(&mut down).await.unwrap() > 0);
+                                return;
+                            }
+                        }
+                        n = db.read(&mut down) => {
+                            let Ok(n @ 1..) = n else { return };
+                            if client.write_all(&down[..n]).await.is_err() { return }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options.host("127.0.0.1").port(port))
+        .await
+        .unwrap()
+}
+
+/// The answer to the commit is lost: the document exists, its file must stay (#331).
+#[sqlx::test(migrations = "../../migrations")]
+async fn uncertain_commit_keeps_the_file(pool: PgPool) {
+    let env = setup().await;
+    env.docs.lock().unwrap().retain(|d| d.id == 4);
+
+    let r = go(&env, &pool_losing_a_commit(&pool).await, false).await;
+    assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+    let id = doc_by_ref(&pool, 4).await;
+    let (dir, name): (String, String) = sqlx::query_as(
+        "SELECT d.storage_path, f.stored_name FROM documents d
+         JOIN document_files f ON f.document_id = d.id WHERE d.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let path = env.storage.file_path(&dir, &name).unwrap();
+    assert!(path.is_file(), "{}", path.display());
+
+    let r = go(&env, &pool, false).await;
+    assert_eq!((r.already_imported, r.created), (1, 0), "{}", r.summary());
+}
