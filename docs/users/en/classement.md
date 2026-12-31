@@ -27,7 +27,7 @@ In **Documents**, the **Unconfirmed** tab shows what is left to file.
 
 ![Filing screen](../images/en/classement.png)
 
-- **Confirm and next** (or `Ctrl`+`Enter`) confirms and moves on to the next one.
+- **Confirm and next** (or `Ctrl`+`Enter`) confirms and moves on to the next one. Only the values you see become final: if Gedeon has changed or added some in the meantime, it shows them and asks you to confirm again.
 - **Skip** leaves the document for later.
 - **Exit** goes back to the list.
 
