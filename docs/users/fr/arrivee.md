@@ -43,7 +43,8 @@ Un administrateur peut aussi faire relever une boîte e-mail (IMAP), dans **Para
 
 - Seuls les **expéditeurs autorisés** sont acceptés. Les autres messages sont marqués comme lus et signalés dans la page, jamais importés.
 - **Exiger un expéditeur authentifié** écarte les messages dont l'adresse d'expéditeur est usurpée. Gardez cette option cochée.
-- **Après import** fixe le sort du message : déplacé, marqué comme lu ou supprimé.
+- **Après import** fixe le sort du message : déplacé, marqué comme lu ou supprimé. Un message dont une partie n'a pas pu être importée n'est jamais supprimé : il est marqué comme lu et signalé dans la page.
+- Les **petites images insérées dans le texte** (moins de 15 Ko) ne sont pas importées, car ce sont presque toujours des logos de signature. Celle qui porte un nom de fichier et que le texte n'affiche pas est signalée dans la page.
 - **Conserver aussi le texte du message** joint le texte de l'e-mail au document.
 
 Pour les deux types de source, vous choisissez les étiquettes posées à l'arrivée et la fréquence de relève. **Relever maintenant** n'attend pas la prochaine relève.
