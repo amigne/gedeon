@@ -62,6 +62,12 @@ for (const lang of ['fr', 'en'] as const) {
 			await shot(name);
 			await page.setViewportSize({ width: 1200, height: 800 });
 		};
+		/** The current page in a window as narrow as a phone. */
+		const phone = async (take: () => Promise<void>, height = 640) => {
+			await page.setViewportSize({ width: 360, height });
+			await take();
+			await page.setViewportSize({ width: 1200, height: 800 });
+		};
 		const card = (title: string) => page.locator('.card').filter({ has: page.getByRole('heading', { name: title, exact: true }) });
 		const button = (fr: string, en: string) => page.getByRole('button', { name: t(fr, en), exact: true });
 		const doc = async (id: string) => {
@@ -81,6 +87,10 @@ for (const lang of ['fr', 'en'] as const) {
 		await expect(card(t('Échéances à venir', 'Upcoming deadlines')).getByRole('link').first()).toBeVisible();
 		await top('accueil', 980);
 		await shot('menu', page.locator('header'));
+		await phone(async () => {
+			await button('Menu', 'Menu').click();
+			await shot('menu-telephone');
+		});
 		await shot('pied-de-page', page.locator('footer'));
 		await shot('echeances-accueil', card(t('Échéances à venir', 'Upcoming deadlines')));
 
@@ -105,6 +115,10 @@ for (const lang of ['fr', 'en'] as const) {
 		await doc(home.ids.electricity);
 		await page.waitForTimeout(1500);
 		await top('fiche', 1000);
+		await phone(async () => {
+			await expect(page.locator('.open-file img')).toBeVisible();
+			await shot('fiche-telephone');
+		}, 780);
 		await shot('candidats', page.locator('section.meta form.card'));
 		await page.locator('details.text summary').click();
 		await shot('texte-extrait', page.locator('details.text'));
@@ -126,6 +140,10 @@ for (const lang of ['fr', 'en'] as const) {
 		await expect(page.locator('.queue-bar')).toBeVisible();
 		await page.waitForTimeout(1500);
 		await top('classement', 1000);
+		await phone(async () => {
+			await expect(page.locator('.open-file img')).toBeVisible();
+			await shot('classement-telephone');
+		}, 780);
 
 		await page.goto('/documents?status=confirmed');
 		for (const title of ['Assurance ménage', 'Service annuel de la voiture']) {
