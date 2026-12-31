@@ -9208,6 +9208,44 @@ async fn f64_candidats_de_gedeon(pool: PgPool) {
         "{f}"
     );
 
+    // The amount goes to the fields in the currency of the QR-bill only (#340).
+    let euros = a
+        .post(
+            "/fields",
+            json!({ "name": "Montant en euros", "kind": "monetary", "options": { "currency": "EUR" } }),
+        )
+        .await;
+    assert_eq!(euros.status, StatusCode::CREATED, "{}", euros.body);
+    let euros: uuid::Uuid = euros.body["id"].as_str().unwrap().parse().unwrap();
+    let francs: uuid::Uuid = MONTANT.parse().unwrap();
+    for (currency, amount, field, expected) in [
+        ("CHF", "100", francs, "100.00"),
+        ("CHF", "84.20", francs, "84.20"),
+        ("EUR", "100", euros, "100.00"),
+    ] {
+        let bill: gedeon_core::qrbill::QrBill = serde_json::from_value(json!({
+            "iban": "CH4431999123000889012", "currency": currency, "amount": amount,
+            "creditor": { "name": "Électricité du Lac SA", "address": [], "country": "CH" },
+            "debtor": null, "reference_type": "NON", "reference": null, "message": null,
+            "billing_info": null,
+        }))
+        .unwrap();
+        let amounts: Vec<(uuid::Uuid, Value)> =
+            gedeon_core::suggest::candidates(&pool, "", Some(&bill), None)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|c| match (c.key, c.value) {
+                    (
+                        gedeon_core::candidates::Key::Custom(f),
+                        gedeon_core::candidates::Val::Json(v),
+                    ) => Some((f, v)),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(amounts, [(field, json!(expected))], "{currency} {amount}");
+    }
+
     // QR-factures enregistrées (lues à l'arrivée) : créancier identique sans accents,
     // casse ni espaces, puis créancier inconnu (plus de « contenu dans »).
     let qr = |creditor: &str| {
