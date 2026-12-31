@@ -7362,6 +7362,79 @@ fn reread_answer(pages: &[(u32, &str)]) -> String {
     v.to_string()
 }
 
+/// A re-read that does not fit under the cap is refused alone: the month is not suspended,
+/// and the suggestions, much cheaper, go on (#339).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reread_over_the_cap_does_not_suspend_the_month(pool: PgPool) {
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    let state = ai_state(&pool, &fake.url);
+    let mut a = Client::with_state(state.clone());
+    a.login("admin", PASSWORD, None).await;
+    ai_catalog(&pool, &mut a).await;
+    let ids = docs_with_text(&pool, &mut a, &[("Ticket", "Facture EDL")]).await;
+    let file: String = sqlx::query_scalar(
+        "UPDATE document_files SET ocr_name = 'ticket.ocr.pdf', page_count = 20,
+                mime_type = 'image/jpeg'
+         WHERE document_id = $1::uuid RETURNING id::text",
+    )
+    .bind(&ids[0])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut settings = ai_settings_v25(true, false, 500);
+    settings["enabled"] = json!(true);
+    let r = a.send("PUT", "/settings/ai", Some(settings), true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let doc_id: uuid::Uuid = ids[0].parse().unwrap();
+    let refs: Vec<gedeon_core::ai::reread::PageRef> = (1..=20)
+        .map(|page| gedeon_core::ai::reread::PageRef {
+            file_id: file.parse().unwrap(),
+            page,
+        })
+        .collect();
+    let pv = state
+        .ai
+        .reread_preview(&pool, &state.storage, &FakeRenderer, doc_id, &refs)
+        .await
+        .unwrap();
+    // One cent less than what this re-read needs at most.
+    let month = gedeon_core::ai::current_month();
+    sqlx::query("INSERT INTO ai_usage (month, cost_micros) VALUES ($1, $2)")
+        .bind(&month)
+        .bind(5_000_000 - pv.max_cost_micros + 10_000)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let pages: Vec<Value> = (1..=20)
+        .map(|n| json!({ "file_id": file, "page": n }))
+        .collect();
+    let path = format!("/documents/{}/reread", ids[0]);
+    let r = a.post(&path, json!({ "pages": pages })).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    state
+        .ai
+        .run_reread(&pool, &state.storage, &FakeRenderer, doc_id)
+        .await
+        .unwrap();
+    let latest = a.get(&path).await.body["latest"].clone();
+    assert_eq!(latest["status"], "failed", "{latest}");
+    assert!(latest["error"].as_str().unwrap().contains("plafond"));
+    assert!(fake.take().messages.is_empty());
+    assert_eq!(a.get("/settings/ai/usage").await.body["capped"], false);
+
+    // A suggestion still fits (the job of the re-read is over).
+    sqlx::query("UPDATE jobs SET status = 'done', finished_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    fake.push(fake_ai::answer(AI_ANSWER));
+    let r = a
+        .post(&format!("/documents/{}/ai-suggest", ids[0]), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
 const TICKET_P1: &str = "hrTicle duant Prin 12.90 niyau ('afrosage 1 Durgg garantie |l ,. \
     ii— tl1 rrnn Q0 BOULANGFRIE d.u PONT vvx 14.50 Crsnt ~~ ;; Tqrte aux pmmmmes";
 const TICKET_P2: &str = "Merci de votre visite et à bientôt dans notre magasin";
