@@ -26,4 +26,5 @@ export { default as ClassificationSettings } from './ClassificationSettings.svel
 export { default as FoldCard } from './FoldCard.svelte';
 export { default as RereadPanel } from './RereadPanel.svelte';
 export { matches, narrows, type ListFilters } from './docList';
+export { displayedValues } from './displayed';
 export { rememberList, listUrl } from './listReturn';

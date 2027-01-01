@@ -182,9 +182,8 @@ fn extract(opts: &Options, current_key: &str, db_dir: &Path, data_dir: &Path) ->
     let mut key = None;
     let mut config = None;
     let mut files = 0u64;
-    // Volume extrait borné par la place libre (dossier de données et dossier de
-    // travail), d'après la taille de chaque entrée : une archive forgée ne remplit pas
-    // le disque avant la confirmation.
+    // The extracted volume is limited to the free space (data and work directories), from the
+    // size of each entry: the disk is not filled before the confirmation.
     let mut budget = available_space(data_dir)?
         .min(available_space(db_dir.parent().unwrap_or(db_dir))?)
         .saturating_sub(SPACE_MARGIN);
@@ -209,9 +208,8 @@ fn extract(opts: &Options, current_key: &str, db_dir: &Path, data_dir: &Path) ->
         if kind.is_dir() {
             continue;
         }
-        let size = entry.header().size()?;
         budget = budget
-            .checked_sub(size)
+            .checked_sub(entry.size())
             .ok_or_else(|| invalid("espace disque insuffisant pour extraire la sauvegarde"))?;
         if !kind.is_file() {
             return Err(invalid(format!(
@@ -746,5 +744,48 @@ mod tests {
             "0.0.3?[8m??admin (créé le 2020-01-01)?"
         );
         assert_eq!(printable(&"9".repeat(500)).len(), 100);
+    }
+
+    /// The size of an entry may be given by an extended header instead of its own one.
+    #[test]
+    fn space_counts_the_extended_size() {
+        use age::secrecy::ExposeSecret;
+        let dir = tempfile::tempdir().unwrap();
+        let identity = age::pq::Identity::generate();
+        let identity_file = dir.path().join("identity");
+        std::fs::write(&identity_file, identity.to_string().expose_secret()).unwrap();
+        let recipient = identity.to_public();
+        let attempt = |size: u64| {
+            let archive = dir.path().join("archive");
+            let encrypted =
+                age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+                    .unwrap()
+                    .wrap_output(std::fs::File::create(&archive).unwrap())
+                    .unwrap();
+            let mut tar = tar::Builder::new(zstd::Encoder::new(encrypted, 0).unwrap());
+            tar.append_pax_extensions([("size", size.to_string().as_bytes())])
+                .unwrap();
+            let mut header = tar::Header::new_ustar();
+            header.set_size(0);
+            header.set_mode(0o600);
+            tar.append_data(&mut header, "other", std::io::empty())
+                .unwrap();
+            let encrypted = tar.into_inner().unwrap().finish().unwrap();
+            encrypted.finish().unwrap();
+            let opts = Options {
+                archive,
+                identity: identity_file.clone(),
+                key_out: None,
+                config_out: None,
+            };
+            let work = dir.path().join("db");
+            extract(&opts, "", &work, dir.path())
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert!(attempt(1 << 50).contains("espace disque insuffisant"));
+        // A size that fits goes on to the next check.
+        assert!(attempt(0).contains("manifeste absent"));
     }
 }
