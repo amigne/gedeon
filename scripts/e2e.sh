@@ -131,7 +131,8 @@ until curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1; do
     sleep 2
 done
 
-admin_password=$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n')
+# No "2": a password that contains the user name, e2e, is refused.
+admin_password=$(head -c 24 /dev/urandom | base64 | tr -d '/+=2\n')
 printf '%s\n' "$admin_password" | compose run --rm -T app user create --role admin e2e >/dev/null
 
 cd "$root/e2e"
