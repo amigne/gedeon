@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
+	import { onDestroy } from 'svelte';
 	import { api, errorMessage, formatDay, m, query, session, type Folder, type FolderDetail } from '#lib';
 
 	let canWrite = $derived(session.user?.role !== 'reader');
@@ -18,16 +19,23 @@
 	}
 	load();
 
+	let alive = true;
+	onDestroy(() => (alive = false));
+	let busy = $state(false);
 	async function create(e: SubmitEvent) {
 		e.preventDefault();
+		if (busy) return;
+		busy = true;
 		try {
 			const f = await api.post<FolderDetail>('/folders', {
 				...form,
 				folder_date: form.folder_date || null
 			});
-			goto(`/dossiers/${f.id}`);
+			if (alive) await goto(`/dossiers/${f.id}`);
 		} catch (err) {
 			error = errorMessage(err);
+		} finally {
+			busy = false;
 		}
 	}
 </script>
@@ -68,7 +76,7 @@
 		</div>
 		<label>{m.folders_notes()} <textarea rows="2" bind:value={form.notes}></textarea></label>
 		<div class="row">
-			<button>{m.common_create()}</button>
+			<button disabled={busy}>{m.common_create()}</button>
 			<button type="button" class="secondary" onclick={() => (creating = false)}>{m.common_cancel()}</button>
 		</div>
 	</form>

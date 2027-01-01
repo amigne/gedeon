@@ -12,7 +12,7 @@ A deadline is a **Date** field marked as a **deadline** in **Settings › Fields
 
 ## Following deadlines
 
-The home page shows the deadlines of the chosen period and those overdue by less than 30 days.
+The home page shows the deadlines of the chosen period and those overdue by less than 30 days. The period is 30 days at first; Gedeon then remembers the last one chosen, for each account.
 
 ![Upcoming deadlines on the home page](../images/en/echeances-accueil.png)
 
