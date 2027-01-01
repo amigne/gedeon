@@ -1650,6 +1650,8 @@ dependencies = [
  "gedeon-core",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "image",
  "qrcode",
  "rpassword",

@@ -2018,6 +2018,42 @@ impl Locked {
     }
 }
 
+/// Values shown by the document page when the user confirms them.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Displayed {
+    pub category_id: Option<Uuid>,
+    pub correspondent_id: Option<Uuid>,
+    pub document_date: Option<NaiveDate>,
+    pub tag_ids: Vec<Uuid>,
+    pub fields: HashMap<Uuid, Value>,
+}
+
+impl Displayed {
+    fn matches(&self, d: &Locked) -> bool {
+        // The browser writes 5.0 as 5: same number, but two different JSON values.
+        let same = |a: &Value, b: &Value| match (a.as_f64(), b.as_f64()) {
+            (Some(a), Some(b)) => a == b,
+            _ => a == b,
+        };
+        let shown: HashMap<_, _> = self.fields.iter().filter(|(_, v)| !v.is_null()).collect();
+        let stored: HashMap<_, _> = d
+            .fields
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(f, v)| (f, v))
+            .collect();
+        self.category_id == d.category_id
+            && self.correspondent_id == d.correspondent_id
+            && self.document_date == d.document_date
+            && self.tag_ids.iter().collect::<HashSet<_>>() == d.tag_ids.iter().collect()
+            && shown.len() == stored.len()
+            && shown
+                .iter()
+                .all(|(f, v)| stored.get(*f).is_some_and(|s| same(v, s)))
+    }
+}
+
 fn not_in_trash(d: &Detail) -> Result<()> {
     if d.summary.deleted_at.is_some() {
         return Err(Error::Validation(
@@ -2293,10 +2329,14 @@ async fn check_confirmable(db: &mut sqlx::PgConnection, d: &Locked) -> Result<()
 /// Valider (F-20) : toutes les valeurs retenues (étiquettes et champs facultatifs
 /// compris) deviennent finales, le document passe « confirmé ». Les autres candidats
 /// deviennent caducs. Retourne l'état précédent.
+///
+/// `displayed`: the values the user sees. If the document has others by now (a suggestion
+/// changed by the worker, for example), nothing is confirmed: [`Error::Changed`].
 pub async fn confirm(
     pool: &PgPool,
     storage: &Storage,
     id: Uuid,
+    displayed: Option<&Displayed>,
     actor: &crate::audit::Actor,
 ) -> Result<Status> {
     use crate::candidates::{self, Key, Val};
@@ -2305,6 +2345,13 @@ pub async fn confirm(
     let status = d.status;
     if status == Status::Confirmed {
         return Ok(status);
+    }
+    if displayed.is_some_and(|s| !s.matches(&d)) {
+        return Err(Error::Changed(
+            "des valeurs ont changé depuis l'affichage du document : vérifiez-les, puis validez \
+             de nouveau"
+                .into(),
+        ));
     }
     check_confirmable(&mut tx, &d).await?;
     let active = candidates::active(&mut tx, id).await?;
@@ -2401,7 +2448,7 @@ pub async fn confirm_many(
     }
     let mut out = ConfirmResult::default();
     for id in ids {
-        match confirm(pool, storage, *id, actor).await {
+        match confirm(pool, storage, *id, None, actor).await {
             Ok(_) => out.confirmed += 1,
             Err(Error::NotFound) => {}
             Err(Error::Validation(message)) => {

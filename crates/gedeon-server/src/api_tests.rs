@@ -1051,6 +1051,67 @@ fn active_candidates<'a>(d: &'a Value, field: &str) -> Vec<&'a Value> {
         .unwrap_or_default()
 }
 
+/// Only the values shown to the user become final (#338).
+#[sqlx::test(migrations = "../../migrations")]
+async fn confirming_checks_the_displayed_values(pool: PgPool) {
+    const FACTURE: &str = "00000000-0000-7000-8000-000000000101";
+    const AMOUNT: &str = "00000000-0000-7000-8000-000000000201";
+    user(&pool, "eve", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("eve", PASSWORD, None).await;
+    let number = c
+        .post("/fields", json!({ "name": "Quantité", "kind": "number" }))
+        .await;
+    assert_eq!(number.status, StatusCode::CREATED, "{}", number.body);
+    let number: uuid::Uuid = number.body["id"].as_str().unwrap().parse().unwrap();
+    let tag: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO tags (id, name) VALUES (gen_random_uuid(), 't') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let id = text_docs(&mut c, &["Displayed"]).await.remove(0);
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({
+                "category_id": FACTURE, "document_date": "2026-03-01", "add_tag_ids": [tag],
+                "fields": { AMOUNT: "10", number.to_string(): 5 },
+            })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let d = r.body;
+    let shown = json!({
+        "category_id": d["category_id"], "correspondent_id": d["correspondent_id"],
+        "document_date": d["document_date"], "tag_ids": [tag],
+        // As the browser writes it: 5, not 5.0.
+        "fields": { AMOUNT: "10.00", number.to_string(): 5 },
+    });
+    let path = format!("/documents/{id}/confirm");
+    for (key, other) in [
+        ("category_id", Value::Null),
+        ("correspondent_id", json!(uuid::Uuid::now_v7())),
+        ("document_date", json!("2026-03-02")),
+        ("tag_ids", json!([])),
+        ("fields", json!({ AMOUNT: "11.00", number.to_string(): 5 })),
+        ("fields", json!({ AMOUNT: "10.00" })),
+    ] {
+        let mut stale = shown.clone();
+        stale[key] = other;
+        let r = c.post(&path, json!({ "displayed": stale })).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{key}: {}", r.body);
+        assert_eq!(r.body["error"], "changed");
+        assert_eq!(r.body["document"]["document_date"], "2026-03-01");
+        assert_eq!(r.body["document"]["status"], "unconfirmed");
+    }
+    let r = c.post(&path, json!({ "displayed": shown })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["status"], "confirmed");
+}
+
 /// Valider un document (F-20).
 async fn confirm(c: &mut Client, id: &str) -> Reply {
     c.post(&format!("/documents/{id}/confirm"), json!({})).await
@@ -3673,6 +3734,7 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
         ("POST", format!("/deadlines/{id}/{other}"), true),
         ("PUT", "/account/reminders".into(), false),
         ("PUT", "/auth/language".into(), false),
+        ("PUT", "/auth/deadline-period".into(), false),
         ("POST", "/sources".into(), true),
         ("PUT", format!("/sources/{id}"), true),
         ("DELETE", format!("/sources/{id}"), true),
@@ -10908,6 +10970,43 @@ async fn langue_de_l_interface(pool: PgPool) {
     assert_eq!(me(other.get("/auth/me").await), Value::Null);
 }
 
+/// Period of the upcoming deadlines (#366): kept for each account, readers included.
+#[sqlx::test(migrations = "../../migrations")]
+async fn deadline_period_of_each_account(pool: PgPool) {
+    user(&pool, "lea", Role::Reader).await;
+    user(&pool, "marc", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("lea", PASSWORD, None).await;
+    let period = |r: Reply| r.body["user"]["deadline_days"].clone();
+    assert_eq!(period(c.get("/auth/me").await), Value::Null);
+    let path = "/auth/deadline-period";
+    for days in [7, 30, 90, 365] {
+        let r = c
+            .send("PUT", path, Some(json!({ "days": days })), true)
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+        assert_eq!(period(c.get("/auth/me").await), days);
+    }
+    for body in [
+        json!({ "days": 8 }),
+        json!({ "days": 0 }),
+        json!({ "days": 100_000 }),
+        json!({ "days": null }),
+        json!({}),
+    ] {
+        let r = c.send("PUT", path, Some(body), true).await;
+        assert!(r.status.is_client_error(), "{}", r.body);
+    }
+    assert_eq!(period(c.get("/auth/me").await), 365);
+    // Found again after signing in once more; the other accounts keep their own.
+    let mut again = Client::new(&pool);
+    let r = again.login("lea", PASSWORD, None).await;
+    assert_eq!(period(r), 365);
+    let mut other = Client::new(&pool);
+    other.login("marc", PASSWORD, None).await;
+    assert_eq!(period(other.get("/auth/me").await), Value::Null);
+}
+
 // --- Revue de la 0.0.6 ---------------------------------------------------------------
 
 /// Codes de double authentification faux : comptés, journalisés, session fermée (#141).
@@ -11444,7 +11543,7 @@ async fn modifications_simultanees_d_une_fiche(pool: PgPool) {
     assert_eq!(d.summary.title, "Nouveau titre");
     assert_eq!(d.notes, "note voisine");
 
-    // Validation : les valeurs finales sont celles en base, pas celles lues avant.
+    // Without the displayed values, the final values are those in the database.
     let categories = c.get("/categories").await.body;
     let (first, second) = (
         categories[0]["id"].as_str().unwrap().to_owned(),
@@ -11464,7 +11563,7 @@ async fn modifications_simultanees_d_une_fiche(pool: PgPool) {
         &pool,
         &id,
         &format!("UPDATE documents SET category_id = '{second}' WHERE id = $1::uuid"),
-        async move { documents::confirm(&p, &s, uid, &a).await },
+        async move { documents::confirm(&p, &s, uid, None, &a).await },
     )
     .await
     .unwrap();

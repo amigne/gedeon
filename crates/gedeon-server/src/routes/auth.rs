@@ -33,6 +33,7 @@ pub fn router() -> Router<AppState> {
         .route("/logout", post(logout))
         .route("/me", get(me))
         .route("/language", put(set_language))
+        .route("/deadline-period", put(set_deadline_period))
         .route("/password", post(change_password))
         .route("/sessions", get(list_sessions))
         .route("/sessions/{id}", delete(close_session))
@@ -261,6 +262,23 @@ async fn set_language(
     Json(req): Json<LanguageChange>,
 ) -> ApiResult<StatusCode> {
     accounts::set_language(&state.pool, auth.user.id, req.language).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeadlinePeriod {
+    days: i16,
+}
+
+/// Period of the upcoming deadlines on the home page: each account, readers included, sets its
+/// own.
+async fn set_deadline_period(
+    State(state): State<AppState>,
+    auth: Auth,
+    Json(req): Json<DeadlinePeriod>,
+) -> ApiResult<StatusCode> {
+    accounts::set_deadline_days(&state.pool, auth.user.id, req.days).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

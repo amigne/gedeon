@@ -4,11 +4,13 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
+		ApiError,
 		api,
 		listUrl,
 		ask,
 		askText,
 		catalog,
+		displayedValues,
 		errorMessage,
 		formatDate,
 		formatDay,
@@ -373,23 +375,32 @@
 		return out;
 	}
 
-	/** Enregistre ; avec `confirm`, valide ensuite le document (valeurs finales, « confirmé »). */
+	/** Saves; with `confirm`, then confirms the document (final values, status "confirmed"). */
 	async function save(confirm = false): Promise<boolean> {
 		saving = true;
 		error = '';
 		notice = '';
 		try {
-			// Ce qui est saisi avant la réponse est gardé (issue #200).
+			// What is typed before the answer is kept (issue #200).
 			const sent = keyOf(form);
+			const base = JSON.parse(baseline) as ReturnType<typeof formOf>;
+			const mine = $state.snapshot(form) as ReturnType<typeof formOf>;
 			const saved = await api.patch<DocumentDetail>(`/documents/${id}`, changes());
 			baseline = sent;
 			refresh(saved, true);
-			if (confirm) refresh(await api.post<DocumentDetail>(`/documents/${id}/confirm`), true);
+			if (confirm) {
+				const displayed = displayedValues(base, mine, formOf(saved));
+				refresh(await api.post<DocumentDetail>(`/documents/${id}/confirm`, { displayed }), true);
+			}
 			notice = confirm ? m.doc_confirmed() : m.doc_changes_saved();
 			catalog.load(true);
 			return true;
 		} catch (e) {
-			error = errorMessage(e);
+			// Values changed since they were displayed: shown, to be confirmed again (issue #338).
+			if (e instanceof ApiError && e.code === 'changed') {
+				refresh(e.data.document as DocumentDetail, true);
+				error = m.doc_confirm_changed();
+			} else error = errorMessage(e);
 			return false;
 		} finally {
 			saving = false;

@@ -11,7 +11,8 @@ export async function login(page: Page): Promise<Record<string, string>> {
 	await page.getByLabel('Identifiant').fill(ADMIN);
 	await page.getByLabel('Mot de passe').fill(PASSWORD);
 	await page.getByRole('button', { name: 'Se connecter' }).click();
-	await expect(page.getByRole('link', { name: 'Gedeon', exact: true })).toBeVisible();
+	// The footer has a link with the same text until the version is loaded.
+	await expect(page.getByRole('navigation').getByRole('link', { name: 'Gedeon', exact: true })).toBeVisible();
 	return { 'x-csrf-token': (await (await page.request.get('/api/v1/auth/me')).json()).csrf_token };
 }
 

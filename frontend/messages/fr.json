@@ -1209,6 +1209,7 @@
 	"doc_percent": "{n} %",
 	"doc_processing_done": "Traitement terminé : de nouvelles suggestions sont disponibles.",
 	"doc_processing_restarted": "Traitement relancé.",
+	"doc_confirm_changed": "Des valeurs ont changé ou se sont ajoutées depuis l’affichage. Vérifiez-les, puis validez de nouveau.",
 	"doc_confirmed": "Document validé.",
 	"doc_changes_saved": "Modifications enregistrées.",
 	"doc_returned": "Document renvoyé à classer.",
