@@ -7491,6 +7491,23 @@ async fn a_document_waits_while_a_batch_holds_the_budget(pool: PgPool) {
     assert_eq!(proposed(&d, "category", None), cat.as_str());
 }
 
+/// The pages listed for a file are limited, whatever its recorded page count.
+#[sqlx::test(migrations = "../../migrations")]
+async fn listed_pages_are_limited(pool: PgPool) {
+    user(&pool, "eve", Role::Editor).await;
+    let mut e = Client::new(&pool);
+    e.login("eve", PASSWORD, None).await;
+    let id = docs_with_text(&pool, &mut e, &[("Long", "text")]).await[0].clone();
+    sqlx::query("UPDATE document_files SET page_count = 2000000 WHERE document_id = $1::uuid")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r = e.get(&format!("/documents/{id}/reread")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["pages"].as_array().unwrap().len(), 10_000);
+}
+
 /// A re-read that does not fit under the cap is refused alone: the month is not suspended,
 /// and the suggestions, much cheaper, go on (#339).
 #[sqlx::test(migrations = "../../migrations")]
