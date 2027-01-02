@@ -375,8 +375,11 @@
 		return out;
 	}
 
+	let editor = $state<HTMLFormElement>();
 	/** Saves; with `confirm`, then confirms the document (final values, status "confirmed"). */
 	async function save(confirm = false): Promise<boolean> {
+		// A date being typed has an empty value: reported by the browser, not erased (#402).
+		if (editor?.reportValidity() === false) return false;
 		saving = true;
 		error = '';
 		notice = '';
@@ -900,7 +903,7 @@
 				</div>
 			{/if}
 			{#if !phone.current}{@render state(doc)}{/if}
-			<form class="card" onsubmit={submit}>
+			<form class="card" bind:this={editor} onsubmit={submit}>
 				<label
 					>{m.common_title()}
 					<input bind:value={form.title} required maxlength="300" disabled={readonly} />
