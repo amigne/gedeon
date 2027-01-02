@@ -35,7 +35,8 @@ pub struct CatalogCounts {
     pub folders: usize,
 }
 
-/// Catalogue Gedeon indexé par nom replié (casse et accents ignorés).
+/// Gedeon catalogue, by folded name (case and accents ignored). Correspondents are also found
+/// by their aliases, with the key of the catalogue (`name_key`), which ignores the spaces too.
 #[derive(Default)]
 pub struct Catalog {
     pub categories: HashMap<String, Uuid>,
@@ -45,6 +46,16 @@ pub struct Catalog {
     pub folders: HashMap<String, Uuid>,
     /// Catégories ayant déjà une description.
     pub described: std::collections::HashSet<Uuid>,
+}
+
+type NameKey = fn(&str) -> String;
+
+/// How the names of a table of the catalogue are compared.
+fn key_of(table: &str) -> NameKey {
+    match table {
+        "correspondents" => catalog::name_key,
+        _ => fold,
+    }
 }
 
 impl Catalog {
@@ -61,9 +72,21 @@ impl Catalog {
             ))
             .fetch_all(pool)
             .await?;
+            let key = key_of(table);
             for (id, name) in rows {
-                map.entry(fold(&name)).or_insert(id);
+                map.entry(key(&name)).or_insert(id);
             }
+        }
+        // A correspondent merged into another one is an alias of it: not created again (#403).
+        let aliases: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT correspondent_id, alias FROM correspondent_aliases ORDER BY alias",
+        )
+        .fetch_all(pool)
+        .await?;
+        for (id, alias) in aliases {
+            c.correspondents
+                .entry(catalog::name_key(&alias))
+                .or_insert(id);
         }
         for f in catalog::list_fields(pool).await? {
             c.fields.entry(fold(&f.name)).or_insert(f);
@@ -88,17 +111,26 @@ impl Catalog {
         categories: &BTreeMap<String, CategoryRule>,
     ) -> Missing {
         let mut m = Missing::default();
+        let add =
+            |list: &mut Vec<String>, map: &HashMap<String, Uuid>, name: &str, key: NameKey| {
+                if !map.contains_key(&key(name)) && !list.iter().any(|x| key(x) == key(name)) {
+                    list.push(name.to_owned());
+                }
+            };
         let push = |list: &mut Vec<String>, map: &HashMap<String, Uuid>, name: &str| {
-            if !map.contains_key(&fold(name)) && !list.iter().any(|x| fold(x) == fold(name)) {
-                list.push(name.to_owned());
-            }
+            add(list, map, name, fold);
         };
         for p in plans {
             if let Some(c) = &p.category {
                 push(&mut m.categories, &self.categories, c);
             }
             if let Some(c) = &p.correspondent {
-                push(&mut m.correspondents, &self.correspondents, c);
+                add(
+                    &mut m.correspondents,
+                    &self.correspondents,
+                    c,
+                    catalog::name_key,
+                );
             }
             for t in &p.tags {
                 push(&mut m.tags, &self.tags, t);
@@ -126,7 +158,12 @@ impl Catalog {
                 if n.field == NoteField::Correspondent
                     && let Some(c) = &n.proposed
                 {
-                    push(&mut m.correspondents, &self.correspondents, c);
+                    add(
+                        &mut m.correspondents,
+                        &self.correspondents,
+                        c,
+                        catalog::name_key,
+                    );
                 }
             }
         }
@@ -176,6 +213,7 @@ impl Catalog {
             ),
             ("tags", &m.tags, &mut self.tags, &mut counts.tags),
         ] {
+            let key = key_of(table);
             for name in list {
                 let id = Uuid::now_v7();
                 let inserted = sqlx::query(&format!(
@@ -197,7 +235,7 @@ impl Catalog {
                     .fetch_one(&mut *tx)
                     .await?
                 };
-                map.insert(fold(name), id);
+                map.insert(key(name), id);
             }
         }
         // Description écrite seulement là où il n'y en a pas encore : celle saisie dans
@@ -271,7 +309,11 @@ impl Catalog {
             .map(|(n, id)| (catalog::name_key(&n), id))
             .collect();
         for (canonical, alias) in &m.aliases {
-            let Some(cid) = self.correspondents.get(&fold(canonical)).copied() else {
+            let Some(cid) = self
+                .correspondents
+                .get(&catalog::name_key(canonical))
+                .copied()
+            else {
                 continue;
             };
             let key = catalog::name_key(alias);
@@ -532,23 +574,23 @@ fn review_candidate(note: &Value, confidence: f32) -> Option<New> {
 
 /// Conflit au format des candidats (identifiants plutôt que noms).
 fn review_json(cat: &Catalog, n: &Note) -> Value {
-    let id_of = |map: &HashMap<String, Uuid>, v: &Option<String>| {
+    let id_of = |map: &HashMap<String, Uuid>, v: &Option<String>, key: NameKey| {
         v.as_ref()
-            .and_then(|v| map.get(&fold(v)))
+            .and_then(|v| map.get(&key(v)))
             .map(|id| json!(id))
             .unwrap_or(Value::Null)
     };
     match n.field {
         NoteField::Category => json!({
             "field": "category_id",
-            "current": id_of(&cat.categories, &n.current),
-            "proposed": id_of(&cat.categories, &n.proposed),
+            "current": id_of(&cat.categories, &n.current, fold),
+            "proposed": id_of(&cat.categories, &n.proposed, fold),
             "message": n.message,
         }),
         NoteField::Correspondent => json!({
             "field": "correspondent_id",
-            "current": id_of(&cat.correspondents, &n.current),
-            "proposed": id_of(&cat.correspondents, &n.proposed),
+            "current": id_of(&cat.correspondents, &n.current, catalog::name_key),
+            "proposed": id_of(&cat.correspondents, &n.proposed, catalog::name_key),
             "message": n.message,
         }),
         NoteField::Date => json!({
@@ -647,7 +689,7 @@ pub async fn create(
     let correspondent = p
         .correspondent
         .as_ref()
-        .and_then(|c| cat.correspondents.get(&fold(c)));
+        .and_then(|c| cat.correspondents.get(&catalog::name_key(c)));
 
     storage.commit(staged, &rel, &stored).await?;
     let result = async {

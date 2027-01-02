@@ -191,13 +191,21 @@ impl<'a> Rules<'a> {
         self.generic.iter().any(|g| g.is_match(title.trim()))
     }
 
-    /// Lit une date selon les formats configurés (ou « AAAA.MM » : premier du mois).
+    /// Reads a date with the configured formats (or `YYYY.MM`: first of the month). `%Y` also
+    /// reads two digits, as a year of the first century: a later format may read them better
+    /// (#403).
     pub fn parse_date(&self, raw: &str) -> Option<NaiveDate> {
         let s = raw.trim();
+        let mut ancient = None;
         for f in &self.cfg.dates.formats {
-            if let Ok(d) = NaiveDate::parse_from_str(s, f) {
-                return Some(d);
+            match NaiveDate::parse_from_str(s, f) {
+                Ok(d) if d.year() >= 1000 => return Some(d),
+                Ok(d) => ancient = ancient.or(Some(d)),
+                Err(_) => {}
             }
+        }
+        if ancient.is_some() {
+            return ancient;
         }
         let parts: Vec<&str> = s.split(['.', '-', '/']).collect();
         if let [y, m] = parts.as_slice()
@@ -771,6 +779,11 @@ CTR = "Contrat"
             assert!(r.is_generic("20240101120000_001"));
             assert!(!r.is_generic("Facture électricité mars 2024"));
             assert_eq!(r.parse_date("2012.04"), NaiveDate::from_ymd_opt(2012, 4, 1));
+            // Two-digit years (#403).
+            let day = NaiveDate::from_ymd_opt;
+            assert_eq!(r.parse_date("15.03.19"), day(2019, 3, 15));
+            assert_eq!(r.parse_date("15.03.98"), day(1998, 3, 15));
+            assert_eq!(r.parse_date("15.03.2019"), day(2019, 3, 15));
         });
     }
 
