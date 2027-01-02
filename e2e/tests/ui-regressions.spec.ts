@@ -536,6 +536,6 @@ test('upcoming deadlines: the same error for the list and for the period is show
 	// The card still works.
 	await page.unroute('**/api/v1/deadlines?*');
 	await page.unroute('**/api/v1/auth/deadline-period');
-	await period.selectOption('365');
+	await period.selectOption('30');
 	await expect(page.getByText('Échec simulé')).toHaveCount(0);
 });
