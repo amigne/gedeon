@@ -4,6 +4,60 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). Num
 [SemVer](https://semver.org/lang/fr/). Avant la 1.0, une version mineure peut contenir des
 changements incompatibles : ils sont signalés dans les remarques de mise à jour.
 
+## [0.0.9] - 2027-01-02
+
+### Upgrade notes
+
+- One database change (the period of the upcoming deadlines), applied at start-up. Back up first,
+  as for each update.
+- IMAP mailbox with "delete after import": a message with a small named inline image that its
+  text does not show stays in the mailbox and is reported, where this image used to be ignored.
+- Confirming a document asks for a second confirmation when a value has changed, or has been
+  added, since the page displayed it.
+- Import from Mayan EDMS: a mapping file with its own `[dates]` formats must list `%d.%m.%y` to
+  read two-digit years.
+
+### Security
+
+- This version fixes vulnerabilities: update as soon as possible. Their details are published
+  after the release, in the
+  [security advisories](https://github.com/amigne/gedeon/security/advisories).
+
+### Added
+
+- Document page: layout suited to phones (issue #365).
+- Upcoming deadlines: the period chosen by each user is remembered (issue #366).
+
+### Fixed
+
+- Phone: the preview no longer covers the form of the document page (issue #363), and the menu is
+  folded, so that no page is wider than the screen (issue #364).
+- Confirming a document no longer makes final a value that was not displayed (issue #338), and a
+  date being typed is no longer erased (issue #402).
+- An error sent by the reverse proxy, without a message, is shown (issue #402).
+- Late answers no longer act on another page, form or period; a double submission of the same
+  form is ignored (issue #345).
+- E-mail dialog: it stays open during the sending, and the typed subject is kept (issue #344).
+- AI: what is sent for a re-read or a batch run is always what the preview announced
+  (issue #342).
+- AI: a re-read that is too expensive is refused alone, without suspending the AI for the month
+  (issue #339); a document that arrives during a batch run keeps its automatic suggestion
+  (issue #336).
+- QR-bill: the amount is only suggested for the fields in its currency (issue #340).
+- IMAP mailbox: a small named inline image that is left out is reported (issue #333).
+- Import from Mayan EDMS: the files of a recorded document are kept after an uncertain commit
+  (issue #331), a document is no longer attached to one in the trash (issue #332), a
+  correspondent merged in Gedeon is not created again, and two-digit years are read (issue #403).
+- Operations guide: how the security fixes of the images arrive (issue #343). `SECURITY.md`:
+  migrated documents can be sent to the AI automatically (issue #404).
+
+### Development
+
+- Publishing also requires a green CodeQL run (issue #346); all the required CI jobs are listed
+  in `AGENTS.md` (issue #362).
+- Dependencies updated (issues #369, #386, #387, #388, #389).
+- End-to-end tests: three random failures fixed (issues #398, #410).
+
 ## [0.0.8] - 2026-12-26
 
 From this version on, this changelog is written in English.

@@ -2,7 +2,7 @@
 
 GED (gestion électronique des documents) **personnelle**, pensée pour un foyer : déposer, classer et retrouver factures, contrats, courriers et autres papiers, sans la complexité des outils d'entreprise.
 
-> Version 0.0.8 : guides d'administration et tutoriel illustré en français et en anglais, corrections de l'import par e-mail et de l'interface. Voir le [journal des modifications](CHANGELOG.md), le [cahier des charges](docs/perimetre.md) et les plans de développement ([V1](docs/plan-v1.md), [V2](docs/plan-v2.md)).
+> Version 0.0.9 : interface adaptée aux téléphones, période des échéances mémorisée pour chaque compte, corrections de sécurité, de l'IA et des imports. Voir le [journal des modifications](CHANGELOG.md), le [cahier des charges](docs/perimetre.md) et les plans de développement ([V1](docs/plan-v1.md), [V2](docs/plan-v2.md)).
 
 ## Points clés
 
