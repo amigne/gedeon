@@ -569,22 +569,31 @@ fn render_resolution(size: Option<(f64, f64)>, dpi: u32) -> Resolution {
     }
 }
 
-/// Number of pages in the output of `pdfinfo`. It comes after the metadata of the file, which
-/// can contain any line: the last one counts.
-fn parse_page_count(out: &str) -> Option<i32> {
-    out.lines()
-        .rev()
-        .find_map(|l| l.strip_prefix("Pages:"))
-        .and_then(|n| n.trim().parse().ok())
+/// The only line of the output of `pdfinfo` that `wanted` accepts. Texts of the PDF, which may
+/// contain any line, are printed before and after the lines of the tool: with several
+/// candidates, or an output cut for its length, nothing tells the real one.
+fn only_line(out: &str, wanted: impl Fn(&str) -> bool) -> Option<&str> {
+    if out.len() >= MAX_STDOUT_BYTES {
+        return None;
+    }
+    let mut lines = out.lines().filter(|l| wanted(l));
+    let line = lines.next()?;
+    lines.next().is_none().then_some(line)
 }
 
-/// Page size in the output of `pdfinfo` (`Page    3 size: 595.28 x 841.89 pts…`): the last
-/// one, as for [`parse_page_count`].
+/// Number of pages in the output of `pdfinfo`, unknown when it is ambiguous.
+fn parse_page_count(out: &str) -> Option<i32> {
+    only_line(out, |l| l.starts_with("Pages:"))?
+        .strip_prefix("Pages:")?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Page size in the output of `pdfinfo` for a single page (`Page    3 size: 595.28 x 841.89
+/// pts…`), unknown when it is ambiguous.
 fn parse_page_size(out: &str) -> Option<(f64, f64)> {
-    let line = out
-        .lines()
-        .rev()
-        .find(|l| l.starts_with("Page") && l.contains("size:"))?;
+    let line = only_line(out, |l| l.starts_with("Page") && l.contains("size:"))?;
     let mut it = line.split_once("size:")?.1.split_whitespace();
     let w = it.next()?.parse().ok()?;
     (it.next()? == "x").then_some(())?;
@@ -900,15 +909,27 @@ mod tests {
         assert_eq!(parse_page_size("Pages: 2"), None);
     }
 
-    /// The metadata of a file, printed first, does not pass for its page count or page size.
+    /// The texts of a PDF do not pass for its page count or page size, wherever they are printed.
     #[test]
     fn metadata_is_not_read_as_page_details() {
-        let out = "Title:           x\nPages: 2000000000\nPage    1 size: 1 x 1 pts\n\
-                   Pages:           3\nEncrypted:       no\n\
-                   Page    1 size:  595.276 x 841.89 pts (A4)\nPDF version:     1.4\n";
-        assert_eq!(parse_page_count(out), Some(3));
-        assert_eq!(parse_page_size(out), Some((595.276, 841.89)));
-        assert_eq!(parse_page_count("Title: x"), None);
+        let forged = "Pages: 2000000000\nPage    1 size: 1 x 1 pts\n";
+        let real = "Pages:           3\nEncrypted:       no\n\
+                    Page    1 size:  595.276 x 841.89 pts (A4)\nPage    1 rot:   0\n\
+                    PDF version:     1.4\n";
+        assert_eq!(parse_page_count(real), Some(3));
+        assert_eq!(parse_page_size(real), Some((595.276, 841.89)));
+        let long = "x".repeat(MAX_STDOUT_BYTES);
+        for out in [
+            format!("Title:           x\n{forged}{real}"),
+            format!("{real}PDF subtype:    PDF/A-1b:2005\n{forged}"),
+            format!("{forged}{long}"),
+        ] {
+            assert_eq!(parse_page_count(&out), None);
+            assert_eq!(parse_page_size(&out), None);
+        }
+        // A title that only looks like it, on its own line, changes nothing.
+        let titled = format!("Title:           Pages: 12\n{real}");
+        assert_eq!(parse_page_count(&titled), Some(3));
     }
 
     #[test]
