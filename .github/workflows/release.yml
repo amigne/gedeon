@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  # Une étiquette posée au mauvais endroit, ou avant la fin de la CI, ne publie rien.
+  # A tag at the wrong place, or before the end of the CI and of CodeQL, publishes nothing.
   check:
     runs-on: ubuntu-latest
     permissions:
@@ -20,7 +20,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Commit sur master, CI réussie
+      - name: Commit on master, CI and CodeQL green
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

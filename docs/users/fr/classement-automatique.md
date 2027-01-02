@@ -59,7 +59,8 @@ Chaque candidat porte une confiance de 0 à 100 %.
   espaces) aux noms et alias des correspondants. Sans correspondance, le correspondant est
   **créé** avec la marque « créé automatiquement » (filtre dans **Paramètres ›
   Correspondants**, création inscrite au journal) ; la marque disparaît quand un rédacteur
-  enregistre le correspondant.
+  enregistre le correspondant. Le montant n'est proposé que pour les champs dont la devise
+  est celle de la QR-facture.
 - **Règles modifiées** (500 au plus) : elles ne s'appliquent qu'aux documents traités ensuite. Pour les
   documents non confirmés, un administrateur lance **Paramètres › Règles › Réappliquer les
   règles aux documents non confirmés** : aperçu du nombre de documents, puis recalcul en

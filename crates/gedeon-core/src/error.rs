@@ -28,6 +28,9 @@ pub enum Error {
     /// Conflit avec l'état existant (doublon…) ; message destiné à l'utilisateur.
     #[error("{0}")]
     Conflict(String),
+    /// The document no longer has the values shown to the user (issue #338).
+    #[error("{0}")]
+    Changed(String),
 
     /// Échec d'un outil de traitement (OCR, rendu…).
     #[error("traitement : {0}")]

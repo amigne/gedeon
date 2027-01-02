@@ -26,8 +26,8 @@ use crate::{Error, Result, imagesize};
 const MAX_TEXT_BYTES: usize = 5 * 1024 * 1024;
 /// Taille maximale décompressée lue dans une archive DOCX/ODT.
 const MAX_XML_BYTES: u64 = 20 * 1024 * 1024;
-/// Sortie d'un outil gardée en mémoire : début de la sortie standard, fin de la sortie
-/// d'erreur. Le reste est lu et jeté (issue #189).
+/// Output of a tool kept in memory: the end of each stream. The rest is read and dropped
+/// (issue #189).
 const MAX_STDOUT_BYTES: usize = 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// Mémoire maximale de chaque processus d'un outil externe (2 Gio), appliquée par
@@ -130,8 +130,8 @@ impl Tools {
         let finished = async {
             tokio::try_join!(
                 child.wait(),
-                read_bounded(stdout, MAX_STDOUT_BYTES, false),
-                read_bounded(stderr, MAX_STDERR_BYTES, true),
+                read_bounded(stdout, MAX_STDOUT_BYTES),
+                read_bounded(stderr, MAX_STDERR_BYTES),
             )
         };
         let (status, stdout, stderr) = tokio::time::timeout(self.timeout, finished)
@@ -177,10 +177,7 @@ impl Tools {
 
     pub async fn pdf_pages(&self, work: &Path, pdf: &Path) -> Option<i32> {
         let out = self.run(work, "pdfinfo", &[pdf.as_os_str()]).await.ok()?;
-        String::from_utf8_lossy(&out)
-            .lines()
-            .find_map(|l| l.strip_prefix("Pages:"))
-            .and_then(|n| n.trim().parse().ok())
+        parse_page_count(&String::from_utf8_lossy(&out))
     }
 
     /// Extrait le contenu d'un fichier. `mime` est le type validé au dépôt ; `format`,
@@ -572,11 +569,31 @@ fn render_resolution(size: Option<(f64, f64)>, dpi: u32) -> Resolution {
     }
 }
 
-/// Taille de page lue dans la sortie de `pdfinfo` (`Page    3 size: 595.28 x 841.89 pts…`).
+/// The only line of the output of `pdfinfo` that `wanted` accepts. Texts of the PDF, which may
+/// contain any line, are printed before and after the lines of the tool: with several
+/// candidates, or an output cut for its length, nothing tells the real one.
+fn only_line(out: &str, wanted: impl Fn(&str) -> bool) -> Option<&str> {
+    if out.len() >= MAX_STDOUT_BYTES {
+        return None;
+    }
+    let mut lines = out.lines().filter(|l| wanted(l));
+    let line = lines.next()?;
+    lines.next().is_none().then_some(line)
+}
+
+/// Number of pages in the output of `pdfinfo`, unknown when it is ambiguous.
+fn parse_page_count(out: &str) -> Option<i32> {
+    only_line(out, |l| l.starts_with("Pages:"))?
+        .strip_prefix("Pages:")?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Page size in the output of `pdfinfo` for a single page (`Page    3 size: 595.28 x 841.89
+/// pts…`), unknown when it is ambiguous.
 fn parse_page_size(out: &str) -> Option<(f64, f64)> {
-    let line = out
-        .lines()
-        .find(|l| l.starts_with("Page") && l.contains("size:"))?;
+    let line = only_line(out, |l| l.starts_with("Page") && l.contains("size:"))?;
     let mut it = line.split_once("size:")?.1.split_whitespace();
     let w = it.next()?.parse().ok()?;
     (it.next()? == "x").then_some(())?;
@@ -596,12 +613,10 @@ async fn read_text(path: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).replace('\0', ""))
 }
 
-/// Lit un tube jusqu'au bout, pour ne jamais bloquer l'outil, en ne gardant que `max`
-/// octets : les derniers (`tail`) ou les premiers.
+/// Reads a pipe to its end, so that the tool never blocks, and keeps its last `max` bytes.
 async fn read_bounded(
     pipe: Option<impl tokio::io::AsyncRead + Unpin>,
     max: usize,
-    tail: bool,
 ) -> std::io::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let mut kept = Vec::new();
@@ -614,14 +629,9 @@ async fn read_bounded(
         if n == 0 {
             break;
         }
-        if tail {
-            kept.extend_from_slice(&buf[..n]);
-            if kept.len() > 2 * max {
-                kept.drain(..kept.len() - max);
-            }
-        } else {
-            let room = max - kept.len();
-            kept.extend_from_slice(&buf[..n.min(room)]);
+        kept.extend_from_slice(&buf[..n]);
+        if kept.len() > 2 * max {
+            kept.drain(..kept.len() - max);
         }
     }
     if kept.len() > max {
@@ -738,22 +748,15 @@ pub mod testing {
 mod tests {
     use super::*;
 
-    /// Sortie d'un outil : lue jusqu'au bout, gardée en partie seulement (#189).
+    /// Output of a tool: read to its end, only partly kept (#189).
     #[tokio::test]
     async fn sortie_d_outil_plafonnee() {
         let data: Vec<u8> = (0..500_000u32).map(|i| (i % 251) as u8).collect();
-        let head = read_bounded(Some(&data[..]), 1000, false).await.unwrap();
-        assert_eq!(head, data[..1000]);
-        let tail = read_bounded(Some(&data[..]), 1000, true).await.unwrap();
+        let tail = read_bounded(Some(&data[..]), 1000).await.unwrap();
         assert_eq!(tail, data[data.len() - 1000..]);
-        let small = read_bounded(Some(&data[..10]), 1000, true).await.unwrap();
+        let small = read_bounded(Some(&data[..10]), 1000).await.unwrap();
         assert_eq!(small, data[..10]);
-        assert!(
-            read_bounded(None::<&[u8]>, 10, true)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(read_bounded(None::<&[u8]>, 10).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -904,6 +907,29 @@ mod tests {
             Some((612.0, 792.0))
         );
         assert_eq!(parse_page_size("Pages: 2"), None);
+    }
+
+    /// The texts of a PDF do not pass for its page count or page size, wherever they are printed.
+    #[test]
+    fn metadata_is_not_read_as_page_details() {
+        let forged = "Pages: 2000000000\nPage    1 size: 1 x 1 pts\n";
+        let real = "Pages:           3\nEncrypted:       no\n\
+                    Page    1 size:  595.276 x 841.89 pts (A4)\nPage    1 rot:   0\n\
+                    PDF version:     1.4\n";
+        assert_eq!(parse_page_count(real), Some(3));
+        assert_eq!(parse_page_size(real), Some((595.276, 841.89)));
+        let long = "x".repeat(MAX_STDOUT_BYTES);
+        for out in [
+            format!("Title:           x\n{forged}{real}"),
+            format!("{real}PDF subtype:    PDF/A-1b:2005\n{forged}"),
+            format!("{forged}{long}"),
+        ] {
+            assert_eq!(parse_page_count(&out), None);
+            assert_eq!(parse_page_size(&out), None);
+        }
+        // A title that only looks like it, on its own line, changes nothing.
+        let titled = format!("Title:           Pages: 12\n{real}");
+        assert_eq!(parse_page_count(&titled), Some(3));
     }
 
     #[test]

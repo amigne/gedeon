@@ -25,8 +25,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    EFFORT, Failure, INSTRUCTIONS, Outcome, PageImage, Provider, Reply, Request, Usage,
-    current_month, model, prompt, record, reserve, row,
+    EFFORT, Failure, INSTRUCTIONS, Outcome, OverBudget, PageImage, Provider, Reply, Request,
+    Reservation, Usage, budget_busy, current_month, model, prompt, record, reserve, row,
 };
 use crate::audit::{self, Actor};
 use crate::extract::Tools;
@@ -130,6 +130,9 @@ type FileRow = (
     Value,
 );
 
+/// Pages of a file that can be read again: one entry in memory for each.
+const MAX_FILE_PAGES: u32 = 10_000;
+
 async fn file_pages(pool: &PgPool, id: Uuid) -> Result<Vec<FilePages>> {
     let rows: Vec<FileRow> = sqlx::query_as(
         "SELECT id, mime_type, stored_name, ocr_name, page_count, text_content, reread
@@ -151,7 +154,7 @@ async fn file_pages(pool: &PgPool, id: Uuid) -> Result<Vec<FilePages>> {
             count: count
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(1)
-                .max(1),
+                .clamp(1, MAX_FILE_PAGES),
             text,
             reread,
         })
@@ -700,15 +703,20 @@ impl super::Ai {
         let (max, _) = costs(m, &images, chars);
         let month = current_month();
         let budget = i64::from(s.monthly_budget_cents) * 10_000;
-        let Some(reservation) = reserve(pool, &month, max, budget)
+        let reservation = match reserve(pool, &month, max, budget, OverBudget::Refuse)
             .await
             .map_err(|e| (e, true))?
-        else {
-            return Err(permanent(Error::RateLimited(
-                "plafond mensuel de dépense de l'IA atteint : relecture impossible jusqu'au \
-                 mois prochain (un administrateur peut relever le plafond)"
-                    .into(),
-            )));
+        {
+            Reservation::Granted(id) => id,
+            Reservation::Busy => return Err((budget_busy(), true)),
+            Reservation::Refused => {
+                return Err(permanent(Error::RateLimited(
+                    "cette relecture dépasserait le plafond mensuel de dépense de l'IA : \
+                     choisissez moins de pages, ou attendez le mois prochain (un administrateur \
+                     peut relever le plafond)"
+                        .into(),
+                )));
+            }
         };
 
         let result = match provider {
@@ -990,13 +998,14 @@ pub(crate) async fn none_running(
     }
 }
 
-/// Nombre de pages du document, comptées comme dans [`file_pages`].
+/// Number of pages of the document, counted as in [`file_pages`].
 pub(crate) async fn page_total(db: &mut sqlx::PgConnection, id: Uuid) -> Result<u32> {
     let n: i64 = sqlx::query_scalar(
-        "SELECT coalesce(sum(greatest(coalesce(page_count, 1), 1)), 0) FROM document_files
+        "SELECT coalesce(sum(least(greatest(coalesce(page_count, 1), 1), $2)), 0) FROM document_files
          WHERE document_id = $1",
     )
     .bind(id)
+    .bind(MAX_FILE_PAGES as i32)
     .fetch_one(db)
     .await?;
     Ok(u32::try_from(n).unwrap_or(u32::MAX))

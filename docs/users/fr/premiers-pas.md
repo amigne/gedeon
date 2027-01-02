@@ -26,6 +26,10 @@ Après 5 échecs, la connexion est bloquée une minute, puis plus longtemps à c
 - **Utilisateurs** et **Journal** sont réservés aux administrateurs.
 - Votre nom ouvre [Mon compte](compte.md).
 
+Sur un téléphone, ces entrées se trouvent derrière le bouton **Menu**, en haut à droite. Le menu se referme après un choix, ou en touchant l'écran en dehors.
+
+![Menu de Gedeon sur un téléphone](../images/fr/menu-telephone.png)
+
 ## L'accueil
 
 ![Page d'accueil](../images/fr/accueil.png)

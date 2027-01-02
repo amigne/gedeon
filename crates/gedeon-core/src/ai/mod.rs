@@ -634,9 +634,9 @@ pub async fn reset_month(pool: &PgPool, actor: &Actor) -> Result<()> {
     Ok(())
 }
 
-/// Rattrapage des documents en attente de l'IA, dans l'ordre d'arrivée, dès que le
-/// plafond le permet (mois suivant, plafond relevé, remise à zéro). L'IA désactivée,
-/// leur état est calculé sans elle. Retourne le nombre de documents mis en file.
+/// Catches up the documents waiting for the AI, in order of arrival, as soon as the budget
+/// allows it (next month, cap raised, reset, batch collected). With the AI off, their status
+/// is calculated without it. Returns the number of documents queued.
 pub async fn catch_up(pool: &PgPool) -> Result<u64> {
     let enabled: bool =
         sqlx::query_scalar("SELECT enabled AND secret IS NOT NULL FROM ai_settings")
@@ -661,7 +661,7 @@ pub async fn catch_up(pool: &PgPool) -> Result<u64> {
     )
     .execute(pool)
     .await?;
-    if capped(pool).await? {
+    if capped(pool).await? || budget_is_busy(pool).await? {
         return Ok(0);
     }
     Ok(sqlx::query(
@@ -712,11 +712,80 @@ pub(super) async fn settle_expired(tx: &mut sqlx::PgConnection) -> Result<()> {
     Ok(())
 }
 
-/// Réserve le coût maximal d'un appel. `None` : plafond atteint (le mois est alors
-/// marqué comme suspendu). Si seules les réservations en cours (appels, lots non
-/// relevés) empêchent l'appel, erreur passagère sans suspendre le mois : elles
-/// seront régularisées au coût réel, souvent bien plus bas.
-async fn reserve(pool: &PgPool, month: &str, cost: i64, budget: i64) -> Result<Option<Uuid>> {
+/// What to do with the month when a call does not fit under the cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverBudget {
+    /// The cap is reached: the month is marked as suspended.
+    Suspend,
+    /// Only this call is refused: it costs more than the others, which may still fit
+    /// (re-read of many pages, issue #339).
+    Refuse,
+}
+
+/// Answer to a request for budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reservation {
+    Granted(Uuid),
+    /// The call does not fit under the cap (see [`OverBudget`]).
+    Refused,
+    /// Only the current reservations (calls, batches not collected yet) prevent the call. The
+    /// month is not suspended: they will be settled at their actual cost, often much lower.
+    Busy,
+}
+
+/// Message for [`Reservation::Busy`].
+fn budget_busy() -> Error {
+    Error::RateLimited(
+        "budget de l'IA momentanément réservé par des appels ou des lots en cours : \
+         réessayez plus tard"
+            .into(),
+    )
+}
+
+/// Budget held by the calls in progress and by the batches (up to 24 h): their maximum cost
+/// stays reserved until their results are collected.
+async fn reserved(conn: &mut sqlx::PgConnection, month: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT ((SELECT coalesce(sum(cost_micros), 0) FROM ai_reservations
+                  WHERE month = $1 AND created_at > now() - make_interval(mins => $2))
+               + (SELECT coalesce(sum(reserved_micros), 0) FROM ai_batches
+                  WHERE month = $1 AND status <> 'collected'))::bigint",
+    )
+    .bind(month)
+    .bind(RESERVATION_TTL_MINUTES)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Is the room for a suggestion taken by the current reservations? The documents waiting for
+/// the AI are then left alone: they would all be refused, at each pass of the worker.
+async fn budget_is_busy(pool: &PgPool) -> Result<bool> {
+    let s = row(pool).await?;
+    let Some(m) = model(&s.model) else {
+        return Ok(false);
+    };
+    let month = current_month();
+    let reserved = reserved(&mut *pool.acquire().await?, &month).await?;
+    let spent: i64 = sqlx::query_scalar(
+        "SELECT coalesce(max(cost_micros - reset_micros), 0) FROM ai_usage WHERE month = $1",
+    )
+    .bind(&month)
+    .fetch_one(pool)
+    .await?;
+    let budget = i64::from(s.monthly_budget_cents) * 10_000;
+    let max_chars = u64::try_from(s.max_chars).unwrap_or(0);
+    let (_, cost) = call_costs(m, max_chars, max_chars);
+    Ok(reserved > 0 && spent + reserved + cost > budget)
+}
+
+/// Reserves the maximum cost of a call.
+async fn reserve(
+    pool: &PgPool,
+    month: &str,
+    cost: i64,
+    budget: i64,
+    over: OverBudget,
+) -> Result<Reservation> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('gedeon:ai_budget'))")
         .execute(&mut *tx)
@@ -729,42 +798,23 @@ async fn reserve(pool: &PgPool, month: &str, cost: i64, budget: i64) -> Result<O
     .bind(month)
     .fetch_one(&mut *tx)
     .await?;
-    let reserved: i64 = sqlx::query_scalar(
-        "SELECT coalesce(sum(cost_micros), 0)::bigint FROM ai_reservations
-         WHERE month = $1 AND created_at > now() - make_interval(mins => $2)",
-    )
-    .bind(month)
-    .bind(RESERVATION_TTL_MINUTES)
-    .fetch_one(&mut *tx)
-    .await?;
-    // Lots en cours (jusqu'à 24 h) : leur coût maximal reste réservé jusqu'au relevé
-    // des résultats.
-    let batches: i64 = sqlx::query_scalar(
-        "SELECT coalesce(sum(reserved_micros), 0)::bigint FROM ai_batches
-         WHERE month = $1 AND status <> 'collected'",
-    )
-    .bind(month)
-    .fetch_one(&mut *tx)
-    .await?;
-    let reserved = reserved + batches;
+    let reserved = reserved(&mut tx, month).await?;
     if !capped && spent + cost <= budget && spent + reserved + cost > budget {
         tx.commit().await?;
-        return Err(Error::RateLimited(
-            "budget de l'IA momentanément réservé par des appels ou des lots en cours : \
-             réessayez plus tard"
-                .into(),
-        ));
+        return Ok(Reservation::Busy);
     }
     if capped || spent + reserved + cost > budget {
-        sqlx::query(
-            "INSERT INTO ai_usage (month, capped_at) VALUES ($1, now())
-             ON CONFLICT (month) DO UPDATE SET capped_at = coalesce(ai_usage.capped_at, now())",
-        )
-        .bind(month)
-        .execute(&mut *tx)
-        .await?;
+        if over == OverBudget::Suspend {
+            sqlx::query(
+                "INSERT INTO ai_usage (month, capped_at) VALUES ($1, now())
+                 ON CONFLICT (month) DO UPDATE SET capped_at = coalesce(ai_usage.capped_at, now())",
+            )
+            .bind(month)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
-        return Ok(None);
+        return Ok(Reservation::Refused);
     }
     let id = Uuid::now_v7();
     sqlx::query("INSERT INTO ai_reservations (id, month, cost_micros) VALUES ($1, $2, $3)")
@@ -774,7 +824,7 @@ async fn reserve(pool: &PgPool, month: &str, cost: i64, budget: i64) -> Result<O
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(Some(id))
+    Ok(Reservation::Granted(id))
 }
 
 /// Libère la réservation et ajoute la consommation réelle.
@@ -844,10 +894,14 @@ pub struct Ai {
     anthropic: anthropic::Anthropic,
 }
 
-/// Erreur d'une classification ; `transient` : un nouvel essai plus tard peut réussir.
+/// Error of a classification.
 struct Attempt {
     error: Error,
+    /// Another try later may succeed.
     transient: bool,
+    /// Budget reserved for the moment: the document waits for the AI, without using up the
+    /// tries of its job, since a batch can last for hours (issue #336).
+    busy: bool,
 }
 
 impl From<Error> for Attempt {
@@ -855,6 +909,7 @@ impl From<Error> for Attempt {
         Attempt {
             error,
             transient: true,
+            busy: false,
         }
     }
 }
@@ -940,9 +995,18 @@ impl Ai {
         };
         match self.attempt(pool, id, Trigger::Auto, &actor).await {
             Ok(_) => Ok(()),
+            // The document stays "waiting for the AI": `catch_up` takes it again.
+            Err(Attempt { busy: true, .. }) => {
+                sqlx::query("UPDATE documents SET ai_pending = true WHERE id = $1")
+                    .bind(id)
+                    .execute(pool)
+                    .await?;
+                Ok(())
+            }
             Err(Attempt {
                 error,
                 transient: true,
+                ..
             }) => Err(error),
             Err(Attempt { error, .. }) => {
                 tracing::info!(document = %id, erreur = %error, "pas de proposition de l'IA");
@@ -966,6 +1030,7 @@ impl Ai {
         let permanent = |e: Error| Attempt {
             error: e,
             transient: false,
+            busy: false,
         };
         let s = row(pool).await?;
         if !s.enabled {
@@ -1027,12 +1092,24 @@ impl Ai {
             INSTRUCTIONS.len() + catalog.text.len() + document.len() + schema.to_string().len();
         let budget = i64::from(s.monthly_budget_cents) * 10_000;
         let max_cost = m.max_cost_micros(prompt_bytes);
-        let Some(reservation) = reserve(pool, &month, max_cost, budget).await? else {
-            return Err(permanent(Error::RateLimited(
-                "plafond mensuel de dépense de l'IA atteint : plus de proposition jusqu'au \
-                 mois prochain (un administrateur peut relever le plafond dans Paramètres)"
-                    .into(),
-            )));
+        let reservation = match reserve(pool, &month, max_cost, budget, OverBudget::Suspend).await?
+        {
+            Reservation::Granted(id) => id,
+            Reservation::Busy => {
+                return Err(Attempt {
+                    error: budget_busy(),
+                    transient: true,
+                    busy: true,
+                });
+            }
+            Reservation::Refused => {
+                return Err(permanent(Error::RateLimited(
+                    "plafond mensuel de dépense de l'IA atteint : plus de proposition \
+                         jusqu'au mois prochain (un administrateur peut relever le plafond \
+                         dans Paramètres)"
+                        .into(),
+                )));
+            }
         };
 
         let result = match provider {
@@ -1136,6 +1213,7 @@ impl Ai {
                 return Err(Attempt {
                     error: note_failure(pool, id, msg, false).await?,
                     transient: true,
+                    busy: false,
                 });
             }
             Err(Failure::Malformed(_, msg)) => {

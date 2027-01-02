@@ -34,7 +34,7 @@ Everything specific to your installation is in a **mapping file** (TOML): types 
 Each document is imported in its own transaction, and its Mayan identifiers are recorded at the same time. Running the command again:
 
 - ignores the documents already imported;
-- completes an existing document if a new duplicate has appeared in Mayan, or if the file was already in Gedeon: identifiers, tags and folders are added, nothing is duplicated;
+- completes an existing document if a new duplicate has appeared in Mayan, or if the file was already in Gedeon (trash excluded): identifiers, tags and folders are added, nothing is duplicated;
 - does not import again a document that was imported and then permanently deleted in Gedeon;
 - resumes after an interruption (Ctrl-C: the imports in progress finish cleanly, then the tool stops).
 

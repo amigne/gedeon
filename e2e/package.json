@@ -1,6 +1,6 @@
 {
 	"name": "gedeon-e2e",
-	"version": "0.0.8",
+	"version": "0.0.9-dev",
 	"private": true,
 	"type": "module",
 	"description": "Tests de bout en bout de Gedeon (navigateur), lancés par scripts/e2e.sh",
@@ -11,7 +11,7 @@
 	},
 	"devDependencies": {
 		"@eslint/js": "^10.0.1",
-		"@playwright/test": "1.66.0",
+		"@playwright/test": "1.66.1",
 		"eslint": "^10.17.0",
 		"globals": "^17.15.1",
 		"typescript": "^6.0.3",

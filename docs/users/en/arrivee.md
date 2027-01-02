@@ -43,7 +43,8 @@ An administrator can also have a mailbox (IMAP) checked, in **Settings › Sourc
 
 - Only **allowed senders** are accepted. Other messages are marked as read and reported on the page, never imported.
 - **Require a sender authenticated by the receiving server** rejects messages with a forged sender address. Keep this option ticked.
-- **After import** decides what happens to the message: moved, marked as read or deleted.
+- **After import** decides what happens to the message: moved, marked as read or deleted. A message with a part that could not be imported is never deleted: it is marked as read and reported on the page.
+- **Small images inserted in the text** (under 15 KB) are not imported, because they are nearly always signature logos. One that has a file name and that the text does not show is reported on the page.
 - **Also keep the message text** attaches the text of the e-mail to the document.
 
 For both kinds of source, you choose the tags added on arrival and how often it is checked. **Check now** does not wait for the next check.

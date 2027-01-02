@@ -12,7 +12,7 @@ Une échéance est un champ de type **Date** marqué **Échéance** dans **Param
 
 ## Suivre les échéances
 
-L'accueil montre les échéances de la période choisie et celles en retard depuis moins de 30 jours.
+L'accueil montre les échéances de la période choisie et celles en retard depuis moins de 30 jours. La période est de 30 jours au départ ; Gedeon retient ensuite, pour chaque compte, la dernière choisie.
 
 ![Échéances à venir sur l'accueil](../images/fr/echeances-accueil.png)
 

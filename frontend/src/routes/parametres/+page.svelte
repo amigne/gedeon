@@ -110,18 +110,20 @@
 	}
 	async function saveRule(e: SubmitEvent) {
 		e.preventDefault();
-		if (!ruleEdit) return;
+		const form = ruleEdit;
+		if (!form) return;
 		const body = {
-			...ruleEdit,
-			category_id: ruleEdit.category_id || null,
-			correspondent_id: ruleEdit.correspondent_id || null
+			...form,
+			category_id: form.category_id || null,
+			correspondent_id: form.correspondent_id || null
 		};
-		const ok = await run(
-			ruleEdit.id ? api.put(`/rules/${ruleEdit.id}`, body) : api.post('/rules', body),
+		const ok = await submit(
+			form,
+			() => (form.id ? api.put(`/rules/${form.id}`, body) : api.post('/rules', body)),
 			m.settings_rule_saved()
 		);
 		if (ok) {
-			ruleEdit = null;
+			if (ruleEdit === form) ruleEdit = null;
 			loadRules();
 		}
 	}
@@ -176,7 +178,20 @@
 		}
 	}
 
-	/** Confirme puis exécute une suppression. */
+	/** Forms being saved: a second submission is ignored (#345). */
+	const saving = new WeakSet<object>();
+	/** Sends `form`. The caller closes it only if it is still the open one. */
+	async function submit(form: object, send: () => Promise<unknown>, text: string): Promise<boolean> {
+		if (saving.has(form)) return false;
+		saving.add(form);
+		try {
+			return await run(send(), text);
+		} finally {
+			saving.delete(form);
+		}
+	}
+
+	/** Asks for confirmation, then deletes. */
 	async function remove(name: string, count: number, path: string, done: string, detail = '') {
 		const docs = count ? m.settings_docs_concerned({ n: count }) : '';
 		const ok = await ask({
@@ -213,17 +228,19 @@
 	}
 	async function saveCategory(e: SubmitEvent) {
 		e.preventDefault();
-		if (!catEdit) return;
+		const form = catEdit;
+		if (!form) return;
 		const body = {
-			name: catEdit.name,
-			description: catEdit.description.trim() || null,
-			fields: catEdit.fields
+			name: form.name,
+			description: form.description.trim() || null,
+			fields: form.fields
 		};
-		const ok = await run(
-			catEdit.id ? api.put(`/categories/${catEdit.id}`, body) : api.post('/categories', body),
+		const ok = await submit(
+			form,
+			() => (form.id ? api.put(`/categories/${form.id}`, body) : api.post('/categories', body)),
 			m.settings_category_saved()
 		);
-		if (ok) catEdit = null;
+		if (ok && catEdit === form) catEdit = null;
 	}
 
 	// --- Champs ---
@@ -251,21 +268,23 @@
 	}
 	async function saveField(e: SubmitEvent) {
 		e.preventDefault();
-		if (!fieldEdit) return;
+		const form = fieldEdit;
+		if (!form) return;
 		const options =
-			fieldEdit.kind === 'select'
-				? { choices: fieldEdit.choices.split('\n').map((s) => s.trim()).filter(Boolean) }
-				: fieldEdit.kind === 'monetary'
-					? { currency: fieldEdit.currency }
-					: fieldEdit.kind === 'date' && fieldEdit.deadline
-						? { deadline: true, remind_days: Number(fieldEdit.remind_days) }
+			form.kind === 'select'
+				? { choices: form.choices.split('\n').map((s) => s.trim()).filter(Boolean) }
+				: form.kind === 'monetary'
+					? { currency: form.currency }
+					: form.kind === 'date' && form.deadline
+						? { deadline: true, remind_days: Number(form.remind_days) }
 						: {};
-		const body = { name: fieldEdit.name, kind: fieldEdit.kind, options };
-		const ok = await run(
-			fieldEdit.id ? api.put(`/fields/${fieldEdit.id}`, body) : api.post('/fields', body),
+		const body = { name: form.name, kind: form.kind, options };
+		const ok = await submit(
+			form,
+			() => (form.id ? api.put(`/fields/${form.id}`, body) : api.post('/fields', body)),
 			m.settings_field_saved()
 		);
-		if (ok) fieldEdit = null;
+		if (ok && fieldEdit === form) fieldEdit = null;
 	}
 
 	// --- Correspondants ---
@@ -279,32 +298,35 @@
 	}
 	async function saveCorrespondent(e: SubmitEvent) {
 		e.preventDefault();
-		if (!corrEdit) return;
+		const form = corrEdit;
+		if (!form) return;
 		const body = {
-			name: corrEdit.name,
-			notes: corrEdit.notes,
-			aliases: corrEdit.aliases.split('\n').map((s) => s.trim()).filter(Boolean)
+			name: form.name,
+			notes: form.notes,
+			aliases: form.aliases.split('\n').map((s) => s.trim()).filter(Boolean)
 		};
-		const ok = await run(
-			corrEdit.id ? api.put(`/correspondents/${corrEdit.id}`, body) : api.post('/correspondents', body),
+		const ok = await submit(
+			form,
+			() => (form.id ? api.put(`/correspondents/${form.id}`, body) : api.post('/correspondents', body)),
 			m.settings_correspondent_saved()
 		);
-		if (ok) corrEdit = null;
+		if (ok && corrEdit === form) corrEdit = null;
 	}
 	async function mergeCorrespondent() {
-		if (!corrEdit?.id || !mergeTarget) return;
+		const form = corrEdit;
+		if (!form?.id || !mergeTarget) return;
 		const target = catalog.correspondent(mergeTarget);
 		const confirmed = await ask({
 			title: m.settings_correspondents_merge_title(),
-			message: m.settings_correspondents_merge_message({ name: corrEdit.name, target: target?.name ?? '?' }),
+			message: m.settings_correspondents_merge_message({ name: form.name, target: target?.name ?? '?' }),
 			confirmLabel: m.settings_merge()
 		});
 		if (!confirmed) return;
 		const ok = await run(
-			api.post(`/correspondents/${corrEdit.id}/merge`, { target_id: mergeTarget }),
+			api.post(`/correspondents/${form.id}/merge`, { target_id: mergeTarget }),
 			m.settings_correspondents_merged()
 		);
-		if (ok) corrEdit = null;
+		if (ok && corrEdit === form) corrEdit = null;
 	}
 
 	// --- Étiquettes ---
@@ -336,29 +358,32 @@
 	}
 	async function saveTag(e: SubmitEvent) {
 		e.preventDefault();
-		if (!tagEdit) return;
+		const form = tagEdit;
+		if (!form) return;
 		const body = {
-			name: tagEdit.name,
-			color: tagEdit.useColor ? tagEdit.color : null,
-			technical: tagEdit.technical
+			name: form.name,
+			color: form.useColor ? form.color : null,
+			technical: form.technical
 		};
-		const ok = await run(
-			tagEdit.id ? api.put(`/tags/${tagEdit.id}`, body) : api.post('/tags', body),
+		const ok = await submit(
+			form,
+			() => (form.id ? api.put(`/tags/${form.id}`, body) : api.post('/tags', body)),
 			m.settings_tag_saved()
 		);
-		if (ok) tagEdit = null;
+		if (ok && tagEdit === form) tagEdit = null;
 	}
 	async function mergeTag() {
-		if (!tagEdit?.id || !tagMerge) return;
+		const form = tagEdit;
+		if (!form?.id || !tagMerge) return;
 		const target = catalog.tag(tagMerge);
 		const confirmed = await ask({
 			title: m.settings_tags_merge_title(),
-			message: m.settings_tags_merge_message({ name: tagEdit.name, target: target?.name ?? '?' }),
+			message: m.settings_tags_merge_message({ name: form.name, target: target?.name ?? '?' }),
 			confirmLabel: m.settings_merge()
 		});
 		if (!confirmed) return;
-		const ok = await run(api.post(`/tags/${tagEdit.id}/merge`, { target_id: tagMerge }), m.settings_tags_merged());
-		if (ok) tagEdit = null;
+		const ok = await run(api.post(`/tags/${form.id}/merge`, { target_id: tagMerge }), m.settings_tags_merged());
+		if (ok && tagEdit === form) tagEdit = null;
 	}
 </script>
 

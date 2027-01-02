@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::qrbill::QrBill;
 use crate::text::{count_words, fold};
 use crate::{Error, Result};
-use crate::{candidates, catalog};
+use crate::{candidates, catalog, catalog::FieldKind};
 
 // --- Règles ----------------------------------------------------------------------
 
@@ -343,19 +343,24 @@ pub async fn candidates(
         ));
     }
 
-    // 1. QR-facture : montant pour chaque champ « montant » (seuls ceux de la
-    //    catégorie retenue sont écrits) et créancier, comparé à l'identique.
+    // 1. QR-bill: amount for each monetary field in the same currency (only those of the
+    //    selected category are written), checked and normalized like a typed value
+    //    (issue #340), and creditor, compared exactly.
     if let Some(q) = qr {
         if let Some(a) = &q.amount {
-            let monetary: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM custom_fields WHERE kind = 'monetary' ORDER BY created_at",
-            )
-            .fetch_all(pool)
-            .await?;
-            for f in monetary {
+            let amount = serde_json::Value::String(a.clone());
+            for f in catalog::list_fields(pool).await? {
+                if f.kind != FieldKind::Monetary
+                    || f.options["currency"].as_str().unwrap_or("CHF") != q.currency
+                {
+                    continue;
+                }
+                let Ok(value) = catalog::validate_value(&f, &amount) else {
+                    continue;
+                };
                 out.push(gedeon(
-                    Key::Custom(f),
-                    Val::Json(serde_json::Value::String(a.clone())),
+                    Key::Custom(f.id),
+                    Val::Json(value),
                     "qr",
                     qr_conf,
                     "QR-facture".into(),

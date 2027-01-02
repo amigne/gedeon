@@ -720,3 +720,154 @@ async fn corps_de_courriel_en_latin1_repris_a_la_relance(pool: PgPool) {
     assert_eq!(mime, "text/plain");
     assert_eq!(size, i64::try_from(body.len()).unwrap());
 }
+
+/// Pool on the same database through a proxy that loses the answer to the first commit that
+/// creates a document: PostgreSQL applies it, and the client only sees a closed connection.
+async fn pool_losing_a_commit(pool: &PgPool) -> PgPool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let options = (*pool.connect_options()).clone();
+    let server = (options.get_host().to_owned(), options.get_port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let lost = Arc::new(AtomicBool::new(false));
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut db = tokio::net::TcpStream::connect(server.clone())
+                .await
+                .unwrap();
+            let lost = lost.clone();
+            tokio::spawn(async move {
+                let has = |b: &[u8], what: &[u8]| b.windows(what.len()).any(|w| w == what);
+                let mut creates = false;
+                let (mut up, mut down) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+                loop {
+                    tokio::select! {
+                        n = client.read(&mut up) => {
+                            let Ok(n @ 1..) = n else { return };
+                            creates |= has(&up[..n], b"INSERT INTO documents (");
+                            db.write_all(&up[..n]).await.unwrap();
+                            if creates
+                                && has(&up[..n], b"COMMIT")
+                                && !lost.swap(true, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                // Applied once the server has answered.
+                                assert!(db.read(&mut down).await.unwrap() > 0);
+                                return;
+                            }
+                        }
+                        n = db.read(&mut down) => {
+                            let Ok(n @ 1..) = n else { return };
+                            if client.write_all(&down[..n]).await.is_err() { return }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options.host("127.0.0.1").port(port))
+        .await
+        .unwrap()
+}
+
+/// The answer to the commit is lost: the document exists, its file must stay (#331).
+#[sqlx::test(migrations = "../../migrations")]
+async fn uncertain_commit_keeps_the_file(pool: PgPool) {
+    let env = setup().await;
+    env.docs.lock().unwrap().retain(|d| d.id == 4);
+
+    let r = go(&env, &pool_losing_a_commit(&pool).await, false).await;
+    assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+    let id = doc_by_ref(&pool, 4).await;
+    let (dir, name): (String, String) = sqlx::query_as(
+        "SELECT d.storage_path, f.stored_name FROM documents d
+         JOIN document_files f ON f.document_id = d.id WHERE d.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let path = env.storage.file_path(&dir, &name).unwrap();
+    assert!(path.is_file(), "{}", path.display());
+
+    let r = go(&env, &pool, false).await;
+    assert_eq!((r.already_imported, r.created), (1, 0), "{}", r.summary());
+}
+
+/// The only identical file is in the trash: the Mayan document is imported as a new one, which
+/// stays when the trash is purged (#332).
+#[sqlx::test(migrations = "../../migrations")]
+async fn identical_file_in_the_trash_is_not_completed(pool: PgPool) {
+    let env = setup().await;
+    env.docs.lock().unwrap().retain(|d| d.id == 4);
+    go(&env, &pool, false).await;
+    let trashed = doc_by_ref(&pool, 4).await;
+    // As if the document had been added by hand, then moved to the trash.
+    for sql in [
+        "DELETE FROM document_external_refs WHERE document_id = $1",
+        "UPDATE documents SET deleted_at = now() WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(trashed).execute(&pool).await.unwrap();
+    }
+
+    let r = go(&env, &pool, true).await;
+    assert_eq!((r.created, r.completed), (1, 0), "{}", r.summary());
+    let r = go(&env, &pool, false).await;
+    assert_eq!((r.created, r.completed), (1, 0), "{}", r.summary());
+    assert_ne!(doc_by_ref(&pool, 4).await, trashed);
+
+    // Once restored, or with another active copy, the existing document is completed as before.
+    let active = doc_by_ref(&pool, 4).await;
+    sqlx::query("DELETE FROM document_external_refs WHERE document_id = $1")
+        .bind(active)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r = go(&env, &pool, false).await;
+    assert_eq!((r.created, r.completed), (0, 1), "{}", r.summary());
+    assert_eq!(doc_by_ref(&pool, 4).await, active);
+}
+
+/// A correspondent merged into another one between two imports is not created again: the next
+/// documents go to the one that replaced it (#403).
+#[sqlx::test(migrations = "../../migrations")]
+async fn merged_correspondent_is_followed(pool: PgPool) {
+    let env = setup().await;
+    let all = env.docs.lock().unwrap().clone();
+    env.docs.lock().unwrap().retain(|d| d.id == 1);
+    go(&env, &pool, false).await;
+    let imported: Uuid = sqlx::query_scalar("SELECT id FROM correspondents")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let kept = Uuid::now_v7();
+    sqlx::query("INSERT INTO correspondents (id, name) VALUES ($1, 'Lake Energy')")
+        .bind(kept)
+        .execute(&pool)
+        .await
+        .unwrap();
+    gedeon_core::catalog::merge_correspondents(&pool, imported, kept)
+        .await
+        .unwrap();
+
+    *env.docs.lock().unwrap() = all
+        .into_iter()
+        .filter(|d| [1, 3].contains(&d.id))
+        .map(|mut d| {
+            d.metadata = vec![("company", "EDL")];
+            d
+        })
+        .collect();
+    let r = go(&env, &pool, false).await;
+    assert_eq!(r.created, 1, "{}", r.summary());
+    assert_eq!(count(&pool, "correspondents").await, 1);
+    let found: Option<Uuid> =
+        sqlx::query_scalar("SELECT correspondent_id FROM documents WHERE id = $1")
+            .bind(doc_by_ref(&pool, 3).await)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(found, Some(kept));
+}
