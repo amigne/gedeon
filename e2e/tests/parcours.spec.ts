@@ -646,9 +646,16 @@ test('IA : relecture des pages choisies et propositions par lots (faux fournisse
 	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText(/^—|^$/);
 	await page.getByRole('button', { name: /^Facture · IA · \d+ %$/ }).click();
 	await expect(page.getByLabel(/^Catégorie/).locator('option:checked')).toHaveText('Facture');
-	const confirmed = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/confirm'));
-	await page.getByRole('button', { name: 'Valider', exact: true }).click();
-	expect((await confirmed).status()).toBe(200);
+	// The category brings the amount suggested by the AI: shown first, then confirmed (#338).
+	const confirm = async () => {
+		const answered = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/confirm'));
+		await page.getByRole('button', { name: 'Valider', exact: true }).click();
+		return (await answered).status();
+	};
+	expect(await confirm()).toBe(409);
+	await expect(page.getByText('Des valeurs ont changé ou se sont ajoutées')).toBeVisible();
+	await expect(page.getByLabel(/^Montant/)).not.toHaveValue('');
+	expect(await confirm()).toBe(200);
 	detail = await (await page.request.get(`/api/v1/documents/${docId}`)).json();
 	expect(detail.status).toBe('confirmed');
 	expect(detail.category_id).toBeTruthy();
@@ -836,8 +843,10 @@ test('langue : navigateur, préférence du compte et formats (issue #138)', asyn
 	await page.getByRole('button', { name: 'Se connecter' }).click();
 	await expect(page.getByRole('button', { name: 'Sign out' })).toBeVisible();
 
-	// Sans préférence : retour à la langue de chaque navigateur.
+	// Without a preference: back to the language of each browser, once it is saved.
+	const saved = en.waitForResponse((r) => r.url().endsWith('/api/v1/auth/language'));
 	await language.selectOption('');
+	expect((await saved).ok()).toBe(true);
 	await expect(language).toHaveValue('');
 	await expect(en.locator('html')).toHaveAttribute('lang', 'en');
 	await page.reload();

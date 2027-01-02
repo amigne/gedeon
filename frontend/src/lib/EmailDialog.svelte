@@ -1,5 +1,6 @@
 <script lang="ts">
 	// Envoi de documents par e-mail (F-42) : sélection de la liste, fiche ou dossier.
+	import { untrack } from 'svelte';
 	import { api, errorMessage } from './api';
 	import { formatSize, m } from './i18n';
 
@@ -18,7 +19,8 @@
 	const MAX_RECIPIENTS = 10;
 	let el = $state<HTMLDialogElement>();
 	let to = $state('');
-	let subject = $state('');
+	// Set only once: the title of the document may change while the subject is being typed (#344).
+	let subject = $state(untrack(() => initialSubject));
 	let message = $state('');
 	let version = $state<'original' | 'ocr'>('original');
 	let busy = $state(false);
@@ -26,7 +28,6 @@
 	let sent = $state<{ recipients: string[]; files: number; bytes: number } | null>(null);
 
 	$effect(() => {
-		subject = initialSubject;
 		el?.showModal();
 	});
 
@@ -59,9 +60,15 @@
 		}
 	}
 
+	/** Not during the sending: the message would go out without its result being shown (#344). */
 	function close() {
-		el?.close();
-		onclose();
+		if (!busy) el?.close();
+	}
+
+	/** The browser can close the dialog by itself (Escape pressed twice). */
+	function closed() {
+		if (busy) el?.showModal();
+		else onclose();
 	}
 </script>
 
@@ -72,6 +79,7 @@
 		e.preventDefault();
 		close();
 	}}
+	onclose={closed}
 >
 	{#if sent}
 		<h2 id="email-title">{m.email_sent_title()}</h2>
@@ -108,7 +116,7 @@
 			</fieldset>
 			{#if error}<p class="error">{error}</p>{/if}
 			<div class="actions">
-				<button type="button" class="secondary" onclick={close}>{m.common_cancel()}</button>
+				<button type="button" class="secondary" disabled={busy} onclick={close}>{m.common_cancel()}</button>
 				<button disabled={busy || recipients.length === 0}>{busy ? m.email_sending() : m.email_send()}</button>
 			</div>
 		</form>

@@ -38,8 +38,11 @@ describe('request', () => {
 	});
 
 	it('gives the status of an error that is not JSON', async () => {
-		vi.stubGlobal('fetch', async () => new Response('<html>', { status: 502, statusText: 'Bad Gateway' }));
-		await expect(mod.api.get('/tags')).rejects.toMatchObject({ code: 'unknown', message: 'Bad Gateway' });
+		// HTTP/2 has no text with the status (#402).
+		vi.stubGlobal('fetch', async () => new Response('<html>', { status: 502 }));
+		const error = { code: 'unknown', status: 502, message: 'Something went wrong (error 502).' };
+		await expect(mod.api.get('/tags')).rejects.toMatchObject(error);
+		await expect(mod.api.upload('/documents', new FormData())).rejects.toMatchObject(error);
 	});
 
 	it('reports an expired session, but not a refused login', async () => {

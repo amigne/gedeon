@@ -1577,7 +1577,7 @@ struct Mail {
     body: String,
     attachments: Vec<(String, Vec<u8>)>,
     /// Parts left out without being offered for import, as shown in the report (forwarded
-    /// message, unnamed inline part). Small signature images are not listed.
+    /// message, unnamed inline part, small named image). The images of a signature are not listed.
     skipped: Vec<String>,
 }
 
@@ -1654,6 +1654,12 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
             .collect::<Vec<_>>()
             .join("\n\n");
     }
+    // Images shown by the text itself (`cid:` links): logos and signatures.
+    let html = (0..msg.html_body_count())
+        .filter_map(|i| msg.body_html(i))
+        .collect::<String>()
+        .replace("%40", "@");
+    let shown = shown_images(&html);
     let mut attachments = Vec::new();
     let mut skipped = Vec::new();
     let mut ids = msg.attachments.clone();
@@ -1678,11 +1684,19 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
             .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("")).to_lowercase())
             .unwrap_or_default();
         let data = part.contents();
-        // Logos et images de signature : petites images insérées dans le message.
+        // Logos and signature images: small images inserted in the message. One that has a
+        // name and that the text does not show may be a real file: it is reported (issue #333).
         if ctype.starts_with("image/")
             && (inline || part.attachment_name().is_none())
             && data.len() < MIN_INLINE_IMAGE
         {
+            let shown = part.content_id().is_some_and(|id| shown.contains(id));
+            if let Some(name) = part.attachment_name().filter(|_| !shown) {
+                skipped.push(format!(
+                    "petite image insérée « {} »",
+                    safe_name(name, "image")
+                ));
+            }
             continue;
         }
         // Unexpected declared type (a PDF sent as `application/octet-stream`…): a named part is
@@ -1710,6 +1724,17 @@ fn parse_mail(raw: &[u8], trusted: Option<&str>, require: bool) -> Mail {
         attachments,
         skipped,
     }
+}
+
+/// Identifiers of the images shown by an HTML text (`cid:` links), read in a single pass.
+fn shown_images(html: &str) -> HashSet<&str> {
+    html.split("cid:")
+        .skip(1)
+        .filter_map(|s| {
+            s.split(|c: char| c.is_whitespace() || "\"'<>()&".contains(c))
+                .next()
+        })
+        .collect()
 }
 
 // --- Authentication-Results (RFC 8601) ------------------------------------------------
@@ -2397,9 +2422,66 @@ mod tests {
         assert_eq!(m.subject, "Facture électricité");
         assert_eq!(m.date.as_deref(), Some("2025-03-14"));
         assert!(m.body.contains("Voici la facture"));
-        assert_eq!(m.attachments.len(), 1, "le logo est ignoré");
+        assert_eq!(m.attachments.len(), 1, "the small image is left out");
+        assert_eq!(m.skipped, ["petite image insérée « logo.png »"]);
         assert_eq!(m.attachments[0].0, "_facture 03_2025.pdf");
         assert!(m.attachments[0].1.starts_with(b"%PDF"));
+    }
+
+    /// Reading a message takes a time proportional to its size, whatever its number of images.
+    #[test]
+    fn many_inline_images() {
+        let mut raw = String::from(
+            "From: scan@example.org\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/related; boundary=\"b\"\r\n\r\n\
+             --b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+        );
+        raw.push_str(&"<p>cid:</p>\r\n".repeat(300_000));
+        for i in 0..20_000 {
+            raw.push_str(&format!(
+                "\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <{i}@example.org>\r\n\r\nx"
+            ));
+        }
+        raw.push_str("\r\n--b--\r\n");
+        let started = std::time::Instant::now();
+        assert!(
+            parse_mail(raw.as_bytes(), None, false)
+                .attachments
+                .is_empty()
+        );
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(15), "{took:?}");
+    }
+
+    /// A small inline image is left out silently only when it has no name or when the text
+    /// shows it, like the logo of a signature (#333).
+    #[test]
+    fn small_inline_images() {
+        let skipped = |html: &str, headers: &str| {
+            let raw = format!(
+                "From: scan@example.org\r\nMIME-Version: 1.0\r\n\
+                 Content-Type: multipart/related; boundary=\"b\"\r\n\r\n\
+                 --b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n\
+                 --b\r\nContent-Type: image/png\r\n{headers}\
+                 Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--b--\r\n"
+            );
+            let m = parse_mail(raw.as_bytes(), None, false);
+            assert!(m.attachments.is_empty());
+            m.skipped
+        };
+        let named = "Content-Disposition: inline; filename=\"a.png\"\r\n\
+                     Content-ID: <logo@example.org>\r\n";
+        let reported = ["petite image insérée « a.png »"];
+        assert!(skipped("<img src=\"cid:logo@example.org\">", named).is_empty());
+        assert!(skipped("<img src=\"cid:logo%40example.org\">", named).is_empty());
+        assert!(skipped("<p style=\"background:url(cid:logo@example.org)\">", named).is_empty());
+        assert!(skipped("<img src=cid:logo@example.org>", named).is_empty());
+        assert_eq!(skipped("<p>Hello</p>", named), reported);
+        assert_eq!(
+            skipped("<img src=\"cid:other@example.org\">", named),
+            reported
+        );
+        assert!(skipped("<p>Hello</p>", "Content-Disposition: inline\r\n").is_empty());
     }
 
     #[test]

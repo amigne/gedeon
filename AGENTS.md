@@ -62,7 +62,8 @@ Every change starts with an issue, except security fixes (see below).
 - `master` is the published branch, `dev` the development branch, `dev-X.Y.Z` the version in
   progress. `dev-X.Y.Z` is created from `dev`, and its version is then set to `X.Y.Z-dev`.
 - `master` and `dev` are protected, for administrators too: changes go through a PR with a green
-  CI. Renaming a required CI job (`rust`, `audit`, `frontend`, `e2e`) would block every merge.
+  CI. Renaming a required CI job (`rust`, `audit`, `frontend`, `e2e`, `lint` and `secrets` in
+  `ci.yml`, `static-analysis` in `codeql.yml`) would block every merge.
 - Commit subjects and PR titles follow
   [Conventional Commits](https://www.conventionalcommits.org/) and include the issue number, for
   example `feat: add login form (#12)`. This applies to new work: existing history is not
@@ -177,8 +178,8 @@ decision is made:
    `-dev`, default image in `compose.yaml`, version named in the README and the guides;
 6. merge `dev` into `master` with a PR. If its CI fails, fix the problem with an issue, then open the
    PR again, or go back to step 1 if the fix adds a migration;
-7. once the CI of `master` is green, tag that commit `vX.Y.Z` and push the tag. `release.yml`
-   checks the tag, then publishes the image and the GitHub release;
+7. once the CI and CodeQL of `master` are green, tag that commit `vX.Y.Z` and push the tag.
+   `release.yml` checks both and the tag, then publishes the image and the GitHub release;
 8. check that `wiki.yml`, started by the push to `master`, has published the user documentation in
    the wiki.
 

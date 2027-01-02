@@ -176,19 +176,21 @@
 {#if failed.length}
 	<div class="card failed">
 		<h2>{m.home_failed_jobs()}</h2>
-		<table>
-			<tbody>
-				{#each failed as j (j.id)}
-					<tr>
-						<td>
-							{#if j.document_id}<a href="/documents/{j.document_id}">{j.title ?? m.common_document()}</a>{/if}
-							<div class="muted small">{j.last_error}</div>
-						</td>
-						<td><button class="secondary small" onclick={() => retry(j.id)}>{m.home_retry()}</button></td>
-					</tr>
-				{/each}
-			</tbody>
-		</table>
+		<div class="table-wrap">
+			<table>
+				<tbody>
+					{#each failed as j (j.id)}
+						<tr>
+							<td>
+								{#if j.document_id}<a href="/documents/{j.document_id}">{j.title ?? m.common_document()}</a>{/if}
+								<div class="muted small">{j.last_error}</div>
+							</td>
+							<td><button class="secondary small" onclick={() => retry(j.id)}>{m.home_retry()}</button></td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+		</div>
 	</div>
 {/if}
 
@@ -263,5 +265,8 @@
 	}
 	.nowrap {
 		white-space: nowrap;
+	}
+	td a {
+		overflow-wrap: anywhere;
 	}
 </style>

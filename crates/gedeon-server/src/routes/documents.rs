@@ -314,14 +314,34 @@ async fn update(
     ))
 }
 
-/// Valider (F-20) : les valeurs retenues deviennent finales, le document est confirmé.
+#[derive(Deserialize)]
+struct ConfirmInput {
+    /// Values shown by the page: only these are made final. Without them, those in the database.
+    #[serde(default)]
+    displayed: Option<documents::Displayed>,
+}
+
+/// Confirms (F-20): the selected values become final, the document is confirmed. If they are
+/// not the displayed ones any more: 409, with the document as it is now (issue #338).
 async fn confirm(
     State(s): State<AppState>,
     Writer(auth): Writer,
     Path(id): Path<Uuid>,
-) -> ApiResult<Json<Detail>> {
-    documents::confirm(&s.pool, &s.storage, id, &auth.actor()).await?;
-    Ok(Json(documents::get(&s.pool, id).await?))
+    input: Option<Json<ConfirmInput>>,
+) -> ApiResult<Response> {
+    let shown = input.as_ref().and_then(|i| i.displayed.as_ref());
+    match documents::confirm(&s.pool, &s.storage, id, shown, &auth.actor()).await {
+        Ok(_) => Ok(Json(documents::get(&s.pool, id).await?).into_response()),
+        Err(gedeon_core::Error::Changed(message)) => {
+            let document = documents::get(&s.pool, id).await?;
+            Ok((
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "changed", "message": message, "document": document })),
+            )
+                .into_response())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Titre d'après le modèle (issue #91), demandé sur la fiche : remplace aussi un

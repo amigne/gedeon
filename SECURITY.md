@@ -182,9 +182,9 @@ Il ne protège pas contre :
   correspondant sont appuyés par une valeur de Mayan concordante (ou une autre preuve
   indépendante du texte), jamais par l'IA seule.
 - Activée seulement par un administrateur, avec sa propre clé d'API ; proposition
-  automatique limitée aux documents arrivés depuis l'activation (ni le fonds existant ni
-  les documents migrés) ; proposition manuelle réservée aux éditeurs, 60 par heure et
-  par compte.
+  automatique limitée aux documents arrivés depuis l'activation, documents migrés après
+  celle-ci compris (le fonds déjà présent est exclu) ; proposition manuelle réservée aux
+  éditeurs, 60 par heure et par compte.
 - HTTPS obligatoire vers le fournisseur (HTTP refusé, sauf vers la machine locale pour
   les essais ; l'adresse est analysée, une partie « utilisateur:mot de passe » est
   refusée) ; racines de confiance intégrées ; aucune redirection suivie (la clé ne

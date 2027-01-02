@@ -15,6 +15,8 @@ export interface User {
 	locked: boolean;
 	/** Langue de l'interface ; `null` : celle du navigateur. */
 	language: string | null;
+	/** Period of the upcoming deadlines on the home page, in days; `null`: never chosen. */
+	deadline_days: number | null;
 	created_at: string;
 }
 
@@ -386,7 +388,9 @@ export class ApiError extends Error {
 	constructor(
 		public status: number,
 		public code: string,
-		message: string
+		message: string,
+		/** Whole answer, for the errors that say more than a message. */
+		public data: Record<string, unknown> = {}
 	) {
 		super(message);
 	}
@@ -404,6 +408,12 @@ export function setUnauthorizedHandler(handler: () => void) {
 	onUnauthorized = handler;
 }
 
+/** An error without a message comes from a proxy: HTTP/2 gives no text with the status (#402). */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- body of any error
+function apiError(status: number, data: any): ApiError {
+	return new ApiError(status, data.error ?? 'unknown', data.message || m.common_error_status({ status }), data);
+}
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
 	const headers: Record<string, string> = { Accept: 'application/json' };
 	if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -419,7 +429,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 	const data = await res.json().catch(() => ({}));
 	if (!res.ok) {
 		if (res.status === 401 && !path.startsWith('/auth/login')) onUnauthorized();
-		throw new ApiError(res.status, data.error ?? 'unknown', data.message ?? res.statusText);
+		throw apiError(res.status, data);
 	}
 	return data as T;
 }
@@ -437,7 +447,7 @@ async function upload<T>(path: string, form: FormData): Promise<T> {
 	const data = await res.json().catch(() => ({}));
 	if (!res.ok) {
 		if (res.status === 401) onUnauthorized();
-		throw new ApiError(res.status, data.error ?? 'unknown', data.message ?? res.statusText);
+		throw apiError(res.status, data);
 	}
 	return data as T;
 }

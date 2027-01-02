@@ -1051,6 +1051,67 @@ fn active_candidates<'a>(d: &'a Value, field: &str) -> Vec<&'a Value> {
         .unwrap_or_default()
 }
 
+/// Only the values shown to the user become final (#338).
+#[sqlx::test(migrations = "../../migrations")]
+async fn confirming_checks_the_displayed_values(pool: PgPool) {
+    const FACTURE: &str = "00000000-0000-7000-8000-000000000101";
+    const AMOUNT: &str = "00000000-0000-7000-8000-000000000201";
+    user(&pool, "eve", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("eve", PASSWORD, None).await;
+    let number = c
+        .post("/fields", json!({ "name": "Quantité", "kind": "number" }))
+        .await;
+    assert_eq!(number.status, StatusCode::CREATED, "{}", number.body);
+    let number: uuid::Uuid = number.body["id"].as_str().unwrap().parse().unwrap();
+    let tag: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO tags (id, name) VALUES (gen_random_uuid(), 't') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let id = text_docs(&mut c, &["Displayed"]).await.remove(0);
+    let r = c
+        .send(
+            "PATCH",
+            &format!("/documents/{id}"),
+            Some(json!({
+                "category_id": FACTURE, "document_date": "2026-03-01", "add_tag_ids": [tag],
+                "fields": { AMOUNT: "10", number.to_string(): 5 },
+            })),
+            true,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let d = r.body;
+    let shown = json!({
+        "category_id": d["category_id"], "correspondent_id": d["correspondent_id"],
+        "document_date": d["document_date"], "tag_ids": [tag],
+        // As the browser writes it: 5, not 5.0.
+        "fields": { AMOUNT: "10.00", number.to_string(): 5 },
+    });
+    let path = format!("/documents/{id}/confirm");
+    for (key, other) in [
+        ("category_id", Value::Null),
+        ("correspondent_id", json!(uuid::Uuid::now_v7())),
+        ("document_date", json!("2026-03-02")),
+        ("tag_ids", json!([])),
+        ("fields", json!({ AMOUNT: "11.00", number.to_string(): 5 })),
+        ("fields", json!({ AMOUNT: "10.00" })),
+    ] {
+        let mut stale = shown.clone();
+        stale[key] = other;
+        let r = c.post(&path, json!({ "displayed": stale })).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{key}: {}", r.body);
+        assert_eq!(r.body["error"], "changed");
+        assert_eq!(r.body["document"]["document_date"], "2026-03-01");
+        assert_eq!(r.body["document"]["status"], "unconfirmed");
+    }
+    let r = c.post(&path, json!({ "displayed": shown })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["status"], "confirmed");
+}
+
 /// Valider un document (F-20).
 async fn confirm(c: &mut Client, id: &str) -> Reply {
     c.post(&format!("/documents/{id}/confirm"), json!({})).await
@@ -3673,6 +3734,7 @@ fn mutating_routes() -> Vec<(&'static str, String, bool)> {
         ("POST", format!("/deadlines/{id}/{other}"), true),
         ("PUT", "/account/reminders".into(), false),
         ("PUT", "/auth/language".into(), false),
+        ("PUT", "/auth/deadline-period".into(), false),
         ("POST", "/sources".into(), true),
         ("PUT", format!("/sources/{id}"), true),
         ("DELETE", format!("/sources/{id}"), true),
@@ -5159,6 +5221,29 @@ async fn inline_parts_are_imported_or_reported(pool: PgPool) {
             .any(|e| e.contains("partie insérée sans nom"));
         assert_eq!(told, name.is_empty(), "{:?}", report.events);
     }
+
+    // A small named image next to a file: the file is imported, the image is reported, and the
+    // message is not complete, so it is never deleted (#333).
+    let image = "Content-Type: image/png\r\nContent-Disposition: inline; filename=\"stamp.png\"\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=";
+    let file = "Content-Type: text/plain\r\n\
+                Content-Disposition: attachment; filename=\"note.txt\"\r\n\r\nA note";
+    let mut report = Report::default();
+    let received = runner
+        .import_message(
+            &src,
+            &settings,
+            &raw_mail("Small image", &[image.into(), file.into()]),
+            &mut report,
+        )
+        .await
+        .unwrap();
+    assert_eq!((received, report.imported), (Received::Partial, 1));
+    assert!(
+        report.events.iter().any(|e| e.contains("« stamp.png »")),
+        "{:?}",
+        report.events
+    );
 }
 
 /// A text file named by `Content-Disposition` only is an attachment, not the text of the
@@ -7339,6 +7424,163 @@ fn reread_answer(pages: &[(u32, &str)]) -> String {
     v.to_string()
 }
 
+/// A document that arrives while a batch holds the budget waits for the AI: its job does not
+/// fail, nothing is queued as long as the batch runs, and it is caught up afterwards (#336).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_document_waits_while_a_batch_holds_the_budget(pool: PgPool) {
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    let state = ai_state(&pool, &fake.url);
+    let mut a = Client::with_state(state.clone());
+    a.login("admin", PASSWORD, None).await;
+    let (cat, _, _, _) = ai_catalog(&pool, &mut a).await;
+    let settings = ai_settings(true, Some(AI_KEY), 500);
+    let r = a.send("PUT", "/settings/ai", Some(settings), true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let ids = docs_with_text(&pool, &mut a, &[("Nouveau", "Facture EDL")]).await;
+    let id: uuid::Uuid = ids[0].parse().unwrap();
+    let batch = uuid::Uuid::now_v7();
+    sqlx::query(
+        "WITH run AS (INSERT INTO ai_backfills (id, filters, total)
+                      VALUES (gen_random_uuid(), '{}', 1) RETURNING id)
+         INSERT INTO ai_batches (id, backfill_id, status, month, model, catalog_sha,
+                                 reserved_micros, requests)
+         SELECT $1, id, 'submitted', $2, 'model', 'sha', 4999999, 1 FROM run",
+    )
+    .bind(batch)
+    .bind(gedeon_core::ai::current_month())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    gedeon_core::ai::after_processing(&pool, id, gedeon_core::jobs::PRIORITY_BACKGROUND)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let p = gedeon_core::processing::Processor::new(
+        pool.clone(),
+        gedeon_core::storage::Storage::new(dir.path()),
+        &Default::default(),
+    )
+    .unwrap()
+    .with_ai(state.ai.clone());
+    // Even the last try of the job does not give up.
+    let mut job = gedeon_core::jobs::claim(&pool).await.unwrap().unwrap();
+    job.attempts = job.max_attempts;
+    p.run(&job).await.unwrap();
+    gedeon_core::jobs::complete(&pool, job.id).await.unwrap();
+    assert!(fake.take().messages.is_empty());
+    let d = a.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(d["ai_pending"], true);
+    assert_eq!(d["status"], "unconfirmed");
+    assert_eq!(a.get("/settings/ai/usage").await.body["capped"], false);
+    // No tight loop: nothing is queued while the batch runs.
+    assert_eq!(gedeon_core::ai::catch_up(&pool).await.unwrap(), 0);
+
+    sqlx::query("UPDATE ai_batches SET status = 'collected' WHERE id = $1")
+        .bind(batch)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(gedeon_core::ai::catch_up(&pool).await.unwrap(), 1);
+    fake.push(fake_ai::answer(AI_ANSWER));
+    let job = gedeon_core::jobs::claim(&pool).await.unwrap().unwrap();
+    p.run(&job).await.unwrap();
+    let d = a.get(&format!("/documents/{id}")).await.body;
+    assert_eq!(d["ai_pending"], false);
+    assert_eq!(proposed(&d, "category", None), cat.as_str());
+}
+
+/// The pages listed for a file are limited, whatever its recorded page count.
+#[sqlx::test(migrations = "../../migrations")]
+async fn listed_pages_are_limited(pool: PgPool) {
+    user(&pool, "eve", Role::Editor).await;
+    let mut e = Client::new(&pool);
+    e.login("eve", PASSWORD, None).await;
+    let id = docs_with_text(&pool, &mut e, &[("Long", "text")]).await[0].clone();
+    sqlx::query("UPDATE document_files SET page_count = 2000000 WHERE document_id = $1::uuid")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r = e.get(&format!("/documents/{id}/reread")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["pages"].as_array().unwrap().len(), 10_000);
+}
+
+/// A re-read that does not fit under the cap is refused alone: the month is not suspended,
+/// and the suggestions, much cheaper, go on (#339).
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_reread_over_the_cap_does_not_suspend_the_month(pool: PgPool) {
+    let fake = FakeAi::start().await;
+    user(&pool, "admin", Role::Admin).await;
+    let state = ai_state(&pool, &fake.url);
+    let mut a = Client::with_state(state.clone());
+    a.login("admin", PASSWORD, None).await;
+    ai_catalog(&pool, &mut a).await;
+    let ids = docs_with_text(&pool, &mut a, &[("Ticket", "Facture EDL")]).await;
+    let file: String = sqlx::query_scalar(
+        "UPDATE document_files SET ocr_name = 'ticket.ocr.pdf', page_count = 20,
+                mime_type = 'image/jpeg'
+         WHERE document_id = $1::uuid RETURNING id::text",
+    )
+    .bind(&ids[0])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut settings = ai_settings_v25(true, false, 500);
+    settings["enabled"] = json!(true);
+    let r = a.send("PUT", "/settings/ai", Some(settings), true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let doc_id: uuid::Uuid = ids[0].parse().unwrap();
+    let refs: Vec<gedeon_core::ai::reread::PageRef> = (1..=20)
+        .map(|page| gedeon_core::ai::reread::PageRef {
+            file_id: file.parse().unwrap(),
+            page,
+        })
+        .collect();
+    let pv = state
+        .ai
+        .reread_preview(&pool, &state.storage, &FakeRenderer, doc_id, &refs)
+        .await
+        .unwrap();
+    // One cent less than what this re-read needs at most.
+    let month = gedeon_core::ai::current_month();
+    sqlx::query("INSERT INTO ai_usage (month, cost_micros) VALUES ($1, $2)")
+        .bind(&month)
+        .bind(5_000_000 - pv.max_cost_micros + 10_000)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let pages: Vec<Value> = (1..=20)
+        .map(|n| json!({ "file_id": file, "page": n }))
+        .collect();
+    let path = format!("/documents/{}/reread", ids[0]);
+    let r = a.post(&path, json!({ "pages": pages })).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    state
+        .ai
+        .run_reread(&pool, &state.storage, &FakeRenderer, doc_id)
+        .await
+        .unwrap();
+    let latest = a.get(&path).await.body["latest"].clone();
+    assert_eq!(latest["status"], "failed", "{latest}");
+    assert!(latest["error"].as_str().unwrap().contains("plafond"));
+    assert!(fake.take().messages.is_empty());
+    assert_eq!(a.get("/settings/ai/usage").await.body["capped"], false);
+
+    // A suggestion still fits (the job of the re-read is over).
+    sqlx::query("UPDATE jobs SET status = 'done', finished_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    fake.push(fake_ai::answer(AI_ANSWER));
+    let r = a
+        .post(&format!("/documents/{}/ai-suggest", ids[0]), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
 const TICKET_P1: &str = "hrTicle duant Prin 12.90 niyau ('afrosage 1 Durgg garantie |l ,. \
     ii— tl1 rrnn Q0 BOULANGFRIE d.u PONT vvx 14.50 Crsnt ~~ ;; Tqrte aux pmmmmes";
 const TICKET_P2: &str = "Merci de votre visite et à bientôt dans notre magasin";
@@ -9045,6 +9287,44 @@ async fn f64_candidats_de_gedeon(pool: PgPool) {
         "{f}"
     );
 
+    // The amount goes to the fields in the currency of the QR-bill only (#340).
+    let euros = a
+        .post(
+            "/fields",
+            json!({ "name": "Montant en euros", "kind": "monetary", "options": { "currency": "EUR" } }),
+        )
+        .await;
+    assert_eq!(euros.status, StatusCode::CREATED, "{}", euros.body);
+    let euros: uuid::Uuid = euros.body["id"].as_str().unwrap().parse().unwrap();
+    let francs: uuid::Uuid = MONTANT.parse().unwrap();
+    for (currency, amount, field, expected) in [
+        ("CHF", "100", francs, "100.00"),
+        ("CHF", "84.20", francs, "84.20"),
+        ("EUR", "100", euros, "100.00"),
+    ] {
+        let bill: gedeon_core::qrbill::QrBill = serde_json::from_value(json!({
+            "iban": "CH4431999123000889012", "currency": currency, "amount": amount,
+            "creditor": { "name": "Électricité du Lac SA", "address": [], "country": "CH" },
+            "debtor": null, "reference_type": "NON", "reference": null, "message": null,
+            "billing_info": null,
+        }))
+        .unwrap();
+        let amounts: Vec<(uuid::Uuid, Value)> =
+            gedeon_core::suggest::candidates(&pool, "", Some(&bill), None)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|c| match (c.key, c.value) {
+                    (
+                        gedeon_core::candidates::Key::Custom(f),
+                        gedeon_core::candidates::Val::Json(v),
+                    ) => Some((f, v)),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(amounts, [(field, json!(expected))], "{currency} {amount}");
+    }
+
     // QR-factures enregistrées (lues à l'arrivée) : créancier identique sans accents,
     // casse ni espaces, puis créancier inconnu (plus de « contenu dans »).
     let qr = |creditor: &str| {
@@ -10707,6 +10987,43 @@ async fn langue_de_l_interface(pool: PgPool) {
     assert_eq!(me(other.get("/auth/me").await), Value::Null);
 }
 
+/// Period of the upcoming deadlines (#366): kept for each account, readers included.
+#[sqlx::test(migrations = "../../migrations")]
+async fn deadline_period_of_each_account(pool: PgPool) {
+    user(&pool, "lea", Role::Reader).await;
+    user(&pool, "marc", Role::Editor).await;
+    let mut c = Client::new(&pool);
+    c.login("lea", PASSWORD, None).await;
+    let period = |r: Reply| r.body["user"]["deadline_days"].clone();
+    assert_eq!(period(c.get("/auth/me").await), Value::Null);
+    let path = "/auth/deadline-period";
+    for days in [7, 30, 90, 365] {
+        let r = c
+            .send("PUT", path, Some(json!({ "days": days })), true)
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+        assert_eq!(period(c.get("/auth/me").await), days);
+    }
+    for body in [
+        json!({ "days": 8 }),
+        json!({ "days": 0 }),
+        json!({ "days": 100_000 }),
+        json!({ "days": null }),
+        json!({}),
+    ] {
+        let r = c.send("PUT", path, Some(body), true).await;
+        assert!(r.status.is_client_error(), "{}", r.body);
+    }
+    assert_eq!(period(c.get("/auth/me").await), 365);
+    // Found again after signing in once more; the other accounts keep their own.
+    let mut again = Client::new(&pool);
+    let r = again.login("lea", PASSWORD, None).await;
+    assert_eq!(period(r), 365);
+    let mut other = Client::new(&pool);
+    other.login("marc", PASSWORD, None).await;
+    assert_eq!(period(other.get("/auth/me").await), Value::Null);
+}
+
 // --- Revue de la 0.0.6 ---------------------------------------------------------------
 
 /// Codes de double authentification faux : comptés, journalisés, session fermée (#141).
@@ -11243,7 +11560,7 @@ async fn modifications_simultanees_d_une_fiche(pool: PgPool) {
     assert_eq!(d.summary.title, "Nouveau titre");
     assert_eq!(d.notes, "note voisine");
 
-    // Validation : les valeurs finales sont celles en base, pas celles lues avant.
+    // Without the displayed values, the final values are those in the database.
     let categories = c.get("/categories").await.body;
     let (first, second) = (
         categories[0]["id"].as_str().unwrap().to_owned(),
@@ -11263,7 +11580,7 @@ async fn modifications_simultanees_d_une_fiche(pool: PgPool) {
         &pool,
         &id,
         &format!("UPDATE documents SET category_id = '{second}' WHERE id = $1::uuid"),
-        async move { documents::confirm(&p, &s, uid, &a).await },
+        async move { documents::confirm(&p, &s, uid, None, &a).await },
     )
     .await
     .unwrap();

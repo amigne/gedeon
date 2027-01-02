@@ -49,7 +49,8 @@ or address of arrival), `gedeon` (rules, QR-bill, recognized name, extracted dat
 - **QR-bill**: the name of the creditor is compared exactly (ignoring accents, case and spaces) with the names
   and aliases of the correspondents. Without a match, the correspondent is **created** with the “created
   automatically” mark (filter in **Settings › Correspondents**, creation recorded in the audit log); the mark
-  disappears when an editor saves the correspondent.
+  disappears when an editor saves the correspondent. The amount is only suggested for the fields in the
+  currency of the QR-bill.
 - **Changed rules** (500 at most): they only apply to documents processed afterwards. For unconfirmed
   documents, an administrator uses **Settings › Rules › Re-apply the rules to unconfirmed documents…**:
   preview of the number of documents, then recalculation in the background (logged). Confirmed documents do

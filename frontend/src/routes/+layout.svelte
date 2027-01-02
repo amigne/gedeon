@@ -1,6 +1,6 @@
 <script lang="ts">
 	import '../app.css';
-	import { beforeNavigate, goto } from '$app/navigation';
+	import { afterNavigate, beforeNavigate, goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { api, Dialog, dialog, listQuery, m, saved, session, type Version } from '#lib';
 	import type { LayoutProps } from './$types';
@@ -26,6 +26,26 @@
 	// A dialog belongs to the page that opened it: leaving the page cancels it.
 	beforeNavigate(() => dialog.close(null));
 
+	// On a narrow screen, the entries are in a menu (#364). It closes after a choice, with Escape
+	// and with a tap outside.
+	let menuOpen = $state(false);
+	let headerEl = $state<HTMLElement>();
+	let menuButton = $state<HTMLButtonElement>();
+	afterNavigate(() => (menuOpen = false));
+	function menuKey(e: KeyboardEvent) {
+		if (!menuOpen || e.key !== 'Escape') return;
+		menuOpen = false;
+		menuButton?.focus();
+	}
+	function menuOutside(e: PointerEvent) {
+		if (menuOpen && !headerEl?.contains(e.target as Node)) menuOpen = false;
+	}
+	/** The link of the current page has no navigation to close the menu. */
+	function menuChoice(e: MouseEvent) {
+		if ((e.target as Element).closest('a')) menuOpen = false;
+	}
+
+	let path = $derived(page.url.pathname);
 	let currentList = $derived(page.url.pathname === '/documents' ? listQuery(page.url.searchParams) : null);
 
 	// Pied de page : version du serveur, lue une fois par chargement de l'application (et
@@ -48,40 +68,52 @@
 	});
 </script>
 
+<svelte:window onkeydown={menuKey} onpointerdown={menuOutside} />
+
 <svelte:head>
 	<link rel="icon" href="/favicon.svg" />
 </svelte:head>
+
+{#snippet entry(href: string, label: string, active: boolean, pinned = false)}
+	<a {href} class:active class:pinned aria-current={active ? 'page' : undefined} title={pinned ? m.nav_saved_search() : undefined}
+		>{label}</a
+	>
+{/snippet}
 
 {#if isPublic}
 	{@render children()}
 {:else if session.user}
 	<div class="page">
-		<header>
+		<header bind:this={headerEl} class:open={menuOpen}>
 			<nav>
 				<a class="brand" href="/">Gedeon</a>
-				<a href="/documents" class:active={page.url.pathname.startsWith('/documents')}>{m.common_documents()}</a>
-				<a href="/dossiers" class:active={page.url.pathname.startsWith('/dossiers')}>{m.common_folders()}</a>
-				{#each saved.pinned as s (s.id)}
-					<a href="/documents?{s.query}" class="pinned" class:active={currentList === s.query} title={m.nav_saved_search()}
-						>{s.name}</a
-					>
-				{/each}
-				{#if session.user.role !== 'reader'}
-					<a href="/parametres" class:active={page.url.pathname.startsWith('/parametres')}
-						>{m.nav_settings()}</a
-					>
-				{/if}
-				{#if session.user.role === 'admin'}
-					<a href="/admin/utilisateurs" class:active={page.url.pathname.startsWith('/admin/utilisateurs')}
-						>{m.nav_users()}</a
-					>
-					<a href="/admin/journal" class:active={page.url.pathname.startsWith('/admin/journal')}
-						>{m.nav_audit()}</a
-					>
-				{/if}
+				<button
+					bind:this={menuButton}
+					type="button"
+					class="secondary menu-button"
+					aria-expanded={menuOpen}
+					aria-controls="menu-pages menu-user"
+					onclick={() => (menuOpen = !menuOpen)}><span class="bars" aria-hidden="true"></span>{m.nav_menu()}</button
+				>
+				<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+				<div class="entries" id="menu-pages" onclick={menuChoice}>
+					{@render entry('/documents', m.common_documents(), path.startsWith('/documents'))}
+					{@render entry('/dossiers', m.common_folders(), path.startsWith('/dossiers'))}
+					{#each saved.pinned as s (s.id)}
+						{@render entry(`/documents?${s.query}`, s.name, currentList === s.query, true)}
+					{/each}
+					{#if session.user.role !== 'reader'}
+						{@render entry('/parametres', m.nav_settings(), path.startsWith('/parametres'))}
+					{/if}
+					{#if session.user.role === 'admin'}
+						{@render entry('/admin/utilisateurs', m.nav_users(), path.startsWith('/admin/utilisateurs'))}
+						{@render entry('/admin/journal', m.nav_audit(), path.startsWith('/admin/journal'))}
+					{/if}
+				</div>
 			</nav>
-			<div class="user">
-				<a href="/compte" class:active={page.url.pathname === '/compte'}>{session.user.display_name}</a>
+			<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+			<div class="user" id="menu-user" onclick={menuChoice}>
+				{@render entry('/compte', session.user.display_name, path === '/compte')}
 				<button class="secondary small" onclick={() => session.logout()}>{m.nav_logout()}</button>
 			</div>
 		</header>
@@ -114,10 +146,20 @@
 	}
 
 	nav,
+	.entries,
 	.user {
 		display: flex;
 		align-items: center;
-		gap: 1rem;
+		flex-wrap: wrap;
+		gap: 0.25rem 1rem;
+		min-width: 0;
+	}
+	nav a,
+	.user a {
+		overflow-wrap: anywhere;
+	}
+	.menu-button {
+		display: none;
 	}
 
 	nav a,
@@ -141,6 +183,66 @@
 		font-weight: 700;
 		color: var(--accent) !important;
 		margin-right: 0.5rem;
+	}
+
+	/* Narrow screen: one line with the menu button, the entries unfold below it. */
+	@media (max-width: 700px) {
+		header {
+			padding: 0.4rem 1rem;
+		}
+		nav {
+			flex: 1 0 100%;
+			gap: 0 1rem;
+		}
+		.menu-button {
+			display: inline-flex;
+			align-items: center;
+			gap: 0.5rem;
+			min-height: 2.75rem;
+			margin-left: auto;
+		}
+		.brand {
+			padding: 0.6rem 0;
+		}
+		.bars {
+			width: 1rem;
+			height: 0.7rem;
+			border-block: 2px solid currentColor;
+			background: linear-gradient(currentColor, currentColor) center / 100% 2px no-repeat;
+		}
+		.entries,
+		.user {
+			display: none;
+		}
+		.open .entries,
+		.open .user {
+			display: flex;
+			flex: 1 0 100%;
+			flex-direction: column;
+			align-items: stretch;
+			gap: 0;
+		}
+		.open .user {
+			padding: 0.4rem 0;
+			border-top: 1px solid var(--border);
+		}
+		.entries {
+			margin-top: 0.4rem;
+		}
+		.entries a,
+		.user a {
+			padding: 0.65rem 0.75rem;
+			border-left: 3px solid transparent;
+		}
+		.entries a.active,
+		.user a.active {
+			border-left-color: var(--accent);
+			font-weight: 600;
+		}
+		.user button {
+			min-height: 2.75rem;
+			margin-top: 0.4rem;
+		}
 	}
 
 	/* Pied de page en bas de la fenêtre même si la page est courte, sans être fixe. */

@@ -43,7 +43,8 @@
 	}
 
 	let current = $state<Backfill | null>(null);
-	let preview = $state<Preview | null>(null);
+	/** Estimate, with the filters it was made for. */
+	let estimated = $state<{ filters: string; preview: Preview } | null>(null);
 	let filters = $state({
 		without_category: false,
 		without_correspondent: false,
@@ -81,6 +82,10 @@
 		};
 	}
 
+	const keyOf = (b: ReturnType<typeof body>) => JSON.stringify(b);
+	// What is sent is what was announced: an estimate only counts for its own filters (#342).
+	const preview = $derived(estimated?.filters === keyOf(body()) ? estimated.preview : null);
+
 	async function load() {
 		try {
 			current = await api.get<Backfill | null>('/ai/backfill');
@@ -101,7 +106,9 @@
 		error = '';
 		busy = true;
 		try {
-			preview = await api.post<Preview>('/ai/backfill/preview', body());
+			const sent = body();
+			const preview = await api.post<Preview>('/ai/backfill/preview', sent);
+			estimated = { filters: keyOf(sent), preview };
 		} catch (e) {
 			error = errorMessage(e);
 		} finally {
@@ -114,7 +121,7 @@
 		busy = true;
 		try {
 			await api.post(path, payload);
-			preview = null;
+			estimated = null;
 			await load();
 			onchange?.();
 		} catch (e) {
