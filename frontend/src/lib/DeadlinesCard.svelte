@@ -59,7 +59,8 @@
 			<option value={365}>{m.deadlines_card_year()}</option>
 		</select>
 	</div>
-	{#each [loadError, saveError].filter(Boolean) as error (error)}<p class="error">{error}</p>{/each}
+	{#if loadError}<p class="error">{loadError}</p>{/if}
+	{#if saveError && saveError !== loadError}<p class="error">{saveError}</p>{/if}
 	{#if data}
 		{#if data.overdue.length === 0 && data.upcoming.length === 0}
 			<p class="muted">{m.deadlines_card_empty()}</p>

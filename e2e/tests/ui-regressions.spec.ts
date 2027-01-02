@@ -482,3 +482,60 @@ test('the period of the upcoming deadlines is remembered for the account (#366)'
 	await page.unroute(url);
 	await save(30);
 });
+
+test('an error without a message, as a proxy sends over HTTP/2, is shown (#402)', async ({ page }) => {
+	const id = await addDocument(page, headers);
+	const url = `**/api/v1/documents/${id}`;
+	await page.route(url, (r) => r.fulfill({ status: 502, contentType: 'text/html', body: '' }));
+	await page.goto(`/documents/${id}`);
+	await expect(page.getByText('Une erreur est survenue (erreur 502).')).toBeVisible();
+});
+
+test('a date being typed is not erased by a confirmation (#402)', async ({ page }) => {
+	const id = await addDocument(page, headers);
+	const url = `/api/v1/documents/${id}`;
+	const categories = await (await page.request.get('/api/v1/categories')).json();
+	await page.request.patch(url, { headers, data: { category_id: categories[0].id, document_date: '2026-03-01' } });
+	let changes = 0;
+	page.on('request', (r) => {
+		if (r.method() !== 'GET' && r.url().includes(url)) changes++;
+	});
+	for (const queue of ['', '?file=unconfirmed']) {
+		await page.goto(`/documents/${id}${queue}`);
+		const date = page.getByLabel('Date du document');
+		await expect(date).toHaveValue('2026-03-01');
+		// Without its day, the date has no value.
+		await date.focus();
+		await page.keyboard.press('Backspace');
+		await expect(date).toHaveValue('');
+		if (queue) await page.keyboard.press('Control+Enter');
+		else await page.getByRole('button', { name: 'Valider', exact: true }).click();
+		await page.waitForTimeout(300);
+		expect(changes).toBe(0);
+	}
+	const saved = await (await page.request.get(url)).json();
+	expect(saved.document_date).toBe('2026-03-01');
+	expect(saved.status).not.toBe('confirmed');
+});
+
+test('upcoming deadlines: the same error for the list and for the period is shown (#402)', async ({ page }) => {
+	const failure = { status: 500, json: { error: 'internal', message: 'Échec simulé' } };
+	await page.goto('/');
+	const period = page.getByLabel('Période');
+	await expect(period).toBeVisible();
+	await page.route('**/api/v1/deadlines?*', (r) => r.fulfill(failure));
+	await page.route('**/api/v1/auth/deadline-period', (r) => r.fulfill(failure));
+	const other = (await period.inputValue()) === '7' ? '90' : '7';
+	const answers = Promise.all([
+		page.waitForResponse('**/api/v1/deadlines?*'),
+		page.waitForResponse('**/api/v1/auth/deadline-period')
+	]);
+	await period.selectOption(other);
+	await answers;
+	await expect(page.getByText('Échec simulé')).toHaveCount(1);
+	// The card still works.
+	await page.unroute('**/api/v1/deadlines?*');
+	await page.unroute('**/api/v1/auth/deadline-period');
+	await period.selectOption('365');
+	await expect(page.getByText('Échec simulé')).toHaveCount(0);
+});
