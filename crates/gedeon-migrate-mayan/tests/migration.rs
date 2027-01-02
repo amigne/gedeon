@@ -829,3 +829,45 @@ async fn identical_file_in_the_trash_is_not_completed(pool: PgPool) {
     assert_eq!((r.created, r.completed), (0, 1), "{}", r.summary());
     assert_eq!(doc_by_ref(&pool, 4).await, active);
 }
+
+/// A correspondent merged into another one between two imports is not created again: the next
+/// documents go to the one that replaced it (#403).
+#[sqlx::test(migrations = "../../migrations")]
+async fn merged_correspondent_is_followed(pool: PgPool) {
+    let env = setup().await;
+    let all = env.docs.lock().unwrap().clone();
+    env.docs.lock().unwrap().retain(|d| d.id == 1);
+    go(&env, &pool, false).await;
+    let imported: Uuid = sqlx::query_scalar("SELECT id FROM correspondents")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let kept = Uuid::now_v7();
+    sqlx::query("INSERT INTO correspondents (id, name) VALUES ($1, 'Lake Energy')")
+        .bind(kept)
+        .execute(&pool)
+        .await
+        .unwrap();
+    gedeon_core::catalog::merge_correspondents(&pool, imported, kept)
+        .await
+        .unwrap();
+
+    *env.docs.lock().unwrap() = all
+        .into_iter()
+        .filter(|d| [1, 3].contains(&d.id))
+        .map(|mut d| {
+            d.metadata = vec![("company", "EDL")];
+            d
+        })
+        .collect();
+    let r = go(&env, &pool, false).await;
+    assert_eq!(r.created, 1, "{}", r.summary());
+    assert_eq!(count(&pool, "correspondents").await, 1);
+    let found: Option<Uuid> =
+        sqlx::query_scalar("SELECT correspondent_id FROM documents WHERE id = $1")
+            .bind(doc_by_ref(&pool, 3).await)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(found, Some(kept));
+}
